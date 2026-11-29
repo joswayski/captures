@@ -408,8 +408,11 @@ final class WindowSelectionPanel: NSPanel {
             targets: targets, tokens: tokens, autoStart: autoStart,
             displayCornerRadius: DisplayCornerRadius.points(for: screen), hitTest: hitTest,
             confirm: confirm, cancel: cancel)
-        super.init(contentRect: screen.frame, styleMask: [.borderless], backing: .buffered, defer: false)
+        // Nonactivating, like `RegionSelectionPanel`.
+        super.init(contentRect: screen.frame, styleMask: [.borderless, .nonactivatingPanel],
+            backing: .buffered, defer: false)
         isReleasedWhenClosed = false; isOpaque = false; backgroundColor = .clear; hasShadow = false
+        hidesOnDeactivate = false
         colorSpace = .sRGB
         level = .screenSaver; collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
         sharingType = .none; acceptsMouseMovedEvents = true; contentView = selector

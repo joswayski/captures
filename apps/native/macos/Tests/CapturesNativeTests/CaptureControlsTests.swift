@@ -707,6 +707,31 @@ final class CaptureControlsTests: XCTestCase {
         XCTAssertEqual(cancelled, 1, "Escape command routing cancels even when a control owns focus")
     }
 
+    /// Over a full-screen app, macOS routed clicks on an activating selector
+    /// to that app, so a region, window or menu confirm never arrived.
+    func testSelectorPanelsTakeKeyWithoutActivatingCaptures() throws {
+        _ = NSApplication.shared
+        let screen = try XCTUnwrap(NSScreen.main)
+        let tokens = Tokens.variants["dark-mustard"]!
+        let panels: [NSPanel] = [
+            UnifiedCapturePanel(screen: screen, image: nil, targets: targets, tokens: tokens,
+                autoStart: false, hitTest: { _ in -1 }, displayTitles: ["Main display"],
+                selectedDisplay: 0, confirm: { _ in }, cancel: {}, changeDisplay: { _ in }),
+            RegionSelectionPanel(screen: screen, image: nil, tokens: tokens, autoStart: true,
+                confirm: { _ in }, cancel: {}),
+            WindowSelectionPanel(screen: screen, image: nil, targets: [], tokens: tokens,
+                autoStart: true, hitTest: { _ in nil }, confirm: { _ in }, cancel: {}),
+        ]
+        for panel in panels {
+            defer { panel.close() }
+            let name = String(describing: type(of: panel))
+            XCTAssertTrue(panel.styleMask.contains(.nonactivatingPanel), name)
+            XCTAssertTrue(panel.canBecomeKey, "\(name) still takes Escape and pointer input")
+            XCTAssertFalse(panel.hidesOnDeactivate, "\(name) stays up while the user's app is active")
+            XCTAssertFalse(CaptureActivationHandoff.isDocument(panel), name)
+        }
+    }
+
     func testFixedGlassEmptySelectedAndAutoStatesRenderInBothAppearances() throws {
         _ = NSApplication.shared
         for appearance in ["dark", "light"] {

@@ -90,16 +90,16 @@ private enum Recapture {
 }
 
 /// Shipping's capture activation handoff (`captures-macos-window`
-/// `remember_frontmost_app_before_activation`, `conceal_document_windows_for_capture`
-/// and `reveal_concealed_document_windows`). A capture surface has to activate
-/// Captures, and activation raises every Captures window above the app the
-/// user was in, so an editor or Preferences open in the background surfaced
-/// with each screenshot and stayed in front afterwards. While another app is
-/// frontmost, document windows are ordered out for the capture surface, then
-/// put back behind that app as activation is handed back to it.
+/// `remember_frontmost_app_before_activation` and `yield_activation_to`).
+/// Capture selectors are nonactivating panels: they take key status without
+/// activating Captures. Activating Captures, a regular app with a Dock icon,
+/// raised every open editor and Preferences window above the user's app, and
+/// over a full-screen app macOS then routed clicks to that app instead of the
+/// selector, so a region, window or menu click never confirmed. Closing a key
+/// panel can still hand key status to a Captures document, so once the capture
+/// ends, documents go behind the app the user was in and activation returns to it.
 struct CaptureActivationHandoff {
     private(set) var previousApp: NSRunningApplication?
-    private(set) var concealed: [NSWindow] = []
 
     /// Records the app to hand activation back to. Call as a capture flow starts.
     mutating func begin(frontmost: NSRunningApplication? = NSWorkspace.shared.frontmostApplication,
@@ -110,31 +110,14 @@ struct CaptureActivationHandoff {
         previousApp = frontmost
     }
 
-    /// Activates Captures for a capture surface that is already key and on screen.
-    mutating func activate(windows: [NSWindow] = NSApp.windows) {
-        if previousApp != nil {
-            for window in windows where Self.isDocument(window) && window.isVisible {
-                window.orderOut(nil)
-                concealed.append(window)
-            }
-        }
-        NSApp.activate(ignoringOtherApps: true)
-    }
-
-    /// Ends the handoff once the capture surface is gone: puts concealed
-    /// documents back and, with another app to return to, sends them all
-    /// behind it and hands activation back. Documents the capture never hid
-    /// keep their place: nothing is raised, made key or activated.
+    /// Ends the handoff once the capture surface is gone: with another app to
+    /// return to, sends Captures documents behind it, frontmost first so they
+    /// keep their own stacking order, and hands activation back. Nothing is
+    /// raised, made key or activated.
     mutating func finish() {
         let previous = previousApp
-        let windows = concealed
         previousApp = nil
-        concealed = []
-        for window in windows where !window.isVisible { window.orderFront(nil) }
         guard let previous, !previous.isTerminated else { return }
-        // `orderFront` still raises a window above the user's app while Captures
-        // is active. Sending each to the back, frontmost first, keeps their own
-        // stacking order.
         let documents = NSApp.windows.filter { Self.isDocument($0) && $0.isVisible }
         for window in documents.sorted(by: { $0.orderedIndex < $1.orderedIndex }) {
             window.orderBack(nil)
@@ -1954,7 +1937,6 @@ final class LiveCaptureController: NSObject {
                     guard self.unifiedPanel === panel else { return }
                     panel.makeKeyAndOrderFront(nil)
                     self.selectorShortcutGeneration = generation
-                    self.activationHandoff.activate()
                     panel.selector.updatePointerLocation()
                 } catch {
                     // Shipping `select_capture_display` restores the previous
@@ -2192,7 +2174,7 @@ final class LiveCaptureController: NSObject {
                             self.finishCapture(); self.status.stringValue = "Capture cancelled."
                         })
                     self.regionPanel = panel; self.preparingRegion = false
-                    panel.makeKeyAndOrderFront(nil); self.activationHandoff.activate()
+                    panel.makeKeyAndOrderFront(nil)
                 } catch { self.finishCapture(); self.showCaptureError("Couldn’t prepare region", error) }
             }
         }
@@ -2244,7 +2226,7 @@ final class LiveCaptureController: NSObject {
                             self.finishCapture(); self.status.stringValue = "Capture cancelled."
                         })
                     self.windowPanel = panel; self.preparingWindow = false
-                    panel.makeKeyAndOrderFront(nil); self.activationHandoff.activate()
+                    panel.makeKeyAndOrderFront(nil)
                     panel.updatePointerLocation()
                 } catch { self.finishCapture(); self.showCaptureError("Couldn’t prepare window selection", error) }
             }
@@ -2628,7 +2610,6 @@ final class LiveCaptureController: NSObject {
                     })
                 self.recordingScreenshotPanel = panel
                 panel.makeKeyAndOrderFront(nil)
-                self.activationHandoff.activate()
                 self.startRecordingSelectorTimer(shot, generation: generation)
             } catch {
                 self.reportRecordingSelectorError(error, fromControls: fromControls)
@@ -2674,7 +2655,6 @@ final class LiveCaptureController: NSObject {
                     })
                 self.recordingScreenshotWindowPanel = panel
                 panel.makeKeyAndOrderFront(nil)
-                self.activationHandoff.activate()
                 panel.updatePointerLocation()
                 self.startRecordingSelectorTimer(shot, generation: generation)
             } catch {

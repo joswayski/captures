@@ -172,14 +172,13 @@ final class StatusItemTests: XCTestCase {
         handoff.begin(frontmost: other, capturesActive: false)
         XCTAssertEqual(handoff.previousApp?.processIdentifier, other.processIdentifier)
 
-        handoff.activate(windows: [editor, preview])
-        XCTAssertFalse(editor.isVisible, "the capture surface must not raise a background editor")
-        XCTAssertTrue(preview.isVisible, "floating previews are not documents")
+        XCTAssertTrue(CaptureActivationHandoff.isDocument(editor))
+        XCTAssertFalse(CaptureActivationHandoff.isDocument(preview), "floating previews are not documents")
 
         handoff.finish()
-        XCTAssertTrue(editor.isVisible, "the editor comes back once the capture ends")
+        XCTAssertTrue(editor.isVisible, "the editor stays open, behind the user's app")
+        XCTAssertTrue(preview.isVisible)
         XCTAssertNil(handoff.previousApp)
-        XCTAssertTrue(handoff.concealed.isEmpty)
     }
 
     func testReopenFollowsShippingWindowPriorityOtherwiseShowsPreferences() {

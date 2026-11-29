@@ -2187,9 +2187,12 @@ final class UnifiedCapturePanel: NSPanel {
             microphoneDevices: microphoneDevices, microphonesLoaded: microphonesLoaded,
             visibility: visibility,
             displayIdentity: displayIdentity)
-        super.init(contentRect: screen.frame, styleMask: [.borderless], backing: .buffered, defer: false)
+        // Nonactivating, like `RegionSelectionPanel`.
+        super.init(contentRect: screen.frame, styleMask: [.borderless, .nonactivatingPanel],
+            backing: .buffered, defer: false)
         title = "Captures Capture Controls"
         isReleasedWhenClosed = false; isOpaque = false; backgroundColor = .clear; hasShadow = false
+        hidesOnDeactivate = false
         colorSpace = .sRGB
         level = .screenSaver; collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
         sharingType = .none; acceptsMouseMovedEvents = true; contentView = selector
