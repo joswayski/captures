@@ -1333,8 +1333,8 @@ rows near the viewport hold cards and thumbnails, decoded at card size from
 renderer, release build) the process RSS is about 99 MB with 6 live cards,
 against 249 MB when every retained list row built its cards; Preferences
 alone is about 89 MB. These are orb numbers, not the real-hardware gate, and
-not yet compared with egui measured the same way. Save image/file uses the
-legacy chooser because GtkFileDialog needs GTK 4.10. CI renders History in both appearances and runs
+not yet compared with egui measured the same way. Save image and Save file
+publish into the Captures folder through the shared saves. CI renders History in both appearances and runs
 `apps/native/gtk/smoke.py` over AT-SPI (filter, two-step delete from disk,
 Preferences switch role, checked state and save). Verified on X11 (Xvfb)
 only; Wayland, Orca and real hardware remain open. Windows, macOS:

@@ -36,8 +36,9 @@ pub struct Actions {
     pub open_preferences: Box<dyn Fn()>,
     pub edit: Box<dyn Fn(&HistoryEntry)>,
     pub restore: Box<dyn Fn(&HistoryEntry)>,
-    /// The Captures folder from settings, where Save file publishes.
-    pub output_directory: Box<dyn Fn() -> PathBuf>,
+    /// The Captures folder and screenshot format from settings, where Save
+    /// file and Save image publish.
+    pub destination: Box<dyn Fn() -> (PathBuf, captures_settings::ScreenshotFormat)>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -1656,13 +1657,26 @@ fn run_action(state: &Rc<State>, card: &Rc<CardView>, entry: &HistoryEntry, acti
                 }
             });
         }
-        // Shipping `save_recording_artifact`: publish into the Captures
-        // folder, after which the card offers Show in Folder.
-        CardAction::SaveFile => {
-            let request = captures_app::Request::SaveRecording {
-                root: state.root.clone(),
-                id: entry.id.clone(),
-                directory: (state.actions.output_directory)(),
+        // Shipping `save_recording_artifact`, and for a screenshot the
+        // shared save macOS, Windows and the previews' Save file use:
+        // publish into the Captures folder (screenshots in the format
+        // setting), after which the card offers Show in Folder.
+        CardAction::SaveFile | CardAction::SaveImage => {
+            let (directory, format) = (state.actions.destination)();
+            let (root, id) = (state.root.clone(), entry.id.clone());
+            let request = if action == CardAction::SaveImage {
+                captures_app::Request::SaveScreenshot {
+                    root,
+                    id,
+                    directory,
+                    format,
+                }
+            } else {
+                captures_app::Request::SaveRecording {
+                    root,
+                    id,
+                    directory,
+                }
             };
             let slot = card.action_kinds.borrow().iter().position(|a| *a == action);
             let busy = slot.map(|slot| card.actions[slot].clone());
@@ -1694,21 +1708,6 @@ fn run_action(state: &Rc<State>, card: &Rc<CardView>, entry: &HistoryEntry, acti
                 }
             });
         }
-        CardAction::SaveImage => {
-            let window = card.root.root().and_downcast::<gtk::Window>();
-            let weak = Rc::downgrade(card);
-            let weak_state = Rc::downgrade(state);
-            save_copy(
-                window.as_ref(),
-                action.label(),
-                media_path(&state.root, entry),
-                move |error| {
-                    if let (Some(card), Some(state)) = (weak.upgrade(), weak_state.upgrade()) {
-                        card.fail(&state, error);
-                    }
-                },
-            );
-        }
         CardAction::ShowInFolder => {
             let path = entry
                 .saved_path
@@ -1718,47 +1717,6 @@ fn run_action(state: &Rc<State>, card: &Rc<CardView>, entry: &HistoryEntry, acti
             reveal(&path);
         }
     }
-}
-
-/// Ask where to save a copy of `source`, then copy it there.
-pub fn save_copy(
-    window: Option<&gtk::Window>,
-    title: &str,
-    source: PathBuf,
-    failed: impl Fn(String) + 'static,
-) {
-    #[allow(deprecated)] // `GtkFileDialog` needs GTK 4.10.
-    let chooser = gtk::FileChooserNative::new(
-        Some(title),
-        window,
-        gtk::FileChooserAction::Save,
-        Some("Save"),
-        Some("Cancel"),
-    );
-    #[allow(deprecated)]
-    chooser.set_current_name(
-        &source
-            .file_name()
-            .map(|name| name.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "capture.png".into()),
-    );
-    // GtkNativeDialog does not keep itself alive: the handler holds the
-    // chooser until it responds, then drops it.
-    let keep = std::rc::Rc::new(std::cell::RefCell::new(Some(chooser.clone())));
-    #[allow(deprecated)]
-    chooser.connect_response(move |chooser, response| {
-        let target = chooser.file().and_then(|file| file.path());
-        chooser.destroy();
-        keep.borrow_mut().take();
-        let (Some(target), gtk::ResponseType::Accept) = (target, response) else {
-            return;
-        };
-        if let Err(error) = std::fs::copy(&source, &target) {
-            failed(format!("Couldn’t save: {error}"));
-        }
-    });
-    #[allow(deprecated)]
-    chooser.show();
 }
 
 /// Select the file in the desktop's file manager

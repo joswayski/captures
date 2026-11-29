@@ -379,8 +379,14 @@ def launch(binary, *args, **env):
 def history(binary, scratch):
     root = scratch / "history"
     write_history_entries(root, 1000)
+    exports = scratch / "history-exports"
+    settings = scratch / "history-settings.json"
+    settings.write_text(json.dumps({"settings_schema_version": 5,
+                                    "output_directory": str(exports), "screenshot_format": "jpeg",
+                                    "region_shortcut": "Ctrl+Shift+F7", "window_shortcut": "Ctrl+Shift+F8",
+                                    "display_shortcut": "Ctrl+Shift+F9"}))
     process = launch(binary, "--scene", "history", "--history-root", str(root),
-                     "--settings-file", str(scratch / "settings.json"), "--size", "1020x720")
+                     "--settings-file", str(settings), "--size", "1020x720")
     try:
         app = wait(lambda: application(process.pid), "the app on the accessibility bus")
         wait(lambda: find(app, "push button", "All 1000"), "1000 loaded entries")
@@ -422,6 +428,31 @@ def history(binary, scratch):
         wait(lambda: find(app, "push button", "Delete all captures"), "Escape to disarm Delete all", 2)
         assert len(list(root.iterdir())) == before - 1, "Escape deleted entries"
         print("history: Escape disarmed Delete all")
+
+        if isinstance(DESKTOP, X11):
+            # Save image in a card's secondary-click menu publishes through
+            # the shared save into the Captures folder in the screenshot
+            # format, then the menu offers Show in Folder.
+            window = DESKTOP.window("Capture History")
+            origin_x, origin_y = DESKTOP.origin(window)
+
+            def card_menu():
+                card = find(app, "push button", "Open screenshot in editor")[0]
+                extents = card.get_extents(Atspi.CoordType.WINDOW)
+                x = origin_x + extents.x + extents.width // 2
+                y = origin_y + extents.y + extents.height // 2
+                subprocess.run(["xdotool", "mousemove", str(x), str(y)], check=True)
+                time.sleep(0.2)
+                subprocess.run(["xdotool", "click", "3"], check=True)
+            card_menu()
+            press(wait(lambda: find(app, "push button", "Save image"), "the card menu")[0])
+            saved = wait(lambda: list(exports.glob("*.jpg")), "Save image to write the Captures folder")
+            assert saved[0].read_bytes()[:3] == b"\xff\xd8\xff", f"{saved[0]} is not a JPEG"
+            DESKTOP.key("Escape")
+            card_menu()
+            wait(lambda: find(app, "push button", "Show in Folder"), "Show in Folder after Save image")
+            DESKTOP.key("Escape")
+            print(f"history: Save image wrote {saved[0].name} and offers Show in Folder")
     finally:
         process.terminate()
         process.wait(timeout=10)
