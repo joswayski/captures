@@ -152,9 +152,139 @@ fn latest_os_report(started: Option<std::time::SystemTime>) -> Option<String> {
     )
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+/// Shipping `latest_linux_crash_snippet` read Apport's reports (`/var/crash`,
+/// `~/.cache/apport`; Ubuntu); distributions that hand crashes to
+/// systemd-coredump instead (Fedora, Arch, Debian) are asked through
+/// `coredumpctl`. Either way the report's own executable must be this one.
+#[cfg(target_os = "linux")]
+fn latest_os_report(started: Option<std::time::SystemTime>) -> Option<String> {
+    let executable = std::env::current_exe().ok()?;
+    let name = executable.file_name()?.to_str()?;
+    let mut apport = vec![std::path::PathBuf::from("/var/crash")];
+    if let Some(home) = std::env::var_os("HOME") {
+        apport.push(std::path::PathBuf::from(home).join(".cache/apport"));
+    }
+    newest_apport_summary(&apport, started, name)
+        .or_else(|| coredump_summary(&coredumpctl_list(started)?, started, name))
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
 fn latest_os_report(_started: Option<std::time::SystemTime>) -> Option<String> {
     None
+}
+
+/// The newest Apport `.crash` report in `directories` from the prior session
+/// whose own ExecutablePath is `executable`, summarized.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn newest_apport_summary(
+    directories: &[std::path::PathBuf],
+    started: Option<std::time::SystemTime>,
+    executable: &str,
+) -> Option<String> {
+    use captures_feedback::crash_diagnostics::{ReportIdentity, summarize_report_path};
+    let mut reports: Vec<_> = directories
+        .iter()
+        .filter_map(|directory| std::fs::read_dir(directory).ok())
+        .flatten()
+        .filter_map(|entry| {
+            let path = entry.ok()?.path();
+            (path.extension()? == "crash").then_some(())?;
+            Some((path.metadata().ok()?.modified().ok()?, path))
+        })
+        .collect();
+    reports.sort_by(|a, b| b.0.cmp(&a.0));
+    let identity = ReportIdentity {
+        executable_name: executable,
+        bundle_id: None,
+        executable_path: None,
+    };
+    reports.into_iter().find_map(|(modified, path)| {
+        summarize_report_path(&path, modified, started, &identity)
+            .ok()
+            .flatten()
+    })
+}
+
+/// `coredumpctl --json=short list` for the prior session, or `None` when
+/// systemd-coredump is absent or does not answer within 1.5 s (this runs on
+/// launch after an unclean exit).
+#[cfg(target_os = "linux")]
+fn coredumpctl_list(started: Option<std::time::SystemTime>) -> Option<String> {
+    use std::io::Read as _;
+    use std::time::{Duration, Instant, UNIX_EPOCH};
+    let since = started
+        .unwrap_or_else(|| std::time::SystemTime::now() - Duration::from_secs(24 * 60 * 60))
+        .checked_sub(Duration::from_secs(5))?
+        .duration_since(UNIX_EPOCH)
+        .ok()?
+        .as_secs();
+    let mut child = std::process::Command::new("coredumpctl")
+        .args([
+            "--json=short",
+            "--no-pager",
+            &format!("--since=@{since}"),
+            "list",
+        ])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .ok()?;
+    let deadline = Instant::now() + Duration::from_millis(1_500);
+    while child.try_wait().ok()?.is_none() {
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let mut output = String::new();
+    child
+        .stdout
+        .take()?
+        .take(256 * 1024)
+        .read_to_string(&mut output)
+        .ok()?;
+    Some(output)
+}
+
+/// The newest systemd-coredump entry in `list` (coredumpctl's `--json=short`
+/// array: `time` in microseconds, `sig`, `exe`) from the prior session whose
+/// executable is `executable`, summarized through the shared Apport fields
+/// so identity checks and redaction match the other reports.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn coredump_summary(
+    list: &str,
+    started: Option<std::time::SystemTime>,
+    executable: &str,
+) -> Option<String> {
+    use captures_feedback::crash_diagnostics::{ReportIdentity, summarize_report_text};
+    use std::time::{Duration, UNIX_EPOCH};
+    let entries: Vec<serde_json::Value> = serde_json::from_str(list).ok()?;
+    let identity = ReportIdentity {
+        executable_name: executable,
+        bundle_id: None,
+        executable_path: None,
+    };
+    let floor = started.and_then(|start| start.checked_sub(Duration::from_secs(5)));
+    entries.iter().rev().find_map(|entry| {
+        let time = UNIX_EPOCH + Duration::from_micros(entry.get("time")?.as_u64()?);
+        if floor.is_some_and(|floor| time < floor) {
+            return None;
+        }
+        let exe = entry.get("exe")?.as_str()?;
+        // A number, or a signal name from newer format-table output.
+        let signal = entry.get("sig").and_then(|sig| match sig {
+            serde_json::Value::Number(number) => Some(number.to_string()),
+            serde_json::Value::String(name) => Some(name.clone()),
+            _ => None,
+        })?;
+        summarize_report_text(
+            &format!("ProblemType: Crash\nExecutablePath: {exe}\nSignal: {signal}\n"),
+            &identity,
+        )
+    })
 }
 
 /// The newest `Report.wer` in `directories`' report folders that belongs to
@@ -213,6 +343,68 @@ fn newest_report(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn coredump_summary_takes_this_executables_newest_session_crash() {
+        use std::time::{Duration, UNIX_EPOCH};
+        let started = UNIX_EPOCH + Duration::from_secs(1_800_000_000);
+        let at = |secs: u64| (secs * 1_000_000).to_string();
+        let list = format!(
+            r#"[{{"time":{},"pid":1,"sig":6,"exe":"/usr/bin/captures","corefile":"present"}},
+                {{"time":{},"pid":2,"sig":11,"exe":"/usr/bin/captures","corefile":"present"}},
+                {{"time":{},"pid":3,"sig":4,"exe":"/usr/bin/captures-helper","corefile":"none"}}]"#,
+            at(1_799_999_000),
+            at(1_800_000_100),
+            at(1_800_000_200),
+        );
+        // The helper is newer but another program; the SIGABRT predates the session.
+        let summary = coredump_summary(&list, Some(started), "captures").unwrap();
+        assert!(summary.contains("Signal: 11"), "{summary}");
+        assert!(
+            summary.contains("Executable: /usr/bin/captures"),
+            "{summary}"
+        );
+        let earlier = UNIX_EPOCH + Duration::from_secs(1_799_998_000);
+        assert!(
+            coredump_summary(&list, Some(earlier), "captures")
+                .unwrap()
+                .contains("Signal: 11")
+        );
+        let later = UNIX_EPOCH + Duration::from_secs(1_800_000_150);
+        assert!(coredump_summary(&list, Some(later), "captures").is_none());
+        assert!(coredump_summary("No coredumps found.", Some(started), "captures").is_none());
+        let named = list.replace(r#""sig":11"#, r#""sig":"SEGV""#);
+        assert!(
+            coredump_summary(&named, Some(started), "captures")
+                .unwrap()
+                .contains("Signal: SEGV")
+        );
+    }
+
+    #[test]
+    fn newest_apport_summary_reads_this_executables_crash_file() {
+        let root = tempfile::tempdir().unwrap();
+        let write = |name: &str, exe: &str, signal: u8, age: u64| {
+            let path = root.path().join(name);
+            std::fs::write(
+                &path,
+                format!("ProblemType: Crash\nExecutablePath: {exe}\nSignal: {signal}\n"),
+            )
+            .unwrap();
+            let file = std::fs::File::options().write(true).open(&path).unwrap();
+            file.set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(age))
+                .unwrap();
+        };
+        write("_usr_bin_captures.1000.crash", "/usr/bin/captures", 11, 60);
+        write("_usr_bin_other.1000.crash", "/usr/bin/other", 6, 1);
+        write("_usr_bin_captures.1000.upload", "/usr/bin/captures", 4, 0);
+        let started = std::time::SystemTime::now() - std::time::Duration::from_secs(120);
+        let directories = [root.path().to_path_buf(), root.path().join("missing")];
+        let summary = newest_apport_summary(&directories, Some(started), "captures").unwrap();
+        assert!(summary.contains("Signal: 11"), "{summary}");
+        let after = std::time::SystemTime::now() - std::time::Duration::from_secs(30);
+        assert!(newest_apport_summary(&directories, Some(after), "captures").is_none());
+    }
 
     #[test]
     fn newest_report_picks_this_process_latest_crash_only() {

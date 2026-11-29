@@ -183,7 +183,9 @@ completion. Until it finishes, the tray shows setup and no global shortcut
 is live. The elected live process keeps the shared local crash diagnostics
 (`captures_app::crash`): a session that did not quit cleanly makes the next
 visible launch open Send Feedback with a review card (Copy summary, Add to
-message, Dismiss diagnostics). Nothing is added or sent unasked, and Quit or
+message, Dismiss diagnostics). After an unclean exit the summary includes this
+executable's crash report from that session, if any: Apport's (as shipping) or
+else systemd-coredump's, through `coredumpctl`. Nothing is added or sent unasked, and Quit or
 SIGTERM marks a clean exit. `python3 apps/native/instance_smoke.py --binary
 apps/native/gtk/target/debug/captures-gtk --output DIR` runs the shared
 forwarding check against it.

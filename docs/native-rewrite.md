@@ -5962,7 +5962,11 @@ bounded and home-path redacted. Copy is local. Add to Feedback/message appends
 visible editable text, preserving draft/contact and respecting busy/8,000-character
 limits; only explicit Send shares it with the already displayed app/system context.
 Dismiss removes prior evidence only; Later/closing retains it. No telemetry or
-startup upload is added. OS report discovery is **not implemented** in this slice.
+startup upload is added. OS report discovery was not part of this slice; later
+an unclean exit's review adds the prior session's own OS crash report through the
+shared `crash_diagnostics` summarizer: macOS DiagnosticReports, Windows Error
+Reporting, and on Linux Apport (`/var/crash`, `~/.cache/apport`, as shipping) or
+else systemd-coredump (`coredumpctl --json=short list`, bounded to 1.5 s).
 
 | Platform | Implementation / verification |
 | --- | --- |
