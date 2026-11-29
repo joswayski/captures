@@ -301,14 +301,19 @@ controls; two 8 × 8 surfaces stretched by visual transforms paint it rather
 than a display-sized one. `--scene capture --tool region-guide` renders it
 (not yet checked on a real PC). The HUD
 and Record bar match the Tauri harness offscreen
-(`--scene capture --tool hud [--select paused|failed|hover] --size 430x102`,
+(`--scene capture --tool hud [--select paused|failed|hover|included|link-hover] --size 430x102`,
 `--tool region --select record`). A physical Windows 11 check (4K, 150%,
 injected input) passed Region, Window and Full screen MP4s without the
 controls, the countdown and Esc, Pause/Resume, Restart/Delete confirmation,
 microphone mute, focus and drag, included controls and save-on-Quit. It found
 that the New Capture chord didn't restore hidden controls (hidden controls
 now make it a restore chord, like GTK) and the missing "Use Hide controls to
-keep them out" hint; both are fixed. Frame rates were far below the 60 fps
+keep them out" hint; both were fixed. Since then, as on macOS and in the
+shared `visibility_note`, the privacy line is a link instead (the external
+icon, `--glass-hover` and accent ink on hover, a UIA hyperlink with Invoke)
+that opens Preferences at Include recording controls in captures with its
+highlight, and the Hide hint is gone because Windows can always keep the
+controls out (rendered offscreen, not clicked on a real PC). Frame rates were far below the 60 fps
 setting (about 4 fps at 4K, 7 for a large window, 16–30 for regions) at about
 5% CPU, likely in the shared capture pipeline; compare with Tauri before
 treating it as a native regression.

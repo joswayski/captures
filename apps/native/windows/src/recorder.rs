@@ -58,6 +58,9 @@ const WM_APP_CONFIRM: u32 = WM_APP + 41;
 const WM_APP_SCREENSHOT: u32 = WM_APP + 42;
 /// A UI Automation Invoke; `wparam` indexes `Control::ALL`.
 const WM_APP_INVOKE: u32 = WM_APP + 43;
+/// The privacy line's link: Preferences at its row, opened once the click
+/// handler returns.
+const WM_APP_PREFERENCE: u32 = WM_APP + 44;
 /// Shipping `.recording-hud` window: centered, 20 px above the work area.
 const BOTTOM: f32 = 20.;
 
@@ -107,6 +110,8 @@ struct Recorder {
     snapshot_protected: bool,
     pulse: Instant,
     tracking: bool,
+    /// A press went down on the privacy line's Preferences link.
+    link_pressed: bool,
     /// Messages to show once the recorder is no longer borrowed.
     notices: Vec<String>,
     /// What screen readers last heard, and the events to raise outside the
@@ -208,6 +213,14 @@ pub fn with_hud<R>(f: impl FnOnce(&Hud, HWND, f32) -> R) -> Option<R> {
         let r = r.as_ref()?;
         Some(f(&r.hud, r.hwnd, r.scale))
     })
+}
+
+/// Open the privacy line's Preferences link once a UI Automation call
+/// returns, as a click.
+pub fn post_link(hwnd: HWND) {
+    unsafe {
+        let _ = PostMessageW(Some(hwnd), WM_APP_PREFERENCE, WPARAM(0), LPARAM(0));
+    }
 }
 
 /// Press a control for UI Automation once its call returns, as a click.
@@ -342,6 +355,7 @@ impl Recorder {
             snapshot_protected: false,
             pulse: Instant::now(),
             tracking: false,
+            link_pressed: false,
             notices: Vec::new(),
             announced: Vec::new(),
             notice: None,
@@ -480,6 +494,8 @@ impl Recorder {
         self.hud.hover = None;
         self.hud.pressed = None;
         self.hud.tooltip.clear();
+        self.hud.link_hover = false;
+        self.link_pressed = false;
         unsafe {
             // Hidden controls have no clock to repaint; don't wake the host
             // 20 times a second for the rest of the take.
@@ -984,7 +1000,9 @@ impl Recorder {
                 // client area; the rest of the card drags the window
                 // (shipping `cursor: grab`).
                 let (x, y) = self.cursor();
-                let caption = self.hud.under(x, y).is_none() && Hud::over_card(x, y);
+                let caption = self.hud.under(x, y).is_none()
+                    && !self.hud.over_link(x, y)
+                    && Hud::over_card(x, y);
                 return Some(LRESULT(if caption { HTCAPTION } else { HTCLIENT } as isize));
             }
             WM_NCLBUTTONDBLCLK => {}
@@ -1006,20 +1024,27 @@ impl Recorder {
                 let (x, y) = self.point(lp);
                 let hover = self.hud.hit(x, y);
                 let tooltip_changed = self.set_tooltip(self.hud.under(x, y));
-                if std::mem::replace(&mut self.hud.hover, hover) != hover || tooltip_changed {
+                let link = self.hud.over_link(x, y);
+                let link_changed = std::mem::replace(&mut self.hud.link_hover, link) != link;
+                if std::mem::replace(&mut self.hud.hover, hover) != hover
+                    || tooltip_changed
+                    || link_changed
+                {
                     let _ = self.render();
                 }
             }
             WM_MOUSELEAVE => {
                 self.tracking = false;
                 let tooltip = self.set_tooltip(None);
-                if self.hud.hover.take().is_some() || tooltip {
+                let link = std::mem::take(&mut self.hud.link_hover);
+                if self.hud.hover.take().is_some() || tooltip || link {
                     let _ = self.render();
                 }
             }
             WM_LBUTTONDOWN => {
                 let (x, y) = self.point(lp);
                 self.hud.pressed = self.hud.hit(x, y);
+                self.link_pressed = self.hud.over_link(x, y);
                 unsafe { SetCapture(hwnd) };
             }
             WM_LBUTTONUP => {
@@ -1029,13 +1054,15 @@ impl Recorder {
                 let hit = self.hud.hit(x, y);
                 if let Some(control) = pressed.filter(|_| pressed == hit) {
                     self.action(control);
+                } else if std::mem::take(&mut self.link_pressed) && self.hud.over_link(x, y) {
+                    post_link(hwnd);
                 } else {
                     let _ = self.render();
                 }
             }
             WM_SETCURSOR => {
                 let (x, y) = self.cursor();
-                let cursor = if self.hud.hit(x, y).is_some() {
+                let cursor = if self.hud.hit(x, y).is_some() || self.hud.over_link(x, y) {
                     IDC_HAND
                 } else {
                     IDC_ARROW
@@ -1052,6 +1079,14 @@ impl Recorder {
 extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     if msg == WM_APP_SCREENSHOT {
         crate::live::recording_screenshot();
+        return LRESULT(0);
+    }
+    // Like macOS's `openPreference`: Preferences opens at the row and
+    // highlights it, outside the recorder borrow.
+    if msg == WM_APP_PREFERENCE {
+        if let Some(row) = with_hud(|h, _, _| h.note().target).flatten() {
+            crate::live::open_preference(row);
+        }
         return LRESULT(0);
     }
     // Outside the recorder borrow: UI Automation may call straight back in.

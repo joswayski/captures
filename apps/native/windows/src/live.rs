@@ -341,6 +341,15 @@ fn open_preferences(options: &Options) {
     }
 }
 
+/// A note link (the capture bar's or the recording controls'): Preferences
+/// scrolled to `row`, highlighted.
+pub fn open_preference(row: captures_app::capture_menu::PreferenceTarget) {
+    if let Some(options) = RESIDENT.with(|r| r.borrow().as_ref().map(|r| r.options.clone())) {
+        open_preferences(&options);
+        crate::host::with_host(|h| h.show_target(row));
+    }
+}
+
 /// Shipping's launch notice with the saved New Capture keys.
 fn startup_notice(options: &Options, visible_for: std::time::Duration) {
     let settings = captures_settings::load(&options.settings_file).unwrap_or_default();
@@ -423,10 +432,7 @@ pub fn service() {
             Err(error) => show_error(&error),
         },
         None => {}
-        Some(Outcome::Preferences(row)) => {
-            open_preferences(&options);
-            crate::host::with_host(|h| h.show_target(row));
-        }
+        Some(Outcome::Preferences(row)) => open_preference(row),
         Some(Outcome::Record(handoff)) => {
             let thread = RESIDENT.with(|r| r.borrow().as_ref().map(|r| r.thread));
             if let Some(thread) = thread {

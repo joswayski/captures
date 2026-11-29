@@ -162,7 +162,10 @@ impl IRawElementProviderSimple_Impl for Node_Impl {
     }
 
     fn GetPatternProvider(&self, pattern: UIA_PATTERN_ID) -> Result<IUnknown> {
-        if matches!(self.id, Id::Part(Part::Button(_))) && pattern == UIA_InvokePatternId {
+        let link = self.id == Id::Part(Part::Privacy)
+            && with(|h, _, _| Ok(h.note().target.is_some())).unwrap_or(false);
+        if (link || matches!(self.id, Id::Part(Part::Button(_)))) && pattern == UIA_InvokePatternId
+        {
             Ok(self.to_interface::<IUnknown>())
         } else {
             Err(Error::empty())
@@ -180,6 +183,11 @@ impl IRawElementProviderSimple_Impl for Node_Impl {
                 UIA_ControlTypePropertyId => VARIANT::from(match id {
                     Id::Root => UIA_PaneControlTypeId.0,
                     Id::Part(Part::Button(_)) => UIA_ButtonControlTypeId.0,
+                    // A link to its Preferences row where the controls can
+                    // be kept out of captures, as on macOS.
+                    Id::Part(Part::Privacy) if h.note().target.is_some() => {
+                        UIA_HyperlinkControlTypeId.0
+                    }
                     Id::Part(_) => UIA_TextControlTypeId.0,
                 }),
                 // `<main>` is the main landmark.
@@ -307,6 +315,16 @@ impl IRawElementProviderFragmentRoot_Impl for Node_Impl {
 
 impl IInvokeProvider_Impl for Node_Impl {
     fn Invoke(&self) -> Result<()> {
+        if self.id == Id::Part(Part::Privacy) {
+            let hwnd = with(|h, hwnd, _| {
+                h.note()
+                    .target
+                    .map(|_| hwnd)
+                    .ok_or_else(|| Error::from(E_FAIL))
+            })?;
+            crate::recorder::post_link(hwnd);
+            return Ok(());
+        }
         let Id::Part(Part::Button(control)) = self.id else {
             return Err(Error::empty());
         };

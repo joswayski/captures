@@ -67,7 +67,16 @@ pub struct Hud {
     /// The button under the pointer, enabled or not, whose tooltip shows,
     /// and the one fading out.
     pub tooltip: crate::tooltip::Fade<Control>,
+    /// The pointer is over the privacy line's Preferences link.
+    pub link_hover: bool,
+    /// The link's box as last painted (its width follows the text).
+    link: std::cell::Cell<Option<Rect>>,
 }
+
+/// `.capture-selector-preferences-link`'s `padding: 2px 5px`, then a 5 px
+/// gap and the 10 px external icon, as macOS's `CaptureNoteLink`.
+const LINK_PAD: (f32, f32) = (5., 2.);
+const LINK_ICON: f32 = 10.;
 
 impl Hud {
     pub fn new(excluded: bool) -> Self {
@@ -86,7 +95,29 @@ impl Hud {
             hover: None,
             pressed: None,
             tooltip: crate::tooltip::Fade::default(),
+            link_hover: false,
+            link: std::cell::Cell::new(None),
         }
+    }
+
+    /// Shipping's `.recording-hud-privacy` note. Windows keeps the controls
+    /// out of captures (`WDA_EXCLUDEFROMCAPTURE`), so like macOS the note
+    /// carries no Hide hint and links to "Include recording controls in
+    /// captures".
+    pub fn note(&self) -> capture_menu::VisibilityNote {
+        capture_menu::visibility_note(MenuMode::Recording, true, self.excluded)
+    }
+
+    /// The Preferences link's box, when the note is one and has been
+    /// painted.
+    pub fn link_rect(&self) -> Option<Rect> {
+        self.note().target.and(self.link.get())
+    }
+
+    /// Over the Preferences link.
+    pub fn over_link(&self, x: f32, y: f32) -> bool {
+        self.link_rect()
+            .is_some_and(|r| x >= r.left && x < r.right && y >= r.top && y < r.bottom)
     }
 
     /// The action buttons and the level meter, laid out right to left inside
@@ -156,12 +187,12 @@ impl Hud {
         let mut parts = vec![
             (
                 Part::Privacy,
-                rect(
+                self.link_rect().unwrap_or(rect(
                     CARD.left + 1.,
                     CARD.top + 7.,
                     CARD.right - 1.,
                     CARD.top + 20.,
-                ),
+                )),
             ),
             (
                 Part::Time,
@@ -193,15 +224,7 @@ impl Hud {
     /// A part's accessible name: shipping's `aria-label`s and text.
     pub fn part_name(&self, part: Part) -> String {
         match part {
-            Part::Privacy => {
-                let note = capture_menu::visibility_note(MenuMode::Recording, true, self.excluded);
-                let hint = if self.excluded {
-                    ""
-                } else {
-                    " · Use Hide controls to keep them out"
-                };
-                format!("{}{}{}{hint}", note.lead, note.emphasis, note.trail)
-            }
+            Part::Privacy => self.note().text(),
             Part::Time => clock(self.elapsed_ms),
             Part::Status => self.view().status_label.to_string(),
             Part::Button(control) => self.view().control(control).label.to_string(),
@@ -228,34 +251,60 @@ impl Hud {
         let card_r = t.n("r-3xl");
         gfx::fill_round(dc, CARD, card_r, t.color("glass-strong"))?;
         gfx::border(dc, CARD, card_r, 1., t.color("glass-border"))?;
-        // `.recording-hud-privacy`: "These controls **won’t** show in recordings".
-        let note = capture_menu::visibility_note(MenuMode::Recording, true, self.excluded);
+        // `.recording-hud-privacy`: "These controls **won’t** show in
+        // recordings", a link to the Preferences row where the controls can
+        // be kept out of captures (a hovered link lights `--glass-hover`
+        // with `--theme-accent-text-strong` ink, like the capture bar's).
+        let note = self.note();
         let lead = g.text(t, Style::Tiny, note.lead.trim_end(), 10_000.)?;
         let space = g.text(t, Style::Tiny, "a a", 10_000.)?.width
             - 2. * g.text(t, Style::Tiny, "a", 10_000.)?.width;
         let strong = g.text_sized(t, note.emphasis, 10., "weight-bold", None)?;
-        // Shipping's `showHideHint`: included controls point at Hide.
-        let trail = if self.excluded {
-            note.trail.clone()
-        } else {
-            format!("{} · Use Hide controls to keep them out", note.trail)
-        };
+        let trail = format!("{}{}", note.trail, note.hint.unwrap_or_default());
         let trail = g.text(t, Style::Tiny, &trail, 10_000.)?;
-        let total = lead.width + space + strong.width + trail.width;
-        let mut x = (CARD.left + CARD.right - total) / 2.;
+        let text_w = lead.width + space + strong.width + trail.width;
+        let link = note.target.is_some();
+        let total = if link {
+            text_w + LINK_PAD.0 * 2. + 5. + LINK_ICON
+        } else {
+            text_w
+        };
+        let left = (CARD.left + CARD.right - total) / 2.;
         let row = CARD.top + 1. + 6. + 6.5;
+        let lit = link && self.link_hover;
+        let accent = t.color("theme-accent-text-strong");
         let subtle = t.color("glass-text-subtle");
-        gfx::text(dc, &lead, x, row - lead.height / 2., subtle)?;
+        let ink = if lit { accent } else { subtle };
+        let mut x = left;
+        if link {
+            let half = lead.height.max(strong.height) / 2. + LINK_PAD.1;
+            let r = rect(left, row - half, left + total, row + half);
+            self.link.set(Some(r));
+            if lit {
+                gfx::fill_round(dc, r, t.n("r-sm"), t.color("glass-hover"))?;
+            }
+            // The 16-unit shipping icon drawn 10 DIPs wide, 1.6 units thick.
+            let icon = if lit { accent } else { alpha(subtle, 0.72) };
+            let ix = left + LINK_PAD.0 + text_w + 5.;
+            gfx::icon(
+                dc,
+                &g.factory,
+                "external-link",
+                &[],
+                (ix, row - LINK_ICON / 2., 15.),
+                1.6,
+                icon,
+            )?;
+            x += LINK_PAD.0;
+        } else {
+            self.link.set(None);
+        }
+        gfx::text(dc, &lead, x, row - lead.height / 2., ink)?;
         x += lead.width + space;
-        gfx::text(
-            dc,
-            &strong,
-            x,
-            row - strong.height / 2.,
-            t.color("glass-text"),
-        )?;
+        let strong_ink = if lit { accent } else { t.color("glass-text") };
+        gfx::text(dc, &strong, x, row - strong.height / 2., strong_ink)?;
         x += strong.width;
-        gfx::text(dc, &trail, x, row - trail.height / 2., subtle)?;
+        gfx::text(dc, &trail, x, row - trail.height / 2., ink)?;
         // `.recording-hud-status`: dot, time and the uppercased state.
         let cy = CARD.top + 1. + 6. + 13. + 2. + 19.;
         let left = CARD.left + 1. + 8.;
