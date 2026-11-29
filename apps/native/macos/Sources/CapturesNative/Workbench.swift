@@ -1368,23 +1368,45 @@ final class Workbench: NSObject, NSApplicationDelegate, NSTableViewDataSource, N
         onboardingController?.resignedActive()
     }
 
+    /// The restart intent's `preferences_stacking` and `capture_stacking`:
+    /// each reopens where it sat, not in front of what the user moved on to.
+    private func updateWindowStacking() -> [String: Any] {
+        var ours = liveController?.updateEditorWindows() ?? [:]
+        if let preferences = appWindows.window(.preferences), isOnScreen(preferences) {
+            ours[UpdateReopen.preferences] = preferences
+        }
+        let found = WindowStacking.record(Set(ours.values.map(\.windowNumber)))
+        var result: [String: Any] = [:]
+        if let preferences = ours.removeValue(forKey: UpdateReopen.preferences),
+           let stacking = found[preferences.windowNumber] {
+            result[WindowStacking.preferencesKey] = stacking.json
+        }
+        let captures = ours.compactMapValues { found[$0.windowNumber]?.json }
+        if !captures.isEmpty { result[WindowStacking.captureKey] = captures }
+        return result
+    }
+
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         guard !terminationPending else { return .terminateLater }
         terminationPending = true
         terminating = true
         // Preparation closes editor session state. Preserve open owner IDs first.
         let updateWindows = liveController?.snapshotUpdateWindows() ?? []
+        // Where Preferences and each editor sit now among the user's windows,
+        // before preparation closes anything.
+        let stacking = updateWindowStacking()
         // Reply only after returning .terminateLater, even with no live editor.
         // The main queue must keep running to submit Save queued during Copy.
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
             let finished: (Bool) -> Void = { [weak self] accepted in
                 guard let self, self.terminationPending else { return }
-                let restart: [String: Any] = [
+                var restart: [String: Any] = [
                     "restore_preferences": self.appWindows.window(.preferences).map(isOnScreen) == true,
                     "preview_artifact_ids": self.miniPreviews?.restartArtifactIDs ?? [],
                     "capture_windows": self.liveController?.resolveUpdateWindows(updateWindows) ?? updateWindows,
                 ]
+                restart.merge(stacking) { current, _ in current }
                 guard accepted else {
                     let installing = self.installUpdateRequested
                     self.installUpdateRequested = false
@@ -1676,13 +1698,23 @@ final class Workbench: NSObject, NSApplicationDelegate, NSTableViewDataSource, N
                                              launchedQuietly: !startup.showsWindow,
                                              openingFiles: !pendingOpenImages.isEmpty,
                                              restorePreferences: options.nativeUpdateRestorePreferences)
+        // An update restart reopens Preferences and editors where they sat
+        // among the user's windows, as on Windows.
+        let reopen = options.nativeUpdateRestart.map(UpdateReopen.init)
         if retry == nil, !onboardingWasPresented,
            launchAction == .preferences || launchAction == .startupNoticeAndPreferences {
-            showPreferences()
-            NSApp.activate(ignoringOtherApps: true)
+            if let reopen, options.nativeUpdateRestorePreferences {
+                showPreferences(reopen: reopen)
+            } else {
+                showPreferences()
+                NSApp.activate(ignoringOtherApps: true)
+            }
         }
         drainOpenImages()
-        if let restart = options.nativeUpdateRestart { liveController?.restoreUpdateSession(restart) }
+        if let restart = options.nativeUpdateRestart {
+            liveController?.updateReopen = reopen
+            liveController?.restoreUpdateSession(restart)
+        }
         if let retry { liveController?.retryCaptureAfterRestart(retry) }
     }
 
@@ -2568,7 +2600,7 @@ final class Workbench: NSObject, NSApplicationDelegate, NSTableViewDataSource, N
 
     /// `revealing`: a capture-menu note link's setting key, scrolled to and
     /// briefly highlighted like the shipping `preferences-target` event.
-    private func showPreferences(revealing setting: String? = nil) {
+    private func showPreferences(revealing setting: String? = nil, reopen: UpdateReopen? = nil) {
         guard permissionSheet == nil else { window.makeKeyAndOrderFront(nil); return }
         guard !options.live || onboardingReady else { showOnboarding(); return }
         guard options.live else {
@@ -2582,7 +2614,12 @@ final class Workbench: NSObject, NSApplicationDelegate, NSTableViewDataSource, N
         }
         // Shipping `show_preferences`: its own window, created once and then
         // shown, restored and focused. History is left as it is.
-        appWindows.show(.preferences) { [weak self] created in self?.buildPreferencesWindow(created) }
+        if let reopen {
+            let shown = appWindows.prepare(.preferences) { [weak self] created in self?.buildPreferencesWindow(created) }
+            reopen.show(shown, for: UpdateReopen.preferences)
+        } else {
+            appWindows.show(.preferences) { [weak self] created in self?.buildPreferencesWindow(created) }
+        }
         if let setting { preferencesController?.revealSetting(setting) }
         updateShortcutState()
     }
@@ -2593,21 +2630,11 @@ final class Workbench: NSObject, NSApplicationDelegate, NSTableViewDataSource, N
             feedbackController?.didClose = { [weak self] in self?.feedbackController = nil }
         }
         feedbackController?.restyle(tokens)
-        if let preview = crashDiagnostics?.preview {
-            switch CrashReview.present(preview, tokens: tokens) {
-            case .copy:
-                NSPasteboard.general.clearContents(); NSPasteboard.general.setString(preview.summary, forType: .string)
-                return
-            case .addToFeedback:
-                guard feedbackController?.appendToMessage(preview.summary) == true else {
-                    presentHostError(title: "Couldn’t Add Diagnostics",
-                        message: "Wait for the current send to finish, or shorten the feedback draft below 8,000 characters.")
-                    return
-                }
-            case .dismiss:
-                do { try crashDiagnostics?.dismiss() }
-                catch { presentHostError(title: "Couldn’t Dismiss Diagnostics", message: "The previous-session evidence was retained.") }
-            case .later: break
+        // A previous session that did not close normally adds the review
+        // card, as on Windows and Linux, until it is dismissed.
+        feedbackController?.setReview(crashDiagnostics?.preview) { [weak self] in
+            do { try self?.crashDiagnostics?.dismiss() } catch {
+                throw AppBridgeError.backend("Couldn’t dismiss diagnostics. The previous-session evidence was retained.")
             }
         }
         // Shipping opens feedback in its own window, not over Preferences.

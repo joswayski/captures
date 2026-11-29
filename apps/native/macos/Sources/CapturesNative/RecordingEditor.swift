@@ -1214,6 +1214,7 @@ final class RecordingEditorController: NSObject, NSWindowDelegate, NSTextFieldDe
 
     func present(artifact: CaptureArtifact, historyRoot: String, outputDirectory: String,
                  recordingPreferences: RecordingPreferences? = nil,
+                 reveal: ((NSWindow) -> Void)? = nil,
                  completion: ((Bool) -> Void)? = nil) {
         if artifactID == artifact.id, presentation != nil {
             window.makeKeyAndOrderFront(nil)
@@ -1229,7 +1230,7 @@ final class RecordingEditorController: NSObject, NSWindowDelegate, NSTextFieldDe
                 self.switchAfterPlayback = nil
                 self.present(artifact: artifact, historyRoot: historyRoot,
                              outputDirectory: outputDirectory,
-                             recordingPreferences: recordingPreferences, completion: completion)
+                             recordingPreferences: recordingPreferences, reveal: reveal, completion: completion)
             }
             return
         }
@@ -1294,8 +1295,9 @@ final class RecordingEditorController: NSObject, NSWindowDelegate, NSTextFieldDe
         status.stringValue = ""
         progress.isHidden = true
         updateControls(); layout()
-        window.center(); window.makeKeyAndOrderFront(nil)
-        NSApp.activate(ignoringOtherApps: true)
+        window.center()
+        // An update restart puts the editor back where it sat instead.
+        if let reveal { reveal(window) } else { window.makeKeyAndOrderFront(nil); NSApp.activate(ignoringOtherApps: true) }
         worker.open(historyRoot: historyRoot, artifactID: artifact.id) { [weak self] result in
             guard let self, self.generation == current, self.artifactID == artifact.id else {
                 completion?(false); return

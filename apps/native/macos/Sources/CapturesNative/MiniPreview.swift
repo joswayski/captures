@@ -1905,6 +1905,8 @@ final class MiniPreviewView: NSView {
     /// One card slot (card plus gap), for survivors settling into a hole.
     private let cardSlot: CGFloat
     private let stackCollapsed: Bool
+    /// Collapse or expand the stack, as its Collapse and pile controls do.
+    private let setStackCollapsed: (Bool) -> Void
     /// Clear all hides overflow controls until a new stack view replaces this one.
     private var stackClearing = false
     /// Shipping pile gravity (-1 top … 1 bottom); spin fades in toward 0.
@@ -1986,7 +1988,7 @@ final class MiniPreviewView: NSView {
          reusing previous: MiniPreviewView? = nil) {
         self.geometry = geometry; self.tokens = tokens; self.restLayouts = layouts
         self.hoverLayouts = hoverLayouts; anchoredAtTop = topAnchor
-        anchoredRight = rightAnchor; stackCollapsed = collapsed
+        anchoredRight = rightAnchor; stackCollapsed = collapsed; setStackCollapsed = setCollapsed
         generations = resources.mapValues(\.generation)
         self.pileGravity = pileGravity ?? (topAnchor ? -1 : 1)
         let slots = ids.compactMap { id in layouts[id].map { CGFloat($0.y) } }.sorted()
@@ -2499,6 +2501,14 @@ final class MiniPreviewView: NSView {
     func setCopyFailed(_ failed: Bool, for artifactID: String) { cards[artifactID]?.copyFailed = failed }
 
     func warningText(for artifactID: String) -> String? { cards[artifactID]?.warningText }
+
+    /// Escape collapses an expanded stack, as on Windows and Linux. False
+    /// when it is already collapsed (or empty), so the key goes on as usual.
+    func collapseFromKeyboard() -> Bool {
+        guard !stackCollapsed, !artifactIDs.isEmpty else { return false }
+        setStackCollapsed(true)
+        return true
+    }
 
     /// Focus-driven chrome follows the panel's key state (`MiniPreviewPanel`).
     func keyStateChanged() { cards.values.forEach { $0.refreshChrome() } }
@@ -3218,6 +3228,12 @@ final class MiniPreviewPanel: NSPanel {
     /// that focus shows chrome only once the panel is key (Ctrl-F6, Cmd-`).
     override func becomeKey() { super.becomeKey(); previewView.keyStateChanged() }
     override func resignKey() { super.resignKey(); previewView.keyStateChanged() }
+    /// Escape (keyboard focus only arrives through Ctrl-F6 or Cmd-`)
+    /// collapses an expanded stack, as on Windows and Linux.
+    override func keyDown(with event: NSEvent) {
+        if event.keyCode == 53, previewView.collapseFromKeyboard() { return }
+        super.keyDown(with: event)
+    }
 
     init(frame: NSRect, geometry: CapturesPreviewGeometry, contentHeight: Double,
          resources: [String: MiniPreviewResource], ids: [String],

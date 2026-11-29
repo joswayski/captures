@@ -80,36 +80,3 @@ final class CrashDiagnostics {
         preview = nil
     }
 }
-
-enum CrashReviewChoice: Equatable { case copy, addToFeedback, dismiss, later }
-
-enum CrashReview {
-    static func present(_ preview: CrashPreview, tokens: Tokens,
-                        choose: ((NSAlert) -> CrashReviewChoice)? = nil) -> CrashReviewChoice {
-        let alert = NSAlert()
-        alert.alertStyle = preview.hasExceptionEvidence ? .warning : .informational
-        alert.messageText = preview.title
-        alert.informativeText = preview.explanation
-        alert.window.appearance = NSAppearance(named:
-            tokens.color("text").brightnessComponent > 0.5 ? .darkAqua : .aqua)
-        for title in ["Copy Summary", "Add to Feedback", "Dismiss", "Later"] { alert.addButton(withTitle: title) }
-        let scroll = NSScrollView(frame: NSRect(x: 0, y: 0, width: 460, height: 150))
-        scroll.hasVerticalScroller = true; scroll.borderType = .bezelBorder
-        scroll.useTokenScrollers(tokens)
-        let text = NSTextView(frame: scroll.bounds)
-        text.string = preview.summary; text.isEditable = false; text.isSelectable = true
-        text.isVerticallyResizable = true; text.isHorizontallyResizable = false
-        text.autoresizingMask = [.width]
-        text.textContainer?.widthTracksTextView = true
-        text.font = .capturesMono(ofSize: tokens.number("text-sm"), weight: .regular)
-        text.textColor = tokens.color("text"); text.backgroundColor = tokens.color("surface-field")
-        scroll.documentView = text; alert.accessoryView = scroll
-        if let choose { return choose(alert) }
-        switch alert.runModal() {
-        case .alertFirstButtonReturn: return .copy
-        case .alertSecondButtonReturn: return .addToFeedback
-        case .alertThirdButtonReturn: return .dismiss
-        default: return .later
-        }
-    }
-}

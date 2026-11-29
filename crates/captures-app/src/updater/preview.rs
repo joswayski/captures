@@ -1171,10 +1171,13 @@ fn launch_and_confirm(
         // so a directly spawned Captures got only the wallpaper and its own
         // windows from every capture until the user reopened it. `-W` keeps
         // `open` alive while the new app runs, so exiting still means it died.
+        // `-g` leaves the user's app in front: the app reopens Preferences or
+        // an editor in front only where it was in front before the update.
         Some(
             Command::new("/usr/bin/open")
                 .arg("-n")
                 .arg("-W")
+                .arg("-g")
                 .arg("-a")
                 .arg(app)
                 .arg("--args")

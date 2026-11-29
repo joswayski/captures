@@ -32,20 +32,4 @@ final class CrashDiagnosticsTests: XCTestCase {
         XCTAssertEqual(transport.operations, ["start", "clean_exit", "resume", "dismiss"])
         XCTAssertNil(diagnostics.preview)
     }
-
-    func testReviewCopyIsLocalAndDistinguishesUnconfirmedEvidence() throws {
-        _ = NSApplication.shared
-        let preview = try XCTUnwrap(CrashPreview(retained))
-        let tokens = try XCTUnwrap(Tokens.variants["dark-mustard"])
-        var message = ""
-        let choice = CrashReview.present(preview, tokens: tokens) { alert in
-            message = alert.messageText + "\n" + alert.informativeText
-            XCTAssertEqual(alert.buttons.map(\.title), ["Copy Summary", "Add to Feedback", "Dismiss", "Later"])
-            return .copy
-        }
-        XCTAssertEqual(choice, .copy)
-        XCTAssertTrue(message.contains("Previous session did not close normally"))
-        XCTAssertTrue(message.contains("power loss is not proof"))
-        XCTAssertTrue(message.contains("Nothing has been sent"))
-    }
 }

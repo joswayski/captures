@@ -287,6 +287,70 @@ final class UpdateNoticeTests: XCTestCase {
         }
     }
 
+    func testLongNotesFadeOnlyAtAnEdgeWithMoreToRead() throws {
+        _ = NSApplication.shared
+        let model = UpdateNoticeModel()
+        let monitor = CGRect(x: 0, y: 0, width: 1440, height: 900)
+        for appearance in ["dark", "light"] {
+            let tokens = try XCTUnwrap(Tokens.variants["\(appearance)-mustard"])
+            for name in ["long", "highlights"] {
+                try model.load(fixture: name)
+                let p = try model.presentation()
+                let placement = try model.placement(monitor: monitor, workArea: monitor,
+                    tray: CGRect(x: 1200, y: 0, width: 24, height: 24), cardWidth: p.cardWidth, cardHeight: p.cardHeight)
+                let view = UpdateNoticeView(frame: NSRect(origin: .zero, size: placement.frame.size), tokens: tokens)
+                view.render(p, placement: placement)
+                view.layoutSubtreeIfNeeded()
+                let scroll = try XCTUnwrap(descendants(view).compactMap { $0 as? UpdateNoticeNotesScroll }.first, name)
+                scroll.tile()
+                let (offset, maximum) = scroll.scrollOffsets
+                XCTAssertEqual(offset, 0, name)
+                XCTAssertTrue(scroll.topFade.isHidden, "\(name): nothing above the first note")
+                if name == "highlights" {
+                    XCTAssertEqual(maximum, 0, "highlights fit")
+                    XCTAssertTrue(scroll.bottomFade.isHidden, "a list that fits never fades")
+                    try write(view, "update-\(name)-\(appearance)")
+                    continue
+                }
+                XCTAssertGreaterThan(maximum, 0, "six skipped releases overflow the card")
+                XCTAssertFalse(scroll.bottomFade.isHidden)
+                XCTAssertEqual(scroll.bottomFade.frame.height, min(16, scroll.contentView.frame.height / 4), accuracy: 0.5)
+                XCTAssertEqual(scroll.bottomFade.color, tokens.color("surface-raised"), "an update's list fades into its card")
+                XCTAssertNil(scroll.bottomFade.hitTest(NSPoint(x: 4, y: 4)), "links under the fade stay clickable")
+                if let scroller = scroll.verticalScroller {
+                    let order = scroll.subviews
+                    XCTAssertLessThan(try XCTUnwrap(order.firstIndex(of: scroll.bottomFade)),
+                                      try XCTUnwrap(order.firstIndex(of: scroller)), "the thumb stays above the fade")
+                }
+                try write(view, "update-\(name)-\(appearance)")
+                // Scrolled into the middle, both edges have more to read.
+                scroll.contentView.scroll(to: NSPoint(x: 0, y: maximum / 2))
+                scroll.reflectScrolledClipView(scroll.contentView)
+                XCTAssertFalse(scroll.topFade.isHidden); XCTAssertFalse(scroll.bottomFade.isHidden)
+                try write(view, "update-\(name)-middle-\(appearance)")
+                // At the end, only the top fades.
+                scroll.contentView.scroll(to: NSPoint(x: 0, y: maximum))
+                scroll.reflectScrolledClipView(scroll.contentView)
+                XCTAssertEqual(scroll.scrollOffsets.offset, maximum, accuracy: 0.5)
+                XCTAssertFalse(scroll.topFade.isHidden); XCTAssertTrue(scroll.bottomFade.isHidden)
+                try write(view, "update-\(name)-end-\(appearance)")
+            }
+        }
+    }
+
+    private func descendants(_ view: NSView) -> [NSView] {
+        view.subviews + view.subviews.flatMap(descendants)
+    }
+
+    private func write(_ view: NSView, _ name: String) throws {
+        guard let directory = ProcessInfo.processInfo.environment["CAPTURES_TEST_ARTIFACTS"] else { return }
+        let bitmap = try XCTUnwrap(view.bitmapImageRepForCachingDisplay(in: view.bounds))
+        view.cacheDisplay(in: view.bounds, to: bitmap)
+        let url = URL(fileURLWithPath: directory).appendingPathComponent("\(name).png")
+        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try XCTUnwrap(bitmap.representation(using: .png, properties: [:])).write(to: url)
+    }
+
     func testOptionsAcceptUpdateFixtureOnlyForTheUpdateScene() throws {
         let options = try Options(["--scene", "update", "--update-state", "error", "--update-tray", "none"])
         XCTAssertEqual(options.scene, "update")

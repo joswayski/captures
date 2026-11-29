@@ -359,6 +359,17 @@ final class LiveCaptureController: NSObject {
         return windows
     }
 
+    /// The open editors' windows by artifact ID, for update-restart stacking.
+    func updateEditorWindows() -> [String: NSWindow] {
+        var windows: [String: NSWindow] = [:]
+        if let editor = screenshotEditor, let id = editor.presentArtifactID { windows[id] = editor.window }
+        if let editor = recordingEditor, let id = editor.presentArtifactID { windows[id] = editor.window }
+        return windows
+    }
+
+    /// An update restart's placement of the editors it reopens.
+    var updateReopen: UpdateReopen?
+
     func resolveUpdateWindows(_ windows: [[String: Any]]) -> [[String: Any]] {
         windows.map { window in
             var resolved = window
@@ -421,9 +432,10 @@ final class LiveCaptureController: NSObject {
                   entry["kind"] as? String == (artifact.isRecording ? "recording_editor" : "screenshot_editor") else {
                 restoreWindow(index + 1); return
             }
+            let reveal = updateReopen.map { reopen in { (window: NSWindow) in reopen.show(window, for: owner) } }
             let open = {
                 self.presentEditor(artifact, requiresCurrentSelection: false,
-                                   sourceArtifactID: entry["source_artifact_id"] as? String) {
+                                   sourceArtifactID: entry["source_artifact_id"] as? String, reveal: reveal) {
                     restoreWindow(index + 1)
                 }
             }
@@ -3586,6 +3598,7 @@ final class LiveCaptureController: NSObject {
     private func presentEditor(_ artifact: CaptureArtifact, outputDirectory: String? = nil,
                                requiresCurrentSelection: Bool = true,
                                sourceArtifactID: String? = nil,
+                               reveal: ((NSWindow) -> Void)? = nil,
                                completion: (() -> Void)? = nil) {
         guard !editorTerminationPending else { completion?(); return }
         run({ [settingsPath] in
@@ -3633,6 +3646,7 @@ final class LiveCaptureController: NSObject {
                                                   historyRoot: self.historyRoot,
                                                   outputDirectory: outputDirectory,
                                                   recordingPreferences: recordingPreferences,
+                                                  reveal: reveal,
                                                   completion: completion.map { finished in
                         { [weak self] accepted in
                             if !accepted {
@@ -3675,7 +3689,8 @@ final class LiveCaptureController: NSObject {
                     }
                 }
                 self.screenshotEditor?.present(artifact: artifact, historyRoot: self.historyRoot,
-                    outputDirectory: outputDirectory, sourceArtifactID: sourceArtifactID, completion: completion.map { finished in
+                    outputDirectory: outputDirectory, sourceArtifactID: sourceArtifactID, reveal: reveal,
+                    completion: completion.map { finished in
                         { [weak self] accepted in
                             if !accepted {
                                 self?.externalOpenErrors.append("\(artifact.id): screenshot editor could not open; the History item remains available.")

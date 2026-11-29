@@ -2153,6 +2153,29 @@ final class MiniPreviewTests: XCTestCase {
             "expanded cards retain the dimensions badge")
     }
 
+    func testEscapeCollapsesOnlyAnExpandedStack() throws {
+        _ = NSApplication.shared
+        let image = solidImage(.systemBlue)
+        func escape(_ panel: MiniPreviewPanel) throws {
+            panel.keyDown(with: try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [],
+                timestamp: 0, windowNumber: panel.windowNumber, context: nil, characters: "\u{1b}",
+                charactersIgnoringModifiers: "\u{1b}", isARepeat: false, keyCode: 53)))
+        }
+        for ids in [["only"], ["older", "newer"]] {
+            var requests: [Bool] = []
+            let expanded = fixturePanel(ids: ids, images: Dictionary(uniqueKeysWithValues: ids.map { ($0, image) }),
+                                        setCollapsed: { requests.append($0) })
+            defer { expanded.close() }
+            try escape(expanded)
+            XCTAssertEqual(requests, [true], "Escape collapses an expanded stack of \(ids.count), as on Windows and GTK")
+            let collapsed = fixturePanel(ids: ids, images: Dictionary(uniqueKeysWithValues: ids.map { ($0, image) }),
+                                         collapsed: true, setCollapsed: { requests.append($0) })
+            defer { collapsed.close() }
+            try escape(collapsed)
+            XCTAssertEqual(requests, [true], "Escape never expands a collapsed pile")
+        }
+    }
+
     func testOverflowUsesSharedLayoutsAndReservesBottomControlGutter() throws {
         _ = NSApplication.shared
         let ids = (0..<8).map { "capture-\($0)" }
