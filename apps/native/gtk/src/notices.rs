@@ -767,6 +767,7 @@ fn update_notice(
         glib::Propagation::Proceed
     });
     notice.window.add_controller(keys);
+    crate::preferences::copy_selection(&notice.card);
     notice.render();
     notice
 }
@@ -942,6 +943,8 @@ impl UpdateNotice {
             ..Live::default()
         };
         self.build(&p, &mut live);
+        // Title, version line and notes select and copy, as macOS and Windows.
+        crate::preferences::selectable_copy(&self.card);
         *self.live.borrow_mut() = live;
         crate::emit(
             "update-notice",

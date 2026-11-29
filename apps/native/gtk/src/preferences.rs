@@ -188,6 +188,106 @@ pub(crate) fn description(text: &str, class: &str) -> gtk::Label {
     label
 }
 
+/// Make the page copy under `root` selectable, as macOS (NSTextView) and
+/// Windows Preferences and update notice: every label outside a control
+/// (buttons, fields, switches and other focusable widgets keep their own
+/// clicks). A drag selects, a double-click a word, a triple-click the line,
+/// and the context menu copies. Copy stays out of the Tab order; with
+/// `copy_selection` on an ancestor, a label holding a selection takes focus
+/// so Ctrl+C copies it, and leaves the order again when focus moves on.
+pub(crate) fn selectable_copy(root: &impl IsA<gtk::Widget>) {
+    fn mark(widget: &gtk::Widget) {
+        if let Some(label) = widget.downcast_ref::<gtk::Label>() {
+            if !label.is_selectable()
+                && label.accessible_role() != gtk::AccessibleRole::Presentation
+            {
+                label.set_selectable(true);
+                label.set_focusable(false);
+                let focus = gtk::EventControllerFocus::new();
+                focus.connect_leave(|focus| {
+                    if let Some(label) = focus.widget() {
+                        label.set_focusable(false);
+                    }
+                });
+                label.add_controller(focus);
+            }
+            return;
+        }
+        // Scrollers hold copy (the notice's notes); other focusable
+        // widgets are controls.
+        if widget.is_focusable()
+            && !widget.is::<gtk::ScrolledWindow>()
+            && !widget.is::<gtk::Viewport>()
+        {
+            return;
+        }
+        children(widget);
+    }
+    fn children(widget: &gtk::Widget) {
+        let mut child = widget.first_child();
+        while let Some(widget) = child {
+            mark(&widget);
+            child = widget.next_sibling();
+        }
+    }
+    children(root.as_ref());
+}
+
+/// When a press in `area` leaves a `selectable_copy` label holding a
+/// selection, focus that label (activating its window) so Ctrl+C copies
+/// the selection. Focus-in would select the whole label, so the dragged
+/// range is put back.
+pub(crate) fn copy_selection(area: &impl IsA<gtk::Widget>) {
+    let press = gtk::GestureClick::new();
+    // Capture: the label claims its own press and release.
+    press.set_propagation_phase(gtk::PropagationPhase::Capture);
+    press.connect_released(|press, _, x, y| {
+        let Some(label) = press
+            .widget()
+            .and_then(|area| area.pick(x, y, gtk::PickFlags::DEFAULT))
+            .and_then(|widget| widget.ancestor(gtk::Label::static_type()))
+            .and_downcast::<gtk::Label>()
+        else {
+            return;
+        };
+        let Some((start, end)) = label.selection_bounds() else {
+            return;
+        };
+        if !label.is_selectable() || label.has_focus() {
+            return;
+        }
+        if let Some(window) = label.root().and_downcast::<gtk::Window>()
+            && !window.is_active()
+        {
+            window.present();
+        }
+        label.set_focusable(true);
+        label.grab_focus();
+        label.select_region(start, end);
+    });
+    area.add_controller(press);
+}
+
+/// Whether a press at `x`, `y` in `row` selected copy or landed on one of
+/// its controls, which a whole-row click must leave alone.
+fn row_press_taken(row: &gtk::Widget, x: f64, y: f64) -> bool {
+    let mut widget = row.pick(x, y, gtk::PickFlags::DEFAULT);
+    while let Some(current) = widget {
+        if &current == row {
+            return false;
+        }
+        if let Some(label) = current.downcast_ref::<gtk::Label>() {
+            if label.selection_bounds().is_some() {
+                return true;
+            }
+        } else if current.is_focusable() {
+            return true;
+        }
+        widget = current.parent();
+    }
+    false
+}
+
 thread_local! {
     /// CSS `1ch` at `--text-sm`: the width of "0" in the UI font.
     static CH: Cell<f32> = const { Cell::new(7.) };
@@ -464,6 +564,9 @@ pub fn build(
     for (_, card) in cards.iter() {
         sections.append(card);
     }
+    selectable_copy(&header_inner);
+    selectable_copy(&sections);
+    copy_selection(&root);
 
     // Shipping scrolls the card to `scroll-margin-top: var(--s-6)`.
     let jump: Jump = {
@@ -817,9 +920,19 @@ fn switch_row(
         gtk::accessible::Property::Description(detail),
     ]);
     row.append(&switch);
+    // A plain click anywhere on the row toggles; the switch toggles itself,
+    // and a drag that selects the row's copy does not. Capture, because
+    // the selectable copy claims its own press.
     let click = gtk::GestureClick::new();
+    click.set_propagation_phase(gtk::PropagationPhase::Capture);
     let target = switch.clone();
-    click.connect_released(move |gesture, _, _, _| {
+    click.connect_released(move |gesture, _, x, y| {
+        if gesture
+            .widget()
+            .is_none_or(|row| row_press_taken(&row, x, y))
+        {
+            return;
+        }
         gesture.set_state(gtk::EventSequenceState::Claimed);
         target.activate_toggle();
         target.grab_focus();

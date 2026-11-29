@@ -479,6 +479,18 @@ def preferences(binary, scratch):
         saved = wait(lambda: settings.exists() and json.loads(settings.read_text()), "settings file")
         assert saved["auto_copy_to_clipboard"] == (not before), saved
         print("preferences: switch role, checked state and save passed")
+        # Page copy selects (as macOS and Windows) without joining the
+        # Tab order; control labels stay plain. GTK reports a selectable
+        # label by its Copy context menu (has-popup), not selectable-text.
+        copy = [n for n, (role, name) in nodes(app)
+                if role == "label" and node_text(n, name) == title]
+        assert copy and has_state(copy[0], Atspi.StateType.HAS_POPUP), "unselectable copy"
+        assert not has_state(copy[0], Atspi.StateType.FOCUSABLE), "page copy is focusable"
+        history_label = [n for n, (role, name) in nodes(app)
+                         if role == "label" and node_text(n, name) == "Capture History"]
+        assert history_label and not any(has_state(n, Atspi.StateType.HAS_POPUP)
+                                         for n in history_label), "a button's label is selectable"
+        print("preferences: page copy is selectable and out of the Tab order")
         # A development build has no Preview identity: no update worker.
         check_now = find(app, "push button", "Check Now")[0]
         assert not has_state(check_now, Atspi.StateType.SENSITIVE), "dev build can check"

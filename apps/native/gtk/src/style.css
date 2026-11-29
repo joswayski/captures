@@ -364,7 +364,8 @@ window.captures.countdown-window {
   border-color: var(--theme-accent);
   box-shadow: var(--focus-ring-tight);
 }
-.captures entry > text > selection {
+.captures entry > text > selection,
+.captures label > selection {
   color: var(--theme-accent-ink);
   background: var(--theme-accent);
 }
