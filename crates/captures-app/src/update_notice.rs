@@ -371,6 +371,12 @@ fn is_dependency_update(text: &str) -> bool {
         && !text[4..].chars().next().is_some_and(is_word)
 }
 
+/// ai-release-notes.mjs's line for a release without product changes
+/// (older releases said "in this Preview.").
+fn is_no_changes_placeholder(text: &str) -> bool {
+    text.starts_with("No user-facing desktop changes in this ")
+}
+
 fn is_alert_start(line: &str) -> bool {
     let Some(rest) = line.strip_prefix('>') else {
         return false;
@@ -503,6 +509,7 @@ fn platform_note_items(markdown: &str, platform: Option<NotePlatform>) -> Vec<No
             || is_first_contribution(&text)
             || is_first_contribution(body)
             || is_dependency_update(&text)
+            || is_no_changes_placeholder(&text)
         {
             continue;
         }
@@ -966,15 +973,19 @@ pub fn notes(status: Option<&UpdateStatus>, show_changelog: bool) -> Option<Note
     }
     let mut groups = stacked_release_notes(changelog, notes.as_deref(), display_version);
     let stacked = groups.len() > 1;
-    if stacked {
-        for group in groups.iter_mut().skip(1) {
-            group.tag = Some(VersionLink {
-                text: group.display_version.clone(),
-                url: version_link(&group.display_version)
-                    .map(|link| link.url)
-                    .unwrap_or_default(),
-            });
-        }
+    // Tag every release older than the offered one, even when the offered
+    // release had no changes and an older release's group comes first.
+    let newest = changelog.first().map(|entry| entry.version.as_str());
+    for group in groups
+        .iter_mut()
+        .filter(|group| newest.is_some_and(|newest| group.version != newest))
+    {
+        group.tag = Some(VersionLink {
+            text: group.display_version.clone(),
+            url: version_link(&group.display_version)
+                .map(|link| link.url)
+                .unwrap_or_default(),
+        });
     }
     let other_platforms_only = groups.is_empty()
         && !stacked_platform_notes(changelog, notes.as_deref(), display_version, None).is_empty();
@@ -983,11 +994,20 @@ pub fn notes(status: Option<&UpdateStatus>, show_changelog: bool) -> Option<Note
         stacked,
         intro: None,
         empty: groups.is_empty().then(|| {
+            let release_notes = changelog
+                .iter()
+                .filter_map(|entry| entry.notes.as_deref())
+                .chain(notes.as_deref());
             if other_platforms_only {
                 format!(
                     "This update has no highlights for {}.",
                     NotePlatform::CURRENT.label()
                 )
+            } else if release_notes
+                .flat_map(str::lines)
+                .any(|line| is_no_changes_placeholder(&plain_text(list_body(line.trim()))))
+            {
+                "No user-facing desktop changes in this update.".to_owned()
             } else {
                 "Release notes aren’t available for this update.".to_owned()
             }
@@ -1904,6 +1924,65 @@ mod tests {
         assert_eq!(fallback[0].items.len(), 2);
         assert!(
             stacked_release_notes(&[], Some("* Bump js-yaml (#513)"), "2026.09.14.1").is_empty()
+        );
+    }
+
+    #[test]
+    fn a_newest_release_without_changes_leaves_older_changes_tagged() {
+        let none = "## What's Changed\nNo user-facing desktop changes in this release.\n";
+        let entry = |version: &str, display: &str, notes: &str| ChangelogEntry {
+            version: version.into(),
+            display_version: display.into(),
+            notes: Some(notes.into()),
+        };
+        let available = |changelog| UpdateStatus::Available {
+            current_version: "2026.11.2702".into(),
+            current_display_version: "2026.11.27.2".into(),
+            version: "2026.11.2807".into(),
+            display_version: "2026.11.28.7".into(),
+            notes: Some(none.into()),
+            changelog,
+            installable: true,
+            manual_download_url: None,
+            download_size: None,
+            will_close_open_captures: false,
+        };
+        let status = available(vec![
+            entry("2026.11.2807", "2026.11.28.7", none),
+            entry(
+                "2026.11.2805",
+                "2026.11.28.5",
+                "* Mini previews stop lurching — They slide into place.",
+            ),
+            entry(
+                "2026.11.2803",
+                "2026.11.28.3",
+                "* No user-facing desktop changes in this Preview.",
+            ),
+        ]);
+        assert_eq!(
+            tray_update_item(Some(&status)).label,
+            "Update Available — 1 change"
+        );
+        let notes = present(Some(&status), &view(true)).notes.unwrap();
+        assert!(notes.empty.is_none());
+        assert_eq!(notes.groups.len(), 1);
+        assert_eq!(
+            notes.groups[0].items[0].title.as_deref(),
+            Some("Mini previews stop lurching")
+        );
+        // Not the offered release's change: it keeps its own version tag.
+        assert_eq!(
+            notes.groups[0].tag.as_ref().map(|tag| tag.text.as_str()),
+            Some("2026.11.28.5")
+        );
+
+        let quiet = available(vec![entry("2026.11.2807", "2026.11.28.7", none)]);
+        let notes = present(Some(&quiet), &view(true)).notes.unwrap();
+        assert!(notes.groups.is_empty());
+        assert_eq!(
+            notes.empty.as_deref(),
+            Some("No user-facing desktop changes in this update.")
         );
     }
 
