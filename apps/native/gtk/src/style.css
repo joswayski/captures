@@ -3036,6 +3036,14 @@ popover.captures-menu.canvas-bg-menu > contents {
   border-color: var(--theme-accent);
   box-shadow: var(--focus-ring-tight);
 }
+/* The message's `resize: vertical` grip. */
+.captures .feedback-message-grip {
+  color: var(--text-faint);
+}
+.captures .feedback-message-grip:hover,
+.captures .feedback-message-grip.active {
+  color: var(--text-muted);
+}
 .captures .feedback-placeholder {
   margin: calc(var(--s-4) + 1px) calc(var(--s-5) + 1px);
   color: var(--text-faint);

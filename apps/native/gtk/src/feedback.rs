@@ -160,6 +160,7 @@ pub fn build(
     let message_box = gtk::Overlay::new();
     message_box.set_child(Some(&message));
     message_box.add_overlay(&placeholder);
+    message_box.add_overlay(&resize_grip(&message));
     message_field.append(&message_box);
     message_field.add_css_class("setting-row");
     form_card.append(&message_field);
@@ -526,4 +527,84 @@ impl Form {
             form.refresh();
         });
     }
+}
+
+/// Shipping's `.feedback-message { resize: vertical }`: the textarea's grip
+/// (two diagonal strokes, like Chromium's and the Windows host's) in the
+/// box's bottom-right corner drags it taller. GTK never measures the view
+/// under its CSS `min-height`, so dragging up stops at the seven-line
+/// minimum; the page scrolls as the box grows.
+fn resize_grip(message: &gtk::TextView) -> gtk::DrawingArea {
+    const GRIP: i32 = 14;
+    let grip = gtk::DrawingArea::new();
+    grip.add_css_class("feedback-message-grip");
+    grip.set_content_width(GRIP);
+    grip.set_content_height(GRIP);
+    grip.set_halign(gtk::Align::End);
+    grip.set_valign(gtk::Align::End);
+    // Inside the 1 px border.
+    grip.set_margin_end(1);
+    grip.set_margin_bottom(1);
+    grip.set_cursor_from_name(Some("ns-resize"));
+    grip.set_accessible_role(gtk::AccessibleRole::Presentation);
+    grip.set_draw_func(|grip, cr, w, h| {
+        #[allow(deprecated)] // `gtk_widget_get_color` needs GTK 4.10.
+        let ink = grip.style_context().color();
+        cr.set_source_rgba(
+            ink.red().into(),
+            ink.green().into(),
+            ink.blue().into(),
+            ink.alpha().into(),
+        );
+        cr.set_line_width(1.);
+        let (w, h) = (f64::from(w), f64::from(h));
+        for inset in [3.5, 7.5] {
+            cr.move_to(w - 3., inset);
+            cr.line_to(inset, h - 3.);
+        }
+        let _ = cr.stroke();
+    });
+    // The grip moves down as the box grows, so follow the pointer in window
+    // coordinates, not the gesture's offset within the grip.
+    let window_y = |grip: &gtk::Widget, x: f64, y: f64| {
+        let root = grip.root()?;
+        grip.compute_point(&root, &gtk::graphene::Point::new(x as f32, y as f32))
+            .map(|point| f64::from(point.y()))
+    };
+    let drag = gtk::GestureDrag::new();
+    let start = std::rc::Rc::new(std::cell::Cell::new((0, 0.)));
+    let (from, view, area) = (start.clone(), message.clone(), grip.clone());
+    drag.connect_drag_begin(move |gesture, x, y| {
+        gesture.set_state(gtk::EventSequenceState::Claimed);
+        // `height()` is the content box; a size request sizes the border box.
+        #[allow(deprecated)] // `GtkStyleContext` is the GTK 4.6 way to read it.
+        let (padding, border) = (
+            view.style_context().padding(),
+            view.style_context().border(),
+        );
+        let chrome = padding.top() + padding.bottom() + border.top() + border.bottom();
+        from.set((
+            view.height() + i32::from(chrome),
+            window_y(area.upcast_ref(), x, y).unwrap_or(y),
+        ));
+        area.add_css_class("active");
+    });
+    let (view, area) = (message.clone(), grip.clone());
+    drag.connect_drag_update(move |gesture, dx, dy| {
+        let Some((x, y)) = gesture.start_point() else {
+            return;
+        };
+        let Some(now) = window_y(area.upcast_ref(), x + dx, y + dy) else {
+            return;
+        };
+        let (height, began) = start.get();
+        view.set_size_request(-1, (f64::from(height) + now - began).round().max(0.) as i32);
+    });
+    drag.connect_drag_end(|gesture, _, _| {
+        if let Some(grip) = gesture.widget() {
+            grip.remove_css_class("active");
+        }
+    });
+    grip.add_controller(drag);
+    grip
 }

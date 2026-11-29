@@ -280,6 +280,10 @@ cancel on Wayland), so the chip clears and Copy returns without polling. A
 failed copy leaves the shared "Clipboard unavailable" warning beside the size
 until a copy works.
 
+Send Feedback's message box has shipping's `resize: vertical` grip in its
+bottom-right corner, as the Windows and macOS hosts: dragging it grows the box
+(never below its seven-line minimum) and the page scrolls with it.
+
 A capture dragged from History or a preview card into an open screenshot
 editor keeps its source on the new layer (the shared
 `import_sourced_images`), so its card reads "In editor" until that layer is
