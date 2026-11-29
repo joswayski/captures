@@ -282,6 +282,11 @@ final class CapturesApplication: NSApplication {
         // LaunchServices delivers cold-open Apple events before didFinishLaunching.
         // Collect those before election so a secondary does not exit and lose them.
         let launch = BundledLaunch(options: options) { options, notification in
+            let interactive = options.openMedia.isEmpty && options.nativeUpdateReadyFile == nil
+            if interactive, InstallerCleanup.offerMoveToApplications() {
+                StartupRecovery.finish()
+                return false
+            }
             let result = try NativeInstance.start(historyRoot: options.historyRoot, paths: options.openMedia)
             guard result.primary else { StartupRecovery.finish(); return false }
             nativeInstance = result.owner
@@ -294,6 +299,7 @@ final class CapturesApplication: NSApplication {
             workbench = delegate
             application.delegate = delegate
             delegate.applicationDidFinishLaunching(notification)
+            if interactive { InstallerCleanup.cleanUpInstaller() }
             return true
         }
         application.delegate = launch
