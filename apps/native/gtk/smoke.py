@@ -1213,6 +1213,18 @@ def previews(binary, scratch):
             print("previews tree:", [identity for _, identity in nodes(stack)], flush=True)
             raise
         assert chip == ["Copied to clipboard"], f"copy reported {chip}"
+        # The chip stays while the clipboard holds the capture, Copy hidden
+        # behind it; another app's copy clears it and brings Copy back.
+        time.sleep(3)
+        assert "Copied to clipboard" in [node_text(n, name) for n, (_, name) in nodes(stack)], \
+            "the chip left while the clipboard still held the capture"
+        assert len(find(stack, "push button", "Copy")) == 1, "Copy stayed beside the chip"
+        assert "image/png" in DESKTOP.paste_types(), DESKTOP.paste_types()
+        DESKTOP.copy("another app")
+        wait(lambda: len(find(stack, "push button", "Copy")) == 2
+             and "Copied to clipboard" not in [node_text(n, name) for n, (_, name) in nodes(stack)],
+             "another app's copy to clear the chip")
+        print("previews: Copied to clipboard held until another app copied")
         # Minimize folds the stack into the pile: one expand button, the
         # rear card out of the tree; the button brings the list back.
         press(find(stack, "push button", "Collapse previews")[0])

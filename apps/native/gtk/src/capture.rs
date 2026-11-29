@@ -233,9 +233,7 @@ impl Host {
         if settings.auto_copy_to_clipboard {
             let path = artifact.image_path;
             glib::spawn_future_local(async move {
-                let result = gio::spawn_blocking(move || copy_image(&path))
-                    .await
-                    .unwrap_or_else(|_| Err("the copy worker stopped".into()));
+                let result = copy_image(path).await;
                 emit("auto-copy", serde_json::json!({"ok": result.is_ok()}));
                 if let Some(previews) = previews {
                     previews.copied(&id, result);
@@ -250,28 +248,83 @@ impl Host {
     }
 }
 
-/// Auto-copy goes through arboard, as shipping and the wgpu host: on
-/// Wayland its wlr-data-control path needs no input serial, which a capture
-/// started from a shortcut or the tray never gives GDK. The clipboard stays
-/// alive so the selection keeps being served.
-fn copy_image(path: &std::path::Path) -> Result<(), String> {
-    static CLIPBOARD: std::sync::Mutex<Option<arboard::Clipboard>> = std::sync::Mutex::new(None);
-    let image = image::open(path).map_err(|e| e.to_string())?.into_rgba8();
-    let mut clipboard = CLIPBOARD
-        .lock()
-        .unwrap_or_else(|poison| poison.into_inner());
-    if clipboard.is_none() {
-        *clipboard = Some(arboard::Clipboard::new().map_err(|e| e.to_string())?);
+type Replaced = Box<dyn Fn(u64)>;
+
+thread_local! {
+    /// The preview stack's handler for a copy that no longer holds the clipboard.
+    static CLIPBOARD_REPLACED: std::cell::RefCell<Option<Replaced>> = std::cell::RefCell::default();
+}
+
+/// Report each copy that stops holding the clipboard (another app copied,
+/// the clipboard was cleared, or a newer copy replaced it) by its id.
+pub(crate) fn watch_clipboard(replaced: impl Fn(u64) + 'static) {
+    CLIPBOARD_REPLACED.with(|handler| *handler.borrow_mut() = Some(Box::new(replaced)));
+}
+
+/// Copy a capture's image, as auto-copy and a preview's Copy do. Copies go
+/// through arboard, as shipping and the wgpu host: on Wayland its
+/// wlr-data-control path needs no input serial, which a capture started from
+/// a shortcut or the tray never gives GDK. Each copy's thread serves the
+/// selection and waits until something replaces it, then reports that
+/// through `watch_clipboard`: arboard learns it from X11's SelectionClear or
+/// the data-control source's cancel, with no focus needed (GDK's own
+/// clipboard hears a Wayland change only while a Captures window has focus,
+/// which the preview stack never takes). `Ok(Some(id))` while this copy
+/// holds the clipboard, `Ok(None)` when it was replaced at once.
+pub(crate) async fn copy_image(path: std::path::PathBuf) -> Result<Option<u64>, String> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::mpsc;
+    enum Step {
+        Holding,
+        Done(Result<(), String>),
     }
-    clipboard
-        .as_mut()
-        .expect("clipboard initialized")
-        .set_image(arboard::ImageData {
-            width: image.width() as usize,
-            height: image.height() as usize,
-            bytes: std::borrow::Cow::Borrowed(image.as_raw()),
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    let copy = NEXT.fetch_add(1, Ordering::Relaxed);
+    let (send, steps) = mpsc::channel();
+    std::thread::Builder::new()
+        .name("captures-clipboard".into())
+        .spawn(move || {
+            let result = (|| {
+                use arboard::SetExtLinux as _;
+                let image = image::open(&path).map_err(|e| e.to_string())?.into_rgba8();
+                let mut clipboard = arboard::Clipboard::new().map_err(|e| e.to_string())?;
+                let _ = send.send(Step::Holding);
+                clipboard
+                    .set()
+                    .wait()
+                    .image(arboard::ImageData {
+                        width: image.width() as usize,
+                        height: image.height() as usize,
+                        bytes: std::borrow::Cow::Borrowed(image.as_raw()),
+                    })
+                    .map_err(|e| format!("Could not copy image: {e}"))
+            })();
+            let _ = send.send(Step::Done(result));
+            glib::MainContext::default().invoke(move || {
+                CLIPBOARD_REPLACED.with(|handler| {
+                    if let Some(replaced) = handler.borrow().as_ref() {
+                        replaced(copy);
+                    }
+                });
+            });
         })
-        .map_err(|e| format!("Could not copy image: {e}"))
+        .map_err(|e| e.to_string())?;
+    gio::spawn_blocking(move || {
+        match steps.recv() {
+            Ok(Step::Holding) => {}
+            Ok(Step::Done(result)) => return result.map(|()| None),
+            Err(_) => return Err("the copy worker stopped".into()),
+        }
+        // Serving errors arrive at once; a copy still waiting holds it.
+        match steps.recv_timeout(std::time::Duration::from_millis(250)) {
+            Err(mpsc::RecvTimeoutError::Timeout) => Ok(Some(copy)),
+            Ok(Step::Done(Ok(()))) | Ok(Step::Holding) => Ok(None),
+            Ok(Step::Done(Err(error))) => Err(error),
+            Err(mpsc::RecvTimeoutError::Disconnected) => Err("the copy worker stopped".into()),
+        }
+    })
+    .await
+    .unwrap_or_else(|_| Err("the copy worker stopped".into()))
 }
 
 fn capture(

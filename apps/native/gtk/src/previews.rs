@@ -59,7 +59,21 @@ struct Card {
     root: gtk::Overlay,
     dim: gtk::Box,
     image: Thumbnail,
-    chip: gtk::Label,
+    /// Shipping `.clipboard-confirmation` (check and "Copied to
+    /// clipboard") while the clipboard holds this capture, or a brief
+    /// error.
+    chip: gtk::Box,
+    chip_icon: Icon,
+    chip_label: gtk::Label,
+    /// The newest brief error on the chip; 0 when none shows.
+    toast: Cell<u64>,
+    /// `.thumbnail-meta .warning` beside the size (`card_warning`).
+    warning: gtk::Label,
+    /// The clipboard holds this capture: Copy hides behind the chip.
+    clipboard: Cell<bool>,
+    /// The last copy of this capture failed ("Clipboard unavailable").
+    copy_failed: Cell<bool>,
+    copy: Option<gtk::Button>,
     /// Hover-only controls; untargetable while hidden, as shipping's
     /// `pointer-events: none` overlays.
     controls: Vec<gtk::Button>,
@@ -111,6 +125,8 @@ struct State {
     tokens: Tokens,
     /// Shared with every card: a reorder is running.
     quiet: Rc<Cell<bool>>,
+    /// The capture whose copy holds the clipboard, and that copy's id.
+    clipboard: RefCell<Option<(String, u64)>>,
     /// A file drag a reorder handed off, kept alive until it ends.
     handed_off: RefCell<Option<gdk::Drag>>,
 }
@@ -188,7 +204,14 @@ pub fn build(
         layered,
         tokens: tokens.clone(),
         quiet: Rc::default(),
+        clipboard: RefCell::default(),
         handed_off: RefCell::default(),
+    });
+    let weak = Rc::downgrade(&state);
+    crate::capture::watch_clipboard(move |copy| {
+        if let Some(state) = weak.upgrade() {
+            state.clipboard_replaced(copy);
+        }
     });
     #[cfg(feature = "x11")]
     place_on_x11(&state);
@@ -554,20 +577,8 @@ impl Previews {
     }
 
     /// Auto-copy finished for a capture's card: its clipboard chip.
-    pub fn copied(&self, id: &str, result: Result<(), String>) {
-        let card = self
-            .state
-            .cards
-            .borrow()
-            .iter()
-            .find(|card| card.entry.id == id)
-            .cloned();
-        if let Some(card) = card {
-            match result {
-                Ok(()) => card.notify("Copied to clipboard", false),
-                Err(error) => card.notify(&format!("Couldn’t copy: {error}"), true),
-            }
-        }
+    pub fn copied(&self, id: &str, result: Result<Option<u64>, String>) {
+        self.state.copied(id, result);
     }
 
     /// An open screenshot editor's canvas for this capture: its card shows
@@ -1120,15 +1131,29 @@ impl State {
         bottom.set_can_target(false);
         let meta = gtk::Label::new(Some(&preview::card_metadata(entry.size_bytes)));
         meta.add_css_class("preview-meta");
-        meta.set_hexpand(true);
-        meta.set_halign(gtk::Align::Start);
-        let chip = gtk::Label::new(None);
-        chip.add_css_class("preview-chip");
-        chip.set_accessible_role(gtk::AccessibleRole::Status);
+        let warning = gtk::Label::new(None);
+        warning.add_css_class("preview-meta");
+        warning.add_css_class("warning");
+        warning.set_visible(false);
+        // The warning sits beside the size, as shipping's `.thumbnail-meta`.
+        let left = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        left.set_hexpand(true);
+        left.set_halign(gtk::Align::Start);
         // A live region stays in the tree and only its text changes: newer
         // GTK does not announce a status node that appears already filled.
+        let chip = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+        chip.add_css_class("preview-chip");
         chip.set_opacity(0.);
-        bottom.append(&meta);
+        let chip_icon = Icon::new("check", 12).with_stroke(2.4);
+        chip_icon.set_valign(gtk::Align::Center);
+        chip_icon.set_visible(false);
+        let chip_label = gtk::Label::new(None);
+        chip_label.set_accessible_role(gtk::AccessibleRole::Status);
+        chip.append(&chip_icon);
+        chip.append(&chip_label);
+        left.append(&meta);
+        left.append(&warning);
+        bottom.append(&left);
         bottom.append(&chip);
         root.add_overlay(&bottom);
 
@@ -1166,6 +1191,11 @@ impl State {
             controls.push(copy.clone());
             copy
         });
+        let clipboard = self
+            .clipboard
+            .borrow()
+            .as_ref()
+            .is_some_and(|(id, _)| *id == entry.id);
         let saved = entry.saved_path.clone();
         let second = primary_button(saved.is_some());
         main.append(&second);
@@ -1180,6 +1210,13 @@ impl State {
             dim,
             image,
             chip,
+            chip_icon,
+            chip_label,
+            toast: Cell::new(0),
+            warning,
+            clipboard: Cell::new(clipboard),
+            copy_failed: Cell::new(false),
+            copy: copy.clone(),
             controls,
             edit: edit_control,
             hovered: Cell::new(false),
@@ -1192,6 +1229,7 @@ impl State {
             imprint,
         });
         card.refresh();
+        card.show_status();
         self.load_thumbnail(&card);
 
         let motion = gtk::EventControllerMotion::new();
@@ -1374,24 +1412,55 @@ impl State {
         });
     }
 
-    fn copy(&self, card: &Rc<Card>) {
+    fn copy(self: &Rc<Self>, card: &Rc<Card>) {
         let path = media_path(&self.history_root, &card.entry);
-        let weak = Rc::downgrade(card);
+        let (weak, id) = (Rc::downgrade(self), card.entry.id.clone());
         glib::spawn_future_local(async move {
-            let texture = gio::spawn_blocking(move || {
-                gdk::Texture::from_filename(&path).map_err(|e| e.to_string())
-            })
-            .await
-            .unwrap_or_else(|_| Err("the copy worker stopped".into()));
-            let Some(card) = weak.upgrade() else { return };
-            match texture {
-                Ok(texture) => {
-                    card.root.clipboard().set_texture(&texture);
-                    card.notify("Copied to clipboard", false);
-                }
-                Err(error) => card.notify(&format!("Couldn’t copy: {error}"), true),
+            let result = crate::capture::copy_image(path).await;
+            if let Some(state) = weak.upgrade() {
+                state.copied(&id, result);
             }
         });
+    }
+
+    /// A copy of a capture finished: while it holds the clipboard that card
+    /// shows "Copied to clipboard" with Copy hidden, and a failure warns
+    /// "Clipboard unavailable" until a copy works, as shipping.
+    fn copied(&self, id: &str, result: Result<Option<u64>, String>) {
+        let card = self.card_by_id(id);
+        if let Some(card) = &card {
+            card.copy_failed.set(result.is_err());
+        }
+        match result {
+            Ok(Some(copy)) => self.set_clipboard(Some((id.to_owned(), copy))),
+            Ok(None) => {}
+            Err(error) => {
+                if let Some(card) = &card {
+                    card.notify(&format!("Couldn’t copy: {error}"), true);
+                }
+            }
+        }
+        if let Some(card) = card {
+            card.show_status();
+        }
+    }
+
+    /// Another app copied, or a newer copy replaced this one.
+    fn clipboard_replaced(&self, copy: u64) {
+        let current = self.clipboard.borrow().as_ref().map(|(_, held)| *held);
+        if current == Some(copy) {
+            self.set_clipboard(None);
+        }
+    }
+
+    fn set_clipboard(&self, owner: Option<(String, u64)>) {
+        for card in self.cards.borrow().iter() {
+            let current = owner.as_ref().is_some_and(|(id, _)| *id == card.entry.id);
+            if card.clipboard.replace(current) != current {
+                card.show_status();
+            }
+        }
+        *self.clipboard.borrow_mut() = owner;
     }
 
     /// Save file: export to the configured folder through the shared save,
@@ -1649,27 +1718,50 @@ impl Card {
         }
     }
 
+    /// A brief error on the chip; then it shows the clipboard state again.
     fn notify(self: &Rc<Self>, text: &str, error: bool) {
-        self.chip.set_label(text);
-        self.chip
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let toast = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.toast.set(toast);
+        self.set_chip(Some(text), error);
+        let weak = Rc::downgrade(self);
+        glib::timeout_add_local_once(Duration::from_millis(2_500), move || {
+            if let Some(card) = weak.upgrade()
+                && card.toast.get() == toast
+            {
+                card.toast.set(0);
+                card.show_status();
+            }
+        });
+    }
+
+    /// The chip, Copy and the warning follow whether the clipboard holds
+    /// this capture and whether its last copy failed.
+    fn show_status(&self) {
+        let current = self.clipboard.get();
+        if let Some(copy) = &self.copy {
+            copy.set_visible(!current);
+        }
+        if self.toast.get() == 0 {
+            self.set_chip(current.then_some("Copied to clipboard"), false);
+        }
+        // Every History-backed card is in History.
+        let warning = preview_chrome::card_warning(current, true, self.copy_failed.get());
+        self.warning.set_label(warning.unwrap_or(""));
+        self.warning.set_visible(warning.is_some());
+    }
+
+    fn set_chip(&self, text: Option<&str>, error: bool) {
+        let text = text.unwrap_or("");
+        self.chip_label.set_label(text);
+        self.chip_label
             .update_property(&[gtk::accessible::Property::Label(text)]);
         if error {
             self.chip.add_css_class("error");
         } else {
             self.chip.remove_css_class("error");
         }
-        self.chip.set_opacity(1.);
-        let weak = Rc::downgrade(self);
-        let shown = text.to_owned();
-        glib::timeout_add_local_once(Duration::from_millis(2_500), move || {
-            if let Some(card) = weak.upgrade()
-                && card.chip.label() == shown
-            {
-                card.chip.set_opacity(0.);
-                card.chip.set_label("");
-                card.chip
-                    .update_property(&[gtk::accessible::Property::Label("")]);
-            }
-        });
+        self.chip_icon.set_visible(!text.is_empty() && !error);
+        self.chip.set_opacity(if text.is_empty() { 0. } else { 1. });
     }
 }

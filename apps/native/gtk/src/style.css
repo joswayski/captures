@@ -2160,6 +2160,14 @@ window.captures.preview-stack-window {
   font-size: var(--text-2xs);
   font-weight: var(--weight-semibold);
 }
+/* Shipping `.clipboard-confirmation svg`. */
+.captures .preview-chip captures-icon {
+  color: #7fd79c;
+}
+/* `.thumbnail-meta .warning`: beside the size, in accent type. */
+.captures .preview-meta.warning {
+  color: var(--theme-accent-text);
+}
 .captures .preview-chip.error {
   border-color: var(--danger-border);
   color: var(--glass-text);
