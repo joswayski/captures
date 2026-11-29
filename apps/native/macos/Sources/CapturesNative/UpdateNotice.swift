@@ -481,17 +481,17 @@ final class UpdateNoticeNotesScroll: NSScrollView {
 
     override func tile() {
         super.tile()
-        updateFades()
-    }
-
-    /// Keep the fades above the list and below the scroller.
-    override func didAddSubview(_ subview: NSView) {
-        super.didAddSubview(subview)
-        guard !(subview is UpdateNoticeEdgeFade), let scroller = verticalScroller,
-              scroller.superview === self else { return }
-        for fade in [topFade, bottomFade] where fade.superview === self {
-            addSubview(fade, positioned: .below, relativeTo: scroller)
+        // Keep the fades above the list and below the scroller, which
+        // AppKit (re)adds after them.
+        if let scroller = verticalScroller, scroller.superview === self {
+            for fade in [topFade, bottomFade] {
+                guard let fadeIndex = subviews.firstIndex(of: fade),
+                      let scrollerIndex = subviews.firstIndex(of: scroller),
+                      fadeIndex > scrollerIndex else { continue }
+                addSubview(fade, positioned: .below, relativeTo: scroller)
+            }
         }
+        updateFades()
     }
 
     /// How far the list is scrolled from its top, and how far it can go.
