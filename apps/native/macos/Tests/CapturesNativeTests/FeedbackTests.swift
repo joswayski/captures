@@ -208,6 +208,114 @@ final class FeedbackTests: XCTestCase {
         }
     }
 
+    func testCrashReviewCardCopiesAddsAndDismissesLocally() throws {
+        _ = NSApplication.shared
+        let preview = try XCTUnwrap(CrashPreview([
+            "title": "Previous session did not close normally",
+            "explanation": "A forced stop or power loss is not proof of a crash. Nothing has been sent.",
+            "summary": (1...14).map { "line \($0): Captures 0.1.0 · macos 26.0 · aarch64 · unclean exit" }
+                .joined(separator: "\n"),
+            "unclean_exit": true, "has_exception_evidence": false,
+        ]))
+        for appearance in ["dark", "light"] {
+            let transport = Transport()
+            let form = makeForm(try XCTUnwrap(Tokens.variants["\(appearance)-mustard"]), live: true, transport: transport)
+            defer { form.dismiss() }
+            form.pasteboard = NSPasteboard(name: NSPasteboard.Name("feedback-review-\(appearance)"))
+            XCTAssertTrue(form.reviewCard.isHidden, "no review without retained evidence")
+            var dismissals = 0
+            var dismissError: Error?
+            form.setReview(preview) {
+                dismissals += 1
+                if let dismissError { throw dismissError }
+            }
+            let document = form.document
+            XCTAssertFalse(form.reviewCard.isHidden)
+            let details = try XCTUnwrap(document.subviews.first { view in
+                view.subviews.contains { ($0 as? NSTextField)?.stringValue == FeedbackCopy.text("meta_title") }
+            })
+            let category = form.categoryButtons[0].convert(form.categoryButtons[0].bounds, to: document)
+            XCTAssertGreaterThan(form.reviewCard.frame.minY, details.frame.maxY, "review follows the included details")
+            XCTAssertLessThan(form.reviewCard.frame.maxY, category.minY, "review precedes the form")
+            let texts = form.reviewCard.subviews.compactMap { ($0 as? NSTextField)?.stringValue }
+            XCTAssertTrue(texts.contains(preview.title)); XCTAssertTrue(texts.contains(preview.explanation))
+            XCTAssertEqual(form.reviewSummary.string, preview.summary)
+            XCTAssertFalse(form.reviewSummary.isEditable)
+            let summaryScroll = try XCTUnwrap(form.reviewSummary.enclosingScrollView)
+            XCTAssertEqual(summaryScroll.frame.height, 128, accuracy: 0.5, "a long summary scrolls within 128 pt")
+            XCTAssertEqual(form.reviewButtons.map(\.title), ["Copy summary", "Add to message", "Dismiss diagnostics"])
+            for (button, icon) in zip(form.reviewButtons, ["copy", "plus", "close"]) {
+                guard case .shipping(let name)? = button.icon else { return XCTFail("\(button.title) has no icon") }
+                XCTAssertEqual(name, icon)
+                XCTAssertGreaterThanOrEqual(form.reviewCard.bounds.width - 16, button.frame.maxX, "the row wraps inside the card")
+            }
+            try capture(document, "\(appearance)-review")
+
+            form.message.string = "Existing draft"
+            form.reviewButtons[0].performClick(nil)
+            XCTAssertEqual(form.pasteboard.string(forType: .string), preview.summary)
+            XCTAssertEqual(form.message.string, "Existing draft", "copying leaves the draft alone")
+            form.reviewButtons[1].performClick(nil)
+            XCTAssertEqual(form.message.string, "Existing draft\n\n" + preview.summary)
+            XCTAssertTrue(form.reviewErrorBox.isHidden)
+            // A draft at the limit refuses the summary and keeps itself.
+            let full = String(repeating: "x", count: 8_000)
+            form.message.string = full
+            form.reviewButtons[1].performClick(nil)
+            XCTAssertEqual(form.message.string, full)
+            XCTAssertFalse(form.reviewErrorBox.isHidden)
+            XCTAssertEqual(form.reviewError.stringValue, FeedbackController.reviewAddError)
+            XCTAssertLessThan(form.reviewErrorBox.convert(form.reviewErrorBox.bounds, to: document).maxY, category.minY)
+            dismissError = AppBridgeError.backend("The previous-session evidence was retained.")
+            form.reviewButtons[2].performClick(nil)
+            XCTAssertEqual(dismissals, 1)
+            XCTAssertFalse(form.reviewCard.isHidden, "a failed dismissal keeps the card")
+            XCTAssertEqual(form.reviewError.stringValue, "The previous-session evidence was retained.")
+            try capture(document, "\(appearance)-review-error")
+            dismissError = nil
+            form.reviewButtons[2].performClick(nil)
+            XCTAssertEqual(dismissals, 2)
+            XCTAssertTrue(form.reviewCard.isHidden); XCTAssertNil(form.review)
+            XCTAssertLessThan(details.frame.maxY, category.minY)
+            let formTop = form.categoryButtons[0].convert(form.categoryButtons[0].bounds, to: document).minY
+            XCTAssertLessThan(formTop, category.minY, "the form moves up into the dismissed card's place")
+            XCTAssertTrue(transport.drafts.isEmpty, "the review never sends")
+        }
+    }
+
+    func testMessageGripResizesTheBoxNeverBelowItsMinimum() throws {
+        _ = NSApplication.shared
+        let transport = Transport()
+        let form = makeForm(try XCTUnwrap(Tokens.variants["dark-mustard"]), live: true, transport: transport)
+        defer { form.dismiss() }
+        let grip = try XCTUnwrap(form.messageGrip)
+        let box = try XCTUnwrap(grip.superview)
+        XCTAssertEqual(box.frame.height, 148)
+        XCTAssertEqual(grip.frame.maxX, box.bounds.maxX); XCTAssertEqual(grip.frame.maxY, box.bounds.maxY)
+        let contact = form.contact.frame.minY
+        func drag(_ phase: NSEvent.EventType, y: CGFloat) -> NSEvent {
+            NSEvent.mouseEvent(with: phase, location: NSPoint(x: 10, y: y), modifierFlags: [], timestamp: 0,
+                               windowNumber: form.window.windowNumber, context: nil, eventNumber: 0,
+                               clickCount: 1, pressure: 1)!
+        }
+        grip.mouseDown(with: drag(.leftMouseDown, y: 300))
+        XCTAssertTrue(grip.lit)
+        // Window y grows upward: 60 pt down is 60 pt taller.
+        grip.mouseDragged(with: drag(.leftMouseDragged, y: 240))
+        XCTAssertEqual(form.messageHeight, 208)
+        XCTAssertEqual(box.frame.height, 208)
+        XCTAssertEqual(form.contact.frame.minY, contact + 60, accuracy: 0.5, "the fields below move down")
+        XCTAssertEqual(grip.frame.maxY, box.bounds.maxY)
+        try capture(form.document, "dark-message-resized")
+        grip.mouseDragged(with: drag(.leftMouseDragged, y: 500))
+        XCTAssertEqual(form.messageHeight, 148, "never shorter than shipping's minimum")
+        grip.mouseUp(with: drag(.leftMouseUp, y: 500))
+        XCTAssertFalse(grip.lit)
+        form.message.string = "Sending"; form.updateControls(); form.submit()
+        XCTAssertFalse(grip.isEnabled)
+        XCTAssertNil(grip.hitTest(NSPoint(x: grip.frame.midX, y: grip.frame.midY)), "no resizing while sending")
+    }
+
     private func capture(_ view: NSView, _ state: String) throws {
         guard let directory = ProcessInfo.processInfo.environment["CAPTURES_TEST_ARTIFACTS"] else { return }
         let bitmap = try XCTUnwrap(view.bitmapImageRepForCachingDisplay(in: view.bounds))

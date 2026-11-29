@@ -213,6 +213,67 @@ final class FeedbackScrollView: NSScrollView {
     }
 }
 
+/// Shipping's `resize: vertical` message grip, as Win32 draws it: Chromium's
+/// two diagonal strokes in the box's bottom-right corner, darker on hover or
+/// drag, with a vertical resize cursor. Dragging reports the new box height.
+final class FeedbackResizeGrip: NSView {
+    static let side: CGFloat = 14
+    var tokens: Tokens { didSet { needsDisplay = true } }
+    var isEnabled = true { didSet { window?.invalidateCursorRects(for: self); needsDisplay = true } }
+    /// The box's height when a drag begins.
+    var currentHeight: () -> CGFloat = { FeedbackController.messageMinHeight }
+    private let resize: (CGFloat) -> Void
+    private var drag: (startY: CGFloat, height: CGFloat)?
+    private var hovered = false
+    private var tracking: NSTrackingArea?
+
+    init(tokens: Tokens, resize: @escaping (CGFloat) -> Void) {
+        self.tokens = tokens; self.resize = resize
+        super.init(frame: NSRect(x: 0, y: 0, width: Self.side, height: Self.side))
+        setAccessibilityElement(false)
+    }
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    override var isFlipped: Bool { true }
+    var lit: Bool { isEnabled && (hovered || drag != nil) }
+
+    override func resetCursorRects() {
+        if isEnabled { addCursorRect(bounds, cursor: .resizeUpDown) }
+    }
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let tracking { removeTrackingArea(tracking) }
+        let area = NSTrackingArea(rect: .zero, options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect],
+                                  owner: self, userInfo: nil)
+        addTrackingArea(area); tracking = area
+    }
+    override func mouseEntered(with event: NSEvent) { hovered = true; needsDisplay = true }
+    override func mouseExited(with event: NSEvent) { hovered = false; needsDisplay = true }
+    override func hitTest(_ point: NSPoint) -> NSView? { isEnabled ? super.hitTest(point) : nil }
+
+    override func mouseDown(with event: NSEvent) {
+        guard isEnabled else { return }
+        drag = (event.locationInWindow.y, currentHeight()); needsDisplay = true
+    }
+    override func mouseDragged(with event: NSEvent) {
+        guard let drag else { return }
+        // Window coordinates grow upward: dragging down makes the box taller.
+        resize(drag.height + drag.startY - event.locationInWindow.y)
+    }
+    override func mouseUp(with event: NSEvent) { drag = nil; needsDisplay = true }
+
+    override func draw(_ dirtyRect: NSRect) {
+        tokens.color(lit ? "text-muted" : "text-faint").setStroke()
+        for inset in [3.5, 7.5] as [CGFloat] {
+            let stroke = NSBezierPath()
+            stroke.move(to: NSPoint(x: bounds.maxX - 3, y: bounds.minY + inset))
+            stroke.line(to: NSPoint(x: bounds.minX + inset, y: bounds.maxY - 3))
+            stroke.lineWidth = 1; stroke.lineCapStyle = .round
+            stroke.stroke()
+        }
+    }
+}
+
 /// Shipping `Feedback.tsx` in its own window. Retained by the workbench, so
 /// closing/reopening preserves the draft and any in-flight request. No network
 /// call happens until explicit Send.
@@ -262,6 +323,34 @@ final class FeedbackController: NSObject, NSTextViewDelegate, NSTextFieldDelegat
     private var laidOutWidth: CGFloat = -1
     private let messageLimit = FeedbackCopy.limit("message_limit")
     private let contactLimit = FeedbackCopy.limit("contact_limit")
+    /// `.feedback-message { min-height: 148px }`; its resize grip drags it taller.
+    static let messageMinHeight: CGFloat = 148
+    private(set) var messageHeight = FeedbackController.messageMinHeight
+    private(set) var messageGrip: FeedbackResizeGrip!
+
+    /// The native hosts' previous-session review (not in Tauri), as GTK's and
+    /// Win32's `.feedback-review`: shown while the last session did not close
+    /// normally, until dismissed. Nothing reaches the message unless asked.
+    private(set) var review: CrashPreview?
+    private var dismissReview: () throws -> Void = {}
+    let reviewCard = Surface()
+    private let reviewTitle = NSTextField(wrappingLabelWithString: "")
+    private let reviewExplanation = NSTextField(wrappingLabelWithString: "")
+    private let reviewSummaryScroll = NSScrollView()
+    let reviewSummary = NSTextView()
+    private(set) var reviewButtons: [CaptureButton] = []
+    let reviewError = NSTextField(wrappingLabelWithString: "")
+    let reviewErrorBox = Surface()
+    var pasteboard = NSPasteboard.general
+    /// Parallel actions, each with its leading shipping icon.
+    static let reviewActions = [("copy", "Copy summary"), ("plus", "Add to message"),
+                                ("close", "Dismiss diagnostics")]
+    /// GTK's and Win32's refusal when the summary cannot be added.
+    static let reviewAddError = "Wait for the current send to finish, or shorten the message below 8,000 characters."
+    /// The summary scroller's maximum height, as GTK's `max_content_height`.
+    private static let reviewSummaryMax: CGFloat = 128
+    /// `.ui-btn svg`: 15 pt leading icons.
+    private static let reviewIconSide: CGFloat = 15
 
     init(tokens: Tokens, live: Bool, request: @escaping Request = FeedbackBridge.request) {
         self.tokens = tokens; self.live = live; self.request = request
@@ -289,7 +378,8 @@ final class FeedbackController: NSObject, NSTextViewDelegate, NSTextFieldDelegat
     // MARK: Structure
 
     private func build() {
-        for view in [eyebrow, heading, intro, metaCard, formCard, statusBox] as [NSView] { document.addSubview(view) }
+        for view in [eyebrow, heading, intro, metaCard, reviewCard, formCard, statusBox] as [NSView] { document.addSubview(view) }
+        buildReview()
         formCard.addSubview(categoryLabel)
         categoryGroup.setAccessibilityElement(true)
         categoryGroup.setAccessibilityRole(.radioGroup)
@@ -321,6 +411,12 @@ final class FeedbackController: NSObject, NSTextViewDelegate, NSTextFieldDelegat
         messageScroll.documentView = message
         messageBox.wantsLayer = true
         messageBox.addSubview(messageScroll)
+        // Shipping's `resize: vertical` textarea grip, above the text.
+        messageGrip = FeedbackResizeGrip(tokens: tokens) { [weak self] height in
+            self?.resizeMessage(to: height)
+        }
+        messageGrip.currentHeight = { [weak self] in self?.messageHeight ?? FeedbackController.messageMinHeight }
+        messageBox.addSubview(messageGrip)
         formCard.addSubview(messageBox)
         formCard.addSubview(contactLabel)
         optionalBadge.alignment = .center; optionalBadge.wantsLayer = true
@@ -348,8 +444,86 @@ final class FeedbackController: NSObject, NSTextViewDelegate, NSTextFieldDelegat
             if self.contextError { self.loadContext() } else { self.submit() }
         }
         document.addSubview(sendButton)
-        for card in [formCard, metaCard] { card.wantsLayer = true }
+        for card in [formCard, metaCard, reviewCard] { card.wantsLayer = true }
         updatePlaceholder()
+    }
+
+    private func buildReview() {
+        reviewCard.isHidden = true
+        reviewCard.identifier = NSUserInterfaceItemIdentifier("feedback-review")
+        for label in [reviewTitle, reviewExplanation, reviewError] { label.maximumNumberOfLines = 0 }
+        // Mouse-selectable for copying a part; Copy summary and Add to
+        // message carry the same text for keyboard users.
+        reviewSummary.isEditable = false; reviewSummary.isSelectable = true
+        reviewSummary.isRichText = false; reviewSummary.drawsBackground = false
+        reviewSummary.textContainerInset = .zero
+        reviewSummary.textContainer?.lineFragmentPadding = 2
+        reviewSummary.textContainer?.widthTracksTextView = true
+        reviewSummary.isVerticallyResizable = true; reviewSummary.isHorizontallyResizable = false
+        reviewSummary.setAccessibilityLabel("Diagnostic summary")
+        reviewSummaryScroll.hasVerticalScroller = true; reviewSummaryScroll.autohidesScrollers = true
+        reviewSummaryScroll.useTokenScrollers(tokens)
+        reviewSummaryScroll.borderType = .noBorder; reviewSummaryScroll.drawsBackground = false
+        reviewSummaryScroll.documentView = reviewSummary
+        reviewErrorBox.wantsLayer = true; reviewErrorBox.isHidden = true
+        reviewErrorBox.addSubview(reviewError)
+        reviewButtons = Self.reviewActions.enumerated().map { index, action in
+            let button = CaptureButton(action.1, frame: .zero, tokens: tokens) { [weak self] in
+                self?.reviewAction(index)
+            }
+            button.icon = .shipping(action.0)
+            button.iconSide = Self.reviewIconSide; button.iconStrokeWidth = 1.7
+            return button
+        }
+        for view in [reviewTitle, reviewExplanation, reviewSummaryScroll] as [NSView] + reviewButtons + [reviewErrorBox] {
+            reviewCard.addSubview(view)
+        }
+    }
+
+    /// Show `preview`'s review card, or hide it for nil. `dismiss` discards
+    /// the retained evidence when the user dismisses the card.
+    func setReview(_ preview: CrashPreview?, dismiss: @escaping () throws -> Void) {
+        if preview != review { setReviewError(nil) }
+        review = preview; dismissReview = dismiss
+        reviewTitle.stringValue = preview?.title ?? ""
+        reviewExplanation.stringValue = preview?.explanation ?? ""
+        reviewSummary.string = preview?.summary ?? ""
+        reviewCard.isHidden = preview == nil
+        if laidOutWidth >= 0 { layoutForm() }
+    }
+
+    /// Copy summary, Add to message or Dismiss diagnostics.
+    func reviewAction(_ index: Int) {
+        guard let review else { return }
+        switch index {
+        case 0:
+            pasteboard.clearContents(); pasteboard.setString(review.summary, forType: .string)
+        case 1:
+            setReviewError(appendToMessage(review.summary) ? nil : Self.reviewAddError)
+        default:
+            do {
+                try dismissReview()
+                if let responder = window.firstResponder as? CaptureButton, reviewButtons.contains(responder) {
+                    window.makeFirstResponder(nil)
+                }
+                self.review = nil; reviewCard.isHidden = true; setReviewError(nil)
+            } catch { setReviewError(error.localizedDescription) }
+        }
+        layoutForm()
+    }
+
+    private func setReviewError(_ text: String?) {
+        reviewError.stringValue = text ?? ""
+        reviewErrorBox.isHidden = text == nil
+    }
+
+    /// The grip's drag: the box grows (never under its minimum) and the page
+    /// grows with it.
+    private func resizeMessage(to height: CGFloat) {
+        let clamped = max(Self.messageMinHeight, height.rounded())
+        guard clamped != messageHeight else { return }
+        messageHeight = clamped
+        layoutForm()
     }
 
     // MARK: Presentation
@@ -424,7 +598,17 @@ final class FeedbackController: NSObject, NSTextViewDelegate, NSTextFieldDelegat
             value.font = .capturesMono(ofSize: tokens.number("text-sm"), weight: .regular)
             value.textColor = tokens.color("text")
         }
-        for card in [formCard, metaCard] {
+        style(reviewTitle, size: "text-md", color: "text", weight: .medium)
+        style(reviewExplanation, size: "text-sm", color: "text-subtle")
+        reviewSummary.font = .capturesMono(ofSize: tokens.number("text-sm"), weight: .regular)
+        reviewSummary.textColor = tokens.color("text")
+        restyleTokenScrollers(in: reviewSummaryScroll, tokens)
+        style(reviewError, size: "text-sm", color: "danger-text")
+        reviewErrorBox.layer?.cornerRadius = tokens.number("r-md")
+        reviewErrorBox.layer?.backgroundColor = tokens.color("danger-surface").cgColor
+        for button in reviewButtons { button.tokens = tokens }
+        messageGrip.tokens = tokens
+        for card in [formCard, metaCard, reviewCard] {
             card.layer?.cornerRadius = tokens.number("r-xl")
             card.layer?.backgroundColor = tokens.color("surface-raised").cgColor
             card.layer?.borderWidth = 1; card.layer?.borderColor = tokens.color("border-subtle").cgColor
@@ -508,6 +692,10 @@ final class FeedbackController: NSObject, NSTextViewDelegate, NSTextFieldDelegat
         }
         metaCard.frame = NSRect(x: x, y: y, width: shell, height: my - s("s-3") + pad)
         y = metaCard.frame.maxY + s("s-6")
+        if !reviewCard.isHidden {
+            reviewCard.frame = NSRect(x: x, y: y, width: shell, height: layoutReview(pad: pad, inner: inner))
+            y = reviewCard.frame.maxY + s("s-6")
+        }
 
         // Form card: Category, Message, Contact separated by subtle rules.
         var cy = pad
@@ -533,9 +721,11 @@ final class FeedbackController: NSObject, NSTextViewDelegate, NSTextFieldDelegat
         cy += 1 + s("s-5")
         messageLabel.frame = NSRect(x: pad, y: cy, width: inner, height: height(messageLabel, width: inner))
         cy = messageLabel.frame.maxY + s("s-3")
-        messageBox.frame = NSRect(x: pad, y: cy, width: inner, height: 148)
+        messageBox.frame = NSRect(x: pad, y: cy, width: inner, height: messageHeight)
         messageBox.layer?.masksToBounds = true
         messageScroll.frame = messageBox.bounds.insetBy(dx: 1, dy: 1)
+        let grip = FeedbackResizeGrip.side
+        messageGrip.frame = NSRect(x: inner - grip, y: messageHeight - grip, width: grip, height: grip)
         let messageWidth = messageScroll.contentSize.width
         if message.frame.width != messageWidth || message.frame.height < messageScroll.contentSize.height {
             message.frame = NSRect(x: 0, y: 0, width: messageWidth,
@@ -582,6 +772,53 @@ final class FeedbackController: NSObject, NSTextViewDelegate, NSTextFieldDelegat
         y += rowHeight + s("s-11")
         document.frame = NSRect(x: 0, y: 0, width: width, height: max(y, scrollView.contentSize.height))
         laidOutWidth = width
+    }
+
+    /// GTK's and Win32's `.feedback-review`: title, `.help-text`, the capped
+    /// summary scroller, a wrapping row of `.ui-btn`s and any refusal, `--s-4`
+    /// apart. Returns the card's height.
+    private func layoutReview(pad: CGFloat, inner: CGFloat) -> CGFloat {
+        let s = { (name: String) in self.tokens.number(name) }
+        var y = pad
+        reviewTitle.frame = NSRect(x: pad, y: y, width: inner, height: height(reviewTitle, width: inner))
+        y = reviewTitle.frame.maxY + s("s-3")
+        reviewExplanation.frame = NSRect(x: pad, y: y, width: inner, height: height(reviewExplanation, width: inner))
+        y = reviewExplanation.frame.maxY + s("s-4")
+        reviewSummaryScroll.frame = NSRect(x: pad, y: y, width: inner, height: Self.reviewSummaryMax)
+        let summaryWidth = reviewSummaryScroll.contentSize.width
+        reviewSummary.frame = NSRect(x: 0, y: 0, width: summaryWidth, height: reviewSummary.frame.height)
+        var summaryHeight: CGFloat = 0
+        if let manager = reviewSummary.layoutManager, let container = reviewSummary.textContainer {
+            container.containerSize = NSSize(width: summaryWidth, height: .greatestFiniteMagnitude)
+            manager.ensureLayout(for: container)
+            summaryHeight = ceil(manager.usedRect(for: container).height)
+        }
+        let shown = min(summaryHeight, Self.reviewSummaryMax)
+        reviewSummaryScroll.frame.size.height = shown
+        reviewSummary.frame.size.height = max(summaryHeight, shown)
+        reviewSummary.minSize = NSSize(width: 0, height: shown)
+        reviewSummary.maxSize = NSSize(width: summaryWidth, height: .greatestFiniteMagnitude)
+        y = reviewSummaryScroll.frame.maxY + s("s-4")
+        let font = NSFont.capturesUI(ofSize: s("text-md"), weight: .medium)
+        let buttonHeight = s("h-md")
+        var x = pad
+        for button in reviewButtons {
+            let label = ceil((button.title as NSString).size(withAttributes: [.font: font]).width)
+            let width = label + Self.reviewIconSide + 6 + s("s-5") * 2 + 2
+            if x > pad, x + width > pad + inner { x = pad; y += buttonHeight + s("s-3") }
+            button.frame = NSRect(x: x, y: y, width: width, height: buttonHeight)
+            x += width + s("s-3")
+        }
+        y += buttonHeight
+        if !reviewErrorBox.isHidden {
+            y += s("s-4")
+            let textWidth = max(1, inner - s("s-4") * 2)
+            let textHeight = height(reviewError, width: textWidth)
+            reviewErrorBox.frame = NSRect(x: pad, y: y, width: inner, height: textHeight + s("s-3") * 2)
+            reviewError.frame = NSRect(x: s("s-4"), y: s("s-3"), width: textWidth, height: textHeight)
+            y = reviewErrorBox.frame.maxY
+        }
+        return y + pad
     }
 
     // MARK: State
@@ -660,7 +897,7 @@ final class FeedbackController: NSObject, NSTextViewDelegate, NSTextFieldDelegat
 
     func updateControls() {
         let valid = copyCanSubmit()
-        message.isEditable = !sending; contact.isEnabled = !sending
+        message.isEditable = !sending; contact.isEnabled = !sending; messageGrip.isEnabled = !sending
         for button in categoryButtons { button.isEnabled = !sending }
         sendButton.title = contextError ? FeedbackCopy.text("retry_context")
             : sending ? FeedbackCopy.text("sending") : FeedbackCopy.text("send")

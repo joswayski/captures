@@ -458,6 +458,81 @@ extension NSAttributedString.Key {
 }
 
 /// Link-only text: clicks call the action instead of opening a browser.
+/// The release notes' scroller: the list fades out at whichever edge has
+/// more to read (Windows draws the same bands; GTK fades its undershoots),
+/// under the token scroller.
+final class UpdateNoticeNotesScroll: NSScrollView {
+    let topFade = UpdateNoticeEdgeFade(top: true)
+    let bottomFade = UpdateNoticeEdgeFade(top: false)
+    var fadeColor: NSColor = .clear { didSet { [topFade, bottomFade].forEach { $0.color = fadeColor } } }
+    /// `--s-6`, at most a quarter of the list's height.
+    var fadeHeight: CGFloat = 16 { didSet { updateFades() } }
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        for fade in [topFade, bottomFade] { fade.isHidden = true; addSubview(fade) }
+    }
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    override func reflectScrolledClipView(_ clipView: NSClipView) {
+        super.reflectScrolledClipView(clipView)
+        updateFades()
+    }
+
+    override func tile() {
+        super.tile()
+        updateFades()
+    }
+
+    /// Keep the fades above the list and below the scroller.
+    override func didAddSubview(_ subview: NSView) {
+        super.didAddSubview(subview)
+        guard !(subview is UpdateNoticeEdgeFade), let scroller = verticalScroller,
+              scroller.superview === self else { return }
+        for fade in [topFade, bottomFade] where fade.superview === self {
+            addSubview(fade, positioned: .below, relativeTo: scroller)
+        }
+    }
+
+    /// How far the list is scrolled from its top, and how far it can go.
+    var scrollOffsets: (offset: CGFloat, maximum: CGFloat) {
+        guard let document = documentView else { return (0, 0) }
+        let visible = contentView.bounds
+        let maximum = max(0, document.frame.height - visible.height)
+        let offset = contentView.isFlipped ? visible.minY : maximum - visible.minY
+        return (min(max(0, offset), maximum), maximum)
+    }
+
+    func updateFades() {
+        let (offset, maximum) = scrollOffsets
+        let clip = contentView.frame
+        let edge = min(fadeHeight, clip.height / 4)
+        // An unflipped scroll view: the top edge is at maxY.
+        let topY = isFlipped ? clip.minY : clip.maxY - edge
+        let bottomY = isFlipped ? clip.maxY - edge : clip.minY
+        topFade.frame = NSRect(x: clip.minX, y: topY, width: clip.width, height: edge)
+        bottomFade.frame = NSRect(x: clip.minX, y: bottomY, width: clip.width, height: edge)
+        topFade.isHidden = offset <= 0.5
+        bottomFade.isHidden = maximum - offset <= 0.5
+    }
+}
+
+/// One edge's fade: the surface behind the list at the outer edge, clear at
+/// the inner one. It never takes clicks, so links under it still work.
+final class UpdateNoticeEdgeFade: NSView {
+    let top: Bool
+    var color: NSColor = .clear { didSet { needsDisplay = true } }
+    init(top: Bool) { self.top = top; super.init(frame: .zero) }
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+    override func draw(_ dirtyRect: NSRect) {
+        guard let gradient = NSGradient(starting: color, ending: color.withAlphaComponent(0)) else { return }
+        // Unflipped: the top edge is at maxY.
+        let (outer, inner) = top ? (bounds.maxY, bounds.minY) : (bounds.minY, bounds.maxY)
+        gradient.draw(from: NSPoint(x: 0, y: outer), to: NSPoint(x: 0, y: inner), options: [])
+    }
+}
+
 final class UpdateNoticeLinkText: NSTextView, NSTextViewDelegate {
     var linkAction: (String) -> Void = { _ in }
     /// The version tags' hover colour; their resting colour is in the text.
@@ -952,8 +1027,12 @@ final class UpdateNoticeView: NSView {
                     if item.title == nil, let version = group.tag { text.append(tag(version)) }
                 }
             }
-            let scroll = NSScrollView(frame: NSRect(x: innerX, y: innerY, width: innerWidth,
+            let scroll = UpdateNoticeNotesScroll(frame: NSRect(x: innerX, y: innerY, width: innerWidth,
                 height: max(20, box.frame.height - innerY - s5)))
+            // Long notes fade out at whichever edge has more to read, into
+            // the card or the sunken box behind them, as on Windows and GTK.
+            scroll.fadeColor = tokens.color(update ? "surface-raised" : "surface-sunken")
+            scroll.fadeHeight = s6
             scroll.drawsBackground = false; scroll.hasVerticalScroller = true; scroll.autohidesScrollers = true
             scroll.useTokenScrollers(tokens)
             scroll.borderType = .noBorder

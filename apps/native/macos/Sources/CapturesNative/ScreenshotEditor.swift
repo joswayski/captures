@@ -2105,14 +2105,15 @@ final class ScreenshotEditorController: NSObject, NSWindowDelegate, NSTableViewD
     }
 
     func present(artifact: CaptureArtifact, historyRoot: String, outputDirectory: String? = nil,
-                 sourceArtifactID: String? = nil,
+                 sourceArtifactID: String? = nil, reveal: ((NSWindow) -> Void)? = nil,
                  completion: ((Bool) -> Void)? = nil) {
         guard terminationCompletion == nil else { completion?(false); return }
         if closeRequested {
             pendingPresentation?.cancel()
             pendingPresentation = (open: { [weak self] in
                 self?.present(artifact: artifact, historyRoot: historyRoot,
-                              outputDirectory: outputDirectory, sourceArtifactID: sourceArtifactID, completion: completion)
+                              outputDirectory: outputDirectory, sourceArtifactID: sourceArtifactID,
+                              reveal: reveal, completion: completion)
             }, cancel: { completion?(false) })
             return
         }
@@ -2162,7 +2163,9 @@ final class ScreenshotEditorController: NSObject, NSWindowDelegate, NSTableViewD
         editedImage = nil; invalidateOutput(); preview.image = nil; window.title = EditorWindowTitle.screenshot
         editorError = nil; updateControls()
         fitWindowToScreen()
-        window.center(); window.makeKeyAndOrderFront(nil); NSApp.activate(ignoringOtherApps: true)
+        window.center()
+        // An update restart puts the editor back where it sat instead.
+        if let reveal { reveal(window) } else { window.makeKeyAndOrderFront(nil); NSApp.activate(ignoringOtherApps: true) }
         publishPresence()
         let draftsRoot = URL(fileURLWithPath: historyRoot).deletingLastPathComponent()
             .appendingPathComponent("editor-drafts", isDirectory: true).path
