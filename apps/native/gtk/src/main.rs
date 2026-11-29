@@ -729,7 +729,10 @@ impl Host {
                     }),
                     editing: Box::new(move |id| {
                         editing.upgrade().is_some_and(|host| {
-                            host.editors.borrow().iter().any(|(open, _)| open == id)
+                            host.editors
+                                .borrow()
+                                .iter()
+                                .any(|(_, editor)| editor.present_ids().iter().any(|p| p == id))
                                 || host.recordings.borrow().iter().any(|(open, _)| open == id)
                         })
                     }),
@@ -886,14 +889,24 @@ impl Host {
         mode: Option<captures_capture::CaptureMode>,
         created_at: &str,
     ) -> Rc<editor::Editor> {
-        if let Some((_, editor)) = self
-            .editors
-            .borrow()
-            .iter()
-            .find(|(id, _)| id == artifact_id)
-        {
+        // A capture an editor already shows, opened or dragged in as a
+        // layer, is "In editor": Show in editor reveals that window, as
+        // macOS and Windows do.
+        let showing = {
+            let editors = self.editors.borrow();
+            editors
+                .iter()
+                .find(|(id, _)| id == artifact_id)
+                .or_else(|| {
+                    editors
+                        .iter()
+                        .find(|(_, editor)| editor.present_ids().iter().any(|id| id == artifact_id))
+                })
+                .map(|(_, editor)| editor.clone())
+        };
+        if let Some(editor) = showing {
             editor.present();
-            return editor.clone();
+            return editor;
         }
         let settings = captures_settings::load(&self.settings_file).unwrap_or_default();
         let editor = Rc::new(editor::build(
@@ -928,6 +941,12 @@ impl Host {
                 }
             },
         );
+        let host = Rc::downgrade(self);
+        editor.connect_presence(move || {
+            if let Some(host) = host.upgrade() {
+                host.sync_preview_editing();
+            }
+        });
         let host = Rc::downgrade(self);
         let id = artifact_id.to_owned();
         editor.window.connect_close_request(move |_| {

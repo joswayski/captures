@@ -319,6 +319,8 @@ pub struct Editor {
     state: Rc<State>,
 }
 
+type PresenceChanged = Box<dyn Fn()>;
+
 struct State {
     tokens: LiveTokens,
     output_directory: PathBuf,
@@ -330,6 +332,11 @@ struct State {
     texture: RefCell<Option<gdk::Texture>>,
     /// Takes each new canvas texture, for the capture's mini preview.
     canvas_changed: RefCell<CanvasChanged>,
+    /// The capture this editor opened.
+    artifact_id: String,
+    /// The captures last reported by `present_ids`, and who hears changes.
+    reported_presence: RefCell<Vec<String>>,
+    presence_changed: RefCell<PresenceChanged>,
     viewport: Cell<Viewport>,
     tool: RefCell<String>,
     last_shape: RefCell<String>,
@@ -578,19 +585,35 @@ pub fn build(
                             selected_id,
                             point,
                         } => match match source {
+                            // A capture dragged in from a mini preview or
+                            // History keeps its source on the layer, so its
+                            // card reads "In editor" while the layer exists.
                             ImportSource::Files(paths) => {
-                                captures_app::editor_image_decode::decode_imports(paths)
+                                let sources: Vec<_> = paths
+                                    .iter()
+                                    .map(|path| crate::history::prepared_artifact(path))
+                                    .collect();
+                                captures_app::editor_image_decode::decode_imports(paths).map(
+                                    |images| {
+                                        images
+                                            .into_iter()
+                                            .zip(sources)
+                                            .map(|((name, pixels), source)| (name, pixels, source))
+                                            .collect::<Vec<_>>()
+                                    },
+                                )
                             }
                             ImportSource::Pasted(bytes) => {
                                 captures_app::editor_image_decode::decode_import_bytes(
                                     &bytes,
                                     "Pasted image",
                                 )
-                                .map(|image| vec![("Pasted image".to_owned(), image)])
+                                .map(|image| vec![("Pasted image".to_owned(), image, None)])
                             }
                         }
-                        .and_then(|images| session.import_images(images, selected_id, point))
-                        {
+                        .and_then(|images| {
+                            session.import_sourced_images(images, selected_id, point)
+                        }) {
                             Ok(layer) => Outcome::Imported(Box::new(present(session, &id)), layer),
                             Err(error) => Outcome::Failed(error),
                         },
@@ -1123,6 +1146,9 @@ pub fn build(
         presented: RefCell::default(),
         texture: RefCell::default(),
         canvas_changed: RefCell::new(Box::new(|_| {})),
+        artifact_id: options.artifact_id.clone(),
+        reported_presence: RefCell::default(),
+        presence_changed: RefCell::new(Box::new(|| {})),
         viewport: Cell::default(),
         tool: RefCell::new("v".into()),
         last_shape: RefCell::new("rectangle".into()),
@@ -1246,6 +1272,19 @@ pub fn build(
 impl Editor {
     pub fn present(&self) {
         self.window.present();
+    }
+
+    /// Every capture this editor shows (shipping
+    /// `collectEditorSourceArtifactIds`, macOS `presentArtifactIDs`): the
+    /// opened capture while its image layer remains, plus captures dragged in
+    /// as layers; the opened capture alone until the document arrives.
+    pub fn present_ids(&self) -> Vec<String> {
+        self.state.present_ids()
+    }
+
+    /// Called whenever `present_ids` changes, so mini previews follow it.
+    pub fn connect_presence(&self, changed: impl Fn() + 'static) {
+        *self.state.presence_changed.borrow_mut() = Box::new(changed);
     }
 
     /// Follow the canvas as shown on the capture's mini preview card, which
@@ -2152,6 +2191,23 @@ impl State {
         *self.autosave_timer.borrow_mut() = Some(timer);
     }
 
+    fn present_ids(&self) -> Vec<String> {
+        let presented = self.presented.borrow();
+        let Some(presented) = presented.as_ref() else {
+            return vec![self.artifact_id.clone()];
+        };
+        let mut ids = Vec::new();
+        for element in &presented.document.elements {
+            if let captures_app::editor::Element::Image(image) = element
+                && let Some(id) = &image.source_artifact_id
+                && !ids.contains(id)
+            {
+                ids.push(id.clone());
+            }
+        }
+        ids
+    }
+
     fn receive(self: &Rc<Self>, outcome: Outcome) {
         match outcome {
             Outcome::Imported(presented, layer) => {
@@ -2229,6 +2285,11 @@ impl State {
                 self.refresh_properties();
                 self.received_text();
                 self.canvas.queue_draw();
+                let present = self.present_ids();
+                if *self.reported_presence.borrow() != present {
+                    *self.reported_presence.borrow_mut() = present;
+                    (self.presence_changed.borrow())();
+                }
             }
             Outcome::Card(frame) => {
                 self.card_busy.set(false);

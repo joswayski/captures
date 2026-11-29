@@ -1291,6 +1291,73 @@ def previews(binary, scratch):
         process.wait(timeout=10)
 
 
+def preview_in_editor(binary, scratch):
+    """A capture dragged into an open editor as a layer reads "In editor" on
+    its mini preview while the layer exists, as macOS and Windows: History
+    restores two cards, A's Edit opens its editor, both History thumbnails
+    are dropped on the canvas, either pill reveals that one editor, and
+    undoing the imports returns B to Edit. X11 only (xdotool drags)."""
+    if not isinstance(DESKTOP, X11):
+        print("preview_in_editor: skipped off X11")
+        return
+    root = scratch / "in-editor-history"
+    write_history_entries(root, 2)
+    process = launch(binary, "--scene", "history", "--history-root", str(root),
+                     "--settings-file", str(scratch / "in-editor-settings.json"),
+                     "--size", "1000x420")
+
+    def editors():
+        return subprocess.run(["xdotool", "search", "--all", "--onlyvisible", "--pid",
+                               str(process.pid), "--name", "Captures Screenshot Editor"],
+                              capture_output=True, text=True).stdout.split()
+    try:
+        app = wait(lambda: application(process.pid), "the app on the accessibility bus")
+        restores = wait(lambda: len(find(app, "push button", "Restore")) == 2
+                        and find(app, "push button", "Restore"), "two Restore buttons")
+        for restore in restores:
+            press(restore)
+            time.sleep(0.5)
+        stack = wait(lambda: find(app, "frame", "Captures Previews"), "the previews window")[0]
+        pills = lambda: find(stack, "push button", "Show in editor")
+        edits = lambda: find(stack, "push button", "Edit")
+        wait(lambda: len(edits()) == 2, "two cards")
+        press(edits()[0])
+        wait(lambda: len(pills()) == 1 and len(edits()) == 1, "the opened card's pill")
+        canvas = wait(lambda: find(app, "image", "Screenshot canvas"), "the editor canvas")[0]
+        wait(lambda: find(app, "list item", "Original screenshot · Locked background"),
+             "the background layer")
+        # No window manager: put the editor under History, clear of the
+        # stack in the bottom-left corner.
+        editor = editors()[0]
+        subprocess.run(["xdotool", "windowsize", editor, "860", "600"], check=True)
+        subprocess.run(["xdotool", "windowmove", editor, "400", "424"], check=True)
+        time.sleep(1)
+        ex, ey = DESKTOP.origin(editor)
+        box = canvas.get_extents(Atspi.CoordType.WINDOW)
+        cx, cy = ex + box.x + box.width // 2, ey + box.y + box.height // 2
+        hx, hy = DESKTOP.origin(DESKTOP.window("Capture History", process.pid))
+        thumbs = find(app, "image", "Screenshot from capture history")
+        assert len(thumbs) == 2, f"{len(thumbs)} History thumbnails"
+        for thumb in thumbs:
+            box = thumb.get_extents(Atspi.CoordType.WINDOW)
+            DESKTOP.drag(hx + box.x + box.width // 2, hy + box.y + box.height // 2, cx, cy)
+            time.sleep(1)
+        wait(lambda: len(pills()) == 2 and not edits(), "both cards In editor", 15)
+        for pill in pills():
+            press(pill)
+            time.sleep(0.5)
+        assert len(editors()) == 1, f"Show in editor opened {len(editors())} editors"
+        DESKTOP.point_into(editor, cx - ex, cy - ey)
+        DESKTOP.key("ctrl+z")
+        time.sleep(0.5)
+        DESKTOP.key("ctrl+z")
+        wait(lambda: len(pills()) == 1 and len(edits()) == 1, "Edit once the layer is gone", 15)
+        print("preview_in_editor: History drops kept their cards In editor until undone")
+    finally:
+        process.terminate()
+        process.wait(timeout=10)
+
+
 def preview_overflow(binary, scratch):
     """Five cards (976 px) overflow a 1024 px screen's 936 px of room: the stack scrolls, showing
     the newest card, and the overflow cues scroll it a card at a time."""
@@ -3509,7 +3576,7 @@ def wayland_recording(binary, scratch):
 
 
 STEPS = [history, preferences, update_card, editor, editor_close_keeps_open_text, editor_autosave_survives_kill, recording, recording_controls, recording_menu,
-         recording_output, previews, preview_overflow, feedback, open_with, live, capture, selectors,
+         recording_output, previews, preview_in_editor, preview_overflow, feedback, open_with, live, capture, selectors,
          new_capture, tray, shortcuts, setup, crash_review, notices, recording_ready,
          update_notice_live,
          wayland_recording]

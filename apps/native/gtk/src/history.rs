@@ -1608,18 +1608,42 @@ impl CardView {
     }
 }
 
+/// Files handed to drags, by capture (shipping `prepared_drag_artifact_id`,
+/// macOS `PreparedDrags`, Windows `drag::prepared_artifact`), so a capture
+/// dropped into an editor as a layer keeps its "In editor" presence. Keyed by
+/// canonical path; the editor's import worker reads it.
+static PREPARED: std::sync::Mutex<Vec<(PathBuf, String)>> = std::sync::Mutex::new(Vec::new());
+
+/// The capture a dropped file was prepared from, if Captures dragged it.
+pub fn prepared_artifact(path: &Path) -> Option<String> {
+    let path = std::fs::canonicalize(path).ok()?;
+    let prepared = PREPARED.lock().ok()?;
+    prepared
+        .iter()
+        .rev()
+        .find(|(prepared, _)| *prepared == path)
+        .map(|(_, id)| id.clone())
+}
+
 /// The file a drag out of History or a mini preview offers: a screenshot's
 /// unsaved editor edits, exported by `preview_drag::prepare`, when its draft
-/// has them; otherwise the capture itself.
+/// has them; otherwise the capture itself. Either is recorded as that
+/// capture's (`prepared_artifact`).
 pub fn drag_path(root: &Path, entry: &HistoryEntry) -> PathBuf {
     let drafts = root.with_file_name("editor-drafts");
-    if !entry.kind.is_recording()
+    let path = if !entry.kind.is_recording()
         && captures_history::editor_draft::render_path(&drafts, &entry.id).is_some()
         && let Ok(path) = captures_app::preview_drag::prepare(root, &entry.id)
     {
-        return path;
+        path
+    } else {
+        media_path(root, entry)
+    };
+    if let (Ok(canonical), Ok(mut prepared)) = (std::fs::canonicalize(&path), PREPARED.lock()) {
+        prepared.retain(|(known, _)| *known != canonical);
+        prepared.push((canonical, entry.id.clone()));
     }
-    media_path(root, entry)
+    path
 }
 
 pub fn media_path(root: &Path, entry: &HistoryEntry) -> PathBuf {
