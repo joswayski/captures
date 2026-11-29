@@ -496,6 +496,10 @@ impl IRawElementProviderSimple_Impl for Node_Impl {
                             VARIANT::from(BSTR::from(format!("{}, {}", d.row.title, d.row.detail)))
                         })
                     }
+                    // The card tooltips, where they say more than the name.
+                    Id::Open(_) | Id::Delete(_) | Id::Action(..) => target(id)
+                        .and_then(|t| h.tip_text(t).filter(|tip| *tip != h.name(t)))
+                        .map_or_else(VARIANT::default, |tip| VARIANT::from(BSTR::from(tip))),
                     _ => VARIANT::default(),
                 },
                 UIA_LiveSettingPropertyId => match id {

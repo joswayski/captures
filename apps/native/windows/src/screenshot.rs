@@ -250,6 +250,28 @@ pub fn render(options: &Options, path: &std::path::Path) -> Result<()> {
                 };
                 hud.paint(dc, &g, &tokens, 0.)
             })
+        } else if options.tool.as_deref() == Some("region-guide") {
+            // A Region take's guide around the desktop's light window.
+            let size = (w as f32, h as f32);
+            let region = captures_recording::CaptureRect {
+                x: 300,
+                y: 160,
+                width: 560,
+                height: 360,
+            };
+            Box::new(move |dc| {
+                unsafe {
+                    dc.DrawBitmap(
+                        &frozen,
+                        Some(&crate::gfx::rect(0., 0., size.0, size.1)),
+                        1.,
+                        windows::Win32::Graphics::Direct2D::D2D1_INTERPOLATION_MODE_LINEAR,
+                        None,
+                        None,
+                    )
+                };
+                crate::region_guide::paint(dc, &tokens, (w, h), region)
+            })
         } else if options.tool.as_deref() == Some("hidden-notice") {
             // The notice over the desktop with the default New Capture keys.
             let copy = captures_app::recording_hud::hidden_notice_copy(

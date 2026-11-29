@@ -5210,8 +5210,15 @@ impl Previews {
                     let _ = self.render();
                     self.animate();
                 }
-                let control = !matches!(self.stack.hot, None | Some(Hit::Card(_)));
-                let cursor = if control { IDC_HAND } else { IDC_ARROW };
+                // Shipping's `cursor: grab` over a card's draggable image, as
+                // on macOS and GTK; Windows has no grab cursor, so the hand
+                // stands in, as in the editor. Capture keeps it for a carry.
+                let grab = |i: usize| self.stack.cards.get(i).is_some_and(|c| !c.busy);
+                let cursor = match self.stack.hot {
+                    None => IDC_ARROW,
+                    Some(Hit::Card(i)) if !grab(i) => IDC_ARROW,
+                    Some(_) => IDC_HAND,
+                };
                 unsafe {
                     SetCursor(LoadCursorW(None, cursor).ok());
                 }

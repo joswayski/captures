@@ -54,6 +54,8 @@ mod recording_ready;
 #[cfg(windows)]
 mod recording_uia;
 #[cfg(windows)]
+mod region_guide;
+#[cfg(windows)]
 mod scene;
 #[cfg(windows)]
 mod screenshot;

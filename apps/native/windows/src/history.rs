@@ -38,6 +38,8 @@ use crate::scene::Rect;
 use crate::tokens::Tokens;
 use crate::{Options, appearance};
 
+mod tips;
+
 /// `.history-shell { max-width: 1180px }`.
 const SHELL_MAX: f32 = 1180.;
 /// Shipping `@media (max-width: 720px)`.
@@ -361,6 +363,8 @@ enum Kind {
     Image(usize),
     /// `.recording-recovery-section`, its rows and buttons.
     Recovery,
+    /// A card control's tooltip, above everything.
+    Tip,
 }
 
 struct Node {
@@ -560,6 +564,9 @@ pub struct History {
     empty: usize,
     grid_node: usize,
     scrollbar: usize,
+    /// The tooltip's node and state.
+    tip_node: usize,
+    tips: tips::Tips,
     slots: Vec<Slot>,
     /// Nodes whose surfaces go back to the compositor this frame.
     release: Vec<usize>,
@@ -666,6 +673,8 @@ impl History {
             empty: 0,
             grid_node: 0,
             scrollbar: 0,
+            tip_node: 0,
+            tips: tips::Tips::default(),
             slots: Vec::new(),
             release: Vec::new(),
             motions: Vec::new(),
@@ -748,6 +757,9 @@ impl History {
         self.empty = self.add(Some(content), Kind::Empty, 0.);
         self.grid_node = self.add(Some(content), Kind::Group, 0.);
         self.scrollbar = self.add(Some(root), Kind::Scrollbar, 0.);
+        self.tip_node = self.add(Some(root), Kind::Tip, 0.);
+        self.nodes[self.tip_node].visible = false;
+        self.nodes[self.tip_node].opacity = 0.;
     }
 
     fn add_slot(&mut self) -> usize {
@@ -2571,6 +2583,7 @@ impl History {
             }
         }
         self.refresh(true);
+        self.hover_tip();
         self.need = true;
     }
 
@@ -2763,6 +2776,7 @@ impl History {
             Kind::CardBase(slot) => self.draw_card(dc, slot, (w, h))?,
             Kind::Image(slot) => self.draw_image(dc, slot, (w, h))?,
             Kind::Recovery => self.draw_recovery(dc)?,
+            Kind::Tip => self.draw_tip(dc, (w, h))?,
         }
         Ok(())
     }
@@ -3372,6 +3386,7 @@ impl History {
         }
         self.place_fixed();
         self.sync_slots();
+        self.place_tip();
         Ok(())
     }
 
@@ -3590,6 +3605,7 @@ impl History {
             }
             WM_APP_THUMB => self.thumbs_ready(),
             WM_TIMER if wp.0 == TIMER_CONFIRM => self.expire(),
+            WM_TIMER if wp.0 == tips::TIP_TIMER => self.tip_due(),
             WM_TIMER if wp.0 == TIMER_MOTION => {
                 let now = Instant::now();
                 self.motions.retain(|m| m.progress(now) < 1.);
@@ -3643,6 +3659,7 @@ impl History {
             }
             WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
                 unsafe { SetCapture(self.hwnd) };
+                self.dismiss_tip();
                 let (hit, _) = self.hit(x, y);
                 self.pressed = hit.filter(|&t| self.enabled(t));
                 // A press on a thumbnail may become a file drag.
@@ -3692,6 +3709,7 @@ impl History {
                 return Some(LRESULT(1));
             }
             WM_KEYDOWN => {
+                self.dismiss_tip();
                 let vk = VIRTUAL_KEY(wp.0 as u16);
                 let page = self.h * 0.875;
                 match vk {
@@ -4158,6 +4176,34 @@ pub fn render_offscreen(
     history.layout(w, h)?;
     history.relayout = false;
     history.place_fixed();
+    // `--select tip-open|tip-delete|tip-delete-armed|tip-restore`: the
+    // first card's tooltip at rest.
+    if let Some(name) = options
+        .select
+        .as_deref()
+        .and_then(|s| s.strip_prefix("tip-"))
+        && let Some(&i) = history.shown.first()
+    {
+        let serial = history.items[i].serial;
+        let restore = history.items[i]
+            .card
+            .actions
+            .iter()
+            .position(|&a| a == CardAction::Restore);
+        let tip = match name {
+            "open" => Some(Target::Open(serial)),
+            "delete" => Some(Target::Delete(serial)),
+            "delete-armed" => {
+                history.items[i].confirm = Some(Instant::now() + Duration::from_secs(4));
+                Some(Target::Delete(serial))
+            }
+            "restore" => restore.map(|a| Target::Action(serial, a)),
+            _ => None,
+        };
+        if let Some(tip) = tip {
+            history.settle_tip(tip);
+        }
+    }
     let wic: IWICImagingFactory =
         unsafe { CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)? };
     let size = history.thumb_size(1.);

@@ -114,6 +114,8 @@ struct Recorder {
     announced: Vec<(crate::hud::Part, String)>,
     /// "Recording controls hidden" after the user's Hide.
     notice: Option<HiddenNotice>,
+    /// A Region take's guide, until the take ends or fails.
+    guide: Option<crate::region_guide::RegionGuide>,
     ui_events: Vec<crate::hud_uia::Event>,
 }
 
@@ -285,6 +287,15 @@ impl Recorder {
         } = handoff;
         let g = Gfx::shared(&tokens)?;
         let dcomp = g.dcomp.clone().ok_or_else(Error::empty)?;
+        // Before the controls, so they stack above it.
+        let guide = match &target {
+            RecordingTarget::Region { rect, .. } => {
+                crate::region_guide::RegionGuide::open(&g, &tokens, &display, *rect)
+                    .inspect_err(|error| eprintln!("Could not show the region guide: {error}"))
+                    .ok()
+            }
+            _ => None,
+        };
         let (hwnd, scale, px) = unsafe { controls_window(&display)? };
         let (target_c, visual, surface) = unsafe {
             let target = dcomp.CreateTargetForHwnd(hwnd, true)?;
@@ -334,6 +345,7 @@ impl Recorder {
             notices: Vec::new(),
             announced: Vec::new(),
             notice: None,
+            guide,
             ui_events: Vec::new(),
         })
     }
@@ -480,6 +492,10 @@ impl Recorder {
     }
 
     fn snapshot(&mut self, snapshot: RecordingSessionSnapshot) {
+        // Shipping removes the region guide when a take fails.
+        if snapshot.state == RecordingState::Failed {
+            self.guide = None;
+        }
         self.clock = Instant::now();
         self.errors.apply(hud::ErrorEvent::Warning {
             warning: snapshot.warning.clone(),

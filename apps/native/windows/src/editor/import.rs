@@ -51,14 +51,30 @@ pub enum Source {
     Dib(Vec<u8>),
 }
 
+/// A decoded image: its layer name, pixels and the capture it was dragged
+/// from, which keeps that capture "In editor" while its layer exists.
+pub type Decoded = (String, RgbaImage, Option<String>);
+
 impl Source {
-    pub fn decode(self) -> std::result::Result<Vec<(String, RgbaImage)>, String> {
+    pub fn decode(self) -> std::result::Result<Vec<Decoded>, String> {
         match self {
-            Source::Files(paths) => decode::decode_imports(paths),
+            Source::Files(paths) => {
+                let sources: Vec<_> = paths
+                    .iter()
+                    .map(|p| crate::drag::prepared_artifact(p))
+                    .collect();
+                decode::decode_imports(paths).map(|images| {
+                    images
+                        .into_iter()
+                        .zip(sources)
+                        .map(|((name, pixels), source)| (name, pixels, source))
+                        .collect()
+                })
+            }
             Source::Png(bytes) => decode::decode_import_bytes(&bytes, CLIPBOARD_IMAGE)
-                .map(|pixels| vec![(CLIPBOARD_IMAGE.into(), pixels)]),
+                .map(|pixels| vec![(CLIPBOARD_IMAGE.into(), pixels, None)]),
             Source::Dib(bytes) => decode::decode_clipboard_dib(bytes)
-                .map(|pixels| vec![(CLIPBOARD_IMAGE.into(), pixels)]),
+                .map(|pixels| vec![(CLIPBOARD_IMAGE.into(), pixels, None)]),
         }
     }
 }

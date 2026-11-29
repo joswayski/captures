@@ -134,9 +134,60 @@ fn latest_os_report(started: Option<std::time::SystemTime>) -> Option<String> {
     })
 }
 
-#[cfg(not(target_os = "macos"))]
+/// Shipping `latest_windows_crash_snippet`: a native crash leaves no Rust
+/// panic, so the newest Windows Error Reporting report from the prior
+/// session whose own Application Name is this executable is summarized.
+#[cfg(target_os = "windows")]
+fn latest_os_report(started: Option<std::time::SystemTime>) -> Option<String> {
+    let executable = std::env::current_exe().ok()?;
+    let name = executable.file_name()?.to_str()?;
+    let wer = std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA")?)
+        .join("Microsoft")
+        .join("Windows")
+        .join("WER");
+    newest_wer_summary(
+        &[wer.join("ReportArchive"), wer.join("ReportQueue")],
+        started,
+        name,
+    )
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
 fn latest_os_report(_started: Option<std::time::SystemTime>) -> Option<String> {
     None
+}
+
+/// The newest `Report.wer` in `directories`' report folders that belongs to
+/// `executable` and the prior session, summarized. WER names folders after a
+/// truncated executable name, so each recent report's own Application Name
+/// decides, newest first.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn newest_wer_summary(
+    directories: &[std::path::PathBuf],
+    started: Option<std::time::SystemTime>,
+    executable: &str,
+) -> Option<String> {
+    use captures_feedback::crash_diagnostics::{ReportIdentity, summarize_report_path};
+    let mut reports: Vec<_> = directories
+        .iter()
+        .filter_map(|directory| std::fs::read_dir(directory).ok())
+        .flatten()
+        .filter_map(|entry| {
+            let report = entry.ok()?.path().join("Report.wer");
+            Some((report.metadata().ok()?.modified().ok()?, report))
+        })
+        .collect();
+    reports.sort_by(|a, b| b.0.cmp(&a.0));
+    let identity = ReportIdentity {
+        executable_name: executable,
+        bundle_id: None,
+        executable_path: None,
+    };
+    reports.into_iter().find_map(|(modified, path)| {
+        summarize_report_path(&path, modified, started, &identity)
+            .ok()
+            .flatten()
+    })
 }
 
 /// The newest `<process>-*.ips` or `.crash` report in `directory`.
@@ -180,6 +231,69 @@ mod tests {
         let (_, path) = newest_report(directory.path(), "CapturesNative").unwrap();
         assert!(path.ends_with("CapturesNative-2026-11-22-new.ips"));
         assert!(newest_report(directory.path(), "Other").is_none());
+    }
+
+    #[test]
+    fn newest_wer_summary_reads_this_executables_report_from_the_session() {
+        let root = tempfile::tempdir().unwrap();
+        let (archive, queue) = (
+            root.path().join("ReportArchive"),
+            root.path().join("ReportQueue"),
+        );
+        let started = std::time::SystemTime::now() - std::time::Duration::from_secs(300);
+        // WER writes UTF-16LE with a byte-order mark.
+        let write = |directory: &Path, folder: &str, app: &str, code: &str, age: u64| {
+            let folder = directory.join(folder);
+            std::fs::create_dir_all(&folder).unwrap();
+            let text = format!(
+                "Version=1\r\nEventType=APPCRASH\r\nSig[0].Name=Application Name\r\n\
+                 Sig[0].Value={app}\r\nSig[3].Name=Fault Module Name\r\nSig[3].Value=d2d1.dll\r\n\
+                 Sig[6].Name=Exception Code\r\nSig[6].Value={code}\r\n"
+            );
+            let mut bytes = vec![0xff, 0xfe];
+            bytes.extend(text.encode_utf16().flat_map(u16::to_le_bytes));
+            let path = folder.join("Report.wer");
+            std::fs::write(&path, bytes).unwrap();
+            let file = std::fs::File::options().write(true).open(&path).unwrap();
+            file.set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(age))
+                .unwrap();
+        };
+        // Before the session, ours; during it, ours (queued) and a newer
+        // crash of another app whose folder name also starts like ours.
+        write(
+            &archive,
+            "AppCrash_Captures.exe_old",
+            "Captures.exe",
+            "c0000409",
+            600,
+        );
+        write(
+            &queue,
+            "AppCrash_Captures.exe_new",
+            "Captures.exe",
+            "c0000005",
+            120,
+        );
+        write(
+            &archive,
+            "AppCrash_CapturesHelper_x",
+            "CapturesHelper.exe",
+            "c0000374",
+            10,
+        );
+        std::fs::create_dir_all(archive.join("NonCritical_x")).unwrap();
+        let summary = newest_wer_summary(
+            &[archive.clone(), queue.clone()],
+            Some(started),
+            "Captures.exe",
+        )
+        .unwrap();
+        assert!(summary.contains("Application: Captures.exe"), "{summary}");
+        assert!(summary.contains("Exception: c0000005"), "{summary}");
+        assert!(summary.contains("Fault module: d2d1.dll"), "{summary}");
+        // Nothing of ours since the session started: no summary.
+        let later = std::time::SystemTime::now() - std::time::Duration::from_secs(60);
+        assert!(newest_wer_summary(&[archive, queue], Some(later), "Captures.exe").is_none());
     }
 
     #[test]

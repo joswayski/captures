@@ -55,6 +55,30 @@ pub struct Outcome {
     pub point: POINT,
 }
 
+/// Files handed to drags, by capture (shipping `prepared_drag_artifact_id`,
+/// macOS `PreparedDrags`), so a capture dropped into an editor as a layer
+/// keeps its "In editor" presence. Keyed by canonical path.
+static PREPARED: std::sync::Mutex<Vec<(PathBuf, String)>> = std::sync::Mutex::new(Vec::new());
+
+/// The capture a dropped file was prepared from, if Captures dragged it.
+pub fn prepared_artifact(path: &Path) -> Option<String> {
+    let path = std::fs::canonicalize(path).ok()?;
+    let prepared = PREPARED.lock().ok()?;
+    prepared
+        .iter()
+        .rev()
+        .find(|(p, _)| *p == path)
+        .map(|(_, id)| id.clone())
+}
+
+fn record_prepared(path: &Path, id: &str) {
+    let (Ok(path), Ok(mut prepared)) = (std::fs::canonicalize(path), PREPARED.lock()) else {
+        return;
+    };
+    prepared.retain(|(p, _)| *p != path);
+    prepared.push((path, id.to_owned()));
+}
+
 /// Prepare a History artifact for dragging, off the UI thread: the shared
 /// export (`captures_app::Request::PreparePreviewDrag`) and the drag image
 /// from its preview. Shipping's `prepare_artifact_drag`.
@@ -68,6 +92,7 @@ pub fn prepare(root: &Path, id: &str) -> std::result::Result<Payload, String> {
         Ok(_) => return Err("unexpected response".into()),
         Err(error) => return Err(error.to_string()),
     };
+    record_prepared(&path, id);
     // An editor draft's edits are what the file carries, so show them too.
     let icon =
         captures_history::editor_draft::render_path(&root.with_file_name("editor-drafts"), id)

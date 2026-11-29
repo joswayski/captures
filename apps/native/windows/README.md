@@ -27,7 +27,13 @@ with mini previews; the file comes from the shared `PreparePreviewDrag` export).
 from the shared `history_view` list, as GTK and macOS do: Edit, Restore, Copy
 image (PNG and `CF_DIB`), Save image (the Captures folder in the screenshot
 format, like macOS) and Show in Folder for screenshots; Edit and Save file or Show
-in Folder for recordings.
+in Folder for recordings. Cards show the macOS and GTK tooltips after the
+system hover delay on the shared glass tooltip (`src/history/tips.rs`): "Drag
+this capture into an editor or another app" on a draggable thumbnail,
+Restore's and Save file's shipping `title`, and the trash button's label
+("Delete forever" while armed); UI Automation gives them as help text.
+`--scene history --select tip-open|tip-delete|tip-delete-armed|tip-restore`
+renders the first card's at rest.
 
 Recordings open from History's Edit or thumbnail or `--scene recording --artifact ID`.
 Tauri's editor-wide keys apply: Ctrl+S saves from anywhere; with no control
@@ -218,7 +224,11 @@ restores the marker when shutdown is cancelled) and marks a clean exit on Quit
 before releasing the profile. A visible launch after an unclean exit opens Send
 Feedback with the native hosts' previous-session review card (as GTK: title,
 explanation, a 128 px mono summary that scrolls, Copy summary, Add to message
-and Dismiss diagnostics); nothing is sent or added unasked. `--scene feedback
+and Dismiss diagnostics); nothing is sent or added unasked. After a native
+crash the summary includes the newest Windows Error Reporting report from
+that session whose Application Name is this executable
+(`%LOCALAPPDATA%\Microsoft\Windows\WER\ReportArchive` or `ReportQueue`,
+summarized by the shared `crash_diagnostics`), as the Tauri app did. `--scene feedback
 --select crash` renders it.
 
 Record (`recorder.rs`) switches the bar to Record ("Start recording"; its
@@ -281,7 +291,15 @@ they have no Tab order (UI Automation still invokes every button). A take interr
 crash is listed in History's Interrupted recordings section (shared
 `RecordingRecovery`, shipping copy and two-step Discard; Recover and Discard
 run off the UI thread and are reachable by Tab and UIA; offscreen render with
-`--scene history --select recovery`). The HUD
+`--scene history --select recovery`). A Region take shows
+shipping's region guide (`src/region_guide.rs`, as macOS and GTK) from
+before the countdown until the take ends or fails: a `--glass-veil` over the
+rest of the display and a `--s-1` accent ring outside the recorded
+rectangle, which stays clear (rounded outward to device pixels). It is
+topmost, never activated, click-through and excluded from captures, below the
+controls; two 8 × 8 surfaces stretched by visual transforms paint it rather
+than a display-sized one. `--scene capture --tool region-guide` renders it
+(not yet checked on a real PC). The HUD
 and Record bar match the Tauri harness offscreen
 (`--scene capture --tool hud [--select paused|failed|hover] --size 430x102`,
 `--tool region --select record`). A physical Windows 11 check (4K, 150%,
@@ -370,7 +388,9 @@ harness; the drag styles and reorder have no Tauri counterpart). Scrolling,
 the cues, Minimize and Expand were checked live through UI Automation with
 History's Restore on Windows 11 at 150%; the carry, the wheel, file drags,
 drag styles and reorders are unit- and
-render-checked only (not physically dragged). Close, Delete, Edit and Clear
+render-checked only (not physically dragged). A card's draggable image
+shows the hand cursor, standing in for shipping's `grab` as in the editor
+(Windows has no grab cursor; a busy card keeps the arrow). Close, Delete, Edit and Clear
 all show shipping's preview tooltips (a glass chip 6 DIPs above the control
 in bottom stacks, below it in top ones, fading in 120 ms, Clear all over
 `--dur-1`) on the host's shared `tooltip::Fade` (`--select
@@ -407,7 +427,12 @@ editor" on hover or focus, which brings that editor forward) and the card
 wears the 2 px accent ring; when the editor closes the pill shrinks back, the
 ring eases out over 0.55 s and the plain Edit stays visible for 3 s
 (`preview_chrome::EditorPresence`; the stack checks `editor::ids` every
-250 ms, and right away after its own Edit). Automation names the pill "Show in
+250 ms, and right away after its own Edit). As on macOS, an editor shows
+every capture with an image layer in it: a History or mini preview drag
+dropped into an editor keeps its capture (the file `drag.rs` prepared) on
+the new layer through the shared `import_sourced_images`, so that card reads
+"In editor" until the layer is removed, and "Show in editor" brings that
+editor forward. Automation names the pill "Show in
 editor" (`--select in-editor|show-in-editor`; unit- and render-checked, and
 checked live through UI Automation). A new card holds shipping's capture highlight
 (a 1 px accent ring with an 18 px accent glow) for 1 s, then fades it over

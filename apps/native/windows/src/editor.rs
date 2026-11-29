@@ -206,14 +206,17 @@ pub fn exists() -> bool {
     EDITORS.with(|e| e.try_borrow().map_or(true, |e| !e.is_empty()))
 }
 
-/// The History artifacts open in screenshot editors, for an update restart.
+/// Every capture an open screenshot editor shows (shipping
+/// `collectEditorSourceArtifactIds`, macOS `presentArtifactIDs`): the opened
+/// capture while its image layer remains, plus captures dragged in as
+/// layers. Mini previews show these "In editor".
 pub fn ids() -> Vec<String> {
     EDITORS.with(|e| {
         e.try_borrow()
             .map(|e| {
                 e.iter()
                     .filter(|editor| !editor.closing)
-                    .map(|editor| editor.artifact_id.clone())
+                    .flat_map(Editor::present_ids)
                     .collect()
             })
             .unwrap_or_default()
@@ -1331,7 +1334,7 @@ fn spawn_worker(
                         point,
                     } => match source
                         .decode()
-                        .and_then(|images| session.import_images(images, selected, point))
+                        .and_then(|images| session.import_sourced_images(images, selected, point))
                     {
                         Ok(layer) => Outcome::Imported(
                             Box::new(present(session, &id, &mut published)),
@@ -1823,6 +1826,22 @@ impl Editor {
 
     pub fn layer_count(&self) -> usize {
         self.presented.as_ref().map_or(0, |p| p.layers.len())
+    }
+
+    /// The captures this editor shows: its image layers' sources once the
+    /// document is up, else the capture it is opening.
+    fn present_ids(&self) -> impl Iterator<Item = String> + '_ {
+        let opening = self.presented.is_none().then(|| self.artifact_id.clone());
+        let layers = self.presented.iter().flat_map(|p| {
+            p.document
+                .elements
+                .iter()
+                .filter_map(|element| match element {
+                    captures_app::editor::Element::Image(image) => image.source_artifact_id.clone(),
+                    _ => None,
+                })
+        });
+        opening.into_iter().chain(layers)
     }
 
     pub fn layer(&self, index: usize) -> Option<&LayerItem> {
@@ -6814,10 +6833,17 @@ fn root_of(options: &Options) -> PathBuf {
 
 /// Open the editor for a History screenshot, or bring its window forward.
 pub fn open(options: &Options, artifact_id: &str) -> Result<()> {
+    // A capture an editor already shows, opened or dragged in as a layer,
+    // is "In editor": reveal that window, as macOS does.
     let existing = EDITORS.with(|e| {
         e.try_borrow().ok().and_then(|e| {
-            e.iter()
-                .find(|x| x.artifact_id == artifact_id && !x.closing)
+            let open = e.iter().filter(|x| !x.closing);
+            let mut showing = open
+                .clone()
+                .filter(|x| x.present_ids().any(|id| id == artifact_id));
+            open.clone()
+                .find(|x| x.artifact_id == artifact_id)
+                .or_else(|| showing.next())
                 .map(|x| x.hwnd)
         })
     });
@@ -7740,7 +7766,9 @@ mod tests {
 
     /// Dropped, pasted and picked files go through the worker as one
     /// import; the editor selects the new layer under Select, and rejects
-    /// files the decoders can't read without asking the worker.
+    /// files the decoders can't read without asking the worker. A capture
+    /// dragged in from History or a mini preview stays "In editor" through
+    /// its layer; any other file names no capture.
     #[test]
     fn imported_files_become_the_selected_layer() {
         use windows::Win32::System::Com::*;
@@ -7757,6 +7785,13 @@ mod tests {
         RgbaImage::from_pixel(120, 80, Rgba([200, 30, 30, 255]))
             .save(&png)
             .unwrap();
+        let dragged = captures_app::persist_screenshot(
+            &root,
+            &RgbaImage::from_pixel(90, 60, Rgba([30, 200, 30, 255])),
+            CaptureMode::Region,
+        )
+        .unwrap();
+        let drag = crate::drag::prepare(&root, &dragged.entry.id).unwrap();
         let options = crate::parse(
             [
                 "test".into(),
@@ -7780,6 +7815,7 @@ mod tests {
         .unwrap();
         let (jobs, inbox) = channel();
         let (results, outcomes) = channel();
+        let opened = capture.entry.id.clone();
         let worker = spawn_worker(root, capture.entry.id, inbox, results, 0, Vec::new());
         e.jobs = jobs;
         e.select_tool("p");
@@ -7789,7 +7825,7 @@ mod tests {
             e.notice_text(),
             Some((captures_app::editor_session::DROP_UNSUPPORTED.into(), true))
         );
-        e.add_images(vec![png]);
+        e.add_images(vec![png, drag.path]);
         assert!(e.busy);
         // The worker's first reply is the opened session; the mini preview's
         // thumbnail frames arrive between replies from their own thread.
@@ -7800,11 +7836,16 @@ mod tests {
         let outcome = replies.next().unwrap();
         assert!(matches!(outcome, Outcome::Imported(..)));
         e.receive(outcome);
-        assert_eq!(e.layer_count(), 2);
+        assert_eq!(e.layer_count(), 3);
         let top = e.layer(0).unwrap();
         assert!(top.is_image && !top.locked);
         assert_eq!(e.selected.as_deref(), Some(top.id.as_str()));
         assert_eq!(e.tool, "v");
+        let mut shown: Vec<String> = e.present_ids().collect();
+        shown.sort();
+        let mut expected = vec![opened, dragged.entry.id];
+        expected.sort();
+        assert_eq!(shown, expected);
         drop(e);
         worker.join().unwrap();
         let _ = std::fs::remove_dir_all(data);
