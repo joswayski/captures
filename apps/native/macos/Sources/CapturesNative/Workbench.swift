@@ -1433,23 +1433,32 @@ final class Workbench: NSObject, NSApplicationDelegate, NSTableViewDataSource, N
                     self.presentHostError(title: "Couldn’t Restart Captures", message: "The verified update is no longer available. Check again before requesting installation.")
                     return
                 }
-                // A vetoed Quit must leave startup monitoring usable. Once
-                // accepted, cancel before AppKit exits (run() need not return).
-                self.updateHealth?.cancel()
-                StartupRecovery.finish()
-                self.nativeInstance?.stopAccepting()
-                var remaining = 2
-                let drained = { [weak self] in
-                    remaining -= 1
-                    guard remaining == 0 else { return }
-                    guard let self else { return }
-                    self.finishTermination(); self.terminationPending = false
-                    sender.reply(toApplicationShouldTerminate: true)
+                let quit = { [self] in
+                    // A vetoed Quit must leave startup monitoring usable. Once
+                    // accepted, cancel before AppKit exits (run() need not return).
+                    self.updateHealth?.cancel()
+                    StartupRecovery.finish()
+                    self.nativeInstance?.stopAccepting()
+                    var remaining = 2
+                    let drained = { [weak self] in
+                        remaining -= 1
+                        guard remaining == 0 else { return }
+                        guard let self else { return }
+                        self.finishTermination(); self.terminationPending = false
+                        sender.reply(toApplicationShouldTerminate: true)
+                    }
+                    if let sharing = self.sharingController { sharing.model.shutdown(completion: drained) }
+                    else { drained() }
+                    if let checks = self.options.nativeUpdateChecks { checks.shutdown(completion: drained) }
+                    else { drained() }
                 }
-                if let sharing = self.sharingController { sharing.model.shutdown(completion: drained) }
-                else { drained() }
-                if let checks = self.options.nativeUpdateChecks { checks.shutdown(completion: drained) }
-                else { drained() }
+                // The notice counts "Restarting in 3…" down and fades, as on
+                // Windows and Linux, before Captures quits. The helper waits
+                // up to two minutes for the package lock, well past the hold.
+                let hold = self.installUpdateRequested
+                    ? self.updateNotice?.restartExitEnd?.timeIntervalSinceNow ?? 0 : 0
+                if hold > 0 { DispatchQueue.main.asyncAfter(deadline: .now() + hold, execute: quit) }
+                else { quit() }
             }
             if let liveController = self.liveController {
                 liveController.prepareEditorForTermination(completion: finished)
@@ -2165,7 +2174,8 @@ final class Workbench: NSObject, NSApplicationDelegate, NSTableViewDataSource, N
 
     private func refreshLiveUpdateNotice() {
         guard options.live, let checks = options.nativeUpdateChecks else { return }
-        let suspended = !onboardingReady || terminating || permissionSheet != nil
+        // Quitting to install keeps the notice: it counts the restart down.
+        let suspended = !onboardingReady || (terminating && !installUpdateRequested) || permissionSheet != nil
         guard !suspended else {
             updateNotice?.setSuspended(true); return
         }

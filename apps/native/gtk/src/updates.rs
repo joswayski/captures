@@ -342,9 +342,15 @@ pub fn notice_status(
         CheckStatus::Verifying { release } | CheckStatus::Cancelling { release } => {
             downloading(release, release.size, None)
         }
-        CheckStatus::Staged { release, .. } if flags.installing => {
-            downloading(release, release.size, Some(release.size))
-        }
+        // The helper has the package: count "Restarting in 3…" down, as on
+        // Windows, while Captures holds its quit (`install`).
+        CheckStatus::Staged { release, .. } if flags.installing => UpdateStatus::Restarting {
+            current_version,
+            current_display_version,
+            version: release.version.clone(),
+            display_version: display_version(&release.version),
+            seconds_remaining: captures_app::update_notice::RESTART_COUNTDOWN_SECONDS,
+        },
         CheckStatus::Staged { release, .. } => available(release, true),
         CheckStatus::DownloadError { message, .. } => UpdateStatus::Error {
             current_version,
@@ -792,6 +798,9 @@ struct Resident {
     schedule: Schedule,
     /// A deferred notice is waiting for a capture to end.
     deferred: bool,
+    /// The helper has the package: Captures quits once the notice's restart
+    /// countdown and fade end.
+    restarting: bool,
 }
 
 thread_local! {
@@ -865,6 +874,7 @@ pub fn start(host: &Rc<Host>) {
         manual: false,
         schedule: Schedule::default(),
         deferred: false,
+        restarting: false,
     };
     resident.source.check_automatically();
     RESIDENT.with(|slot| *slot.borrow_mut() = Some(resident));
@@ -1015,6 +1025,10 @@ fn service() {
     let install = RESIDENT.with(|resident| {
         let mut resident = resident.borrow_mut();
         let resident = resident.as_mut()?;
+        // Quitting for the update: leave the worker and notice alone.
+        if resident.restarting {
+            return Some(false);
+        }
         resident.source.poll();
         // A failed download or install ends this attempt.
         if matches!(resident.source.status(), CheckStatus::DownloadError { .. }) {
@@ -1216,22 +1230,34 @@ fn install() -> bool {
     match result {
         Ok(()) => {
             emit("update-install", serde_json::json!({}));
-            // The notice leaves with the app.
-            if let Some(notice) = NOTICE.with(|notice| notice.borrow_mut().take()) {
-                notice.close_for_install();
-            }
-            // Closing an editor saves its draft; then quit, which releases
-            // the package lock the helper waits for.
-            let editors: Vec<_> = host
-                .editors
-                .borrow()
-                .iter()
-                .map(|(_, editor)| editor.window.clone())
-                .collect();
-            for window in editors {
-                window.close();
-            }
-            host.app.quit();
+            // The notice counts "Restarting in 3…" down and fades, as on
+            // Windows, then Captures quits. The helper waits up to two
+            // minutes for the package lock, so the hold is well within it.
+            crate::preferences::refresh_updates();
+            sync_notice();
+            RESIDENT.with(|resident| {
+                if let Some(resident) = resident.borrow_mut().as_mut() {
+                    resident.restarting = true;
+                }
+            });
+            glib::timeout_add_local_once(restart_hold(), move || {
+                // The notice leaves with the app.
+                if let Some(notice) = NOTICE.with(|notice| notice.borrow_mut().take()) {
+                    notice.close_for_install();
+                }
+                // Closing an editor saves its draft; then quit, which
+                // releases the package lock the helper waits for.
+                let editors: Vec<_> = host
+                    .editors
+                    .borrow()
+                    .iter()
+                    .map(|(_, editor)| editor.window.clone())
+                    .collect();
+                for window in editors {
+                    window.close();
+                }
+                host.app.quit();
+            });
             true
         }
         // The worker now reports Update failed with the reason.
@@ -1240,6 +1266,27 @@ fn install() -> bool {
             false
         }
     }
+}
+
+/// How long an update restart keeps Captures open: the notice's "Restarting
+/// in 3…" countdown and its `update-restart-exit` fade (only the countdown
+/// when animations are off), as Windows and shipping.
+fn restart_hold() -> Duration {
+    let reduced = !gtk::Settings::default().is_some_and(|s| s.is_gtk_enable_animations());
+    let ms = captures_app::motion::Motion::UpdateNoticeRestartExit
+        .resolve(&crate::tokens::Tokens::variant("light", "mustard"))
+        .map_or(3_000., |exit| exit.total_ms(reduced));
+    Duration::from_secs_f64(ms / 1_000.)
+}
+
+/// Whether Captures is about to quit for an update restart, so nothing new
+/// starts that the quit would cut short.
+pub fn restarting() -> bool {
+    RESIDENT.with(|resident| {
+        resident
+            .try_borrow()
+            .is_ok_and(|r| r.as_ref().is_some_and(|r| r.restarting))
+    })
 }
 
 /// An update restart: the previews, editors and Preferences that were open.
@@ -1561,7 +1608,7 @@ mod tests {
             release: release(),
             sha256: String::new(),
         };
-        // Handing off: the finished download, not a countdown.
+        // Handed off: the restart countdown, as on Windows.
         assert!(matches!(
             map(
                 &staged,
@@ -1570,9 +1617,8 @@ mod tests {
                     ..flags
                 }
             ),
-            Some(UpdateStatus::Downloading {
-                downloaded: 104_000_000,
-                total: Some(104_000_000),
+            Some(UpdateStatus::Restarting {
+                seconds_remaining: 3,
                 ..
             })
         ));

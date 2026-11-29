@@ -1276,7 +1276,8 @@ const FIXTURE_CURRENT: (&str, &str) = ("2026.8.2702", "2026.08.27.2");
 const FIXTURE_LATEST: (&str, &str) = ("2026.8.2705", "2026.08.27.5");
 const FIXTURE_SIZE: u64 = 12_582_912;
 const FIXTURE_STEPS: u64 = 6;
-const RESTART_COUNTDOWN_SECONDS: u8 = 3;
+/// Shipping's "Restarting in 3…" countdown before an update relaunches.
+pub const RESTART_COUNTDOWN_SECONDS: u8 = 3;
 
 /// Workbench fixture names accepted by [`fixture`].
 pub const FIXTURES: [&str; 11] = [

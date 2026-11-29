@@ -924,15 +924,20 @@ impl CheckWorker {
                 downloaded,
                 total,
             } => downloading(release, *downloaded, *total),
-            // Verification is part of downloading, as on Windows. A package
-            // verified for Update now stays finished until Captures quits to
-            // install it (as on Linux), instead of offering it again.
+            // Verification is part of downloading, as on Windows.
             CheckStatus::Verifying { release } | CheckStatus::Cancelling { release } => {
                 downloading(release, release.size, release.size)
             }
-            CheckStatus::Staged { release, .. } if installing => {
-                downloading(release, release.size, release.size)
-            }
+            // A package verified for Update now counts "Restarting in 3…"
+            // down until Captures quits to install it, as on Windows and
+            // Linux, instead of offering it again. The host counts.
+            CheckStatus::Staged { release, .. } if installing => UpdateStatus::Restarting {
+                current_version: current_version.clone(),
+                current_display_version: current_display_version.clone(),
+                version: release.version.clone(),
+                display_version: super::display_version(&release.version),
+                seconds_remaining: crate::update_notice::RESTART_COUNTDOWN_SECONDS,
+            },
             CheckStatus::Available { release } | CheckStatus::Staged { release, .. } => {
                 available(release)
             }
@@ -1502,19 +1507,18 @@ mod tests {
         let downloading = worker.notice(true, false, false).unwrap();
         assert_eq!(downloading.notes, offered.notes);
         assert!(downloading.footer.is_none() && downloading.download.is_some());
-        // Update's verified package keeps the finished download on screen
-        // until Captures quits to install it, instead of offering it again.
-        worker.status = CheckStatus::Verifying {
-            release: release.clone(),
-        };
-        let verified = worker.notice(true, false, false).unwrap();
+        // Update's verified package counts the restart down, with the
+        // offered list still on screen, until Captures quits to install it,
+        // instead of offering it again.
         worker.status = CheckStatus::Staged {
             release: release.clone(),
             sha256: String::new(),
         };
         let installing = worker.notice(true, false, true).unwrap();
-        assert_eq!(installing, verified);
-        assert!(installing.footer.is_none());
+        assert_eq!(installing.visual_state, "restarting");
+        assert_eq!(installing.restart.unwrap().message, "Restarting in 3…");
+        assert_eq!(installing.notes, offered.notes);
+        assert!(installing.footer.is_none() && installing.dismiss_blocked);
         worker.status = CheckStatus::Available {
             release: release.clone(),
         };

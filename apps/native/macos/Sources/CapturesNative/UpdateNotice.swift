@@ -125,8 +125,8 @@ struct UpdateNoticePresentation: Equatable {
     let description: String
     let notes: UpdateNoticeNotes?
     let download: UpdateNoticeDownload?
-    let restartMessage: String?
-    let restartSeconds: Int
+    private(set) var restartMessage: String?
+    private(set) var restartSeconds: Int
     let error: UpdateNoticeError?
     let statusMessage: String?
     /// The footer bar's muted line, with the restart icon, above its buttons.
@@ -202,6 +202,17 @@ struct UpdateNoticePresentation: Equatable {
         } else {
             versionLink = nil
         }
+    }
+}
+
+extension UpdateNoticePresentation {
+    /// A live restart's "Restarting in N…", which the host counts down itself
+    /// (`update_notice::Restart::counting`), as on Windows and Linux.
+    func counting(_ seconds: Int) -> UpdateNoticePresentation {
+        var copy = self
+        copy.restartMessage = "Restarting in \(seconds)…"
+        copy.restartSeconds = seconds
+        return copy
     }
 }
 
@@ -1092,6 +1103,8 @@ final class UpdateNoticeController {
     /// When shipping's `update-restart-exit` (3 s into the restart state) ends;
     /// the stub "restart" keeps the faded card until then.
     private(set) var restartExitEnd: Date?
+    /// When a live restart's countdown began; the checks report it once.
+    private var restartStarted: Date?
     /// The offered card's fitted height, held while its list downloads and restarts.
     private var heldHeight: CGFloat = 0
 
@@ -1107,7 +1120,8 @@ final class UpdateNoticeController {
     }
 
     func close() {
-        timer?.invalidate(); timer = nil; panel?.close(); panel = nil; view = nil; restartExitEnd = nil
+        timer?.invalidate(); timer = nil; panel?.close(); panel = nil; view = nil
+        restartExitEnd = nil; restartStarted = nil
     }
     func refresh() { render() }
     func setSuspended(_ suspended: Bool) { self.suspended = suspended; render() }
@@ -1127,7 +1141,19 @@ final class UpdateNoticeController {
         guard model.visible, let screen = NSScreen.main ?? NSScreen.screens.first,
               let primaryHeight = NSScreen.screens.first?.frame.maxY else { close(); return }
         do {
-            let presentation = try model.presentation()
+            var presentation = try model.presentation()
+            // A live restart counts 3, 2, 1 here; the stub ticks its own status.
+            var countdownTick: TimeInterval?
+            if presentation.visualState == "restarting", !model.simulating {
+                let started = restartStarted ?? Date()
+                restartStarted = started
+                let elapsed = floor(max(0, Date().timeIntervalSince(started)))
+                let seconds = max(1, presentation.restartSeconds - Int(elapsed))
+                presentation = presentation.counting(seconds)
+                if seconds > 1 { countdownTick = started.addingTimeInterval(elapsed + 1).timeIntervalSinceNow }
+            } else {
+                restartStarted = nil
+            }
             let monitor = UpdateNoticePlacement.topLeft(screen.frame, primaryHeight: primaryHeight)
             let workArea = UpdateNoticePlacement.topLeft(screen.visibleFrame, primaryHeight: primaryHeight)
             let trayRect: CGRect?
@@ -1203,7 +1229,11 @@ final class UpdateNoticeController {
                 }
             }
             report(presentation, placement: placement)
-            if model.simulating, let interval = model.tickInterval {
+            if let countdownTick {
+                timer = Timer.scheduledTimer(withTimeInterval: max(0.01, countdownTick), repeats: false) {
+                    [weak self] _ in self?.render()
+                }
+            } else if model.simulating, let interval = model.tickInterval {
                 timer = Timer.scheduledTimer(withTimeInterval: interval, repeats: false) { [weak self] _ in
                     self?.model.tick()
                 }

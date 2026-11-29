@@ -234,7 +234,8 @@ installed). `--scene update --update-live NAME` (`available`, `closing`,
 `manual`, `downloading`, `verifying`, `installing`, `failed`, `check-failed`)
 renders the live notice for one worker state, and a development `--live` app
 with `--update-script available|retry` runs a scripted update source (no
-network or install; installing only quits) for the smoke's
+network or install; installing only counts "Restarting in 3…" down and
+quits) for the smoke's
 `update_notice_live` step.
 
 `node scripts/native-preview-build.mjs build x86_64-unknown-linux-gnu VERSION

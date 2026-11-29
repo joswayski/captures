@@ -2610,12 +2610,18 @@ def update_notice_live(binary, scratch):
         assert find(failed, "push button", "download from captur.es"), "no download fallback"
         press(find(failed, "push button", "Try again")[0])
         wait(lambda: events("update-install"), "the install")
+        installed = time.monotonic()
+        # As on Windows, the notice counts the restart down before Captures quits.
+        restarting = wait(lambda: find(app, "dialog", "Captures updated"), "the restart countdown")[0]
+        wait(lambda: find(restarting, "label", "Restarting in 1…"), "the countdown to reach 1",
+             timeout=5)
         assert process.wait(timeout=10) == 0, "the install did not quit"
+        assert time.monotonic() - installed >= 3, "Captures quit before the countdown ended"
         assert events("update-notice-closed") == [{"event": "update-notice-closed", "by": "install"}]
         steps = [e["step"] for e in events("update-action")]
         assert steps == ["Download", "Download"], steps
         print("update_notice_live: launch check opens once, Later, tray reopen, download in place, "
-              "Try again after a failed verification, install closes the notice and quits")
+              "Try again after a failed verification, install counts 3, 2, 1, closes the notice and quits")
     finally:
         if process.poll() is None:
             process.kill()

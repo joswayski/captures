@@ -180,6 +180,11 @@ impl Host {
     /// the take's controls, report the busy capture, or refuse silently).
     pub fn capture_action(self: &Rc<Self>, action: capture_error::Action) {
         use capture_error::{Action, Activity, BusyRoute, DisplayRoute, Target as Named};
+        // Captures is about to quit for an update restart: start nothing it
+        // would cut short, as on Windows.
+        if crate::updates::restarting() {
+            return;
+        }
         let menu_target = |target| match target {
             Named::Region => MenuTarget::Region,
             Named::Window => MenuTarget::Window,

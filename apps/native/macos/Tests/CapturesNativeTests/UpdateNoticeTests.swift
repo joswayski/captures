@@ -31,6 +31,34 @@ final class UpdateNoticeTests: XCTestCase {
         XCTAssertFalse(panelVisible(), "restoring must respect dismissal")
     }
 
+    func testLiveRestartCountsDownAndHoldsTheQuitUntilItsFadeEnds() throws {
+        _ = NSApplication.shared
+        guard NSScreen.main != nil else { throw XCTSkip("A window server is required") }
+        let bridge = UpdateNoticeBridge()
+        // A live restart always reports three seconds; the host counts.
+        let status = try XCTUnwrap(bridge.request(["operation": "fixture", "name": "restarting"])["status"])
+        let presentation = try bridge.request(["operation": "present", "status": status,
+            "view": ["show_changelog": true, "action_error": NSNull(), "installing": true]])
+        let controller = UpdateNoticeController(tokens: Tokens.variants["dark-mustard"]!, tray: "none")
+        defer { controller.close() }
+        controller.model.event = { _, _ in }
+        func texts(_ view: NSView?) -> [String] {
+            guard let view else { return [] }
+            return ((view as? NSTextField).map { [$0.stringValue] } ?? []) + view.subviews.flatMap(texts)
+        }
+        try controller.model.receiveCheck(presentation, generation: 1)
+        XCTAssertTrue(texts(controller.contentView).contains("Restarting in 3…"))
+        let hold = try XCTUnwrap(controller.restartExitEnd?.timeIntervalSinceNow, "the quit hold")
+        XCTAssertGreaterThan(hold, 2.5, "the hold covers the countdown (and its fade)")
+        RunLoop.main.run(until: Date(timeIntervalSinceNow: 1.2))
+        XCTAssertTrue(texts(controller.contentView).contains("Restarting in 2…"))
+        // A refresh with the same three-second status keeps counting.
+        try controller.model.receiveCheck(presentation, generation: 1)
+        XCTAssertTrue(texts(controller.contentView).contains("Restarting in 2…"))
+        RunLoop.main.run(until: Date(timeIntervalSinceNow: 1.0))
+        XCTAssertTrue(texts(controller.contentView).contains("Restarting in 1…"))
+    }
+
     func testSignedCheckNoticeDismissalSurvivesResultsAndNeverEntersStubInstall() throws {
         let bridge = UpdateNoticeBridge()
         let status = try XCTUnwrap(bridge.request(["operation": "fixture", "name": "checking"])["status"])

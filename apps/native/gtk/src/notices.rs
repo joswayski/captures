@@ -671,6 +671,14 @@ struct Live {
     restart: Option<gtk::Label>,
 }
 
+/// "Restarting in N…" for a countdown that began at `started` (monotonic
+/// microseconds): 3, 2, then 1 until Captures quits.
+fn restart_copy(started: i64, now: i64) -> notice::Restart {
+    let seconds = notice::RESTART_COUNTDOWN_SECONDS;
+    let left = f64::from(seconds) - (now - started).max(0) as f64 / 1_000_000.;
+    notice::Restart::counting(left.ceil().clamp(1., f64::from(seconds)) as u8)
+}
+
 /// The update notice: either a shared fixture status (`--scene update`)
 /// walked through `update_notice::stub_next`, which never downloads or
 /// installs, or the live Preview status from `updates.rs`, whose actions
@@ -916,8 +924,12 @@ impl UpdateNotice {
                     }
                     set_progress(bar, download);
                 }
-                if let (Some(restart), Some(message)) = (&p.restart, &live.restart) {
-                    message.set_text(&restart.message);
+                // The countdown follows the clock, not the status: a live
+                // status always reads three seconds.
+                if let (Some(_), Some(message), Some(started)) =
+                    (&p.restart, &live.restart, self.restart_started.get())
+                {
+                    message.set_text(&restart_copy(started, glib::monotonic_time()).message);
                 }
                 return;
             }
@@ -1148,10 +1160,17 @@ impl UpdateNotice {
                 .get()
                 .unwrap_or_else(glib::monotonic_time);
             self.restart_started.set(Some(started));
+            message.set_text(&restart_copy(started, glib::monotonic_time()).message);
             bar.set_fraction(1.);
+            let counter = message.clone();
             bar.add_tick_callback(move |bar, clock| {
                 let elapsed = (clock.frame_time() - started) as f64 / 3_000_000.;
                 bar.set_fraction((1. - elapsed).clamp(0., 1.));
+                // "Restarting in N…" counts down with the bar, as on Windows.
+                let copy = restart_copy(started, clock.frame_time()).message;
+                if counter.text() != copy {
+                    counter.set_text(&copy);
+                }
                 if elapsed >= 1. {
                     glib::ControlFlow::Break
                 } else {
