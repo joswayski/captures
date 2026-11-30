@@ -1416,6 +1416,10 @@ final class CaptureControlsView: NSView {
                 + (fieldLabels as [NSView]) + (recordingSwitches as [NSView])
             for view in optionsRow { view.frame.origin.x += optionsShift - optionsRowShift }
             optionsRowShift = optionsShift
+            // A display too narrow for the row narrows only the microphone.
+            microphoneMenu.frame.size.width = min(Self.microphoneWidth,
+                max(116, width - Self.microphoneX - 16))
+            if let label = fieldLabels.last { label.frame.size.width = microphoneMenu.frame.width }
         } else if let inlineError {
             bandHeight = errorBand.setMessage(inlineError, width: bounds.width)
             frame.size.height = baseHeight + bandHeight

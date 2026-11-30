@@ -788,7 +788,10 @@ final class CaptureControlsTests: XCTestCase {
             automatic.setTarget(.window)
 
             automatic.setMode(.record)
-            XCTAssertEqual(automatic.controls.frame.width, 816, "the Record options row's width")
+            XCTAssertEqual(automatic.controls.frame.width, 764, "the Record options row's width")
+            let microphone = try XCTUnwrap(descendant(in: automatic.controls,
+                accessibilityLabel: "Microphone"))
+            XCTAssertEqual(microphone.frame.width, 180, "shipping's 180 pt select, not stretched")
             XCTAssertEqual(automatic.controls.frame.height, 154)
             try render(automatic, window: window,
                 name: "capture-controls-\(appearance)-recording")
