@@ -387,6 +387,7 @@ impl CaptureControls {
                             capture_menu::recording_fps(
                                 self.recording.frames_per_second,
                                 &view.display.id,
+                                self.recording.max_resolution,
                             )
                         }),
                     ),

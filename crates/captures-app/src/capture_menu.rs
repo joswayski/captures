@@ -6,7 +6,7 @@
 //! Everything here is pure: hosts own layout, drawing and input.
 
 use crate::motion::{Animation, Motion, MotionTokens, Transition, Tween};
-use captures_recording::{MATCH_DISPLAY_FPS, display_frames_per_second};
+use captures_recording::{MATCH_DISPLAY_FPS, MaxResolution, display_frames_per_second};
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
 
@@ -213,15 +213,33 @@ pub fn fps_option_label(fps: u16) -> String {
     }
 }
 
-/// The rate a take on `display_id` records at with this FPS setting: the
-/// display's current refresh rate for the Display option, as the recorder
-/// resolves it.
-pub fn recording_fps(setting: u16, display_id: &str) -> u16 {
-    if setting == MATCH_DISPLAY_FPS {
+/// The rate a full-screen take on `display_id` records at with this FPS
+/// setting, as the recorder resolves it: the display's refresh rate for the
+/// Display option, and on macOS no faster than its video encoder keeps every
+/// frame at the recording's size.
+pub fn recording_fps(setting: u16, display_id: &str, max_resolution: MaxResolution) -> u16 {
+    let fps = if setting == MATCH_DISPLAY_FPS {
         display_frames_per_second(captures_capture::XcapBackend.refresh_rate_hz(display_id))
     } else {
         setting
+    };
+    #[cfg(target_os = "macos")]
+    if let Some(display) = captures_capture::XcapBackend
+        .displays()
+        .ok()
+        .and_then(|displays| {
+            displays
+                .into_iter()
+                .find(|display| display.id == display_id)
+        })
+    {
+        let pixels = |points: u32| (f64::from(points) * display.scale_factor).round() as u32;
+        let (width, height) =
+            max_resolution.constrain(pixels(display.width), pixels(display.height));
+        return captures_recording_macos::video_encoding(width, height, fps).frames_per_second;
     }
+    let _ = max_resolution;
+    fps
 }
 /// Persisted `MaxResolution` value and label.
 pub const RESOLUTION_OPTIONS: [(&str, &str); 3] = [
@@ -805,8 +823,18 @@ mod tests {
             FPS_OPTIONS.map(fps_option_label),
             ["Display", "60", "30", "15"]
         );
-        assert_eq!(recording_fps(30, "no such display"), 30);
-        assert_eq!(recording_fps(MATCH_DISPLAY_FPS, "no such display"), 60);
+        assert_eq!(
+            recording_fps(30, "no such display", MaxResolution::Original),
+            30
+        );
+        assert_eq!(
+            recording_fps(
+                MATCH_DISPLAY_FPS,
+                "no such display",
+                MaxResolution::Original
+            ),
+            60
+        );
     }
 
     #[test]

@@ -4,6 +4,7 @@ import CoreGraphics
 import CoreMedia
 import CoreVideo
 import Foundation
+import VideoToolbox
 
 private struct CapturesClickRipple {
     let point: CGPoint
@@ -54,6 +55,7 @@ private final class CapturesMediaWriter {
         width: Int,
         height: Int,
         framesPerSecond: Int,
+        hevc: Bool,
         capturesAudio: Bool,
         mono: Bool,
         highlightClicks: Bool,
@@ -89,17 +91,26 @@ private final class CapturesMediaWriter {
         // The cap gives 4K at 60 FPS this full density and 4K at 120 FPS the
         // Windows/Linux recorder's 12%; faster frames also change less.
         let averageBitRate = Int(min(120_000_000, max(4_000_000, pixelsPerSecond * 0.20)))
+        var compression: [String: Any] = [
+            AVVideoAverageBitRateKey: averageBitRate,
+            AVVideoExpectedSourceFrameRateKey: framesPerSecond,
+            AVVideoMaxKeyFrameIntervalKey: max(1, framesPerSecond * 2),
+            AVVideoProfileLevelKey: AVVideoProfileLevelH264HighAutoLevel,
+            AVVideoAllowFrameReorderingKey: false,
+        ]
+        if hevc {
+            // Past H.264's speed at this size and rate (Apple's hardware H.264
+            // held about 79 FPS at 3456 × 2234 on an M5 Pro). HEVC with
+            // speed prioritised sustains about 125 there; without the hint
+            // VideoToolbox often runs it at a low-power clock near 75.
+            compression[AVVideoProfileLevelKey] = kVTProfileLevel_HEVC_Main_AutoLevel as String
+            compression[kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality as String] = true
+        }
         let videoSettings: [String: Any] = [
-            AVVideoCodecKey: AVVideoCodecType.h264,
+            AVVideoCodecKey: hevc ? AVVideoCodecType.hevc : AVVideoCodecType.h264,
             AVVideoWidthKey: width,
             AVVideoHeightKey: height,
-            AVVideoCompressionPropertiesKey: [
-                AVVideoAverageBitRateKey: averageBitRate,
-                AVVideoExpectedSourceFrameRateKey: framesPerSecond,
-                AVVideoMaxKeyFrameIntervalKey: max(1, framesPerSecond * 2),
-                AVVideoProfileLevelKey: AVVideoProfileLevelH264HighAutoLevel,
-                AVVideoAllowFrameReorderingKey: false,
-            ],
+            AVVideoCompressionPropertiesKey: compression,
         ]
         videoInput = AVAssetWriterInput(mediaType: .video, outputSettings: videoSettings)
         videoInput.expectsMediaDataInRealTime = true
@@ -694,6 +705,7 @@ public func capturesMediaWriterCreate(
     _ width: UInt32,
     _ height: UInt32,
     _ framesPerSecond: UInt32,
+    _ hevc: Bool,
     _ capturesAudio: Bool,
     _ mono: Bool,
     _ highlightClicks: Bool,
@@ -707,6 +719,7 @@ public func capturesMediaWriterCreate(
         width: Int(width),
         height: Int(height),
         framesPerSecond: Int(framesPerSecond),
+        hevc: hevc,
         capturesAudio: capturesAudio,
         mono: mono,
         highlightClicks: highlightClicks,
@@ -762,4 +775,92 @@ public func capturesMediaWriterError(
 @_cdecl("captures_media_writer_release")
 public func capturesMediaWriterRelease(_ handle: UnsafeMutableRawPointer) {
     Unmanaged<CapturesMediaWriter>.fromOpaque(handle).release()
+}
+
+/// Frames a second this Mac's hardware HEVC encoder sustains at this size,
+/// configured like a high-rate recording (speed prioritised, no reordering),
+/// or 0 without a hardware HEVC encoder. Encodes a warm-up, then times two
+/// bursts and keeps the faster, since VideoToolbox can start at a low clock.
+@_cdecl("captures_hevc_encode_rate")
+public func capturesHevcEncodeRate(_ width: UInt32, _ height: UInt32) -> Double {
+    let specification = [
+        kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder as String: true,
+    ] as CFDictionary
+    let attributes = [
+        kCVPixelBufferPixelFormatTypeKey as String: CapturesMediaWriter.videoPixelFormat,
+        kCVPixelBufferWidthKey as String: Int(width),
+        kCVPixelBufferHeightKey as String: Int(height),
+        kCVPixelBufferIOSurfacePropertiesKey as String: [:] as [String: Any],
+    ] as CFDictionary
+    var created: VTCompressionSession?
+    guard VTCompressionSessionCreate(
+        allocator: nil,
+        width: Int32(width),
+        height: Int32(height),
+        codecType: kCMVideoCodecType_HEVC,
+        encoderSpecification: specification,
+        imageBufferAttributes: attributes,
+        compressedDataAllocator: nil,
+        outputCallback: nil,
+        refcon: nil,
+        compressionSessionOut: &created
+    ) == noErr, let session = created else { return 0 }
+    defer { VTCompressionSessionInvalidate(session) }
+    VTSessionSetProperty(session, key: kVTCompressionPropertyKey_RealTime, value: kCFBooleanTrue)
+    VTSessionSetProperty(session,
+        key: kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality, value: kCFBooleanTrue)
+    VTSessionSetProperty(session,
+        key: kVTCompressionPropertyKey_AllowFrameReordering, value: kCFBooleanFalse)
+    VTSessionSetProperty(session,
+        key: kVTCompressionPropertyKey_AverageBitRate, value: NSNumber(value: 120_000_000))
+    VTCompressionSessionPrepareToEncodeFrames(session)
+    guard let pool = VTCompressionSessionGetPixelBufferPool(session) else { return 0 }
+
+    // A few distinct frames, so the encoder cannot skip identical input.
+    var frames: [CVPixelBuffer] = []
+    for index in 0..<4 {
+        var buffer: CVPixelBuffer?
+        guard CVPixelBufferPoolCreatePixelBuffer(nil, pool, &buffer) == kCVReturnSuccess,
+              let buffer else { return 0 }
+        CVPixelBufferLockBaseAddress(buffer, [])
+        for plane in 0..<CVPixelBufferGetPlaneCount(buffer) {
+            guard let base = CVPixelBufferGetBaseAddressOfPlane(buffer, plane) else { continue }
+            let rowBytes = CVPixelBufferGetBytesPerRowOfPlane(buffer, plane)
+            for row in 0..<CVPixelBufferGetHeightOfPlane(buffer, plane) {
+                let value = plane == 0 ? Int32((row * 3 + index * 61) & 0xff) : 128
+                memset(base + row * rowBytes, value, rowBytes)
+            }
+        }
+        CVPixelBufferUnlockBaseAddress(buffer, [])
+        frames.append(buffer)
+    }
+
+    var failed = false
+    var frameNumber: Int64 = 0
+    func encode(_ count: Int) -> Bool {
+        for _ in 0..<count {
+            let status = VTCompressionSessionEncodeFrame(
+                session,
+                imageBuffer: frames[Int(frameNumber % 4)],
+                presentationTimeStamp: CMTime(value: frameNumber, timescale: 120),
+                duration: CMTime(value: 1, timescale: 120),
+                frameProperties: nil,
+                infoFlagsOut: nil
+            ) { status, _, _ in if status != noErr { failed = true } }
+            frameNumber += 1
+            if status != noErr { return false }
+        }
+        return VTCompressionSessionCompleteFrames(session, untilPresentationTimeStamp: .invalid) == noErr
+            && !failed
+    }
+    guard encode(12) else { return 0 }
+    var best = 0.0
+    for _ in 0..<2 {
+        let count = 45
+        let started = ProcessInfo.processInfo.systemUptime
+        guard encode(count) else { return 0 }
+        let elapsed = ProcessInfo.processInfo.systemUptime - started
+        if elapsed > 0 { best = max(best, Double(count) / elapsed) }
+    }
+    return best
 }

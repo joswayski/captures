@@ -10,6 +10,7 @@ unsafe extern "C" {
         width: u32,
         height: u32,
         frames_per_second: u32,
+        hevc: bool,
         captures_audio: bool,
         mono: bool,
         highlights_clicks: bool,
@@ -33,6 +34,22 @@ unsafe extern "C" {
         capacity: isize,
     ) -> isize;
     fn captures_media_writer_release(handle: *mut std::ffi::c_void);
+    fn captures_hevc_encode_rate(width: u32, height: u32) -> f64;
+}
+
+/// Frames a second this Mac's hardware HEVC encoder sustains at this size,
+/// as the recording writer configures it; 0 without one. Measured once per
+/// size for the process (about half a second at 4K).
+pub(crate) fn hevc_frame_rate(width: u32, height: u32) -> f64 {
+    static MEASURED: std::sync::Mutex<Vec<((u32, u32), f64)>> = std::sync::Mutex::new(Vec::new());
+    let mut measured = MEASURED.lock().unwrap_or_else(|error| error.into_inner());
+    if let Some((_, rate)) = measured.iter().find(|(size, _)| *size == (width, height)) {
+        return *rate;
+    }
+    // SAFETY: plain values in and out; the Swift side owns its session.
+    let rate = unsafe { captures_hevc_encode_rate(width, height) };
+    measured.push(((width, height), rate));
+    rate
 }
 
 #[derive(Clone)]
@@ -56,6 +73,7 @@ impl MediaWriter {
         width: u32,
         height: u32,
         frames_per_second: u32,
+        hevc: bool,
         captures_audio: bool,
         mono: bool,
         click_highlight_source: Option<ClickHighlightSource>,
@@ -75,6 +93,7 @@ impl MediaWriter {
                 width,
                 height,
                 frames_per_second,
+                hevc,
                 captures_audio,
                 mono,
                 highlights_clicks,
@@ -86,7 +105,7 @@ impl MediaWriter {
         };
         if handle.is_null() {
             return Err(MacRecordingError::RecordingFailed(
-                "Apple's H.264 writer could not be created".to_owned(),
+                "Apple's video writer could not be created".to_owned(),
             ));
         }
         Ok(Self(Arc::new(MediaWriterInner {

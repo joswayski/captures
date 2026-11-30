@@ -230,12 +230,13 @@ enum CaptureMenuPolicy {
     }
 
     static func displayIdentity(name: String, width: Int, height: Int, recordingFPS: Int?,
-                                displayID: String? = nil) throws
+                                displayID: String? = nil, maxResolution: String? = nil) throws
         -> (name: String, detail: String) {
         var request: [String: Any] = ["operation": "display_identity", "name": name,
                                       "width": max(0, width), "height": max(0, height)]
         if let recordingFPS { request["recording_fps"] = recordingFPS }
         if let displayID { request["display_id"] = displayID }
+        if let maxResolution { request["max_resolution"] = maxResolution }
         let value = try self.request(request)
         guard let title = value["name"] as? String, let detail = value["detail"] as? String else {
             throw AppBridgeError.invalidResponse
@@ -2149,7 +2150,8 @@ final class UnifiedCaptureSelectionView: NSView {
             try? CaptureMenuPolicy.displayIdentity(name: $0.name, width: $0.width,
                 height: $0.height,
                 recordingFPS: mode == .record ? controls.recordingState.framesPerSecond : nil,
-                displayID: $0.displayID)
+                displayID: $0.displayID,
+                maxResolution: controls.recordingState.maxResolution)
         } ?? (name: fallback.first ?? currentDisplayTitle,
                detail: fallback.dropFirst().joined(separator: " · "))
         identityName.stringValue = identity.name; identityDetail.stringValue = identity.detail

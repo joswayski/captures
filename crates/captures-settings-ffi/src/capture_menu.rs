@@ -5,6 +5,7 @@ use super::region::{response, text};
 use captures_app::capture_menu::{
     self, GuidanceTarget, MenuMode, PreferenceTarget, PrimaryState, RecordingToggle,
 };
+use captures_recording::MaxResolution;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
@@ -69,6 +70,8 @@ enum MenuRequest {
         /// Resolves the Display FPS option to this display's refresh rate.
         #[serde(default)]
         display_id: Option<String>,
+        #[serde(default)]
+        max_resolution: MaxResolution,
     },
 }
 
@@ -222,12 +225,16 @@ fn handle(request: MenuRequest) -> Result<Value, String> {
             height,
             recording_fps,
             display_id,
+            max_resolution,
         } => json!(capture_menu::display_identity(
             &name,
             width,
             height,
-            recording_fps
-                .map(|fps| capture_menu::recording_fps(fps, display_id.as_deref().unwrap_or("")))
+            recording_fps.map(|fps| capture_menu::recording_fps(
+                fps,
+                display_id.as_deref().unwrap_or(""),
+                max_resolution
+            ))
         )),
     })
 }

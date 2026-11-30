@@ -1563,7 +1563,12 @@ impl Overlay {
         {
             let display = region.display();
             let fps = (self.capture_mode.get() == MenuMode::Recording).then(|| {
-                capture_menu::recording_fps(bar.recording.settings.borrow().video_fps, &display.id)
+                let settings = bar.recording.settings.borrow();
+                capture_menu::recording_fps(
+                    settings.video_fps,
+                    &display.id,
+                    settings.video_max_resolution,
+                )
             });
             detail.set_label(
                 &capture_menu::display_identity(&display.name, display.width, display.height, fps)

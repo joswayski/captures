@@ -5,6 +5,8 @@ use std::path::{Path, PathBuf};
 use captures_recording::{AudioDevice, RecordingOptions, RecordingSegmentInfo};
 use thiserror::Error;
 
+mod encoding;
+pub use encoding::{H264_PIXEL_RATE, VideoEncoding, video_encoding};
 #[cfg(target_os = "macos")]
 mod microphone;
 #[cfg(target_os = "macos")]

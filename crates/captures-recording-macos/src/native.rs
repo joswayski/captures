@@ -53,6 +53,8 @@ pub struct NativeRecordingSegment {
     width: u32,
     height: u32,
     failure: Arc<Mutex<Option<String>>>,
+    /// Why the segment records below the requested frame rate, if it does.
+    frame_rate_notice: Option<String>,
     started_at: Instant,
     window_refresh: Option<CapturesWindowRefresh>,
 }
@@ -91,6 +93,16 @@ impl NativeRecordingSegment {
         let (width, height) = options
             .max_resolution
             .constrain(source_width_pixels, source_height_pixels);
+        // The rate the encoder keeps every frame at, so the file has the
+        // frame rate the capture bar showed.
+        let encoding = crate::video_encoding(width, height, options.frames_per_second);
+        let frame_rate_notice = (encoding.frames_per_second < options.frames_per_second)
+            .then(|| {
+                format!(
+                    "Recording at {} FPS: this Mac's video encoder cannot keep up with {} FPS at {width} × {height}. Lower Max resolution for a faster rate.",
+                    encoding.frames_per_second, options.frames_per_second
+                )
+            });
         let (shows_cursor, shows_native_mouse_clicks) =
             capture_pointer_options(options.show_cursor, options.highlight_clicks);
 
@@ -101,7 +113,7 @@ impl NativeRecordingSegment {
             .with_capture_resolution_type(SCCaptureResolutionType::Best)
             .with_pixel_format(PixelFormat::YCbCr_420v)
             .with_color_matrix("ITU_R_709_2")
-            .with_minimum_frame_interval(&minimum_frame_interval(options.frames_per_second))
+            .with_minimum_frame_interval(&minimum_frame_interval(encoding.frames_per_second))
             .with_queue_depth(8)
             .with_shows_cursor(shows_cursor)
             .with_shows_mouse_clicks(shows_native_mouse_clicks)
@@ -138,7 +150,8 @@ impl NativeRecordingSegment {
             output_path,
             width,
             height,
-            u32::from(options.frames_per_second),
+            u32::from(encoding.frames_per_second),
+            encoding.hevc,
             options.audio.capture_system_audio,
             options.audio.mono_output,
             click_highlight_source,
@@ -264,6 +277,7 @@ impl NativeRecordingSegment {
             width,
             height,
             failure,
+            frame_rate_notice,
             started_at,
             window_refresh,
         })
@@ -282,6 +296,7 @@ impl NativeRecordingSegment {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
+            .or_else(|| self.frame_rate_notice.clone())
     }
 
     pub fn stop(mut self) -> MacRecordingResult<RecordingSegmentInfo> {
