@@ -75,7 +75,17 @@ pub struct TextRenderer {
     platform: PlatformFonts,
     /// Supplied plus platform faces, built the first time a line needs it.
     platform_fonts: Option<FontSystem>,
+    /// [`TextRenderer::measure_line`] results. Wrapping measures every word
+    /// and candidate line of every text layer on each editor frame, and the
+    /// faces never change after construction, so an advance never changes.
+    measured: HashMap<MeasureKey, f32>,
 }
+
+/// Text, family, size bits, bold, italic: everything an advance depends on.
+type MeasureKey = (String, String, u32, bool, bool);
+
+/// Bounds the measurement cache; it is cleared, not evicted, when full.
+const MAX_MEASURED: usize = 8192;
 
 /// No named fallbacks: after the requested family, cosmic-text tries every
 /// face in database order, which [`TextRenderer::with_fallback`] controls.
@@ -168,6 +178,7 @@ impl TextRenderer {
             raster: SwashCache::new(),
             platform,
             platform_fonts: None,
+            measured: HashMap::new(),
         })
     }
 
@@ -239,8 +250,23 @@ impl TextRenderer {
     /// Shape without allocating glyph bitmaps; wrapping measures many candidate lines.
     /// Advances may exceed the raster extent limit so callers can break long tokens.
     pub fn measure_line(&mut self, text: &str, style: &TextStyle<'_>) -> Result<f32, String> {
+        let key = (
+            text.to_owned(),
+            style.family.to_owned(),
+            style.size.to_bits(),
+            style.bold,
+            style.italic,
+        );
+        if let Some(advance) = self.measured.get(&key) {
+            return Ok(*advance);
+        }
         let (buffer, _) = self.shape_line(text, style)?;
-        Ok(buffer.layout_runs().next().expect("validated line").line_w)
+        let advance = buffer.layout_runs().next().expect("validated line").line_w;
+        if self.measured.len() >= MAX_MEASURED {
+            self.measured.clear();
+        }
+        self.measured.insert(key, advance);
+        Ok(advance)
     }
 
     /// Shapes with the supplied faces; only a line with a glyph none of them

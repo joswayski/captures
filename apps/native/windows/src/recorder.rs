@@ -45,6 +45,31 @@ use crate::tokens::Tokens;
 /// compositor before the first frame.
 const SETTLE_MS: u32 = 40;
 const FRAME_TIMER: usize = 1;
+
+/// The controls' painted state, apart from the pulse phase and tooltip fade.
+type Drawn = (
+    hud::Input,
+    String,
+    Option<String>,
+    u32,
+    Option<Control>,
+    Option<Control>,
+    bool,
+    bool,
+);
+
+fn drawn(hud: &Hud) -> Drawn {
+    (
+        hud.input,
+        controls::clock(hud.elapsed_ms),
+        hud.error.clone(),
+        hud.level.to_bits(),
+        hud.hover,
+        hud.pressed,
+        hud.link_hover,
+        hud.excluded,
+    )
+}
 const START_TIMER: usize = 2;
 /// Shipping destroys the hidden-controls notice 6.2 s after it opens.
 const NOTICE_TIMER: usize = 3;
@@ -95,6 +120,9 @@ struct Recorder {
     _visual: IDCompositionVisual2,
     surface: IDCompositionSurface,
     hud: Hud,
+    /// What the last paint showed, apart from the pulse and tooltip fade
+    /// (see [`Recorder::frame_tick`]).
+    drawn: Option<Drawn>,
     snapshot: Option<RecordingSessionSnapshot>,
     pending: Pending,
     accepted: bool,
@@ -343,6 +371,7 @@ impl Recorder {
             _visual: visual,
             surface,
             hud: Hud::new(excluded),
+            drawn: None,
             snapshot: None,
             pending: Pending::Prepare,
             accepted: false,
@@ -390,6 +419,25 @@ impl Recorder {
 
     /// Pull the HUD's state from the session and repaint it when shown.
     fn refresh(&mut self) {
+        self.update();
+        if self.shown {
+            let _ = self.render();
+        }
+    }
+
+    /// The frame timer: repaint only while the dot pulses or when what the
+    /// controls show changed since the last paint. Paused, failed and
+    /// reduced-motion controls otherwise redrew identical pixels 20 times a
+    /// second while the encoder competes for the CPU.
+    fn frame_tick(&mut self) {
+        self.update();
+        let pulsing = hud::present(&self.hud.input).pulsing && !crate::appearance::reduced_motion();
+        if self.shown && (pulsing || self.drawn.as_ref() != Some(&drawn(&self.hud))) {
+            let _ = self.render();
+        }
+    }
+
+    fn update(&mut self) {
         self.hud.input = self.input();
         let view = hud::present(&self.hud.input);
         self.hud.elapsed_ms = self.snapshot.as_ref().map_or(0, |s| s.elapsed_ms)
@@ -405,9 +453,6 @@ impl Recorder {
         self.ui_events
             .extend(crate::hud_uia::diff(&self.announced, &announced));
         self.announced = announced;
-        if self.shown {
-            let _ = self.render();
-        }
     }
 
     fn render(&mut self) -> Result<()> {
@@ -429,7 +474,8 @@ impl Recorder {
         gfx::draw_surface(surface, *px, (*scale, *scale), 0., |dc| {
             hud.paint(dc, g, tokens, pulse)
         })?;
-        unsafe { g.dcomp.as_ref().ok_or_else(Error::empty)?.Commit() }
+        self.drawn = Some(drawn(&self.hud));
+        unsafe { self.g.dcomp.as_ref().ok_or_else(Error::empty)?.Commit() }
     }
 
     /// Fade to `control`'s tooltip; true when it changed (the caller
@@ -987,7 +1033,7 @@ impl Recorder {
             }
             WM_TIMER => {
                 if self.shown {
-                    self.refresh();
+                    self.frame_tick();
                 }
             }
             WM_PAINT => unsafe {

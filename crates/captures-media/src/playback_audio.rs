@@ -484,13 +484,23 @@ pub(crate) fn push_samples(
         if cancel.is_cancelled() || control.stopped() {
             return false;
         }
-        control.pushed(1);
-        if producer.try_push(samples[written]).is_ok() {
-            written += 1;
-        } else {
-            control.0.queued_samples.fetch_sub(1, Ordering::Release);
+        // All the free space at once: this is the only producer, so the
+        // space can only grow before the push. Counted before pushing, as
+        // the consumer subtracts what it pops.
+        let count = producer.vacant_len().min(samples.len() - written);
+        if count == 0 {
             thread::sleep(PRODUCER_POLL_INTERVAL);
+            continue;
         }
+        control.pushed(count);
+        let pushed = producer.push_slice(&samples[written..written + count]);
+        if pushed < count {
+            control
+                .0
+                .queued_samples
+                .fetch_sub(count - pushed, Ordering::Release);
+        }
+        written += pushed;
     }
     true
 }

@@ -1031,10 +1031,14 @@ impl EditorSession {
     /// Re-render row thumbnails for layers that changed since the last call.
     /// Hosts call this before reading a snapshot or [`Self::layer_thumbnail`].
     pub fn refresh_layer_thumbnails(&mut self) {
-        let document = self.visible_document().clone();
+        // Borrowed field by field rather than cloning the document per edit.
+        let document = self
+            .text_input
+            .as_ref()
+            .map_or_else(|| self.history.current(), |input| &input.document);
         let assets = &self.assets;
         let fonts = &mut self.fonts;
-        self.thumbnails.refresh(&document, |document, scale| {
+        self.thumbnails.refresh(document, |document, scale| {
             crate::editor_render::render_thumbnail_frame(
                 document,
                 assets,

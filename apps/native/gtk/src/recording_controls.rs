@@ -5,6 +5,7 @@
 //! hiding.
 
 use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::rc::{Rc, Weak};
 use std::time::{Duration, Instant};
 
@@ -65,6 +66,10 @@ pub struct Controls {
     error_text: RefCell<hud::ErrorLine>,
     meter: gtk::ProgressBar,
     buttons: Vec<(Control, gtk::Button, Option<Icon>)>,
+    /// The accessible labels and error visibility last announced, so the
+    /// 50 ms poll only notifies screen readers when they change.
+    announced_labels: RefCell<HashMap<Control, &'static str>>,
+    announced_error_hidden: Cell<Option<bool>>,
     tooltip_layer: gtk::Fixed,
     tooltip: gtk::Label,
     tooltip_hover: Cell<Option<Control>>,
@@ -410,6 +415,8 @@ impl Controls {
             error_text: RefCell::default(),
             meter,
             buttons,
+            announced_labels: RefCell::default(),
+            announced_error_hidden: Cell::new(None),
             tooltip_layer,
             tooltip,
             tooltip_hover: Cell::new(None),
@@ -570,7 +577,14 @@ impl Controls {
         for (control, button, icon) in &self.buttons {
             let state = view.control(*control);
             button.set_sensitive(state.enabled);
-            button.update_property(&[gtk::accessible::Property::Label(state.label)]);
+            if self
+                .announced_labels
+                .borrow_mut()
+                .insert(*control, state.label)
+                != Some(state.label)
+            {
+                button.update_property(&[gtk::accessible::Property::Label(state.label)]);
+            }
             if state.selected {
                 button.add_css_class("active");
             } else {
@@ -589,8 +603,10 @@ impl Controls {
             .set_label(&error.as_deref().map(hud::error_message).unwrap_or_default());
         self.error
             .set_opacity(if error.is_some() { 1. } else { 0. });
-        self.error
-            .update_state(&[gtk::accessible::State::Hidden(error.is_none())]);
+        if self.announced_error_hidden.replace(Some(error.is_none())) != Some(error.is_none()) {
+            self.error
+                .update_state(&[gtk::accessible::State::Hidden(error.is_none())]);
+        }
         self.refresh_tooltip();
     }
 
