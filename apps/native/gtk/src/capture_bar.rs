@@ -513,7 +513,7 @@ impl RecordingFields {
         fps.set_options(
             capture_menu::FPS_OPTIONS
                 .iter()
-                .map(|fps| (fps.to_string(), fps.to_string()))
+                .map(|fps| (fps.to_string(), capture_menu::fps_option_label(*fps)))
                 .collect(),
         );
         fps.set(&settings.video_fps.to_string());

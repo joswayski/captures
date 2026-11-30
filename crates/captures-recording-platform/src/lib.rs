@@ -12,8 +12,11 @@ pub mod worker;
 
 use std::path::Path;
 
-use captures_capture::DisplayDescriptor;
-use captures_recording::{AudioDevice, CaptureRect, RecordingOptions};
+use captures_capture::{DisplayDescriptor, XcapBackend};
+use captures_recording::{
+    AudioDevice, CaptureRect, MATCH_DISPLAY_FPS, RecordingKind, RecordingOptions,
+    display_frames_per_second,
+};
 #[cfg(target_os = "macos")]
 pub use captures_recording_macos::MacRecordingSegment as NativeRecordingSegment;
 #[cfg(any(target_os = "windows", target_os = "linux"))]
@@ -130,6 +133,8 @@ fn start_segment(
 ) -> Result<NativeRecordingSegment, StartFailure> {
     #[cfg(not(target_os = "linux"))]
     let _ = (is_current, select_region);
+    let resolved = matches_display(options, display);
+    let options = resolved.as_ref().unwrap_or(options);
     if options.target.is_portal() {
         if display.is_some() {
             return Err(StartFailure::Failed(
@@ -166,6 +171,28 @@ fn start_segment(
         NativeRecordingSegment::start(options, path, display)
             .map_err(|error| StartFailure::Failed(error.to_string()))
     }
+}
+
+/// A video set to match the display, at the target display's current refresh
+/// rate. Each segment resolves it again, so a take resumed on a display at
+/// another rate records at that rate. A portal stream names no display, so
+/// it gets the fastest one's rate; the compositor sends no more than its
+/// display shows.
+fn matches_display(
+    options: &RecordingOptions,
+    display: Option<&DisplayDescriptor>,
+) -> Option<RecordingOptions> {
+    if options.kind != RecordingKind::Video || options.frames_per_second != MATCH_DISPLAY_FPS {
+        return None;
+    }
+    let refresh_hz = match display {
+        Some(display) => XcapBackend.refresh_rate_hz(&display.id),
+        None => XcapBackend.max_refresh_rate_hz(),
+    };
+    Some(RecordingOptions {
+        frames_per_second: display_frames_per_second(refresh_hz),
+        ..options.clone()
+    })
 }
 
 #[cfg(test)]

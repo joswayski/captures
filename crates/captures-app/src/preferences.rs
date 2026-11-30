@@ -470,7 +470,7 @@ pub fn recording_controls_description(can_exclude: bool, include: bool) -> Empha
 pub const SCREENSHOT_FORMATS: [(&str, &str); 3] =
     [("png", "PNG"), ("jpeg", "JPEG"), ("webp", "WebP")];
 pub const RECORDING_FORMATS: [(&str, &str); 3] = [("mp4", "MP4"), ("gif", "GIF"), ("webm", "WebM")];
-pub const RECORDING_FPS: [u16; 3] = crate::capture_menu::FPS_OPTIONS;
+pub const RECORDING_FPS: [u16; 4] = crate::capture_menu::FPS_OPTIONS;
 pub const RESOLUTIONS: [(&str, &str); 3] = crate::capture_menu::RESOLUTION_OPTIONS;
 pub const COUNTDOWN_SECONDS: std::ops::RangeInclusive<u8> = 0..=10;
 pub const GIF_FPS: [u16; 7] = [8, 10, 12, 15, 20, 24, 30];
@@ -488,7 +488,11 @@ pub fn countdown_label(seconds: u8) -> String {
 }
 
 pub fn fps_label(fps: u16) -> String {
-    format!("{fps} FPS")
+    if fps == captures_recording::MATCH_DISPLAY_FPS {
+        "Match display".into()
+    } else {
+        format!("{fps} FPS")
+    }
 }
 
 pub fn width_label(width: u16) -> String {
@@ -718,6 +722,7 @@ mod tests {
         assert_eq!(countdown_label(1), "1 second");
         assert_eq!(countdown_label(10), "10 seconds");
         assert_eq!(fps_label(24), "24 FPS");
+        assert_eq!(fps_label(RECORDING_FPS[0]), "Match display");
         assert_eq!(width_label(640), "640 px");
         assert_eq!(THEMES.len(), 2 * THEME_COLUMNS);
         assert_eq!(

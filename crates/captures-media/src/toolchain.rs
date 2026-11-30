@@ -361,6 +361,9 @@ pub struct ProbeResult {
     pub metadata: MediaMetadata,
     pub has_audio: bool,
     pub audio_stream_count: usize,
+    /// The video's frame rate, snapped to a display rate (see
+    /// [`source_frame_rate`]); `None` when FFprobe reports none.
+    pub frames_per_second: Option<u16>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -623,6 +626,7 @@ impl MediaToolchain {
             },
             has_audio: audio_stream_count > 0,
             audio_stream_count,
+            frames_per_second: video.avg_frame_rate.as_deref().and_then(source_frame_rate),
         })
     }
 
@@ -2174,7 +2178,11 @@ fn export_attempts(
     let source_fps = if spec.format == ExportFormat::Gif {
         spec.frames_per_second.unwrap_or(15).clamp(1, 30)
     } else {
-        spec.frames_per_second.unwrap_or(30).clamp(15, 60)
+        // The recording's own rate, so a 144 FPS take exports at 144.
+        spec.frames_per_second
+            .or(probe.frames_per_second)
+            .unwrap_or(30)
+            .clamp(15, 240)
     };
     let source_has_microphone_audio = edit.audio.source_has_microphone_audio;
     let source_has_system_audio =
@@ -3280,6 +3288,27 @@ struct FfprobeStream {
     width: Option<u32>,
     height: Option<u32>,
     duration: Option<String>,
+    avg_frame_rate: Option<String>,
+}
+
+/// Rates a display refreshes at, which recordings are made at.
+const DISPLAY_FRAME_RATES: [u16; 17] = [
+    15, 24, 25, 30, 48, 50, 60, 72, 75, 90, 100, 120, 144, 165, 180, 200, 240,
+];
+
+/// The display rate nearest FFprobe's average frame rate (such as
+/// "30000/1001" or "143/1"). Recordings stamp frames as they arrive, so a
+/// 120 FPS take that dropped a few frames averages 118.6 and exports at 120.
+fn source_frame_rate(average: &str) -> Option<u16> {
+    let (numerator, denominator) = average.split_once('/')?;
+    let rate = numerator.parse::<f64>().ok()? / denominator.parse::<f64>().ok()?;
+    if !rate.is_finite() || rate <= 0.0 {
+        return None;
+    }
+    DISPLAY_FRAME_RATES.into_iter().min_by(|a, b| {
+        let distance = |fps: u16| (f64::from(fps) / rate).ln().abs();
+        distance(*a).total_cmp(&distance(*b))
+    })
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -3434,6 +3463,7 @@ mod tests {
             },
             has_audio: true,
             audio_stream_count: 2,
+            frames_per_second: None,
         }
     }
 
@@ -3494,6 +3524,44 @@ mod tests {
         let mut unknown_child = header;
         unknown_child[15..22].fill(0xff); // Unknown-sized 8-byte DocType.
         assert!(!webm_header(&unknown_child));
+    }
+
+    #[test]
+    fn video_exports_keep_the_recordings_frame_rate() {
+        for (average, fps) in [
+            ("144/1", Some(144)),
+            ("30000/1001", Some(30)),
+            ("118600/1000", Some(120)),
+            ("57/1", Some(60)),
+            ("0/0", None),
+            ("", None),
+        ] {
+            assert_eq!(super::source_frame_rate(average), fps, "{average}");
+        }
+        let fast = ProbeResult {
+            frames_per_second: Some(144),
+            ..probe()
+        };
+        let mut mp4 = ExportSpec {
+            format: ExportFormat::Mp4,
+            quality: QualityPreset::Standard,
+            max_size_bytes: None,
+            frames_per_second: None,
+            gif_max_colors: None,
+        };
+        let rates = |probe: &ProbeResult, spec: &ExportSpec| {
+            export_attempts(probe, &EditSpec::default(), spec)
+                .unwrap()
+                .iter()
+                .map(|attempt| attempt.frames_per_second)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(rates(&fast, &mp4), [144]);
+        // An unknown rate keeps the old 30 FPS default.
+        assert_eq!(rates(&probe(), &mp4), [30]);
+        // Size-limited retries still step down to 30 and 15.
+        mp4.max_size_bytes = Some(5_000_000);
+        assert_eq!(rates(&fast, &mp4), [144, 144, 30, 15]);
     }
 
     #[test]
@@ -3613,6 +3681,7 @@ mod tests {
             },
             has_audio: false,
             audio_stream_count: 0,
+            frames_per_second: None,
         };
         let edit = EditSpec {
             trim_end_ms: Some(100),
@@ -3748,6 +3817,7 @@ mod tests {
             },
             has_audio: false,
             audio_stream_count: 0,
+            frames_per_second: None,
         };
         let cancel = CancelToken::default();
         cancel.cancel();

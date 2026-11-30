@@ -195,6 +195,24 @@ impl Default for GifOptions {
     }
 }
 
+/// A video `frames_per_second` that records at the target display's refresh
+/// rate, resolved when each segment starts.
+pub const MATCH_DISPLAY_FPS: u16 = 0;
+/// The fastest a video records. A 360 Hz display records at 240 FPS.
+pub const MAX_VIDEO_FPS: u16 = 240;
+
+/// The rate a [`MATCH_DISPLAY_FPS`] video records at on a display refreshing
+/// at `refresh_hz`: rounded, so 119.88 Hz records at 120, within 15 to
+/// [`MAX_VIDEO_FPS`], and 60 when the platform reports no rate.
+pub fn display_frames_per_second(refresh_hz: Option<f64>) -> u16 {
+    match refresh_hz {
+        Some(hz) if hz.is_finite() && hz >= 1.0 => {
+            hz.round().clamp(15.0, f64::from(MAX_VIDEO_FPS)) as u16
+        }
+        _ => 60,
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct RecordingOptions {
     pub kind: RecordingKind,
@@ -216,12 +234,13 @@ pub struct RecordingOptions {
 impl RecordingOptions {
     pub fn validate(&self) -> Result<(), &'static str> {
         let valid_fps = match self.kind {
-            RecordingKind::Video => matches!(self.frames_per_second, 15 | 30 | 60),
+            // The 15/30/60 presets, MATCH_DISPLAY_FPS, or the rate it resolved to.
+            RecordingKind::Video => self.frames_per_second <= MAX_VIDEO_FPS,
             RecordingKind::Gif => (1..=30).contains(&self.frames_per_second),
         };
         if !valid_fps {
             return Err(match self.kind {
-                RecordingKind::Video => "video FPS must be 15, 30, or 60",
+                RecordingKind::Video => "video FPS must be at most 240",
                 RecordingKind::Gif => "GIF FPS must be between 1 and 30",
             });
         }
@@ -300,8 +319,9 @@ pub struct RecordingSegmentInfo {
 #[cfg(test)]
 mod tests {
     use super::{
-        AudioOptions, CaptureRect, GifOptions, MaxResolution, PortalRegionSelection, RecordingKind,
-        RecordingOptions, RecordingTarget,
+        AudioOptions, CaptureRect, GifOptions, MATCH_DISPLAY_FPS, MaxResolution,
+        PortalRegionSelection, RecordingKind, RecordingOptions, RecordingTarget,
+        display_frames_per_second,
     };
 
     fn options(kind: RecordingKind) -> RecordingOptions {
@@ -456,10 +476,31 @@ mod tests {
     }
 
     #[test]
+    fn display_rate_rounds_and_stays_in_range() {
+        for (hz, fps) in [
+            (Some(119.88), 120),
+            (Some(143.856), 144),
+            (Some(59.94), 60),
+            (Some(360.0), 240),
+            (Some(8.0), 15),
+            // macOS reports 0 Hz for some built-in panels.
+            (Some(0.0), 60),
+            (Some(f64::NAN), 60),
+            (None, 60),
+        ] {
+            assert_eq!(display_frames_per_second(hz), fps, "{hz:?}");
+        }
+    }
+
+    #[test]
     fn rejects_invalid_fps_and_gif_audio() {
         let mut recording = options(RecordingKind::Video);
-        recording.frames_per_second = 24;
-        assert_eq!(recording.validate(), Err("video FPS must be 15, 30, or 60"));
+        recording.frames_per_second = 241;
+        assert_eq!(recording.validate(), Err("video FPS must be at most 240"));
+        for fps in [MATCH_DISPLAY_FPS, 15, 144, 240] {
+            recording.frames_per_second = fps;
+            assert!(recording.validate().is_ok(), "{fps}");
+        }
 
         let mut gif = options(RecordingKind::Gif);
         gif.frames_per_second = 24;

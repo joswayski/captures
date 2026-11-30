@@ -1,8 +1,8 @@
 //! Hardware H.264 on Linux: I420 frames are piped to the system FFmpeg's
-//! VA-API encoder (Intel, AMD and NVIDIA through nvidia-vaapi-driver). The
-//! bundled LGPL FFmpeg is built without VA-API so it keeps starting on
-//! machines without libva; recording probes the system one and otherwise
-//! keeps the openh264 software encoder.
+//! VA-API encoder (Intel and AMD) or NVENC (NVIDIA, whose VA-API driver only
+//! decodes). The bundled LGPL FFmpeg is built without either so it keeps
+//! starting on machines without their libraries; recording probes the system
+//! one and otherwise keeps the openh264 software encoder.
 
 use std::{
     fs,
@@ -17,7 +17,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use crate::{H264Mp4Error, H264Mp4Info, rgb_to_i420};
+use crate::{H264Mp4Error, H264Mp4Info, MAX_FRAME_RATE, rgb_to_i420};
 
 const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -74,6 +74,51 @@ impl FfmpegH264Writer {
         .ok()
     }
 
+    /// The NVENC writer when the system FFmpeg encoded a test clip of this
+    /// size on an NVIDIA GPU. FFmpeg loads NVENC from the NVIDIA driver, so
+    /// this needs no VA-API driver. The probe result is cached like VA-API's.
+    pub fn nvenc(
+        output_path: &Path,
+        width: u32,
+        height: u32,
+        frame_rate: u16,
+        bitrate_bps: u32,
+    ) -> Option<Self> {
+        type Probe = ((u32, u32, u16), bool);
+        static PROBES: Mutex<Vec<Probe>> = Mutex::new(Vec::new());
+        let key = (width, height, frame_rate);
+        let available = {
+            let mut probes = PROBES.lock().unwrap_or_else(|error| error.into_inner());
+            match probes.iter().find(|(probed, _)| *probed == key) {
+                Some((_, available)) => *available,
+                None => {
+                    let available = encodes_test_clip(
+                        &[],
+                        &[],
+                        &nvenc_encoder_args(1_000_000, frame_rate),
+                        key,
+                    );
+                    probes.push((key, available));
+                    available
+                }
+            }
+        };
+        if !available {
+            return None;
+        }
+        Self::create(
+            Path::new("ffmpeg"),
+            &[],
+            &[],
+            &nvenc_encoder_args(bitrate_bps, frame_rate),
+            output_path,
+            width,
+            height,
+            frame_rate,
+        )
+        .ok()
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn create(
         ffmpeg: &Path,
@@ -88,7 +133,7 @@ impl FfmpegH264Writer {
         if width == 0 || height == 0 || !width.is_multiple_of(2) || !height.is_multiple_of(2) {
             return Err(H264Mp4Error::InvalidDimensions);
         }
-        if !(1..=60).contains(&frame_rate) {
+        if !(1..=MAX_FRAME_RATE).contains(&frame_rate) {
             return Err(H264Mp4Error::InvalidFrameRate);
         }
         if let Some(parent) = output_path.parent() {
@@ -304,6 +349,32 @@ fn vaapi_encoder_args(bitrate_bps: u32, frame_rate: u16) -> Vec<String> {
     ]
 }
 
+/// Low-latency constant-bitrate NVENC with no B-frames, like the VA-API
+/// settings. NVENC takes the piped yuv420p frames without a conversion.
+fn nvenc_encoder_args(bitrate_bps: u32, frame_rate: u16) -> Vec<String> {
+    let bitrate = bitrate_bps.max(250_000).to_string();
+    vec![
+        "-c:v".into(),
+        "h264_nvenc".into(),
+        "-preset".into(),
+        "p1".into(),
+        "-tune".into(),
+        "ll".into(),
+        "-rc".into(),
+        "cbr".into(),
+        "-b:v".into(),
+        bitrate.clone(),
+        "-maxrate".into(),
+        bitrate.clone(),
+        "-bufsize".into(),
+        bitrate,
+        "-g".into(),
+        (u32::from(frame_rate) * 2).to_string(),
+        "-bf".into(),
+        "0".into(),
+    ]
+}
+
 /// The first render node whose VA-API driver encoded a test clip of this
 /// size with the system FFmpeg, cached per size and rate for the process.
 fn vaapi_device(width: u32, height: u32, frame_rate: u16) -> Option<PathBuf> {
@@ -326,22 +397,34 @@ fn vaapi_device(width: u32, height: u32, frame_rate: u16) -> Option<PathBuf> {
         })
         .collect::<Vec<_>>();
     nodes.sort();
-    let device = nodes
-        .into_iter()
-        .find(|node| probe_vaapi(node, width, height, frame_rate));
+    let device = nodes.into_iter().find(|node| {
+        encodes_test_clip(
+            &vaapi_env(),
+            &vaapi_device_args(node),
+            &vaapi_encoder_args(1_000_000, frame_rate),
+            key,
+        )
+    });
     probes.push((key, device.clone()));
     device
 }
 
-fn probe_vaapi(device: &Path, width: u32, height: u32, frame_rate: u16) -> bool {
+/// Whether the system FFmpeg encodes three frames of this size and rate with
+/// these arguments, within `PROBE_TIMEOUT`.
+fn encodes_test_clip(
+    env: &[(&str, &str)],
+    device_args: &[String],
+    encoder_args: &[String],
+    (width, height, frame_rate): (u32, u32, u16),
+) -> bool {
     let Ok(mut child) = Command::new("ffmpeg")
-        .envs(vaapi_env())
+        .envs(env.iter().copied())
         .args(["-hide_banner", "-nostdin", "-loglevel", "error"])
-        .args(vaapi_device_args(device))
+        .args(device_args)
         .args(["-f", "lavfi", "-i"])
         .arg(format!("color=c=black:s={width}x{height}:r={frame_rate}"))
         .args(["-frames:v", "3"])
-        .args(vaapi_encoder_args(1_000_000, frame_rate))
+        .args(encoder_args)
         .args(["-f", "null", "-"])
         .stdin(Stdio::null())
         .stdout(Stdio::null())

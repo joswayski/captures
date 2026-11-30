@@ -86,7 +86,9 @@ private final class CapturesMediaWriter {
         // Screen recordings contain sharp text and UI edges that degrade much
         // sooner than camera footage. Keep the H.264 master comfortably above
         // a delivery encode so Preserve quality has a strong source to copy.
-        let averageBitRate = Int(min(60_000_000, max(4_000_000, pixelsPerSecond * 0.20)))
+        // The cap gives 4K at 60 FPS this full density and 4K at 120 FPS the
+        // Windows/Linux recorder's 12%; faster frames also change less.
+        let averageBitRate = Int(min(120_000_000, max(4_000_000, pixelsPerSecond * 0.20)))
         let videoSettings: [String: Any] = [
             AVVideoCodecKey: AVVideoCodecType.h264,
             AVVideoWidthKey: width,
@@ -101,7 +103,8 @@ private final class CapturesMediaWriter {
         ]
         videoInput = AVAssetWriterInput(mediaType: .video, outputSettings: videoSettings)
         videoInput.expectsMediaDataInRealTime = true
-        videoDrainInterval = .milliseconds(max(8, 1_000 / max(1, framesPerSecond)))
+        // One frame interval, so a backpressured 240 FPS take still drains each frame.
+        videoDrainInterval = .milliseconds(max(4, 1_000 / max(1, framesPerSecond)))
         let pixelBufferAttributes: [String: Any] = [
             kCVPixelBufferPixelFormatTypeKey as String: Self.videoPixelFormat,
             kCVPixelBufferWidthKey as String: width,

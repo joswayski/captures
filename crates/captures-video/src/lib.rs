@@ -25,6 +25,8 @@ mod vaapi;
 pub use vaapi::FfmpegH264Writer;
 
 const MP4_TIMESCALE: u32 = 90_000;
+/// The fastest video either writer accepts: a 240 Hz display's refresh rate.
+pub const MAX_FRAME_RATE: u16 = 240;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct H264Mp4Info {
@@ -37,7 +39,7 @@ pub struct H264Mp4Info {
 pub enum H264Mp4Error {
     #[error("video dimensions must be non-zero, even, and no larger than 3840 by 2160")]
     InvalidDimensions,
-    #[error("video frame rate must be between 1 and 60 FPS")]
+    #[error("video frame rate must be between 1 and 240 FPS")]
     InvalidFrameRate,
     #[error("an RGB frame did not match the configured video dimensions")]
     InvalidFrame,
@@ -91,7 +93,7 @@ impl H264Mp4Writer {
         {
             return Err(H264Mp4Error::InvalidDimensions);
         }
-        if !(1..=60).contains(&frame_rate) {
+        if !(1..=MAX_FRAME_RATE).contains(&frame_rate) {
             return Err(H264Mp4Error::InvalidFrameRate);
         }
         if let Some(parent) = output_path.parent() {

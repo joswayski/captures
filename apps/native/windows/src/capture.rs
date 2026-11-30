@@ -307,8 +307,10 @@ impl RecordOptions {
                     .iter()
                     .position(|&f| f == self.fps);
                 (
-                    capture_menu::FPS_OPTIONS.map(|f| f.to_string()).to_vec(),
-                    vec![false; 3],
+                    capture_menu::FPS_OPTIONS
+                        .map(capture_menu::fps_option_label)
+                        .to_vec(),
+                    vec![false; capture_menu::FPS_OPTIONS.len()],
                     selected.unwrap_or(0),
                 )
             }
@@ -4508,9 +4510,9 @@ mod tests {
         assert!(fps.selected && !fps.focused);
         let options: Vec<_> = items.iter().filter(|i| i.role == Role::Option).collect();
         let named: Vec<_> = options.iter().map(|o| o.name.as_str()).collect();
-        assert_eq!(named, ["60", "30", "15"]);
-        assert!(options[0].selected && !options[0].focused);
-        assert!(options[1].focused && options[1].parent == Some(UIA_LISTBOX));
+        assert_eq!(named, ["Display", "60", "30", "15"]);
+        assert!(options[1].selected && !options[1].focused);
+        assert!(options[2].focused && options[2].parent == Some(UIA_LISTBOX));
 
         // The direct selector is its chip alone, named like AppKit's.
         let mut m = menu(Target::Window, false);

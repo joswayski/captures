@@ -383,8 +383,12 @@ impl CaptureControls {
                         &view.display.name,
                         view.display.width,
                         view.display.height,
-                        (self.action_mode == ActionMode::Recording)
-                            .then_some(self.recording.frames_per_second),
+                        (self.action_mode == ActionMode::Recording).then(|| {
+                            capture_menu::recording_fps(
+                                self.recording.frames_per_second,
+                                &view.display.id,
+                            )
+                        }),
                     ),
                     &response,
                 );
@@ -813,7 +817,7 @@ impl CaptureControls {
         ui.horizontal_top(|ui| {
             ui.spacing_mut().item_spacing.x = tokens.number("s-4");
             field(ui, tokens, capture_menu::FIELD_FPS, 76., |ui| {
-                let labels = capture_menu::FPS_OPTIONS.map(|fps| fps.to_string());
+                let labels = capture_menu::FPS_OPTIONS.map(capture_menu::fps_option_label);
                 let choices: Vec<_> = capture_menu::FPS_OPTIONS
                     .iter()
                     .zip(&labels)

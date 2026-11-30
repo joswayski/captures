@@ -829,7 +829,8 @@ Installed packages register **Open With** for PNG, JPEG, WebP, GIF, MP4, and Web
 ## Platform architecture
 
 - macOS recording uses ScreenCaptureKit and VideoToolbox.
-- Windows and Linux recording use `xcap` and OpenH264. On Linux, when the system `ffmpeg` on PATH encodes a test clip with `h264_vaapi` on a `/dev/dri/renderD*` node at the recording size, recording pipes frames to it from a writer thread instead (on WSL it names Mesa's d3d12 VA-API and Gallium drivers, which WSL needs, unless they are already set); the bundled LGPL FFmpeg is built without VA-API so it never needs libva at runtime.
+- Windows and Linux recording use `xcap` and OpenH264. Windows encodes on the GPU through Media Foundation when it can. On Linux, when the system `ffmpeg` on PATH encodes a test clip with `h264_vaapi` on a `/dev/dri/renderD*` node at the recording size, recording pipes frames to it from a writer thread instead (on WSL it names Mesa's d3d12 VA-API and Gallium drivers, which WSL needs, unless they are already set); otherwise it tries `h264_nvenc` the same way for NVIDIA GPUs, whose VA-API driver only decodes. The bundled LGPL FFmpeg is built without VA-API or NVENC so it never needs their libraries at runtime.
+- The **Display** FPS option (stored as `video_fps` 0) records each segment at its display's refresh rate, rounded and capped at 240 (60 when the platform reports none; a portal stream uses the fastest display's rate). OpenH264 records at most 60 FPS and says so in the recording's warning. Recording bitrates are 12% bits per pixel on Windows/Linux and 20% on macOS, capped at 120 Mbps. Video exports keep the source's frame rate, snapped to the nearest display rate.
 - Bundled FFmpeg sidecars handle media synchronization, editing, and GIF conversion.
 
 ## Feedback API

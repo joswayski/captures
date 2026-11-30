@@ -94,8 +94,12 @@ struct EncoderContext {
     pointer_overlay: Option<PointerOverlay>,
 }
 
-/// The software openh264 writer, or on Linux the system FFmpeg's VA-API
-/// encoder when it handles this size: openh264 at 4K costs several cores.
+/// The fastest openh264 records: it is CPU-bound, and above this it drops
+/// most frames at large sizes instead of encoding them.
+const SOFTWARE_MAX_FRAME_RATE: u16 = 60;
+
+/// The software openh264 writer, or on Linux the system FFmpeg's VA-API or
+/// NVENC encoder when it handles this size: openh264 at 4K costs several cores.
 enum VideoWriter {
     Software(Box<H264Mp4Writer>),
     #[cfg(target_os = "linux")]
@@ -103,17 +107,28 @@ enum VideoWriter {
 }
 
 impl VideoWriter {
-    fn create(path: &Path, width: u32, height: u32, frame_rate: u16) -> XcapRecordingResult<Self> {
-        let bitrate = recording_bitrate(width, height, frame_rate);
+    /// The writer and the rate it records at: a hardware encoder takes the
+    /// requested rate, openh264 at most [`SOFTWARE_MAX_FRAME_RATE`].
+    fn create(
+        path: &Path,
+        width: u32,
+        height: u32,
+        frame_rate: u16,
+    ) -> XcapRecordingResult<(Self, u16)> {
         #[cfg(target_os = "linux")]
-        if let Some(writer) =
-            captures_video::FfmpegH264Writer::vaapi(path, width, height, frame_rate, bitrate)
         {
-            return Ok(Self::Hardware(writer));
+            use captures_video::FfmpegH264Writer;
+            let bitrate = recording_bitrate(width, height, frame_rate);
+            if let Some(writer) = FfmpegH264Writer::vaapi(path, width, height, frame_rate, bitrate)
+                .or_else(|| FfmpegH264Writer::nvenc(path, width, height, frame_rate, bitrate))
+            {
+                return Ok((Self::Hardware(writer), frame_rate));
+            }
         }
-        Ok(Self::Software(Box::new(H264Mp4Writer::create(
-            path, width, height, frame_rate, bitrate,
-        )?)))
+        let frame_rate = frame_rate.min(SOFTWARE_MAX_FRAME_RATE);
+        let bitrate = recording_bitrate(width, height, frame_rate);
+        let writer = H264Mp4Writer::create(path, width, height, frame_rate, bitrate)?;
+        Ok((Self::Software(Box::new(writer)), frame_rate))
     }
 
     fn encode_rgb(&mut self, rgb: &[u8], timestamp_ms: u64) -> Result<bool, H264Mp4Error> {
@@ -194,6 +209,8 @@ pub struct XcapRecordingSegment {
     width: u32,
     height: u32,
     warning: Arc<Mutex<Option<String>>>,
+    /// Why the segment records below the requested frame rate, if it does.
+    frame_rate_notice: Option<String>,
     system_audio: Option<AudioSegment>,
     microphone: Option<AudioSegment>,
     portal_region: Option<PortalRegionSelection>,
@@ -475,11 +492,13 @@ impl XcapRecordingSegment {
         let hardware = hardware.map(|encoder| VideoEncoder::Hardware(Box::new(encoder)));
         #[cfg(not(target_os = "windows"))]
         let hardware = None;
-        let encoder = match hardware {
-            Some(encoder) => encoder,
+        let (encoder, frame_rate) = match hardware {
+            Some(encoder) => (encoder, options.frames_per_second),
             None => {
                 match VideoWriter::create(output_path, width, height, options.frames_per_second) {
-                    Ok(writer) => VideoEncoder::Software(Box::new(writer)),
+                    Ok((writer, frame_rate)) => {
+                        (VideoEncoder::Software(Box::new(writer)), frame_rate)
+                    }
                     Err(error) => {
                         drop(receiver);
                         let _ = recorder.stop();
@@ -488,6 +507,13 @@ impl XcapRecordingSegment {
                 }
             }
         };
+        // Say why a fast display records at 60 instead of dropping frames.
+        let frame_rate_notice = (frame_rate < options.frames_per_second).then(|| {
+            format!(
+                "Recording at {frame_rate} FPS: no hardware video encoder is available for {} FPS.",
+                options.frames_per_second
+            )
+        });
         // The hardware encoder already holds the first frame on the GPU.
         let first_image = matches!(encoder, VideoEncoder::Software(_)).then_some(first_image);
         let output_path = output_path.to_path_buf();
@@ -524,7 +550,6 @@ impl XcapRecordingSegment {
                 }
             }
         };
-        let frame_rate = options.frames_per_second;
         let video_started_at = Instant::now();
         let encoder_worker = {
             let encoder_stop = stop_requested.clone();
@@ -609,6 +634,7 @@ impl XcapRecordingSegment {
             width,
             height,
             warning,
+            frame_rate_notice,
             system_audio,
             microphone,
             portal_region: None,
@@ -679,6 +705,7 @@ impl XcapRecordingSegment {
             .or_else(|| self.warning.lock().clone())
             .or_else(|| self.system_audio.as_ref().and_then(AudioSegment::warning))
             .or_else(|| self.microphone.as_ref().and_then(AudioSegment::warning))
+            .or_else(|| self.frame_rate_notice.clone())
     }
 
     /// Fatal loss of a granted video source, distinct from device warnings.
@@ -1014,15 +1041,20 @@ fn frame_image(frame: Frame) -> XcapRecordingResult<RgbaImage> {
         .ok_or(XcapRecordingError::FirstFrameUnavailable)
 }
 
+/// 120 Mbps, the top of H.264 level 5.1's Main profile is 240 Mbps.
+const MAX_RECORDING_BITRATE: u64 = 120_000_000;
+
 fn recording_bitrate(width: u32, height: u32, frame_rate: u16) -> u32 {
     // 12% bits-per-pixel. Compress exports on Windows/Linux must stay at or
     // below this (see `openh264_bitrate`) or Highest can enlarge the file.
+    // The cap fits 4K at 120 FPS (119 Mbps) at that density; above it, such
+    // as 4K at 240 FPS, frames share the cap: they also change less.
     let estimated = u64::from(width)
         .saturating_mul(u64::from(height))
         .saturating_mul(u64::from(frame_rate))
         .saturating_mul(12)
         / 100;
-    u32::try_from(estimated.clamp(1_000_000, 50_000_000)).unwrap_or(50_000_000)
+    u32::try_from(estimated.clamp(1_000_000, MAX_RECORDING_BITRATE)).unwrap_or(u32::MAX)
 }
 
 fn set_warning_once(warning: &Mutex<Option<String>>, message: String) {

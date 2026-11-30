@@ -438,7 +438,7 @@ impl PortalVideoSource {
             RecordingTarget::PortalWindow => 2,
             _ => return Err(error("recording target is not a portal source").into()),
         };
-        if !(1..=60).contains(&frame_rate) {
+        if !(1..=captures_video::MAX_FRAME_RATE).contains(&frame_rate) {
             return Err(error("invalid video frame rate").into());
         }
         let (session, fd, stream) = PortalSession::open(source_type, show_cursor, cancelled)?;

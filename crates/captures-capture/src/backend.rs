@@ -69,6 +69,29 @@ impl XcapBackend {
             .collect()
     }
 
+    /// The display's current refresh rate in Hz, or `None` when the platform
+    /// reports none. Some macOS built-in panels report 0 Hz through the
+    /// display mode; Core Video's nominal period covers those.
+    pub fn refresh_rate_hz(&self, id: &str) -> Option<f64> {
+        let rate = Self::find_monitor(id).ok()?.frequency().ok().map(f64::from);
+        #[cfg(target_os = "macos")]
+        if rate.is_none_or(|hz| hz < 1.0) {
+            return crate::macos::nominal_refresh_rate(id.parse().ok()?);
+        }
+        rate.filter(|hz| *hz >= 1.0)
+    }
+
+    /// The fastest refresh rate among the displays, for sources such as a
+    /// ScreenCast portal stream that do not say which display they show.
+    pub fn max_refresh_rate_hz(&self) -> Option<f64> {
+        Monitor::all()
+            .ok()?
+            .iter()
+            .filter_map(|monitor| monitor.id().ok())
+            .filter_map(|id| self.refresh_rate_hz(&id.to_string()))
+            .reduce(f64::max)
+    }
+
     pub fn capture_display(&self, id: &str) -> CaptureResult<DisplayFrame> {
         let monitor = Self::find_monitor(id)?;
         capture_monitor(&monitor)

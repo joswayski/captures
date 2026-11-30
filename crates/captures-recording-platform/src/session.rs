@@ -1375,7 +1375,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let display = display();
         let mut options = options(&display);
-        options.frames_per_second = 17;
+        options.frames_per_second = 241;
         assert!(RecordingSession::prepare(root.path().join("absent"), options, display).is_err());
         assert!(!root.path().join("absent").exists());
     }

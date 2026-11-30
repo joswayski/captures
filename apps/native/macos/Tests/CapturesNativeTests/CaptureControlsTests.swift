@@ -60,7 +60,8 @@ final class CaptureControlsTests: XCTestCase {
         XCTAssertEqual(linux?.note.text,
             "These controls will show in recordings · Use Hide controls to keep them out")
         XCTAssertNil(linux?.note.setting, "a platform that cannot exclude controls shows plain text")
-        XCTAssertEqual(CaptureMenuPolicy.copy.fpsOptions, [60, 30, 15])
+        XCTAssertEqual(CaptureMenuPolicy.copy.fpsOptions, [0, 60, 30, 15])
+        XCTAssertEqual(CaptureMenuPolicy.copy.fpsLabels, ["Display", "60", "30", "15"])
         XCTAssertEqual(CaptureMenuPolicy.copy.toggles.map(\.label),
             ["Show cursor", "Show clicks", "Desktop audio"])
         XCTAssertEqual(CaptureMenuPolicy.copy.highlightSeconds, 2.4, accuracy: 0.001)
@@ -572,7 +573,7 @@ final class CaptureControlsTests: XCTestCase {
         XCTAssertTrue(audio.isEnabled); XCTAssertEqual(audio.status, "On")
         XCTAssertTrue(descendant(in: view.controls, accessibilityLabel: "Frames per second") is NSPopUpButton)
         XCTAssertEqual((descendant(in: view.controls, accessibilityLabel: "Frames per second")
-            as? NSPopUpButton)?.itemTitles, ["60", "30", "15"])
+            as? NSPopUpButton)?.itemTitles, ["Display", "60", "30", "15"])
         let microphone = try XCTUnwrap(descendant(in: view.controls,
             accessibilityLabel: "Microphone") as? NSPopUpButton)
         XCTAssertTrue(microphone.isEnabled)

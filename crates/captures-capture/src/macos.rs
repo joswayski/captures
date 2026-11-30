@@ -72,6 +72,40 @@ unsafe extern "C" {
     ) -> isize;
 }
 
+#[repr(C)]
+struct CVTime {
+    time_value: i64,
+    time_scale: i32,
+    flags: i32,
+}
+
+const K_CV_TIME_IS_INDEFINITE: i32 = 1;
+
+#[link(name = "CoreVideo", kind = "framework")]
+unsafe extern "C" {
+    fn CVDisplayLinkCreateWithCGDisplay(display: u32, link: *mut *mut c_void) -> i32;
+    fn CVDisplayLinkGetNominalOutputVideoRefreshPeriod(link: *mut c_void) -> CVTime;
+    fn CVDisplayLinkRelease(link: *mut c_void);
+}
+
+/// The display's refresh rate from Core Video's nominal refresh period, for
+/// panels whose display mode reports 0 Hz.
+pub(crate) fn nominal_refresh_rate(display: u32) -> Option<f64> {
+    let mut link = ptr::null_mut();
+    // SAFETY: on success Core Video stores a retained display link in `link`,
+    // read once here and released exactly once below.
+    let period = unsafe {
+        if CVDisplayLinkCreateWithCGDisplay(display, &mut link) != 0 || link.is_null() {
+            return None;
+        }
+        let period = CVDisplayLinkGetNominalOutputVideoRefreshPeriod(link);
+        CVDisplayLinkRelease(link);
+        period
+    };
+    (period.flags & K_CV_TIME_IS_INDEFINITE == 0 && period.time_value > 0)
+        .then(|| f64::from(period.time_scale) / period.time_value as f64)
+}
+
 fn image_to_srgb(source: &CGImage) -> CaptureResult<RgbaImage> {
     // Both the frozen preview and its final crop use sRGB-tagged PNGs.
     // Converting while the source profile is attached transforms the pixels,

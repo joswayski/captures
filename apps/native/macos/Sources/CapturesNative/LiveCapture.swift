@@ -1923,7 +1923,7 @@ final class LiveCaptureController: NSObject {
                                 excluded: $0.controlsExcluded)
                         } ?? .excludedByDefault,
                         displayIdentity: CaptureDisplayIdentity(name: display.name,
-                            width: display.width, height: display.height))
+                            width: display.width, height: display.height, displayID: display.id))
                     panel.selector.controls.recordingControlsChanged = { [weak self] state in
                         self?.recordingControlState = state
                     }

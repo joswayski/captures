@@ -63,6 +63,7 @@ enum CaptureMenuPolicy {
         let maxResolutionAccessibilityLabel: String
         let microphoneLabel: String
         let fpsOptions: [Int]
+        let fpsLabels: [String]
         let resolutionValues: [String]
         let resolutionLabels: [String]
         let toggles: [Toggle]
@@ -99,6 +100,7 @@ enum CaptureMenuPolicy {
               let resolutionAccessibility = fields["max_resolution_accessibility_label"] as? String,
               let microphone = fields["microphone"] as? String,
               let fpsOptions = value["fps_options"] as? [Int],
+              let fpsLabels = value["fps_labels"] as? [String], fpsLabels.count == fpsOptions.count,
               let resolutions = value["resolution_options"] as? [[String: Any]],
               let toggles = value["toggles"] as? [[String: Any]],
               let guidance = value["guidance"] as? [String: [String: Any]],
@@ -133,7 +135,8 @@ enum CaptureMenuPolicy {
               labels.count == resolutions.count else { throw AppBridgeError.invalidResponse }
         return Copy(fpsLabel: fps, fpsAccessibilityLabel: fpsAccessibility,
             maxResolutionLabel: resolution, maxResolutionAccessibilityLabel: resolutionAccessibility,
-            microphoneLabel: microphone, fpsOptions: fpsOptions, resolutionValues: values,
+            microphoneLabel: microphone, fpsOptions: fpsOptions, fpsLabels: fpsLabels,
+            resolutionValues: values,
             resolutionLabels: labels, toggles: decodedToggles, guidance: decodedGuidance,
             separator: separator, confirm: confirm, autoStart: autoStart,
             highlightSeconds: highlight / 1000,
@@ -226,11 +229,13 @@ enum CaptureMenuPolicy {
         return (decoded, label)
     }
 
-    static func displayIdentity(name: String, width: Int, height: Int, recordingFPS: Int?) throws
+    static func displayIdentity(name: String, width: Int, height: Int, recordingFPS: Int?,
+                                displayID: String? = nil) throws
         -> (name: String, detail: String) {
         var request: [String: Any] = ["operation": "display_identity", "name": name,
                                       "width": max(0, width), "height": max(0, height)]
         if let recordingFPS { request["recording_fps"] = recordingFPS }
+        if let displayID { request["display_id"] = displayID }
         let value = try self.request(request)
         guard let title = value["name"] as? String, let detail = value["detail"] as? String else {
             throw AppBridgeError.invalidResponse
@@ -513,6 +518,8 @@ struct CaptureDisplayIdentity: Equatable {
     let name: String
     let width: Int
     let height: Int
+    /// Resolves the Display FPS option to this display's refresh rate.
+    var displayID: String? = nil
 }
 
 struct UnifiedCaptureControlsState: Equatable {
@@ -1148,7 +1155,7 @@ final class CaptureControlsView: NSView {
         fieldLabel(copy.fpsLabel, column: columns[0])
         fpsMenu.frame = NSRect(x: columns[0].x, y: Self.fieldControlY, width: columns[0].width, height: 36)
         fpsMenu.tokens = tokens
-        fpsMenu.addItems(withTitles: copy.fpsOptions.map(String.init))
+        fpsMenu.addItems(withTitles: copy.fpsLabels)
         fpsMenu.selectItem(at: copy.fpsOptions.firstIndex(of: recordingState.framesPerSecond) ?? 0)
         fpsMenu.setAccessibilityLabel(copy.fpsAccessibilityLabel)
         fpsMenu.bindChange { [weak self] index in
@@ -2141,7 +2148,8 @@ final class UnifiedCaptureSelectionView: NSView {
         let identity = displayIdentity.flatMap {
             try? CaptureMenuPolicy.displayIdentity(name: $0.name, width: $0.width,
                 height: $0.height,
-                recordingFPS: mode == .record ? controls.recordingState.framesPerSecond : nil)
+                recordingFPS: mode == .record ? controls.recordingState.framesPerSecond : nil,
+                displayID: $0.displayID)
         } ?? (name: fallback.first ?? currentDisplayTitle,
                detail: fallback.dropFirst().joined(separator: " · "))
         identityName.stringValue = identity.name; identityDetail.stringValue = identity.detail

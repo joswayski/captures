@@ -6,6 +6,7 @@
 //! Everything here is pure: hosts own layout, drawing and input.
 
 use crate::motion::{Animation, Motion, MotionTokens, Transition, Tween};
+use captures_recording::{MATCH_DISPLAY_FPS, display_frames_per_second};
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
 
@@ -199,8 +200,29 @@ pub const FIELD_MAX_RESOLUTION: &str = "Max resolution";
 pub const FIELD_MICROPHONE: &str = "Microphone";
 pub const FPS_ACCESSIBILITY_LABEL: &str = "Frames per second";
 pub const MAX_RESOLUTION_ACCESSIBILITY_LABEL: &str = "Maximum resolution";
-/// Shipping order, highest first.
-pub const FPS_OPTIONS: [u16; 3] = [60, 30, 15];
+/// Highest first: the display's refresh rate ([`MATCH_DISPLAY_FPS`]), then
+/// shipping's presets.
+pub const FPS_OPTIONS: [u16; 4] = [MATCH_DISPLAY_FPS, 60, 30, 15];
+
+/// An FPS option's label in the compact recording-options select.
+pub fn fps_option_label(fps: u16) -> String {
+    if fps == MATCH_DISPLAY_FPS {
+        "Display".into()
+    } else {
+        fps.to_string()
+    }
+}
+
+/// The rate a take on `display_id` records at with this FPS setting: the
+/// display's current refresh rate for the Display option, as the recorder
+/// resolves it.
+pub fn recording_fps(setting: u16, display_id: &str) -> u16 {
+    if setting == MATCH_DISPLAY_FPS {
+        display_frames_per_second(captures_capture::XcapBackend.refresh_rate_hz(display_id))
+    } else {
+        setting
+    }
+}
 /// Persisted `MaxResolution` value and label.
 pub const RESOLUTION_OPTIONS: [(&str, &str); 3] = [
     ("original", "Original"),
@@ -778,7 +800,13 @@ mod tests {
             couple_pointer_options(RecordingToggle::DesktopAudio, false, true),
             (false, true)
         );
-        assert_eq!(FPS_OPTIONS, [60, 30, 15]);
+        assert_eq!(FPS_OPTIONS, [MATCH_DISPLAY_FPS, 60, 30, 15]);
+        assert_eq!(
+            FPS_OPTIONS.map(fps_option_label),
+            ["Display", "60", "30", "15"]
+        );
+        assert_eq!(recording_fps(30, "no such display"), 30);
+        assert_eq!(recording_fps(MATCH_DISPLAY_FPS, "no such display"), 60);
     }
 
     #[test]

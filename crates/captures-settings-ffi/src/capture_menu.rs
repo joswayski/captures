@@ -66,6 +66,9 @@ enum MenuRequest {
         width: u32,
         height: u32,
         recording_fps: Option<u16>,
+        /// Resolves the Display FPS option to this display's refresh rate.
+        #[serde(default)]
+        display_id: Option<String>,
     },
 }
 
@@ -99,6 +102,7 @@ fn copy() -> Value {
             "microphone": capture_menu::FIELD_MICROPHONE,
         },
         "fps_options": capture_menu::FPS_OPTIONS,
+        "fps_labels": capture_menu::FPS_OPTIONS.map(capture_menu::fps_option_label),
         "resolution_options": capture_menu::RESOLUTION_OPTIONS
             .iter()
             .map(|(value, label)| json!({"value": value, "label": label}))
@@ -217,11 +221,13 @@ fn handle(request: MenuRequest) -> Result<Value, String> {
             width,
             height,
             recording_fps,
+            display_id,
         } => json!(capture_menu::display_identity(
             &name,
             width,
             height,
             recording_fps
+                .map(|fps| capture_menu::recording_fps(fps, display_id.as_deref().unwrap_or("")))
         )),
     })
 }
@@ -344,7 +350,11 @@ mod tests {
     #[test]
     fn copy_toggle_microphones_and_identity_round_trip() {
         let copy = call(json!({"operation": "copy"}));
-        assert_eq!(copy["result"]["fps_options"], json!([60, 30, 15]));
+        assert_eq!(copy["result"]["fps_options"], json!([0, 60, 30, 15]));
+        assert_eq!(
+            copy["result"]["fps_labels"],
+            json!(["Display", "60", "30", "15"])
+        );
         assert_eq!(
             copy["result"]["guidance"]["display"]["title"],
             "Click to capture this display"
@@ -369,6 +379,10 @@ mod tests {
         let identity = call(json!({"operation": "display_identity", "name": "Built-in",
             "width": 1512, "height": 982, "recording_fps": 30}));
         assert_eq!(identity["result"]["detail"], "1512 × 982 · 30 FPS");
+        // Display on a display the platform cannot rate records at 60.
+        let identity = call(json!({"operation": "display_identity", "name": "Built-in",
+            "width": 1512, "height": 982, "recording_fps": 0, "display_id": "gone"}));
+        assert_eq!(identity["result"]["detail"], "1512 × 982 · 60 FPS");
         assert_eq!(call(json!({"operation": "nope"}))["ok"], false);
     }
 

@@ -7,7 +7,7 @@ use std::{
 };
 
 use captures_capture::CaptureMode;
-use captures_recording::MaxResolution;
+use captures_recording::{MATCH_DISPLAY_FPS, MaxResolution};
 use directories::{ProjectDirs, UserDirs};
 use global_hotkey::hotkey::HotKey;
 use serde::{Deserialize, Serialize};
@@ -542,7 +542,7 @@ pub fn validate(s: &AppSettings) -> Result<(), SettingsError> {
             return Err(SettingsError::Validation("shortcuts must be unique".into()));
         }
     }
-    if !matches!(s.recording.video_fps, 15 | 30 | 60)
+    if !matches!(s.recording.video_fps, MATCH_DISPLAY_FPS | 15 | 30 | 60)
         || !matches!(s.recording.gif_fps, 8..=30)
         || s.recording.gif_max_width < 320
         || !(64..=256).contains(&s.recording.gif_max_colors)
@@ -857,6 +857,14 @@ mod tests {
         let mut repair = load(&p).unwrap();
         repair.recording.video_fps = 30;
         assert_eq!(save(&p, &repair).unwrap().recording.video_fps, 30);
+        repair.recording.video_fps = MATCH_DISPLAY_FPS;
+        assert_eq!(
+            save(&p, &repair).unwrap().recording.video_fps,
+            MATCH_DISPLAY_FPS
+        );
+        // Settings keep the presets; only a recording resolves the display rate.
+        repair.recording.video_fps = 144;
+        assert!(save(&p, &repair).is_err());
     }
 
     #[test]
