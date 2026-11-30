@@ -46,6 +46,7 @@ pub(crate) mod controls;
 mod export_bar;
 mod inspector;
 mod layer_menu;
+mod layer_quick_bar;
 pub(crate) mod properties;
 mod sidebar_resize;
 mod text;
@@ -361,6 +362,9 @@ struct State {
     quick_bar: text_quick_bar::QuickBar,
     /// The layer the quick bar shows, while it is shown.
     quick_for: RefCell<Option<String>>,
+    /// Rotate, flip and opacity over a selected image, shape or drawing.
+    layer_bar: layer_quick_bar::LayerQuickBar,
+    layer_bar_for: RefCell<Option<String>>,
     properties: properties::Properties,
     /// The pointer over the canvas, for the brush ring and wheel zoom.
     pointer: Cell<Option<(f64, f64)>>,
@@ -888,6 +892,8 @@ pub fn build(
     text_overlay.add_overlay(&expand_action);
     let quick_bar = text_quick_bar::QuickBar::new();
     text_overlay.add_overlay(&quick_bar.root);
+    let layer_bar = layer_quick_bar::LayerQuickBar::new();
+    text_overlay.add_overlay(&layer_bar.root);
     text_overlay.set_hexpand(true);
     body.append(&text_overlay);
     let panel = gtk::Box::new(gtk::Orientation::Vertical, 0);
@@ -1174,6 +1180,8 @@ pub fn build(
         input_counter: Cell::default(),
         quick_bar,
         quick_for: RefCell::default(),
+        layer_bar,
+        layer_bar_for: RefCell::default(),
         last_press: Cell::default(),
         layer_marker: RefCell::default(),
         gesture_frame: RefCell::default(),
@@ -1699,6 +1707,12 @@ impl State {
     /// visible text layer under Select, while no inline input is open and
     /// nothing is being dragged.
     fn quick_bar_id(&self) -> Option<String> {
+        self.quick_layer(true)
+    }
+
+    /// The selected unlocked, visible layer a quick bar is for under Select:
+    /// a text layer (`text`), or an image, shape or drawing.
+    fn quick_layer(&self, text: bool) -> Option<String> {
         if *self.tool.borrow() != "v"
             || self.text_active()
             || self.gesture.borrow().is_some()
@@ -1714,14 +1728,43 @@ impl State {
             .elements
             .iter()
             .any(|element| {
-                matches!(element, Element::Text(text)
-                    if text.base.id == id && !text.base.locked && text.base.visible)
+                let base = element.base();
+                base.id == id
+                    && !base.locked
+                    && base.visible
+                    && matches!(element, Element::Text(_)) == text
             })
             .then_some(id)
     }
 
-    /// Show, fill or hide the quick bar (outside a snapshot).
+    /// Show, fill or hide the layer quick bar (outside a snapshot).
+    fn sync_layer_bar(&self) -> bool {
+        let id = self.quick_layer(false);
+        let element = id.as_ref().and_then(|id| {
+            self.presented
+                .borrow()
+                .as_ref()?
+                .document
+                .elements
+                .iter()
+                .find(|element| element.base().id == *id)
+                .cloned()
+        });
+        if let Some(element) = &element {
+            self.layer_bar.sync(element);
+        }
+        let shown = element.is_some();
+        *self.layer_bar_for.borrow_mut() = id.filter(|_| shown);
+        let changed = self.layer_bar.root.is_visible() != shown;
+        if changed {
+            self.layer_bar.root.set_visible(shown);
+        }
+        shown || changed
+    }
+
+    /// Show, fill or hide the quick bars (outside a snapshot).
     fn sync_quick_bar(&self) {
+        let layer_bar = self.sync_layer_bar();
         let id = self.quick_bar_id();
         let target = id.as_ref().and_then(|id| {
             let presented = self.presented.borrow();
@@ -1745,7 +1788,7 @@ impl State {
         if changed {
             self.quick_bar.root.set_visible(shown);
         }
-        if shown || changed {
+        if shown || changed || layer_bar {
             // Reallocate through `sync_expand`, which first hides an Expand
             // canvas action the new tool or selection no longer places; the
             // overlay would otherwise stretch it over the whole canvas.
@@ -1757,14 +1800,19 @@ impl State {
     /// (and its rotation grip), below it without room, inside the canvas.
     fn quick_bar_rect(&self) -> Option<gdk::Rectangle> {
         let id = self.quick_for.borrow().clone()?;
+        self.quick_rect_for(&id, self.quick_bar.size())
+    }
+
+    /// Where a quick bar of `(width, height)` sits over layer `id`.
+    fn quick_rect_for(&self, id: &str, (width, height): (i32, i32)) -> Option<gdk::Rectangle> {
         let presented = self.presented.borrow();
         let presented = presented.as_ref()?;
-        let outline = presented.outlines.get(&id).copied()?;
+        let outline = presented.outlines.get(id).copied()?;
         let rotation = presented
             .document
             .elements
             .iter()
-            .find(|element| element.base().id == id)?
+            .find(|element| element.base().id == *id)?
             .base()
             .rotation();
         let mut points = outline
@@ -1786,7 +1834,6 @@ impl State {
             (f64::MAX, f64::MAX, f64::MIN, f64::MIN),
             |(l, t, r, b), (x, y)| (l.min(*x), t.min(*y), r.max(*x), b.max(*y)),
         );
-        let (width, height) = self.quick_bar.size();
         let [x, y] = editor_chrome::text_quick_bar::place(
             [left, top, right - left, bottom - top],
             [f64::from(width), f64::from(height)],
@@ -3390,6 +3437,7 @@ impl State {
             if let Some(state) = weak.upgrade() {
                 state.finish();
                 state.sync_cursor();
+                state.sync_expand();
             }
         });
         self.canvas.add_controller(drag);
@@ -3430,6 +3478,10 @@ impl State {
                 }
                 if child == state.quick_bar.root.upcast_ref::<gtk::Widget>() {
                     return state.quick_bar_rect();
+                }
+                if child == state.layer_bar.root.upcast_ref::<gtk::Widget>() {
+                    let id = state.layer_bar_for.borrow().clone()?;
+                    return state.quick_rect_for(&id, state.layer_bar.size());
                 }
                 if !state.compare.owns(child) {
                     return state.text_field_rect();
@@ -3685,6 +3737,12 @@ impl State {
             }
         });
         let weak = Rc::downgrade(self);
+        self.layer_bar.connect(move |edit| {
+            if let Some(state) = weak.upgrade() {
+                state.property_edit(edit);
+            }
+        });
+        let weak = Rc::downgrade(self);
         self.properties.crop.apply.connect_clicked(move |_| {
             if let Some(state) = weak.upgrade() {
                 state.apply_crop();
@@ -3925,6 +3983,7 @@ impl State {
                     current: point,
                     shift,
                 });
+                self.sync_expand();
                 self.canvas.queue_draw();
                 return;
             }
@@ -3947,16 +4006,7 @@ impl State {
                 Gesture::Crop(drag)
             }
             "v" => {
-                let hit = self.presented.borrow().as_ref().and_then(|presented| {
-                    let scale = self.zoom_percent().unwrap_or(100.) / 100.;
-                    presented
-                        .document
-                        .hit_test(point, 4. / scale)
-                        .ok()
-                        .flatten()
-                        .filter(|element| !element.base().locked)
-                        .map(|element| element.base().id.clone())
-                });
+                let hit = self.select_hit(point);
                 *self.selected.borrow_mut() = hit.clone();
                 self.rebuild_selection();
                 match hit {
@@ -3989,7 +4039,13 @@ impl State {
                 },
             },
         };
+        if matches!(gesture, Gesture::Move { .. }) {
+            self.canvas.set_cursor_from_name(Some("move"));
+            self.canvas.set_tooltip_text(None);
+        }
         *self.gesture.borrow_mut() = Some(gesture);
+        // The Expand canvas action steps out of the way while dragging.
+        self.sync_expand();
         self.canvas.queue_draw();
     }
 
@@ -4393,8 +4449,63 @@ impl State {
             Some((_, None, point)) if self.shape_body_hit(&tool, point).is_some() => {
                 self.canvas.set_cursor_from_name(Some("move"));
             }
+            // Shipping: Select shows `move` over any layer it can drag.
+            _ if tool == "v" && point.is_some_and(|point| self.select_hit(point).is_some()) => {
+                self.canvas.set_cursor_from_name(Some("move"));
+            }
             _ => self.sync_cursor(),
         }
+    }
+
+    /// The unlocked layer a Select press at `point` grabs.
+    fn select_hit(&self, point: Point) -> Option<String> {
+        let scale = self.display_scale();
+        self.presented.borrow().as_ref().and_then(|presented| {
+            presented
+                .document
+                .hit_test(point, 4. / scale)
+                .ok()
+                .flatten()
+                .filter(|element| !element.base().locked)
+                .map(|element| element.base().id.clone())
+        })
+    }
+
+    /// The selected layer's outline as the canvas shows it right now: the
+    /// gesture's preview frame, offset by a move in progress.
+    fn live_outline(&self, id: &str, gesture: Option<&Gesture>) -> Option<[Point; 4]> {
+        let frame = self.gesture_frame.borrow();
+        let presented = self.presented.borrow();
+        let points = frame
+            .as_ref()
+            .and_then(|frame| frame.outlines.get(id))
+            .or_else(|| presented.as_ref()?.outlines.get(id))
+            .copied()?;
+        let (ox, oy) = match gesture {
+            Some(Gesture::Move { start, end, .. }) => (end.x - start.x, end.y - start.y),
+            _ => (0., 0.),
+        };
+        Some(points.map(|p| Point {
+            x: p.x + ox,
+            y: p.y + oy,
+        }))
+    }
+
+    /// The overflow of a layer being moved, resized or rotated past the
+    /// canvas edge, shown live instead of only after release.
+    fn live_expand(&self, gesture: Option<&Gesture>) -> Option<CanvasExpandPreview> {
+        let id = match gesture? {
+            Gesture::Move { id, .. } => id.clone(),
+            Gesture::Layer { id, drag, .. } if !matches!(drag, LayerDrag::Curve(_)) => id.clone(),
+            _ => return None,
+        };
+        let outline = self.live_outline(&id, gesture)?;
+        let (width, height) = self.document_size()?;
+        captures_app::editor_canvas::canvas_expand_for_bounds(
+            captures_app::editor_canvas::outline_bounds(&outline),
+            width,
+            height,
+        )
     }
 
     /// The selected layer's chrome: dashed bounds, grips, curve dots and the
@@ -4572,18 +4683,18 @@ impl State {
         self.canvas.queue_draw();
     }
 
-    /// Where the action sits: centred outside the largest overflow gap,
-    /// kept inside the canvas.
+    /// Where the action sits: just past the overflowing layer, beside the
+    /// largest overflow gap, kept inside the canvas.
     fn expand_rect(&self) -> Option<gdk::Rectangle> {
         let preview = self.expand_target()?;
-        let anchor = captures_app::editor_canvas::inset_anchor(
-            preview.anchor,
-            preview.anchor_edge,
-            captures_app::editor_canvas::EXPAND_ACTION_INSET / self.display_scale(),
-        );
-        let (x, y) = self.to_screen(anchor)?;
         let (_, natural) = self.expand_action.preferred_size();
         let (w, h) = (natural.width(), natural.height());
+        let center = captures_app::editor_canvas::expand_action_center(
+            &preview,
+            self.display_scale(),
+            [f64::from(w), f64::from(h)],
+        );
+        let (x, y) = self.to_screen(center)?;
         let (cw, ch) = (self.canvas.width(), self.canvas.height());
         let left = ((x as i32) - w / 2).clamp(4, (cw - w - 4).max(4));
         let top = ((y as i32) - h / 2).clamp(4, (ch - h - 4).max(4));
@@ -4702,14 +4813,17 @@ impl State {
         let gesture = self.gesture.borrow().clone();
         // Expand canvas: the overflow tint and, while the action is hovered,
         // the ghost of the grown canvas.
-        let expand = self.expand_target();
+        let live = self.live_expand(gesture.as_ref());
+        let armed = live.is_some() || self.expand_armed.get();
+        let idle_expand = self.expand_target();
+        let expand = live.or_else(|| idle_expand.clone());
         snapshot.push_clip(&graphene::Rect::new(0., 0., width, height));
         if let Some(preview) = &expand {
             canvas_chrome::expand(
                 snapshot,
                 preview,
                 &|point| self.to_screen(point),
-                self.expand_armed.get(),
+                armed,
                 accent,
             );
         }
@@ -4738,7 +4852,9 @@ impl State {
         snapshot.pop();
         // Gestures, tool and selection changes all redraw: follow them with
         // the quick bar once the snapshot is done.
-        if self.quick_bar_id() != *self.quick_for.borrow() {
+        if self.quick_bar_id() != *self.quick_for.borrow()
+            || self.quick_layer(false) != *self.layer_bar_for.borrow()
+        {
             let me = self.me.clone();
             glib::idle_add_local_once(move || {
                 if let Some(state) = me.upgrade() {
@@ -4746,7 +4862,7 @@ impl State {
                 }
             });
         }
-        let wanted = expand.and(self.selected.borrow().clone());
+        let wanted = idle_expand.and(self.selected.borrow().clone());
         if wanted != *self.expand_for.borrow() {
             // Widgets cannot change during a snapshot.
             let me = self.me.clone();

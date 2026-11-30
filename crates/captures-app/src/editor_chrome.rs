@@ -756,6 +756,59 @@ pub mod text_format {
 /// The quick format bar that floats over a selected text layer under Select:
 /// Font, Smaller / size / Larger, then the [`text_format`] buttons. It edits
 /// the same fields as the inspector, so the properties panel stays in sync.
+/// The quick bar over a selected image, shape or drawing under Select, the
+/// counterpart of [`text_quick_bar`]: Rotate left / right, Flip horizontal /
+/// vertical (images only), then Opacity. Placement is
+/// [`text_quick_bar::place`]; controls are [`text_quick_bar::CONTROL`] high.
+pub mod layer_quick_bar {
+    pub const LABEL: &str = "Layer quick actions";
+    pub const ROTATE_LEFT: &str = "Rotate left";
+    pub const ROTATE_RIGHT: &str = "Rotate right";
+    pub const FLIP_HORIZONTAL: &str = "Flip horizontal";
+    pub const FLIP_VERTICAL: &str = "Flip vertical";
+    pub const OPACITY: &str = "Opacity";
+    /// The opacity slider's and its readout's widths.
+    pub const OPACITY_WIDTH: f64 = 96.;
+    pub const READOUT_WIDTH: f64 = 40.;
+
+    /// A shape's or drawing's rotation after a quarter turn (images rotate
+    /// their pixels with `ImageTransform` instead), kept in (-π, π] and
+    /// snapped to exactly 0 so repeated turns stay tidy.
+    #[must_use]
+    pub fn quarter_turn(radians: f64, clockwise: bool) -> f64 {
+        let turned = radians
+            + if clockwise {
+                std::f64::consts::FRAC_PI_2
+            } else {
+                -std::f64::consts::FRAC_PI_2
+            };
+        let wrapped = turned.sin().atan2(turned.cos());
+        if wrapped.abs() < 1e-9 { 0. } else { wrapped }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use std::f64::consts::{FRAC_PI_2, PI};
+
+        #[test]
+        fn quarter_turns_wrap_and_return_to_zero() {
+            assert!((quarter_turn(0., true) - FRAC_PI_2).abs() < 1e-12);
+            assert!((quarter_turn(0., false) + FRAC_PI_2).abs() < 1e-12);
+            // Four clockwise turns come back to exactly 0.
+            let mut angle = 0.;
+            for _ in 0..4 {
+                angle = quarter_turn(angle, true);
+            }
+            assert_eq!(angle, 0.);
+            // Past π wraps to the negative side.
+            assert!((quarter_turn(PI, true) + FRAC_PI_2).abs() < 1e-12);
+            // A free angle turns by exactly a quarter.
+            assert!((quarter_turn(0.3, true) - (0.3 + FRAC_PI_2)).abs() < 1e-12);
+        }
+    }
+}
+
 pub mod text_quick_bar {
     pub const LABEL: &str = "Text options";
     pub const FONT: &str = "Font";

@@ -253,17 +253,20 @@ fn children(e: &Editor, id: Id) -> Vec<Id> {
             }
             list
         }
-        Id::QuickBar if e.quick_client_rect().is_some() => vec![
-            c(Target::Prop(Prop::Quick(Quick::Font))),
-            c(Target::Prop(Prop::Quick(Quick::Smaller))),
-            Id::QuickSize,
-            c(Target::Prop(Prop::Quick(Quick::Larger))),
-            c(Target::Prop(Prop::Quick(Quick::Format(0)))),
-            c(Target::Prop(Prop::Quick(Quick::Format(1)))),
-            c(Target::Prop(Prop::Quick(Quick::Format(2)))),
-            c(Target::Prop(Prop::Quick(Quick::Format(3)))),
-            c(Target::Prop(Prop::Quick(Quick::Format(4)))),
-        ],
+        Id::QuickBar if e.quick_client_rect().is_some() => {
+            // The text bar's or the layer bar's controls, whichever shows.
+            let mut list = Vec::new();
+            for part in crate::editor::QUICK_PARTS {
+                let target = Target::Prop(Prop::Quick(part));
+                if e.exists(target) {
+                    list.push(c(target));
+                    if part == Quick::Smaller {
+                        list.push(Id::QuickSize);
+                    }
+                }
+            }
+            list
+        }
         Id::ShapePicker | Id::ColorField(_) | Id::ModeGroup => e
             .prop_order()
             .into_iter()
@@ -393,7 +396,7 @@ fn name(e: &Editor, id: Id) -> String {
             .unwrap_or_default(),
         Id::BgMenu => editor_chrome::colors::CANVAS_BACKGROUND.into(),
         Id::Compare => captures_app::compression_compare::GROUP_LABEL.into(),
-        Id::QuickBar => editor_chrome::text_quick_bar::LABEL.into(),
+        Id::QuickBar => e.quick_label().into(),
         Id::QuickSize => e.quick_size_name(),
         Id::Menu => match e.open_menu_state() {
             Some((MenuKind::Style, _)) => e.style_label().into(),
@@ -449,6 +452,7 @@ fn control_type(e: &Editor, id: Id) -> UIA_CONTROLTYPE_ID {
         }
         Id::Root => UIA_WindowControlTypeId,
         Id::QuickBar => UIA_ToolBarControlTypeId,
+        Id::Control(Target::Prop(Prop::Quick(Quick::Opacity))) => UIA_SliderControlTypeId,
         Id::Banner
         | Id::CanvasGroup
         | Id::Zoom

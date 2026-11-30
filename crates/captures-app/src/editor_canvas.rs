@@ -16,6 +16,14 @@ use crate::editor::{
 pub const EXPAND_CANVAS: &str = "Expand canvas";
 /// Screen-pixel distance of the Expand canvas action outside the canvas edge.
 pub const EXPAND_ACTION_INSET: f64 = 22.;
+/// Screen pixels between an overflowing layer's far side and the Expand
+/// canvas action, so the action never covers the layer or its grips.
+pub const EXPAND_ACTION_GAP: f64 = 12.;
+/// The native Expand canvas glow on each crossed side: a short bloom and a
+/// thin bar, in screen pixels, without the image-drop snap's deep bloom or
+/// particles.
+pub const EXPAND_GLOW_DEPTH: f64 = 28.;
+pub const EXPAND_GLOW_BAR: f64 = 3.;
 
 /// Shipping Curve inspector copy.
 pub const CURVE_LABEL: &str = "Curve";
@@ -211,17 +219,24 @@ pub fn canvas_expand_preview_with(
         return Ok(None);
     }
     let bounds = element.painted_bounds_with(measure)?;
+    Ok(canvas_expand_for_bounds(bounds, width, height))
+}
+
+/// The overflow preview for any bounds: a committed layer's, or the live
+/// outline of one being moved, resized or rotated past the canvas edge.
+#[must_use]
+pub fn canvas_expand_for_bounds(
+    bounds: Rect,
+    width: f64,
+    height: f64,
+) -> Option<CanvasExpandPreview> {
     let edges = canvas_overflow_edges(bounds, width, height);
     if edges.is_empty() {
-        return Ok(None);
+        return None;
     }
-    let (Some(rect), Some((anchor, anchor_edge))) = (
-        preview_expanded_canvas_rect(bounds, width, height),
-        expand_action_anchor(bounds, width, height),
-    ) else {
-        return Ok(None);
-    };
-    Ok(Some(CanvasExpandPreview {
+    let rect = preview_expanded_canvas_rect(bounds, width, height)?;
+    let (anchor, anchor_edge) = expand_action_anchor(bounds, width, height)?;
+    Some(CanvasExpandPreview {
         edges,
         rect,
         gaps: canvas_overflow_gaps(bounds, width, height)
@@ -231,7 +246,63 @@ pub fn canvas_expand_preview_with(
         bounds,
         anchor,
         anchor_edge,
-    }))
+    })
+}
+
+/// The axis-aligned box around a selection outline.
+#[must_use]
+pub fn outline_bounds(outline: &[Point; 4]) -> Rect {
+    let (mut x0, mut y0, mut x1, mut y1) = (f64::MAX, f64::MAX, f64::MIN, f64::MIN);
+    for point in outline {
+        x0 = x0.min(point.x);
+        y0 = y0.min(point.y);
+        x1 = x1.max(point.x);
+        y1 = y1.max(point.y);
+    }
+    Rect {
+        x: x0,
+        y: y0,
+        width: x1 - x0,
+        height: y1 - y0,
+    }
+}
+
+/// The Expand canvas action's centre, in document units: beside the largest
+/// overflow gap, [`EXPAND_ACTION_GAP`] screen pixels past the grown canvas's
+/// side there, so it sits clear of the layer. `size` is the action's screen
+/// size; hosts still keep it inside their viewport.
+#[must_use]
+pub fn expand_action_center(
+    preview: &CanvasExpandPreview,
+    display_scale: f64,
+    size: [f64; 2],
+) -> Point {
+    let scale = display_scale.max(0.01);
+    let [w, h] = size;
+    let (along_x, along_y) = (
+        (EXPAND_ACTION_GAP + w / 2.) / scale,
+        (EXPAND_ACTION_GAP + h / 2.) / scale,
+    );
+    let ghost = preview.rect;
+    let anchor = preview.anchor;
+    match preview.anchor_edge {
+        CanvasEdge::Right => Point {
+            x: ghost.x + ghost.width + along_x,
+            ..anchor
+        },
+        CanvasEdge::Left => Point {
+            x: ghost.x - along_x,
+            ..anchor
+        },
+        CanvasEdge::Bottom => Point {
+            y: ghost.y + ghost.height + along_y,
+            ..anchor
+        },
+        CanvasEdge::Top => Point {
+            y: ghost.y - along_y,
+            ..anchor
+        },
+    }
 }
 
 impl Document {
@@ -935,6 +1006,45 @@ mod tests {
         assert_eq!(
             expand_action_anchor(corner, 100., 80.).unwrap(),
             (Point { x: 100., y: 76. }, CanvasEdge::Right)
+        );
+    }
+
+    #[test]
+    fn expand_action_sits_past_the_layer_on_its_largest_gap() {
+        // 40 units hang past the right edge of a 100 × 80 canvas.
+        let preview = canvas_expand_for_bounds(rect(60., 10., 80., 20.), 100., 80.).unwrap();
+        assert_eq!(preview.rect, rect(0., 0., 140., 80.));
+        // At 2× zoom a 100 × 28 action is 12 px past the layer, centred on the gap.
+        let center = expand_action_center(&preview, 2., [100., 28.]);
+        assert_eq!(
+            center,
+            Point {
+                x: 140. + 31.,
+                y: 20.
+            }
+        );
+        // Overflow off the top puts it above the grown canvas instead.
+        let top = canvas_expand_for_bounds(rect(10., -30., 20., 40.), 100., 80.).unwrap();
+        assert_eq!(top.anchor_edge, CanvasEdge::Top);
+        assert_eq!(
+            expand_action_center(&top, 1., [100., 28.]),
+            Point {
+                x: 20.,
+                y: -30. - 26.
+            }
+        );
+        assert_eq!(
+            canvas_expand_for_bounds(rect(10., 10., 20., 20.), 100., 80.),
+            None
+        );
+        assert_eq!(
+            outline_bounds(&[
+                Point { x: 5., y: -2. },
+                Point { x: 9., y: 1. },
+                Point { x: 6., y: 7. },
+                Point { x: 2., y: 4. },
+            ]),
+            rect(2., -2., 7., 9.)
         );
     }
 

@@ -189,7 +189,8 @@ final class EditorLayerQuickBar: NSView {
         opacity.tokens = tokens
         opacity.isContinuous = true
         opacity.target = self; opacity.action = #selector(opacityMoved)
-        opacity.setAccessibilityLabel("Opacity")
+        // Distinct from the inspector's "Opacity" and the layer card's "Layer opacity".
+        opacity.setAccessibilityLabel("Quick bar opacity")
         opacity.toolTip = "Opacity"
         addSubview(opacity)
         opacityValue.font = .capturesMonoDigits(ofSize: tokens.number("text-xs"), weight: .medium)

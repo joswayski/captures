@@ -9,8 +9,15 @@
 //! properties panel and the canvas stay in step. It hides while a layer is
 //! dragged, resized or rotated, while a label is being typed, and outside
 //! Select.
-use captures_app::editor::TextElement;
-use captures_app::editor_chrome::{text_format, text_quick_bar as bar};
+//!
+//! Over a selected image, shape or drawing the same card shows the layer
+//! quick bar (`captures_app::editor_chrome::layer_quick_bar`) instead:
+//! Rotate left / right, Flip horizontal / vertical (images), then Opacity.
+use captures_app::editor::{Element, ImageTransform, LayerEdit, TextElement};
+use captures_app::editor_chrome::{
+    layer_quick_bar as layer_bar, text_format, text_quick_bar as bar,
+};
+use captures_app::editor_session::Request;
 use windows::Win32::Graphics::Direct2D::*;
 use windows::core::*;
 
@@ -28,10 +35,16 @@ pub enum Quick {
     Larger,
     /// A Text format button: Bold, Italic, then `text_format::ALIGN`.
     Format(usize),
+    RotateLeft,
+    RotateRight,
+    FlipHorizontal,
+    FlipVertical,
+    /// The layer's opacity slider.
+    Opacity,
 }
 
-/// The bar's controls, in DOM order.
-pub const PARTS: [Quick; 3 + FORMATS] = [
+/// The bars' controls, in DOM order: the text bar's, then the layer bar's.
+pub const PARTS: [Quick; 3 + FORMATS + 5] = [
     Quick::Font,
     Quick::Smaller,
     Quick::Larger,
@@ -40,7 +53,25 @@ pub const PARTS: [Quick; 3 + FORMATS] = [
     Quick::Format(2),
     Quick::Format(3),
     Quick::Format(4),
+    Quick::RotateLeft,
+    Quick::RotateRight,
+    Quick::FlipHorizontal,
+    Quick::FlipVertical,
+    Quick::Opacity,
 ];
+
+/// The opacity slider's thumb, as the inspector's.
+const THUMB: f32 = 14.;
+
+/// Which bar shows.
+#[derive(Clone, Copy, PartialEq)]
+enum Kind {
+    Text,
+    /// Flip applies to images only.
+    Layer {
+        flips: bool,
+    },
+}
 
 /// Room for `--shadow-md` around the card.
 pub const BLEED: f32 = 24.;
@@ -50,6 +81,8 @@ pub const BLEED: f32 = 24.;
 enum Slot {
     Part(Quick),
     Size,
+    /// The opacity readout.
+    Readout,
     Separator,
 }
 
@@ -61,34 +94,60 @@ impl Quick {
             Quick::Smaller => 1,
             Quick::Larger => 2,
             Quick::Format(i) => 3 + i as i32,
+            Quick::RotateLeft => 3 + FORMATS as i32,
+            Quick::RotateRight => 4 + FORMATS as i32,
+            Quick::FlipHorizontal => 5 + FORMATS as i32,
+            Quick::FlipVertical => 6 + FORMATS as i32,
+            Quick::Opacity => 7 + FORMATS as i32,
         }
     }
 }
 
 /// The row, left to right: `(slot, x, width)`, bar-relative.
-fn slots() -> impl Iterator<Item = (Slot, f32, f32)> {
+fn slots(kind: Kind) -> Vec<(Slot, f32, f32)> {
     let control = bar::CONTROL as f32;
-    let row = [
-        (Slot::Part(Quick::Font), bar::FONT_WIDTH as f32),
-        (Slot::Separator, 1.),
-        (Slot::Part(Quick::Smaller), control),
-        (Slot::Size, bar::SIZE_WIDTH as f32),
-        (Slot::Part(Quick::Larger), control),
-        (Slot::Separator, 1.),
-    ]
-    .into_iter()
-    .chain((0..FORMATS).map(move |i| (Slot::Part(Quick::Format(i)), control)));
+    let row: Vec<(Slot, f32)> = match kind {
+        Kind::Text => [
+            (Slot::Part(Quick::Font), bar::FONT_WIDTH as f32),
+            (Slot::Separator, 1.),
+            (Slot::Part(Quick::Smaller), control),
+            (Slot::Size, bar::SIZE_WIDTH as f32),
+            (Slot::Part(Quick::Larger), control),
+            (Slot::Separator, 1.),
+        ]
+        .into_iter()
+        .chain((0..FORMATS).map(|i| (Slot::Part(Quick::Format(i)), control)))
+        .collect(),
+        Kind::Layer { flips } => {
+            let mut row = vec![
+                (Slot::Part(Quick::RotateLeft), control),
+                (Slot::Part(Quick::RotateRight), control),
+            ];
+            if flips {
+                row.push((Slot::Part(Quick::FlipHorizontal), control));
+                row.push((Slot::Part(Quick::FlipVertical), control));
+            }
+            row.extend([
+                (Slot::Separator, 1.),
+                (Slot::Part(Quick::Opacity), layer_bar::OPACITY_WIDTH as f32),
+                (Slot::Readout, layer_bar::READOUT_WIDTH as f32),
+            ]);
+            row
+        }
+    };
     let mut x = bar::PADDING as f32;
-    row.map(move |(slot, width)| {
-        let at = x;
-        x += width + bar::GAP as f32;
-        (slot, at, width)
-    })
+    row.into_iter()
+        .map(|(slot, width)| {
+            let at = x;
+            x += width + bar::GAP as f32;
+            (slot, at, width)
+        })
+        .collect()
 }
 
 /// The card's size: one row of controls inside its padding.
-fn bar_size() -> (f32, f32) {
-    let right = slots().last().map_or(0., |(_, x, w)| x + w);
+fn bar_size(kind: Kind) -> (f32, f32) {
+    let right = slots(kind).last().map_or(0., |(_, x, w)| x + w);
     let pad = bar::PADDING as f32;
     (right + pad, bar::CONTROL as f32 + 2. * pad)
 }
@@ -116,10 +175,133 @@ impl Editor {
         self.selected_text().filter(|text| text.base.visible)
     }
 
+    /// The image, shape or drawing the layer bar is for, under the same
+    /// conditions: selected, visible and unlocked.
+    pub(super) fn quick_layer(&self) -> Option<&Element> {
+        if self.tool != "v"
+            || self.inline.is_some()
+            || self.gesture.is_some()
+            || self.held_outline.is_some()
+        {
+            return None;
+        }
+        let id = self.selected.as_ref()?;
+        self.presented.as_ref()?.document.elements.iter().find(|e| {
+            let base = e.base();
+            base.id == *id && base.visible && !base.locked && !matches!(e, Element::Text(_))
+        })
+    }
+
+    fn quick_kind(&self) -> Option<Kind> {
+        if self.quick_text().is_some() {
+            return Some(Kind::Text);
+        }
+        self.quick_layer().map(|e| Kind::Layer {
+            flips: matches!(e, Element::Image(_)),
+        })
+    }
+
+    /// The opacity the layer bar shows: a drag's value, else the layer's.
+    pub(super) fn quick_opacity(&self) -> f64 {
+        self.quick_opacity_drag.unwrap_or_else(|| {
+            self.quick_layer()
+                .map_or(100., |e| e.base().opacity.round())
+        })
+    }
+
+    /// A press or drag on the opacity slider at client `x`.
+    pub(super) fn quick_opacity_at(&mut self, x: f32) {
+        let r = self.target_rect(Target::Prop(Prop::Quick(Quick::Opacity)));
+        let p = ((x - r.x - THUMB / 2.) / (r.w - THUMB).max(1.)).clamp(0., 1.);
+        self.set_quick_opacity(f64::from(p * 100.), true);
+    }
+
+    /// Set the layer's opacity, folded into one undo step per drag as the
+    /// layer card's is; `live` while a drag continues.
+    pub(super) fn set_quick_opacity(&mut self, value: f64, live: bool) {
+        let value = value.round().clamp(0., 100.);
+        let Some(id) = self.quick_layer().map(|e| e.base().id.clone()) else {
+            self.quick_opacity_drag = None;
+            return;
+        };
+        let changed = value != self.quick_opacity();
+        self.quick_opacity_drag = live.then_some(value);
+        if changed {
+            self.submit_live(Request::Live {
+                key: format!("{id}:layer-opacity"),
+                request: Box::new(Request::Layer {
+                    id,
+                    edit: LayerEdit::Opacity { opacity: value },
+                }),
+            });
+        }
+        let prop = Prop::Quick(Quick::Opacity);
+        self.events.push(Event::Value(Target::Prop(prop)));
+        self.prop_dirty(prop);
+        self.nodes[self.quick_node].dirty = true;
+    }
+
+    /// Arrow, Page and Home/End keys on the focused opacity slider.
+    pub(super) fn quick_opacity_key(&mut self, vk: u16) -> bool {
+        use windows::Win32::UI::Input::KeyboardAndMouse::*;
+        let value = self.quick_opacity();
+        let next = match VIRTUAL_KEY(vk) {
+            VK_LEFT | VK_DOWN => value - 1.,
+            VK_RIGHT | VK_UP => value + 1.,
+            VK_PRIOR => value + 10.,
+            VK_NEXT => value - 10.,
+            VK_HOME => 0.,
+            VK_END => 100.,
+            _ => return false,
+        };
+        self.set_quick_opacity(next, false);
+        true
+    }
+
+    /// Rotate, or for images flip, the layer bar's layer: one undo step.
+    fn quick_transform(&mut self, part: Quick) {
+        let Some(element) = self.quick_layer() else {
+            return;
+        };
+        let id = element.base().id.clone();
+        let clockwise = part == Quick::RotateRight;
+        let edit = match (element, part) {
+            (Element::Image(_), Quick::RotateLeft | Quick::RotateRight) => {
+                LayerEdit::ImageTransform {
+                    transform: if clockwise {
+                        ImageTransform::RotateClockwise
+                    } else {
+                        ImageTransform::RotateCounterclockwise
+                    },
+                }
+            }
+            (Element::Image(_), Quick::FlipHorizontal) => LayerEdit::ImageTransform {
+                transform: ImageTransform::FlipHorizontal,
+            },
+            (Element::Image(_), Quick::FlipVertical) => LayerEdit::ImageTransform {
+                transform: ImageTransform::FlipVertical,
+            },
+            (_, Quick::RotateLeft | Quick::RotateRight) => LayerEdit::Rotate {
+                radians: layer_bar::quarter_turn(element.base().rotation(), clockwise),
+            },
+            _ => return,
+        };
+        self.submit(Request::Layer { id, edit });
+    }
+
+    /// The bar's accessible name.
+    pub fn quick_label(&self) -> &'static str {
+        if self.quick_text().is_some() {
+            bar::LABEL
+        } else {
+            layer_bar::LABEL
+        }
+    }
+
     /// The card in well DIPs: `text_quick_bar::place` around the selection
     /// box and the rotate grip above it, so the bar never covers the grip.
     pub(super) fn quick_rect(&self) -> Option<Rect> {
-        self.quick_text()?;
+        let kind = self.quick_kind()?;
         let mut points: Vec<(f32, f32)> = self
             .selection_outline()?
             .iter()
@@ -142,7 +324,7 @@ impl Editor {
             x1 = x1.max(x);
             y1 = y1.max(y);
         }
-        let (w, h) = bar_size();
+        let (w, h) = bar_size(kind);
         let [x, y] = bar::place(
             [x0, y0, x1 - x0, y1 - y0].map(f64::from),
             [w, h].map(f64::from),
@@ -167,7 +349,8 @@ impl Editor {
         let Some(card) = self.quick_client_rect() else {
             return Rect::default();
         };
-        slots()
+        slots(Kind::Text)
+            .into_iter()
             .find(|(slot, ..)| *slot == Slot::Size)
             .map_or_else(Rect::default, |(_, x, w)| {
                 let pad = bar::PADDING as f32;
@@ -189,29 +372,29 @@ impl Editor {
 
     /// A control's rect, bar-relative, while the bar shows.
     pub(super) fn quick_part_rect(&self, part: Quick) -> Option<Rect> {
-        self.quick_text()?;
-        let (_, x, w) = slots().find(|(slot, ..)| *slot == Slot::Part(part))?;
+        let kind = self.quick_kind()?;
+        let (_, x, w) = slots(kind)
+            .into_iter()
+            .find(|(slot, ..)| *slot == Slot::Part(part))?;
         let pad = bar::PADDING as f32;
         Some(Rect::new(x, pad, w, bar::CONTROL as f32))
     }
 
     /// Smaller and Larger stop at the ends of the size ladder.
     pub fn quick_enabled(&self, part: Quick) -> bool {
-        let Some(text) = self.quick_text() else {
-            return false;
-        };
         match part {
-            Quick::Smaller | Quick::Larger => {
+            Quick::Smaller | Quick::Larger => self.quick_text().is_some_and(|text| {
                 bar::step(text.font_size, part == Quick::Larger) != text.font_size
-            }
-            Quick::Font | Quick::Format(_) => true,
+            }),
+            Quick::Font | Quick::Format(_) => self.quick_text().is_some(),
+            _ => self.quick_layer().is_some(),
         }
     }
 
     pub fn quick_pressed(&self, part: Quick) -> Option<bool> {
         match part {
             Quick::Format(i) => Some(self.format_on(i)),
-            Quick::Font | Quick::Smaller | Quick::Larger => None,
+            _ => None,
         }
     }
 
@@ -221,12 +404,24 @@ impl Editor {
             Quick::Smaller => bar::SMALLER,
             Quick::Larger => bar::LARGER,
             Quick::Format(i) => Editor::format_name(i),
+            Quick::RotateLeft => layer_bar::ROTATE_LEFT,
+            Quick::RotateRight => layer_bar::ROTATE_RIGHT,
+            Quick::FlipHorizontal => layer_bar::FLIP_HORIZONTAL,
+            Quick::FlipVertical => layer_bar::FLIP_VERTICAL,
+            Quick::Opacity => layer_bar::OPACITY,
         }
     }
 
     /// A press or Enter on a control: the inspector's edit for it.
     pub(super) fn activate_quick(&mut self, part: Quick) {
         match part {
+            Quick::RotateLeft
+            | Quick::RotateRight
+            | Quick::FlipHorizontal
+            | Quick::FlipVertical => {
+                self.quick_transform(part);
+            }
+            Quick::Opacity => {}
             Quick::Font => self.toggle_menu(MenuKind::QuickFont),
             Quick::Smaller | Quick::Larger => {
                 let Some(current) = self.selected_text().map(|t| t.font_size) else {
@@ -271,21 +466,30 @@ impl Editor {
             return;
         };
         self.set_rect(node, card);
-        // The card draws the size readout.
-        let size = self.selected_text().map(|t| t.font_size);
-        if self.quick_drawn != size {
-            self.quick_drawn = size;
+        // The card draws the size or opacity readout.
+        let drawn = match self.quick_kind() {
+            Some(Kind::Text) => self.selected_text().map(|t| (0, t.font_size)),
+            Some(Kind::Layer { flips }) => Some((1 + u8::from(flips), self.quick_opacity())),
+            None => None,
+        };
+        if self.quick_drawn != drawn {
+            // Text and layer bars hold different controls.
+            if self.quick_drawn.map(|d| d.0) != drawn.map(|d| d.0) {
+                self.events.push(Event::Structure);
+            }
+            self.quick_drawn = drawn;
             self.nodes[node].dirty = true;
         }
         for part in PARTS {
             let layered = self.layered(Target::Prop(Prop::Quick(part)));
-            if let Some(r) = self.quick_part_rect(part) {
+            let r = self.quick_part_rect(part);
+            if let Some(r) = r {
                 self.set_rect(layered.base, r);
                 let inner = Rect::new(0., 0., r.w, r.h);
                 self.set_rect(layered.lit, inner);
                 self.set_rect(layered.ring, inner);
             }
-            self.set_visible(layered.base, true);
+            self.set_visible(layered.base, r.is_some());
         }
         // An open Font list follows its trigger.
         if self.menu_open(MenuKind::QuickFont) {
@@ -305,7 +509,10 @@ impl Editor {
         gfx::fill_round(dc, all, radius, t.color("surface-raised"))?;
         gfx::border(dc, all, radius, 1., t.color("border-subtle"))?;
         let inset = bar::PADDING as f32 + 4.;
-        for (slot, x, width) in slots() {
+        let Some(kind) = self.quick_kind() else {
+            return Ok(());
+        };
+        for (slot, x, width) in slots(kind) {
             match slot {
                 Slot::Separator => gfx::fill(
                     dc,
@@ -323,6 +530,17 @@ impl Editor {
                         x + ((width - text.width) / 2.).round(),
                         ((h - text.height) / 2.).round(),
                         t.color("text"),
+                    )?;
+                }
+                Slot::Readout => {
+                    let label = format!("{}%", self.quick_opacity());
+                    let text = self.g.text(t, Style::Button, &label, 1e4)?;
+                    gfx::text(
+                        dc,
+                        &text,
+                        x + (width - text.width).round(),
+                        ((h - text.height) / 2.).round(),
+                        t.color("text-muted"),
                     )?;
                 }
                 Slot::Part(_) => {}
@@ -353,15 +571,39 @@ impl Editor {
                     2.,
                     t.color_alpha("theme-accent", 0.55),
                 ),
-                Quick::Smaller | Quick::Larger | Quick::Format(_) => {
-                    gfx::ring(dc, all, t.n("r-md"), 2., 4., c("theme-accent"))
+                Quick::Opacity => {
+                    let x = (w - THUMB) * (self.quick_opacity() / 100.).clamp(0., 1.) as f32;
+                    let thumb = rect(x, h / 2. - THUMB / 2., x + THUMB, h / 2. + THUMB / 2.);
+                    gfx::ring(dc, thumb, THUMB / 2., 0., 2., c("theme-accent"))
                 }
+                _ => gfx::ring(dc, all, t.n("r-md"), 2., 4., c("theme-accent")),
             };
         }
         match part {
             Quick::Font => self.draw_select(dc, MenuKind::QuickFont, layer, (w, h)),
             Quick::Format(index) => self.draw_format(dc, index, layer, (w, h)),
-            Quick::Smaller | Quick::Larger => {
+            Quick::Opacity => {
+                // `.range-slider`: a 4 px track filled to a 14 px raised thumb.
+                if layer != Layer::Base {
+                    return Ok(());
+                }
+                let p = (self.quick_opacity() / 100.).clamp(0., 1.) as f32;
+                let mid = (h / 2.).round();
+                gfx::fill_round(dc, rect(0., mid - 2., w, mid + 2.), 2., c("n-6"))?;
+                let x = (w - THUMB) * p;
+                if p > 0. {
+                    gfx::fill_round(
+                        dc,
+                        rect(0., mid - 2., x + THUMB / 2., mid + 2.),
+                        2.,
+                        c("theme-accent"),
+                    )?;
+                }
+                let thumb = rect(x, mid - THUMB / 2., x + THUMB, mid + THUMB / 2.);
+                gfx::fill_round(dc, thumb, THUMB / 2., c("surface-raised"))?;
+                gfx::border(dc, thumb, THUMB / 2., 1., c("border-strong"))
+            }
+            _ => {
                 // An unpressed format button with the shipping icon.
                 let radius = t.n("r-sm");
                 let ink = if layer == Layer::Lit {
@@ -374,10 +616,13 @@ impl Editor {
                     c("text-muted")
                 };
                 let size = text_format::ICON as f32;
-                let icon = if part == Quick::Larger {
-                    "plus"
-                } else {
-                    "minus"
+                let icon = match part {
+                    Quick::Larger => "plus",
+                    Quick::Smaller => "minus",
+                    Quick::RotateLeft => "rotate-counterclockwise",
+                    Quick::RotateRight => "rotate-clockwise",
+                    Quick::FlipHorizontal => "flip-horizontal",
+                    _ => "flip-vertical",
                 };
                 gfx::icon(
                     dc,

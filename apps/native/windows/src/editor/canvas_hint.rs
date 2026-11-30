@@ -9,10 +9,10 @@
 //! the breathing and particle animations are omitted, as GTK omits them.
 use captures_app::editor::{LayerEdit, Point, Rect as DocRect};
 use captures_app::editor_canvas::{
-    CanvasEdge, CanvasExpandPreview, CanvasTrimPreview, EXPAND_ACTION_INSET, EXPAND_CANVAS,
-    SNAP_BLOOM, SNAP_BLOOM_STOPS, SNAP_EDGE_BAR, TRIM_BLOOM, TRIM_BLOOM_STOPS, TRIM_EDGE_BAR,
-    TRIM_KEEP_ALPHA, TRIM_KEEP_GLOW_ALPHA, TRIM_KEEP_RADIUS, TRIM_KEEP_WIDTH, TRIM_REGION_ALPHA,
-    TRIM_RGB, inset_anchor,
+    self as editor_canvas, CanvasEdge, CanvasExpandPreview, CanvasTrimPreview, EXPAND_CANVAS,
+    EXPAND_GLOW_BAR, EXPAND_GLOW_DEPTH, SNAP_BLOOM_STOPS, TRIM_BLOOM, TRIM_BLOOM_STOPS,
+    TRIM_EDGE_BAR, TRIM_KEEP_ALPHA, TRIM_KEEP_GLOW_ALPHA, TRIM_KEEP_RADIUS, TRIM_KEEP_WIDTH,
+    TRIM_REGION_ALPHA, TRIM_RGB,
 };
 use captures_app::editor_session::Request;
 use windows::Win32::Graphics::Direct2D::Common::*;
@@ -21,7 +21,7 @@ use windows::Win32::Graphics::DirectWrite::*;
 use windows::core::*;
 
 use super::import::hint_bloom;
-use super::{Editor, Layer, Target};
+use super::{Editor, Gesture, Layer, Target};
 use crate::gfx::{self, Style, rect};
 use crate::scene::Rect;
 
@@ -223,7 +223,8 @@ impl Editor {
 
 /// `.screenshot-drop-snap-guide::after` / `.screenshot-canvas-expand-edge::after`
 /// glows.
-const SNAP_HALO: &[(f32, f32)] = &[(8., 0.95), (20., 0.65), (36., 0.4)];
+/// The Expand canvas side's soft glows: blur and alpha.
+const EXPAND_HALO: &[(f32, f32)] = &[(3., 0.3), (8., 0.14), (16., 0.06)];
 
 impl Editor {
     /// The layer the Expand canvas action is for: the selected, visible
@@ -254,23 +255,43 @@ impl Editor {
     }
 
     /// The action in well DIPs: `padding: s-2 s-4` around the label, centred
-    /// `EXPAND_ACTION_INSET` screen pixels outside the largest overflow gap.
+    /// `EXPAND_ACTION_GAP` screen pixels past the layer beside its largest gap.
     pub(super) fn expand_rect(&self) -> Option<Rect> {
         let (_, preview) = self.expand_target()?;
         let scale = self.zoom_percent()? / 100.;
-        let anchor = inset_anchor(
-            preview.anchor,
-            preview.anchor_edge,
-            EXPAND_ACTION_INSET / scale.max(0.01),
-        );
-        let (x, y) = self.to_well(anchor)?;
         let label = self.expand_label()?;
         let mut metrics = DWRITE_TEXT_METRICS::default();
         unsafe { label.layout.GetMetrics(&mut metrics) }.ok()?;
         let t = &self.t;
         let w = (metrics.widthIncludingTrailingWhitespace + 2. * t.n("s-4")).ceil();
         let h = (t.n("text-xs") * t.n("leading-tight") + 2. * t.n("s-2")).ceil();
-        Some(Rect::new((x - w / 2.).round(), (y - h / 2.).round(), w, h))
+        // Just past the overflowing layer, so it never covers it or its grips.
+        let center =
+            editor_canvas::expand_action_center(preview, scale, [f64::from(w), f64::from(h)]);
+        let (x, y) = self.to_well(center)?;
+        // Kept inside the canvas well.
+        let (ww, wh) = (self.l.well.w, self.l.well.h);
+        let left = (x - w / 2.).round().clamp(4., (ww - w - 4.).max(4.));
+        let top = (y - h / 2.).round().clamp(4., (wh - h - 4.).max(4.));
+        Some(Rect::new(left, top, w, h))
+    }
+
+    /// The overflow of a layer being moved, resized or rotated past the
+    /// canvas edge, shown live instead of only after release.
+    fn live_expand(&self) -> Option<CanvasExpandPreview> {
+        if !matches!(
+            self.gesture,
+            Some(Gesture::Move { .. } | Gesture::Resize { .. } | Gesture::Rotate { .. })
+        ) {
+            return None;
+        }
+        let outline = self.selection_outline()?;
+        let (width, height) = self.document_size()?;
+        editor_canvas::canvas_expand_for_bounds(
+            editor_canvas::outline_bounds(&outline),
+            width,
+            height,
+        )
     }
 
     /// Hovering the action arms the ghost (shipping's `expandButtonHover`).
@@ -325,7 +346,11 @@ impl Editor {
     /// dashed ghost of the grown canvas with a bloom outside every crossed
     /// edge.
     pub(super) fn draw_expand_hint(&self, dc: &ID2D1DeviceContext) -> Result<()> {
-        let Some((_, preview)) = self.expand_target() else {
+        let live = self.live_expand();
+        let Some(preview) = live
+            .as_ref()
+            .or_else(|| self.expand_target().map(|(_, preview)| preview))
+        else {
             return Ok(());
         };
         let accent = self.t.color("theme-accent");
@@ -340,7 +365,7 @@ impl Editor {
             gfx::fill(dc, r, tint(0.16))?;
             gfx::border(dc, r, 0., 1., tint(0.5))?;
         }
-        if !self.expand_armed() {
+        if live.is_none() && !self.expand_armed() {
             return Ok(());
         }
         let Some(ghost) = self.well_rect(preview.rect) else {
@@ -348,10 +373,10 @@ impl Editor {
         };
         let light = Light {
             color: accent,
-            bar: SNAP_EDGE_BAR as f32,
-            depth: SNAP_BLOOM as f32,
-            stops: SNAP_BLOOM_STOPS,
-            halo: SNAP_HALO,
+            bar: EXPAND_GLOW_BAR as f32,
+            depth: EXPAND_GLOW_DEPTH as f32,
+            stops: SNAP_BLOOM_STOPS.map(|(at, alpha)| (at, alpha * 0.55)),
+            halo: EXPAND_HALO,
         };
         for edge in &preview.edges {
             edge_light(dc, ghost, *edge, &light)?;

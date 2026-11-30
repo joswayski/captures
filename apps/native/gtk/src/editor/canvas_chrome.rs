@@ -11,10 +11,9 @@ use captures_app::editor::{
     Element, Point, ResizeHandle, TextMeasurer, rotation_angle, rotation_handle,
 };
 use captures_app::editor_canvas::{
-    self, CanvasEdge, CanvasExpandPreview, CanvasTrimPreview, CurveHandle, SNAP_BLOOM,
-    SNAP_BLOOM_OVERHANG, SNAP_BLOOM_STOPS, SNAP_EDGE_BAR, TRIM_BLOOM, TRIM_BLOOM_STOPS,
-    TRIM_EDGE_BAR, TRIM_KEEP_ALPHA, TRIM_KEEP_GLOW_ALPHA, TRIM_KEEP_RADIUS, TRIM_KEEP_WIDTH,
-    TRIM_REGION_ALPHA, TRIM_RGB,
+    self, CanvasEdge, CanvasExpandPreview, CanvasTrimPreview, CurveHandle, SNAP_BLOOM_OVERHANG,
+    SNAP_BLOOM_STOPS, SNAP_EDGE_BAR, TRIM_BLOOM, TRIM_BLOOM_STOPS, TRIM_EDGE_BAR, TRIM_KEEP_ALPHA,
+    TRIM_KEEP_GLOW_ALPHA, TRIM_KEEP_RADIUS, TRIM_KEEP_WIDTH, TRIM_REGION_ALPHA, TRIM_RGB,
 };
 use captures_app::editor_session::{ImageDropGuide, ImportPlacement};
 use gtk::prelude::*;
@@ -308,8 +307,9 @@ pub(super) fn curve(
 }
 
 /// The Expand canvas overflow, in screen pixels: an accent tint over each
-/// off-canvas gap and, when `armed` (the action is hovered), the dashed
-/// ghost of the grown canvas with a bloom outside every crossed edge.
+/// off-canvas gap and, when `armed` (the action is hovered, or a layer is
+/// being dragged past the edge), the dashed ghost of the grown canvas with a
+/// short soft glow outside every crossed edge.
 pub(super) fn expand(
     snapshot: &gtk::Snapshot,
     preview: &CanvasExpandPreview,
@@ -347,11 +347,11 @@ pub(super) fn expand(
     let crossed = |edge| preview.edges.contains(&edge);
     let glow = Glow {
         color: accent,
-        stops: SNAP_BLOOM_STOPS,
-        depth: SNAP_BLOOM,
+        stops: SNAP_BLOOM_STOPS.map(|(offset, alpha)| (offset, alpha * 0.55)),
+        depth: editor_canvas::EXPAND_GLOW_DEPTH,
         overhang: 0.,
-        bar: SNAP_EDGE_BAR,
-        halo: SNAP_HALO,
+        bar: editor_canvas::EXPAND_GLOW_BAR,
+        halo: EXPAND_HALO,
     };
     for edge in &preview.edges {
         bloom(snapshot, (x, y, w, h), *edge, &glow);
@@ -389,6 +389,9 @@ struct Glow {
     /// The pill's `box-shadow` glows: blur radius and alpha.
     halo: &'static [(f32, f32)],
 }
+
+/// The Expand canvas side's softer glows.
+const EXPAND_HALO: &[(f32, f32)] = &[(3., 0.3), (8., 0.14), (16., 0.06)];
 
 /// `.screenshot-drop-snap-guide::after` / `.screenshot-canvas-expand-edge::after`
 /// glows.

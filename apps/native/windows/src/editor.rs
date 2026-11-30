@@ -89,7 +89,7 @@ pub use menu::MenuKind;
 pub use props::{
     CUSTOM, Check, Field, Note, Num, Prop, Range, Row, bounds as range_bounds, range_text,
 };
-pub use quick_bar::Quick;
+pub use quick_bar::{PARTS as QUICK_PARTS, Quick};
 
 /// `.screenshot-editor { min-width: 860px; min-height: 600px }`; GTK's default.
 pub const SIZE: (f32, f32) = (1280., 840.);
@@ -868,7 +868,10 @@ pub struct Editor {
     expand_shown: Option<(captures_app::editor_canvas::CanvasExpandPreview, bool)>,
     /// The quick format bar's card and the text size it last drew.
     quick_node: usize,
-    quick_drawn: Option<f64>,
+    /// What the quick bar card last drew: its kind and readout.
+    quick_drawn: Option<(u8, f64)>,
+    /// The layer bar's opacity while its slider is dragged.
+    quick_opacity_drag: Option<f64>,
     motions: Vec<Motion>,
     dcomp: Option<IDCompositionDesktopDevice>,
     _target: Option<IDCompositionTarget>,
@@ -1578,6 +1581,7 @@ impl Editor {
             expand_shown: None,
             quick_node: 0,
             quick_drawn: None,
+            quick_opacity_drag: None,
             motions: Vec::new(),
             dcomp: None,
             _target: None,
@@ -2505,6 +2509,21 @@ impl Editor {
         }
         self.refresh(false);
         self.need = true;
+    }
+
+    /// Whether a Select press at client `(x, y)` grabs an unlocked layer.
+    fn hover_layer(&self, x: f32, y: f32) -> bool {
+        let (Some(point), Some(presented)) = (self.to_document(x, y), self.presented.as_ref())
+        else {
+            return false;
+        };
+        let scale = self.zoom_percent().unwrap_or(100.) / 100.;
+        presented
+            .document
+            .hit_test(point, 4. / scale)
+            .ok()
+            .flatten()
+            .is_some_and(|element| !element.base().locked)
     }
 
     /// The selected layer as the session last presented it.
@@ -4163,6 +4182,12 @@ impl Editor {
         if let Some(Target::Prop(Prop::Range(range))) = self.focus
             && !ctrl
             && self.range_key(range, vk.0)
+        {
+            return true;
+        }
+        if self.focus == Some(Target::Prop(Prop::Quick(Quick::Opacity)))
+            && !ctrl
+            && self.quick_opacity_key(vk.0)
         {
             return true;
         }
@@ -6020,6 +6045,9 @@ impl Editor {
             }
             WM_KILLFOCUS => {
                 self.pressed = None;
+                if let Some(value) = self.quick_opacity_drag {
+                    self.set_quick_opacity(value, false);
+                }
                 if let Some((range, value)) = self.range_drag {
                     self.set_range(range, value, false);
                 }
@@ -6054,6 +6082,8 @@ impl Editor {
                     self.set_range(range, value, true);
                 } else if self.slider_drag {
                     self.slide_to(x);
+                } else if self.quick_opacity_drag.is_some() {
+                    self.quick_opacity_at(x);
                 } else if self.text_drag && self.rename.is_some() {
                     self.rename_point(x, false, true);
                 } else if self.row_drag.is_some() {
@@ -6167,6 +6197,12 @@ impl Editor {
                         self.slider_drag = true;
                         self.slide_to(x);
                     }
+                    Some(target @ Target::Prop(Prop::Quick(Quick::Opacity)))
+                        if self.enabled(target) =>
+                    {
+                        self.set_focus(Some(target), false);
+                        self.quick_opacity_at(x);
+                    }
                     Some(target @ Target::Prop(Prop::Range(range))) => {
                         self.set_focus(Some(target), false);
                         // The caption is part of the label; only the slider drags.
@@ -6248,6 +6284,9 @@ impl Editor {
                 if let Some((range, value)) = self.range_drag {
                     self.set_range(range, value, false);
                 }
+                if let Some(value) = self.quick_opacity_drag {
+                    self.set_quick_opacity(value, false);
+                }
                 if self.gesture.is_some() {
                     self.finish();
                     self.sync_compare();
@@ -6325,8 +6364,26 @@ impl Editor {
                     }
                     return Some(LRESULT(1));
                 }
+                let resize = |handle: ResizeHandle| match handle {
+                    ResizeHandle::N | ResizeHandle::S => IDC_SIZENS,
+                    ResizeHandle::E | ResizeHandle::W => IDC_SIZEWE,
+                    ResizeHandle::Nw | ResizeHandle::Se => IDC_SIZENWSE,
+                    _ => IDC_SIZENESW,
+                };
                 let cursor = match self.pointer {
                     _ if self.divider_drag.is_some() => IDC_SIZEWE,
+                    // A drag keeps its cursor wherever the pointer goes.
+                    _ if matches!(self.gesture, Some(Gesture::Move { .. })) => IDC_SIZEALL,
+                    _ if let Some(Gesture::Resize { handle, .. }) = &self.gesture => {
+                        resize(*handle)
+                    }
+                    _ if matches!(
+                        self.gesture,
+                        Some(Gesture::Rotate { .. } | Gesture::Curve { .. })
+                    ) =>
+                    {
+                        IDC_HAND
+                    }
                     Some((x, y)) if self.menu.is_some_and(|m| m.rect.contains(x, y)) => IDC_HAND,
                     Some((x, y)) => match self.hit(x, y) {
                         Some(Target::Divider) => IDC_SIZEWE,
@@ -6372,12 +6429,11 @@ impl Editor {
                         }
                         None if self.l.well.contains(x, y) => {
                             match self.to_document(x, y).and_then(|p| self.handle_at(p)) {
-                                Some(ResizeHandle::N | ResizeHandle::S) => IDC_SIZENS,
-                                Some(ResizeHandle::E | ResizeHandle::W) => IDC_SIZEWE,
-                                Some(ResizeHandle::Nw | ResizeHandle::Se) => IDC_SIZENWSE,
-                                Some(_) => IDC_SIZENESW,
+                                Some(handle) => resize(handle),
                                 None if self.tool == "t" => IDC_IBEAM,
                                 None if self.tool != "v" => IDC_CROSS,
+                                // Shipping: Select shows `move` over a layer it can drag.
+                                None if self.hover_layer(x, y) => IDC_SIZEALL,
                                 None => IDC_ARROW,
                             }
                         }
