@@ -696,7 +696,9 @@ final class CaptureNoteLink: NSButton {
         // Shipping `ExternalPreferenceIcon`: an open box with an outward
         // arrow, tucked after the text and raised to its top right like an
         // external link (the glyph's top sits just above the cap height).
-        let origin = NSPoint(x: Self.padding.width + ceil(size.width) + Self.iconGap, y: textY)
+        // From the text's exact advance (snapped to half a point), not the
+        // rounded-up width, so the gap doesn't vary by up to 1 pt per string.
+        let origin = NSPoint(x: ((Self.padding.width + size.width + Self.iconGap) * 2).rounded() / 2, y: textY)
         (active ? tokens.color("theme-accent-text-strong")
             : tokens.color("glass-text-subtle").withAlphaComponent(0.72)).setStroke()
         // Shipping's 1.6-unit stroke on a 16-unit viewBox becomes 2.4/24.
