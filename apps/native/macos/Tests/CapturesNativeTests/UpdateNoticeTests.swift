@@ -46,16 +46,24 @@ final class UpdateNoticeTests: XCTestCase {
             guard let view else { return [] }
             return ((view as? NSTextField).map { [$0.stringValue] } ?? []) + view.subviews.flatMap(texts)
         }
+        // Quitting to install (`.terminateLater`) runs the main loop in the
+        // modal panel mode until AppKit gets its reply; count there.
+        func spin(_ seconds: TimeInterval) {
+            let end = Date(timeIntervalSinceNow: seconds)
+            while Date() < end {
+                if !RunLoop.main.run(mode: .modalPanel, before: end) { Thread.sleep(forTimeInterval: 0.01) }
+            }
+        }
         try controller.model.receiveCheck(presentation, generation: 1)
         XCTAssertTrue(texts(controller.contentView).contains("Restarting in 3…"))
         let hold = try XCTUnwrap(controller.restartExitEnd?.timeIntervalSinceNow, "the quit hold")
         XCTAssertGreaterThan(hold, 2.5, "the hold covers the countdown (and its fade)")
-        RunLoop.main.run(until: Date(timeIntervalSinceNow: 1.2))
+        spin(1.2)
         XCTAssertTrue(texts(controller.contentView).contains("Restarting in 2…"))
         // A refresh with the same three-second status keeps counting.
         try controller.model.receiveCheck(presentation, generation: 1)
         XCTAssertTrue(texts(controller.contentView).contains("Restarting in 2…"))
-        RunLoop.main.run(until: Date(timeIntervalSinceNow: 1.0))
+        spin(1.0)
         XCTAssertTrue(texts(controller.contentView).contains("Restarting in 1…"))
     }
 

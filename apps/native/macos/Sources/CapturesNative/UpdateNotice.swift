@@ -1206,15 +1206,23 @@ final class UpdateNoticeController {
     func setSuspended(_ suspended: Bool) { self.suspended = suspended; render() }
     func restyle(_ tokens: Tokens) { close(); self.tokens = tokens; render() }
 
+    /// A one-shot timer in the common modes. Quitting to install returns
+    /// `.terminateLater`, which runs the main loop in the modal panel mode
+    /// until AppKit gets its reply: a default-mode timer would never fire, and
+    /// the restart countdown would stay on 3.
+    private static func schedule(after interval: TimeInterval, _ fire: @escaping () -> Void) -> Timer {
+        let timer = Timer(timeInterval: interval, repeats: false) { _ in fire() }
+        RunLoop.main.add(timer, forMode: .common)
+        return timer
+    }
+
     private func render() {
         timer?.invalidate(); timer = nil
         guard !suspended else { close(); return }
         if !model.visible, let end = restartExitEnd, end.timeIntervalSinceNow > 0, let panel {
             // The stub restart finished: let the exit fade end, accepting no input.
             panel.ignoresMouseEvents = true
-            timer = Timer.scheduledTimer(withTimeInterval: end.timeIntervalSinceNow, repeats: false) {
-                [weak self] _ in self?.close()
-            }
+            timer = Self.schedule(after: end.timeIntervalSinceNow) { [weak self] in self?.close() }
             return
         }
         guard model.visible, let screen = NSScreen.main ?? NSScreen.screens.first,
@@ -1309,13 +1317,9 @@ final class UpdateNoticeController {
             }
             report(presentation, placement: placement)
             if let countdownTick {
-                timer = Timer.scheduledTimer(withTimeInterval: max(0.01, countdownTick), repeats: false) {
-                    [weak self] _ in self?.render()
-                }
+                timer = Self.schedule(after: max(0.01, countdownTick)) { [weak self] in self?.render() }
             } else if model.simulating, let interval = model.tickInterval {
-                timer = Timer.scheduledTimer(withTimeInterval: interval, repeats: false) { [weak self] _ in
-                    self?.model.tick()
-                }
+                timer = Self.schedule(after: interval) { [weak self] in self?.model.tick() }
             }
         } catch {
             Metrics.write(["event": "update-notice-error", "error": error.localizedDescription])
