@@ -1209,7 +1209,16 @@ final class TokenSliderCell: NSSliderCell {
 
     override func knobRect(flipped: Bool) -> NSRect {
         let base = super.knobRect(flipped: flipped)
-        return NSRect(x: base.midX - thumb / 2, y: base.midY - thumb / 2,
+        guard !isVertical else {
+            return NSRect(x: base.midX - thumb / 2, y: base.midY - thumb / 2, width: thumb, height: thumb)
+        }
+        // AppKit spaces the knob for its own wider thumb, which left ours
+        // short of the track's ends at the minimum and maximum. Travel the
+        // whole bar instead, as shipping's `RangeSlider` does.
+        let bar = barRect(flipped: flipped)
+        let range = maxValue - minValue
+        let fraction = range > 0 ? CGFloat(min(1, max(0, (doubleValue - minValue) / range))) : 0
+        return NSRect(x: bar.minX + fraction * max(0, bar.width - thumb), y: base.midY - thumb / 2,
                       width: thumb, height: thumb)
     }
 

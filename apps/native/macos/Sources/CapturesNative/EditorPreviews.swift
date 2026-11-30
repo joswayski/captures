@@ -520,6 +520,19 @@ enum NativeEdgeEffects {
     }
 }
 
+extension NativeEdgeEffects {
+    /// The Expand canvas side: a short outward bloom and a thin glowing bar,
+    /// without the image-drop snap's deep bloom or particles.
+    static func drawSoftEdge(_ context: CGContext, target: CGRect, edge: NativeCanvasExpand.Edge,
+                             accent: NSColor, intensity: CGFloat) {
+        let color: (CGFloat) -> NSColor = { accent.withAlphaComponent(max(0, min(1, $0))) }
+        drawBloom(context, rect: target, edge: edge, depth: 28, overhang: 0,
+                  stops: NativeEditorPreviewPaint.snapBloomStops, strength: 0.55 * intensity, scale: 1, color: color)
+        drawBar(strip(target, edge: edge, thickness: 3), halos: [(8, 0.06), (4, 0.14), (1.5, 0.3)],
+                opacity: intensity, color: color)
+    }
+}
+
 /// Shipping `.screenshot-canvas-trim-hint`, shown while Trim edges is hovered
 /// or focused: red-tinted discarded margins, a dashed outline of the kept
 /// area, and pulsing cut edges with blooms and particles. Under reduced

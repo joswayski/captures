@@ -69,16 +69,6 @@ struct NativeCanvasExpand: Equatable {
         self.edges = edges; self.rect = rect; self.gaps = gaps
         self.anchor = anchor; self.anchorEdge = anchorEdge
     }
-
-    /// The action center pushed `inset` document units outward from its edge.
-    func anchor(inset: CGFloat) -> CGPoint {
-        switch anchorEdge {
-        case .left: return CGPoint(x: anchor.x - inset, y: anchor.y)
-        case .right: return CGPoint(x: anchor.x + inset, y: anchor.y)
-        case .top: return CGPoint(x: anchor.x, y: anchor.y - inset)
-        case .bottom: return CGPoint(x: anchor.x, y: anchor.y + inset)
-        }
-    }
 }
 
 /// Live image-drop placement guide (`image_drop_guide`).
@@ -113,7 +103,9 @@ struct NativeCurveHit: Equatable {
 enum NativeEditorCanvas {
     /// Shipping copy; the geometry behind each lives in Rust.
     static let expandCanvas = "Expand canvas"
-    static let expandInset: CGFloat = 22
+    /// Points between the overflowing layer's far side and the action.
+    static let expandGap: CGFloat = 12
+    static let expandTooltip = "Grow the canvas to fit this layer"
     static let curveLabel = "Curve"
     static let curveMarks = ["Left", "Straight", "Right"]
     static let curveHelp = "Drag the curve dots to reshape. Double-click the path to add more points; double-click a point to remove it."

@@ -5748,8 +5748,11 @@ final class ScreenshotEditorTests: XCTestCase {
         XCTAssertEqual(hits.count, 2, "hit testing occurs only on press")
         XCTAssertEqual(moves.first?.0, "front"); XCTAssertEqual(moves.first?.1, -8)
         XCTAssertEqual(moves.first?.2, 14)
+        // A layer hanging past the canvas edge can be grabbed in the letterbox.
         overlay.begin(at: CGPoint(x: 20, y: 5)); overlay.end(at: CGPoint(x: 80, y: 80))
-        XCTAssertEqual(hits.count, 2, "starts outside the fitted image are ignored")
+        XCTAssertEqual(hits.count, 3, "starts outside the fitted image still hit test")
+        XCTAssertEqual(hits[2].0, CGPoint(x: 40, y: -10))
+        XCTAssertEqual(moves.count, 2); XCTAssertEqual(moves[1].1, 120); XCTAssertEqual(moves[1].2, 150)
     }
 
     func testCanvasSelectionEmptyErrorAndCancellationNeverCommit() {
@@ -10135,7 +10138,8 @@ extension ScreenshotEditorTests {
         XCTAssertNil(parsed.curveHandles["broken"])
         let expand = try XCTUnwrap(parsed.canvasExpand["line"])
         XCTAssertEqual(expand.edges, [.right])
-        XCTAssertEqual(expand.anchor(inset: 22), CGPoint(x: 662, y: 300))
+        XCTAssertEqual(expand.anchor, CGPoint(x: 640, y: 300))
+        XCTAssertEqual(expand.anchorEdge, .right)
         XCTAssertNil(parsed.canvasExpand["broken"])
         XCTAssertTrue(snapshot(id: "legacy").curveHandles.isEmpty, "older fixtures omit the fields")
     }
@@ -10294,7 +10298,9 @@ extension ScreenshotEditorTests {
         XCTAssertTrue(overlay.bounds.insetBy(dx: 3, dy: 3).contains(action.frame))
         let image = overlay.presentedImageRect, scale = image.width / 640
         XCTAssertEqual(action.frame.midY, image.minY + 300 * scale, accuracy: 1)
-        let expectedX = min(image.maxX + 22, overlay.bounds.maxX - 4 - action.frame.width / 2)
+        // Past the ghost's far side (725 document units), never over the layer.
+        let expectedX = min(image.minX + 725 * scale + NativeEditorCanvas.expandGap + action.frame.width / 2,
+                            overlay.bounds.maxX - 4 - action.frame.width / 2)
         XCTAssertEqual(action.frame.midX, expectedX, accuracy: 1)
         overlay.reducedMotion = { false }
         overlay.updateHover(at: CGPoint(x: action.frame.midX, y: action.frame.midY))

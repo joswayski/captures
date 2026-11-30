@@ -977,6 +977,7 @@ final class EditorSelectionOverlay: EditorViewportGestureView {
     private lazy var expandClock = NativeEdgeEffectClock(view: self)
     /// True while the armed Expand canvas ghost schedules redraws.
     var isExpandAnimating: Bool { expandClock.isAnimating }
+    var expandElapsed: Double { expandClock.elapsed }
     private(set) var hoverHint: String?
     private var hoverPoint: CGPoint?
     private var curveLayerID: String?
@@ -1047,7 +1048,8 @@ final class EditorSelectionOverlay: EditorViewportGestureView {
         return startPoint != nil || isViewportPanning || ownsSelectedPoint(local) ? self : nil
     }
     func ownsSelectedPoint(_ point: CGPoint) -> Bool {
-        guard selectionEnabled, presentedImageRect.contains(point), canvasSize.width > 0 else { return false }
+        // Grips and layers hanging past the canvas edge stay interactive.
+        guard selectionEnabled, canvasSize.width > 0, presentedImageRect.width > 0 else { return false }
         let documentPoint = canvasPoint(for: point)
         let scale = presentedImageRect.width / canvasSize.width
         if let geometry = rotationHandle(),
@@ -1075,14 +1077,80 @@ final class EditorSelectionOverlay: EditorViewportGestureView {
         super.updateTrackingAreas()
     }
     override func mouseMoved(with event: NSEvent) {
-        updateHover(at: convert(event.locationInWindow, from: nil))
+        let point = convert(event.locationInWindow, from: nil)
+        updateHover(at: point)
+        applyCursor(at: point)
     }
-    override func mouseExited(with event: NSEvent) { updateHover(at: nil) }
+    override func mouseExited(with event: NSEvent) { updateHover(at: nil); applyCursor(at: nil) }
+    /// The cursor this overlay last set; nil leaves the views' cursor rects alone.
+    private var appliedCursor: NSCursor?
+    /// Shipping's canvas cursors: grab over rotation grips, curve dots and
+    /// layers (grabbing while dragging), a pointer on a curve path and an
+    /// orientation-aware resize cursor on each border grip.
+    func cursor(at point: CGPoint?) -> NSCursor? {
+        if startPoint != nil {
+            if let handle = resizeHandle { return Self.resizeCursor(handle: handle, radians: selectedRotation) }
+            return hitLayerID != nil || rotatingLayerID != nil || curveLayerID != nil ? .closedHand : nil
+        }
+        guard let point, selectionEnabled, canvasSize.width > 0, presentedImageRect.width > 0,
+              expandButton?.isHidden != false || expandButton?.frame.contains(point) != true else { return nil }
+        let documentPoint = canvasPoint(for: point)
+        let scale = presentedImageRect.width / canvasSize.width
+        if let geometry = rotationHandle(),
+           hypot(documentPoint.x - geometry.handle.x, documentPoint.y - geometry.handle.y) <= geometry.hitRadius {
+            return .openHand
+        }
+        var handle: Int?
+        if resizeEnabled, let id = selectedLayerID, let documentJSON {
+            handle = (try? NativeEditorResizeDrag.begin(documentJSON: documentJSON, textBoundsJSON: textBoundsJSON,
+                layerID: id, point: documentPoint, displayScale: scale))?.1
+        }
+        let corner = handle?.isMultiple(of: 2) ?? false
+        if !corner, curveHandles != nil, let id = selectedLayerID,
+           curveHitTest?(id, documentPoint, 10 / scale)?.handle != nil { return .openHand }
+        if let handle { return Self.resizeCursor(handle: handle, radians: selectedRotation) }
+        if hoverHint != nil { return .pointingHand }
+        return (try? hitTestLayer?(documentPoint, 8 / scale)) != nil ? .openHand : nil
+    }
+    private func applyCursor(at point: CGPoint?) {
+        if let cursor = cursor(at: point) {
+            appliedCursor = cursor; cursor.set()
+        } else if appliedCursor != nil {
+            appliedCursor = nil
+            // Hand back to the tool's own cursor: crosshair for shape tools.
+            (selectedOnly && point != nil ? NSCursor.crosshair : NSCursor.arrow).set()
+        }
+    }
+    /// The resize cursor for grip `handle` (`resizeHandleNames` order) on a
+    /// layer turned `radians`, snapped to the nearest of eight directions.
+    static func resizeCursor(handle: Int, radians: Double) -> NSCursor {
+        // nw is -135° (y down); each grip turns 45° clockwise.
+        let degrees = -135 + 45 * Double(handle) + radians * 180 / .pi
+        let octant = ((Int((degrees / 45).rounded()) % 8) + 8) % 8 // 0 = e, 2 = s
+        if #available(macOS 15.0, *) {
+            let positions: [NSCursor.FrameResizePosition] = [.right, .bottomRight, .bottom, .bottomLeft,
+                                                              .left, .topLeft, .top, .topRight]
+            return NSCursor.frameResize(position: positions[octant], directions: .all)
+        }
+        switch octant {
+        case 0, 4: return .resizeLeftRight
+        case 2, 6: return .resizeUpDown
+        default:
+            // macOS 13–14 have no public diagonal cursor; use the window ones when present.
+            let name = octant == 1 || octant == 5 ? "_windowResizeNorthWestSouthEastCursor"
+                : "_windowResizeNorthEastSouthWestCursor"
+            let selector = NSSelectorFromString(name)
+            let cursorClass: AnyObject = NSCursor.self
+            if cursorClass.responds(to: selector),
+               let cursor = cursorClass.perform(selector)?.takeUnretainedValue() as? NSCursor { return cursor }
+            return .crosshair
+        }
+    }
     /// Curve hints near the pointer and the armed Expand canvas ghost.
     func updateHover(at point: CGPoint?) {
         let armed = point.map { expandButton?.isHidden == false && expandButton?.frame.contains($0) == true } ?? false
         var hint: String?
-        if let point, startPoint == nil, !armed, presentedImageRect.contains(point), canvasSize.width > 0 {
+        if let point, startPoint == nil, !armed, canvasSize.width > 0, presentedImageRect.width > 0 {
             let scale = presentedImageRect.width / canvasSize.width
             hint = hoverHintProvider?(canvasPoint(for: point), 10 / scale)
         }
@@ -1090,22 +1158,37 @@ final class EditorSelectionOverlay: EditorViewportGestureView {
             expandArmed = armed; hoverHint = hint; hoverPoint = point; needsDisplay = true
         }
     }
-    /// Place the action outside the largest overflow gap, kept inside the view.
+    /// Place the action just past the overflowing layer's far side, beside the
+    /// largest overflow gap, so it never covers the layer or its grips. It
+    /// stays inside the view.
     func layoutExpandButton() {
         guard let expandButton else { return }
         guard let expandPreview, selectionEnabled, !selectedOnly, startPoint == nil, canvasSize.width > 0 else {
             expandButton.isHidden = true; expandArmed = false; return
         }
         let image = presentedImageRect, scale = image.width / canvasSize.width
-        let anchor = expandPreview.anchor(inset: NativeEditorCanvas.expandInset / max(0.01, scale))
-        let center = CGPoint(x: image.minX + anchor.x * scale, y: image.minY + anchor.y * scale)
         let size = expandButton.frame.size
+        let ghost = expandPreview.rect, gap = NativeEditorCanvas.expandGap
+        var center = CGPoint(x: image.minX + expandPreview.anchor.x * scale,
+                             y: image.minY + expandPreview.anchor.y * scale)
+        switch expandPreview.anchorEdge {
+        case .right: center.x = image.minX + ghost.maxX * scale + gap + size.width / 2
+        case .left: center.x = image.minX + ghost.minX * scale - gap - size.width / 2
+        case .bottom: center.y = image.minY + ghost.maxY * scale + gap + size.height / 2
+        case .top: center.y = image.minY + ghost.minY * scale - gap - size.height / 2
+        }
         let inner = bounds.insetBy(dx: 4, dy: 4)
-        guard inner.width >= size.width, inner.height >= size.height else { expandButton.isHidden = true; return }
+        guard inner.width >= size.width, inner.height >= size.height else {
+            expandButton.isHidden = true; expandArmed = false; return
+        }
         expandButton.frame.origin = CGPoint(
             x: min(max(center.x - size.width / 2, inner.minX), inner.maxX - size.width),
             y: min(max(center.y - size.height / 2, inner.minY), inner.maxY - size.height))
         expandButton.isHidden = false
+        // A moved action is only armed while the pointer is still over it.
+        if expandArmed, let window {
+            expandArmed = expandButton.frame.contains(convert(window.mouseLocationOutsideOfEventStream, from: nil))
+        }
     }
     var presentedImageRect: NSRect {
         if let imageRect { return imageRect() }
@@ -1127,7 +1210,8 @@ final class EditorSelectionOverlay: EditorViewportGestureView {
     }
     func begin(at point: CGPoint, snap: Bool = false) {
         cancelGesture()
-        guard selectionEnabled, presentedImageRect.contains(point) else { return }
+        defer { if startPoint != nil { layoutExpandButton() } } // Out of the way while dragging.
+        guard selectionEnabled, canvasSize.width > 0, presentedImageRect.width > 0 else { return }
         let documentPoint = canvasPoint(for: point)
         if let geometry = rotationHandle(), let id = selectedLayerID, let outline = selectedOutline,
            hypot(documentPoint.x - geometry.handle.x, documentPoint.y - geometry.handle.y) <= geometry.hitRadius {
@@ -1281,15 +1365,26 @@ final class EditorSelectionOverlay: EditorViewportGestureView {
     override func mouseDown(with event: NSEvent) {
         if beginViewportPan(event) { cancelGesture(); return }
         let point = convert(event.locationInWindow, from: nil)
-        if event.clickCount >= 2, presentedImageRect.contains(point) {
+        if event.clickCount >= 2, canvasSize.width > 0, presentedImageRect.width > 0 {
             let scale = presentedImageRect.width / canvasSize.width
             if onDoubleClick?(canvasPoint(for: point), 8 / scale) == true { return }
         }
         window?.makeFirstResponder(self)
         begin(at: point, snap: event.modifierFlags.contains(.shift))
+        applyCursor(at: point)
     }
-    override func mouseDragged(with event: NSEvent) { if continueViewportPan(event) { return }; drag(to: convert(event.locationInWindow, from: nil), snap: event.modifierFlags.contains(.shift)) }
-    override func mouseUp(with event: NSEvent) { if isViewportPanning { _ = continueViewportPan(event); endViewportPan(); return }; end(at: convert(event.locationInWindow, from: nil), snap: event.modifierFlags.contains(.shift)) }
+    override func mouseDragged(with event: NSEvent) {
+        if continueViewportPan(event) { return }
+        let point = convert(event.locationInWindow, from: nil)
+        drag(to: point, snap: event.modifierFlags.contains(.shift))
+        applyCursor(at: point)
+    }
+    override func mouseUp(with event: NSEvent) {
+        if isViewportPanning { _ = continueViewportPan(event); endViewportPan(); return }
+        let point = convert(event.locationInWindow, from: nil)
+        end(at: point, snap: event.modifierFlags.contains(.shift))
+        applyCursor(at: point)
+    }
     override func keyDown(with event: NSEvent) { if event.keyCode == 53 { cancelGesture(); cancelViewportPan() } else { super.keyDown(with: event) } }
     override func flagsChanged(with event: NSEvent) {
         if rotatingLayerID != nil || resizeDrag != nil, let currentPoint {
@@ -1365,41 +1460,14 @@ final class EditorSelectionOverlay: EditorViewportGestureView {
             CGRect(x: image.minX + $0.minX * scale, y: image.minY + $0.minY * scale,
                    width: $0.width * scale, height: $0.height * scale)
         }
-        if let expandPreview, expandButton?.isHidden == false {
-            for gap in expandPreview.gaps {
-                let rect = mapRect(gap)
-                strokeColor.withAlphaComponent(0.16).setFill(); NSBezierPath(rect: rect).fill()
-                let border = NSBezierPath(rect: rect.insetBy(dx: 0.5, dy: 0.5))
-                strokeColor.withAlphaComponent(0.5).setStroke(); border.lineWidth = 1; border.stroke()
+        if startPoint != nil, curveLayerID == nil {
+            // Live while moving, resizing or rotating past the canvas edge.
+            if let live = liveExpand() {
+                drawExpandHint(edges: live.edges, ghost: mapRect(live.ghost), gaps: live.gaps.map(mapRect), armed: false)
             }
-            if expandArmed {
-                // `.screenshot-canvas-expand-ghost`: a breathing dashed outline
-                // whose crossed sides are brighter, each with an accent edge.
-                let reduced = reducedMotion()
-                let elapsed = expandClock.elapsed
-                let breathe = NativeEdgeEffects.loopOpacity("expand_ghost_breathe", at: elapsed,
-                                                            tokens: motionTokens, reduced: reduced)
-                let ghost = mapRect(expandPreview.rect)
-                let sides: [(NativeCanvasExpand.Edge, CGPoint, CGPoint)] = [
-                    (.top, CGPoint(x: ghost.minX, y: ghost.minY), CGPoint(x: ghost.maxX, y: ghost.minY)),
-                    (.right, CGPoint(x: ghost.maxX, y: ghost.minY), CGPoint(x: ghost.maxX, y: ghost.maxY)),
-                    (.bottom, CGPoint(x: ghost.maxX, y: ghost.maxY), CGPoint(x: ghost.minX, y: ghost.maxY)),
-                    (.left, CGPoint(x: ghost.minX, y: ghost.maxY), CGPoint(x: ghost.minX, y: ghost.minY)),
-                ]
-                for (edge, from, to) in sides {
-                    let crossed = expandPreview.edges.contains(edge)
-                    let side = NSBezierPath(); side.move(to: from); side.line(to: to)
-                    side.lineWidth = crossed ? 2 : 1.5; side.setLineDash([6, 4], count: 2, phase: 0)
-                    strokeColor.withAlphaComponent((crossed ? 0.82 : 0.42) * breathe).setStroke(); side.stroke()
-                }
-                if let context = NSGraphicsContext.current?.cgContext {
-                    for edge in expandPreview.edges {
-                        NativeEdgeEffects.drawAccentEdge(context, target: ghost, edge: edge,
-                            depth: NativeEditorPreviewPaint.snap("bloom", 96), overhang: 0, accent: strokeColor,
-                            tokens: motionTokens, elapsed: elapsed, reduced: reduced)
-                    }
-                }
-            }
+        } else if let expandPreview, expandButton?.isHidden == false {
+            drawExpandHint(edges: expandPreview.edges, ghost: expandArmed ? mapRect(expandPreview.rect) : nil,
+                           gaps: expandPreview.gaps.map(mapRect), armed: expandArmed)
         }
         if let handles = curvePreview ?? (startPoint == nil ? curveHandles : nil) {
             if curvePreview != nil, !pixelPreviewVisible, handles.path.count >= 2 {
@@ -1430,6 +1498,67 @@ final class EditorSelectionOverlay: EditorViewportGestureView {
             hintFill.setFill(); plate.fill()
             text.draw(at: CGPoint(x: bubble.minX + 8, y: bubble.minY + 4),
                       withAttributes: [.font: font, .foregroundColor: hintText])
+        }
+    }
+}
+
+extension EditorSelectionOverlay {
+    /// The active transform's overflow in document units: crossed canvas
+    /// sides, the grown canvas and each off-canvas gap (`canvas_expand`'s
+    /// geometry, from the live outline instead of the committed layer).
+    func liveExpand() -> (edges: [NativeCanvasExpand.Edge], ghost: CGRect, gaps: [CGRect])? {
+        guard let outline = displayedOutline, outline.count == 4, canvasSize.width > 0 else { return nil }
+        let xs = outline.map(\.x), ys = outline.map(\.y)
+        guard let minX = xs.min(), let maxX = xs.max(), let minY = ys.min(), let maxY = ys.max() else { return nil }
+        let b = CGRect(x: minX, y: minY, width: maxX - minX, height: maxY - minY)
+        let width = canvasSize.width, height = canvasSize.height, epsilon: CGFloat = 0.5
+        var edges: [NativeCanvasExpand.Edge] = [], gaps: [CGRect] = []
+        if b.minX < -epsilon {
+            edges.append(.left); gaps.append(CGRect(x: b.minX, y: b.minY, width: min(b.width, -b.minX), height: b.height))
+        }
+        if b.minY < -epsilon {
+            edges.append(.top); gaps.append(CGRect(x: b.minX, y: b.minY, width: b.width, height: min(b.height, -b.minY)))
+        }
+        if b.maxX > width + epsilon {
+            let x = max(b.minX, width)
+            edges.append(.right); gaps.append(CGRect(x: x, y: b.minY, width: b.maxX - x, height: b.height))
+        }
+        if b.maxY > height + epsilon {
+            let y = max(b.minY, height)
+            edges.append(.bottom); gaps.append(CGRect(x: b.minX, y: y, width: b.width, height: b.maxY - y))
+        }
+        guard !edges.isEmpty else { return nil }
+        return (edges, CGRect(x: 0, y: 0, width: width, height: height).union(b), gaps)
+    }
+
+    /// Overflow tint, then (live or armed) a dashed ghost of the grown canvas
+    /// with a soft glow on each crossed side. View coordinates.
+    func drawExpandHint(edges: [NativeCanvasExpand.Edge], ghost: CGRect?, gaps: [CGRect], armed: Bool) {
+        for rect in gaps {
+            strokeColor.withAlphaComponent(0.16).setFill(); NSBezierPath(rect: rect).fill()
+            let border = NSBezierPath(rect: rect.insetBy(dx: 0.5, dy: 0.5))
+            strokeColor.withAlphaComponent(0.5).setStroke(); border.lineWidth = 1; border.stroke()
+        }
+        guard let ghost else { return }
+        // `.screenshot-canvas-expand-ghost`: a dashed outline whose crossed
+        // sides are brighter; armed, it breathes.
+        let breathe = armed ? NativeEdgeEffects.loopOpacity("expand_ghost_breathe", at: expandElapsed,
+                                                             tokens: motionTokens, reduced: reducedMotion()) : 0.85
+        let sides: [(NativeCanvasExpand.Edge, CGPoint, CGPoint)] = [
+            (.top, CGPoint(x: ghost.minX, y: ghost.minY), CGPoint(x: ghost.maxX, y: ghost.minY)),
+            (.right, CGPoint(x: ghost.maxX, y: ghost.minY), CGPoint(x: ghost.maxX, y: ghost.maxY)),
+            (.bottom, CGPoint(x: ghost.maxX, y: ghost.maxY), CGPoint(x: ghost.minX, y: ghost.maxY)),
+            (.left, CGPoint(x: ghost.minX, y: ghost.maxY), CGPoint(x: ghost.minX, y: ghost.minY)),
+        ]
+        for (edge, from, to) in sides {
+            let crossed = edges.contains(edge)
+            let side = NSBezierPath(); side.move(to: from); side.line(to: to)
+            side.lineWidth = crossed ? 2 : 1.5; side.setLineDash([6, 4], count: 2, phase: 0)
+            strokeColor.withAlphaComponent((crossed ? 0.82 : 0.42) * breathe).setStroke(); side.stroke()
+        }
+        guard let context = NSGraphicsContext.current?.cgContext else { return }
+        for edge in edges {
+            NativeEdgeEffects.drawSoftEdge(context, target: ghost, edge: edge, accent: strokeColor, intensity: breathe)
         }
     }
 }
@@ -1910,6 +2039,7 @@ final class ScreenshotEditorController: NSObject, NSWindowDelegate, NSTableViewD
     private var inlineTextInput: InlineTextInput?
     /// The format bar over a selected text layer under Select.
     private var textQuickBar: EditorTextQuickBar!
+    private(set) var layerQuickBar: EditorLayerQuickBar!
     /// The style last applied to the inline editor's text storage.
     private var inlineTextStyleKey: String?
     private var closeAfterTextInput = false
@@ -3135,7 +3265,8 @@ final class ScreenshotEditorController: NSObject, NSWindowDelegate, NSTableViewD
         selectionOverlay.frame = preview.frame
         selectionOverlay.autoresizingMask = [.width, .height]
         selectionOverlay.setAccessibilityLabel("Screenshot layer selection canvas")
-        selectionOverlay.toolTip = "Drag a layer to move, its border to resize, or its round grip to rotate. Shift constrains corner resize and rotation. Escape cancels."
+        // Help, not a tooltip: a hover tooltip covered the canvas and its Expand canvas action.
+        selectionOverlay.setAccessibilityHelp("Drag a layer to move, its border to resize, or its round grip to rotate. Shift constrains corner resize and rotation. Escape cancels.")
         selectionOverlay.hitTestLayer = { [weak self] point, tolerance in
             guard let self, let json = self.state.snapshot?.documentJSON else { return nil }
             if self.sectionControl.selectedSegment == Section.draw {
@@ -3164,6 +3295,7 @@ final class ScreenshotEditorController: NSObject, NSWindowDelegate, NSTableViewD
         }
         selectionOverlay.onPreview = { [weak self] id, edit in
             self?.textQuickBar.isHidden = true // Out of the way while dragging.
+            self?.layerQuickBar.isHidden = true
             guard let self, !self.state.busy,
                   let layer = self.state.snapshot?.layers.first(where: { $0.id == id }),
                   layer.visible, !layer.locked else { return }
@@ -3199,6 +3331,7 @@ final class ScreenshotEditorController: NSObject, NSWindowDelegate, NSTableViewD
                                            tokens: tokens) { [weak self] in self?.expandSelectedCanvas() }
         expandCanvasButton.primary = true
         expandCanvasButton.setAccessibilityLabel(NativeEditorCanvas.expandCanvas)
+        expandCanvasButton.toolTip = NativeEditorCanvas.expandTooltip
         selectionOverlay.expandButton = expandCanvasButton
         selectionOverlay.onError = { [weak self] error in self?.showError("Layer interaction failed: \(error.localizedDescription)") }
         overlayHost.addSubview(selectionOverlay)
@@ -6416,22 +6549,54 @@ final class ScreenshotEditorController: NSObject, NSWindowDelegate, NSTableViewD
         }
         viewportInput.addSubview(bar)
         textQuickBar = bar
+        buildLayerQuickBar()
     }
 
-    /// Show the bar over the selected text layer under Select, mirroring the
-    /// inspector's staged values, above (or below) its selection box.
-    private func updateTextQuickBar() {
-        guard let bar = textQuickBar else { return }
-        guard sectionControl?.selectedSegment == Section.layers, inlineTextInput == nil, !draining,
-              selectionOverlay.startPoint == nil, let snapshot = state.snapshot, snapshot.width > 0,
-              let layer = selectedLayer, layer.kind == .text, layer.visible,
-              let outline = layer.selectionOutline, !outline.isEmpty else {
-            bar.isHidden = true
-            return
+    /// Rotate, flip and opacity over a selected image, shape or drawing.
+    private func buildLayerQuickBar() {
+        let bar = EditorLayerQuickBar(tokens: tokens)
+        bar.isHidden = true
+        bar.acted = { [weak self] action in
+            guard let self, self.layerActionsReady, let layer = self.selectedLayer, !layer.locked else { return }
+            if layer.kind == .image {
+                let (transform, message): (String, String) = switch action {
+                case .rotateLeft: ("rotate-counterclockwise", "Rotating layer left…")
+                case .rotateRight: ("rotate-clockwise", "Rotating layer right…")
+                case .flipHorizontal: ("flip-horizontal", "Flipping layer horizontally…")
+                case .flipVertical: ("flip-vertical", "Flipping layer vertically…")
+                }
+                self.transformLayer(transform, message: message)
+            } else {
+                let turn: Double
+                switch action {
+                case .rotateLeft: turn = -.pi / 2
+                case .rotateRight: turn = .pi / 2
+                case .flipHorizontal, .flipVertical: return
+                }
+                // Keep the angle in (-π, π] so repeated turns stay tidy.
+                var radians = layer.rotation + turn
+                radians = atan2(sin(radians), cos(radians))
+                if abs(radians) < 1e-9 { radians = 0 }
+                self.rotateCanvasLayer(layer.id, radians: radians)
+            }
         }
+        bar.opacityChanged = { [weak self, weak bar] opacity in
+            guard let self, let bar, let layer = self.selectedLayer, opacity != layer.opacity else { return }
+            let key = bar.opacity.isPointerTracking ? "opacity:\(layer.id):\(bar.opacity.pointerGesture)"
+                : self.liveOnceKey("opacity")
+            self.liveEdit(key: key, request: ["operation": "layer", "id": layer.id,
+                "edit": ["action": "opacity", "opacity": opacity]])
+        }
+        viewportInput.addSubview(bar)
+        layerQuickBar = bar
+    }
+
+    /// Centre `bar` above the selected layer's box (and rotation grip), else
+    /// below it, inside the viewport (`text_quick_bar::place`).
+    private func placeQuickBar(_ bar: NSView, over layer: NativeEditorLayer, outline: [CGPoint],
+                               snapshot: NativeEditorSnapshot) -> Bool {
         let image = presentedImageRect
         let scale = image.width / CGFloat(snapshot.width)
-        // Include the rotation grip so the bar never covers it.
         var points = outline
         if let grip = NativeEditorRotationHandle(outline: outline, radians: layer.rotation, displayScale: Double(scale),
                                                  canvas: CGSize(width: snapshot.width, height: snapshot.height)) {
@@ -6441,7 +6606,47 @@ final class ScreenshotEditorController: NSObject, NSWindowDelegate, NSTableViewD
         }
         let xs = points.map { image.minX + $0.x * scale }, ys = points.map { image.minY + $0.y * scale }
         guard let minX = xs.min(), let maxX = xs.max(), let minY = ys.min(), let maxY = ys.max(),
-              minX.isFinite, minY.isFinite else { bar.isHidden = true; return }
+              minX.isFinite, minY.isFinite else { return false }
+        let bounds = viewportInput.bounds
+        let offset = EditorTextQuickBar.offset
+        let size = bar.frame.size
+        let left = min(max(offset, (minX + maxX) / 2 - size.width / 2), bounds.width - size.width - offset)
+        let above = minY - offset - size.height
+        let top = above >= offset ? above : min(maxY + offset, bounds.height - size.height - offset)
+        bar.frame.origin = NSPoint(x: max(offset, left), y: max(offset, top))
+        return true
+    }
+
+    /// The layer quick bar for a selected, unlocked non-text layer under Select.
+    private func updateLayerQuickBar() {
+        guard let bar = layerQuickBar else { return }
+        guard sectionControl?.selectedSegment == Section.layers, inlineTextInput == nil, !draining,
+              selectionOverlay.startPoint == nil, let snapshot = state.snapshot, snapshot.width > 0,
+              let layer = selectedLayer, layer.kind != .text, layer.visible, !layer.locked,
+              let outline = layer.selectionOutline, !outline.isEmpty else {
+            bar.isHidden = true
+            return
+        }
+        bar.flips = layer.kind == .image
+        bar.opacityPercent = layer.opacity
+        let ready = layerActionsShown
+        [bar.rotateLeft, bar.rotateRight, bar.flipHorizontal, bar.flipVertical].forEach { $0.isEnabled = ready }
+        bar.opacity.isEnabled = ready
+        bar.isHidden = !placeQuickBar(bar, over: layer, outline: outline, snapshot: snapshot)
+    }
+
+    /// Show the bar over the selected text layer under Select, mirroring the
+    /// inspector's staged values, above (or below) its selection box.
+    private func updateTextQuickBar() {
+        updateLayerQuickBar()
+        guard let bar = textQuickBar else { return }
+        guard sectionControl?.selectedSegment == Section.layers, inlineTextInput == nil, !draining,
+              selectionOverlay.startPoint == nil, let snapshot = state.snapshot, snapshot.width > 0,
+              let layer = selectedLayer, layer.kind == .text, layer.visible,
+              let outline = layer.selectionOutline, !outline.isEmpty else {
+            bar.isHidden = true
+            return
+        }
         let titles = textFamily.itemArray.map(\.title)
         if bar.font.itemArray.map(\.title) != titles {
             bar.font.removeAllItems()
@@ -6457,15 +6662,7 @@ final class ScreenshotEditorController: NSObject, NSWindowDelegate, NSTableViewD
             bar.format.bold = format.bold; bar.format.italic = format.italic; bar.format.align = format.align
             bar.format.isEnabled = format.isEnabled
         }
-        let bounds = viewportInput.bounds
-        // `text_quick_bar::place`: centred above the box, else below, inside the viewport.
-        let offset = EditorTextQuickBar.offset
-        let size = bar.frame.size
-        let left = min(max(offset, (minX + maxX) / 2 - size.width / 2), bounds.width - size.width - offset)
-        let above = minY - offset - size.height
-        let top = above >= offset ? above : min(maxY + offset, bounds.height - size.height - offset)
-        bar.frame.origin = NSPoint(x: max(offset, left), y: max(offset, top))
-        bar.isHidden = false
+        bar.isHidden = !placeQuickBar(bar, over: layer, outline: outline, snapshot: snapshot)
     }
 
     /// Shipping applies text properties as they change. A typing burst in one
@@ -8195,6 +8392,7 @@ final class ScreenshotEditorController: NSObject, NSWindowDelegate, NSTableViewD
         }
         textFormat?.tokens = tokens
         textQuickBar?.tokens = tokens
+        layerQuickBar?.tokens = tokens
         for swatches in [drawingStrokeColor, drawingFillColor, textColor, textPlateColor] {
             swatches?.tokens = tokens
         }
