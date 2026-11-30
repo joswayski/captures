@@ -1465,13 +1465,23 @@ fn set_class(widget: &impl IsA<gtk::Widget>, class: &str, on: bool) {
     }
 }
 
-fn texture_of(pixels: &RgbaImage) -> gdk::Texture {
+/// A texture that shares `pixels` instead of copying them: copying took
+/// several milliseconds per 4K frame on the UI thread, for every stroke
+/// preview frame and committed edit.
+fn texture_of(pixels: impl Into<Arc<RgbaImage>>) -> gdk::Texture {
+    struct Pixels(Arc<RgbaImage>);
+    impl AsRef<[u8]> for Pixels {
+        fn as_ref(&self) -> &[u8] {
+            self.0.as_raw()
+        }
+    }
+    let pixels = pixels.into();
     let (width, height) = pixels.dimensions();
     gdk::MemoryTexture::new(
         width as i32,
         height as i32,
         gdk::MemoryFormat::R8g8b8a8,
-        &glib::Bytes::from(pixels.as_raw().as_slice()),
+        &glib::Bytes::from_owned(Pixels(pixels)),
         width as usize * 4,
     )
     .upcast()
@@ -2341,7 +2351,7 @@ impl State {
             Outcome::Card(frame) => {
                 self.card_busy.set(false);
                 if let Some(frame) = frame {
-                    (self.canvas_changed.borrow())(&texture_of(&frame));
+                    (self.canvas_changed.borrow())(&texture_of(frame));
                 }
                 if self.card_dirty.replace(false) {
                     self.preview_card();
@@ -2646,7 +2656,7 @@ impl State {
         {
             return Some(texture.clone());
         }
-        let texture = texture_of(image);
+        let texture = texture_of(Arc::clone(image));
         cache.insert(id.to_owned(), (key, texture.clone()));
         Some(texture)
     }
@@ -3089,7 +3099,7 @@ impl State {
                         _ => EstimateState::default(),
                     });
                     if let Ok(Ok((_, Some(after)))) = &result {
-                        *state.compare.texture.borrow_mut() = Some(texture_of(after));
+                        *state.compare.texture.borrow_mut() = Some(texture_of(after.clone()));
                         state.canvas.queue_draw();
                     }
                     state.update_export();
@@ -4409,8 +4419,8 @@ impl State {
     }
 
     /// Upload a frame for the canvas and hand it to the mini preview.
-    fn show_frame(&self, pixels: &RgbaImage) {
-        let texture = texture_of(pixels);
+    fn show_frame(&self, pixels: &Arc<RgbaImage>) {
+        let texture = texture_of(Arc::clone(pixels));
         (self.canvas_changed.borrow())(&texture);
         *self.texture.borrow_mut() = Some(texture);
     }

@@ -52,7 +52,8 @@ pub fn encode_png_export_dithered(
     dither: bool,
 ) -> Result<Vec<u8>, String> {
     if let Some(colors) = max_colors.filter(|count| *count > 0) {
-        let quantized = encode_png_quantized(image, colors, dither)?;
+        let quantized =
+            encode_png_quantized(image, colors, dither, &mut MedianCutPalettes::new(&[]))?;
         // Quantization is not guaranteed to shrink already-efficient images
         // (flat UI screenshots often deflate better as full RGBA than as a
         // dithered palette). Never let Compress produce a bigger file than the
@@ -91,6 +92,7 @@ pub(crate) fn encode_png_quantized(
     image: &RgbaImage,
     max_colors: u16,
     dither: bool,
+    median_cut: &mut MedianCutPalettes<'_>,
 ) -> Result<Vec<u8>, String> {
     let width = image.width();
     let height = image.height();
@@ -99,7 +101,7 @@ pub(crate) fn encode_png_quantized(
     }
 
     let colors = max_colors.clamp(2, 256);
-    let (palette, indices) = match index_image(image, colors, dither) {
+    let (palette, indices) = match index_image(image, colors, dither, median_cut) {
         Ok(indexed) => indexed,
         Err(_) => {
             return encode_png_with_quality(image, CompressionType::Best, FilterType::Adaptive);
@@ -115,6 +117,7 @@ fn index_image(
     image: &RgbaImage,
     max_colors: u16,
     dither: bool,
+    median_cut: &mut MedianCutPalettes<'_>,
 ) -> Result<(Vec<[u8; 4]>, Vec<u8>), String> {
     if let Some(exact) = exact_indexed_rgba(image, max_colors) {
         return Ok(exact);
@@ -126,7 +129,8 @@ fn index_image(
     }
     let has_partial_alpha = image.pixels().any(|pixel| pixel[3] > 0 && pixel[3] < 255);
     if has_partial_alpha {
-        Ok(median_cut_rgba(image, max_colors, dither))
+        let palette = median_cut.palette(image, max_colors);
+        Ok(remap_rgba(image, palette, dither))
     } else {
         quantette_rgb_binary_alpha(image, max_colors, dither)
     }
@@ -238,17 +242,82 @@ fn rgba_pixel_count(image: &RgbaImage) -> usize {
         .unwrap_or(usize::MAX)
 }
 
+/// Median-cut palettes for the given palette sizes, computed together on
+/// first use. Splitting never looks at the target, so the boxes after k
+/// splits are the same for every target: one run to the largest size yields
+/// every smaller palette. The maximum-size PNG search tries up to 20
+/// palettes; recomputing each took about 6 s on a 4K window capture.
+pub(crate) struct MedianCutPalettes<'a> {
+    sizes: &'a [u16],
+    palettes: Option<Vec<Vec<[u8; 4]>>>,
+}
+
+impl<'a> MedianCutPalettes<'a> {
+    pub(crate) const fn new(sizes: &'a [u16]) -> Self {
+        Self {
+            sizes,
+            palettes: None,
+        }
+    }
+
+    fn palette(&mut self, image: &RgbaImage, max_colors: u16) -> Vec<[u8; 4]> {
+        let Some(position) = self.sizes.iter().position(|&size| size == max_colors) else {
+            return median_cut_palettes(image, &[max_colors]).remove(0);
+        };
+        self.palettes
+            .get_or_insert_with(|| median_cut_palettes(image, self.sizes))[position]
+            .clone()
+    }
+}
+
+#[cfg(test)]
 fn median_cut_rgba(image: &RgbaImage, max_colors: u16, dither: bool) -> (Vec<[u8; 4]>, Vec<u8>) {
+    let palette = MedianCutPalettes::new(&[]).palette(image, max_colors);
+    remap_rgba(image, palette, dither)
+}
+
+fn remap_rgba(image: &RgbaImage, palette: Vec<[u8; 4]>, dither: bool) -> (Vec<[u8; 4]>, Vec<u8>) {
+    let indices = if dither {
+        dither_rgba_indices(image, &palette)
+    } else {
+        nearest_rgba_indices(image, &palette)
+    };
+    (palette, indices)
+}
+
+/// One median-cut palette per entry of `sizes`, in the same order.
+fn median_cut_palettes(image: &RgbaImage, sizes: &[u16]) -> Vec<Vec<[u8; 4]>> {
     let pixel_count = rgba_pixel_count(image);
-    let target = usize::from(max_colors)
-        .clamp(2, 256)
-        .min(pixel_count.max(1));
+    let targets: Vec<usize> = sizes
+        .iter()
+        .map(|&size| usize::from(size).clamp(2, 256).min(pixel_count.max(1)))
+        .collect();
+    let target = targets.iter().copied().max().unwrap_or(1);
+    let mut palettes: Vec<Option<Vec<[u8; 4]>>> = vec![None; sizes.len()];
     let mut boxes = vec![ColorBox {
         members: (0..u32::try_from(pixel_count).unwrap_or(u32::MAX)).collect(),
         bounds: None,
     }];
+    let snapshot = |boxes: &[ColorBox]| {
+        let mut palette: Vec<_> = boxes
+            .iter()
+            .map(|color_box| box_representative(image, &color_box.members))
+            .collect();
+        if palette.is_empty() {
+            palette.push([0, 0, 0, 255]);
+        }
+        palette
+    };
 
-    while boxes.len() < target {
+    loop {
+        for (palette, &size) in palettes.iter_mut().zip(&targets) {
+            if palette.is_none() && boxes.len() >= size {
+                *palette = Some(snapshot(&boxes));
+            }
+        }
+        if boxes.len() >= target {
+            break;
+        }
         let Some((split_at, channel)) = next_split(&mut boxes, image) else {
             break;
         };
@@ -267,20 +336,11 @@ fn median_cut_rgba(image: &RgbaImage, max_colors: u16, dither: bool) -> (Vec<[u8
             bounds: None,
         });
     }
-
-    let mut palette = Vec::with_capacity(boxes.len());
-    for color_box in &boxes {
-        palette.push(box_representative(image, &color_box.members));
-    }
-    if palette.is_empty() {
-        palette.push([0, 0, 0, 255]);
-    }
-    let indices = if dither {
-        dither_rgba_indices(image, &palette)
-    } else {
-        nearest_rgba_indices(image, &palette)
-    };
-    (palette, indices)
+    // Sizes the boxes never reached (no box left to split) get the final cut.
+    palettes
+        .into_iter()
+        .map(|palette| palette.unwrap_or_else(|| snapshot(&boxes)))
+        .collect()
 }
 
 struct ColorBox {

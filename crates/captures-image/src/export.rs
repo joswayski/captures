@@ -7,7 +7,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     PNG_MAXIMUM_COLOR_STEPS, composite_onto_white, encode_jpeg, encode_png_export, encode_webp,
-    png::encode_png_quantized, png_palette_colors_for_quality,
+    png::{MedianCutPalettes, encode_png_quantized},
+    png_palette_colors_for_quality,
 };
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -193,13 +194,14 @@ pub fn encode_export(image: &RgbaImage, options: ExportOptions) -> Result<Vec<u8
         }
         ExportFormat::Png => {
             let mut best: Option<Vec<u8>> = None;
+            let mut median_cut = MedianCutPalettes::new(&PNG_MAXIMUM_COLOR_STEPS);
             'palettes: for colors in PNG_MAXIMUM_COLOR_STEPS {
                 // Dither first (matches Compress), then posterize if diffusion
                 // noise prevents an indexed image from meeting the hard cap.
                 for dither in [true, false] {
                     // Preserve already exceeds the cap, so its comparison encode
                     // cannot win. Avoid repeating it for every palette attempt.
-                    let candidate = encode_png_quantized(image, colors, dither)?;
+                    let candidate = encode_png_quantized(image, colors, dither, &mut median_cut)?;
                     let fits = encoded_len(&candidate) <= maximum;
                     if fits {
                         best = Some(candidate);
@@ -528,6 +530,15 @@ mod tests {
                 ])
             }),
             RgbaImage::from_pixel(73, 41, Rgba([17, 91, 203, 128])),
+            // Over 256 colors with partial alpha: every step shares one median cut.
+            RgbaImage::from_fn(96, 64, |x, y| {
+                Rgba([
+                    (x * 2) as u8,
+                    (y * 3) as u8,
+                    ((x + y) * 5 / 4) as u8,
+                    (64 + x + y) as u8,
+                ])
+            }),
         ];
         for image in fixtures {
             let preserve = captures_history::encode_png(&image).unwrap();
@@ -543,15 +554,8 @@ mod tests {
                 })
                 .collect();
             let smallest = candidates.iter().map(Vec::len).min().unwrap();
-            for maximum in [
-                preserve.len(),
-                preserve.len() - 1,
-                candidates[0].len(),
-                candidates[1].len(),
-                smallest,
-                smallest - 1,
-                0,
-            ] {
+            let caps = [preserve.len(), preserve.len() - 1, smallest - 1, 0];
+            for maximum in caps.into_iter().chain(candidates.iter().map(Vec::len)) {
                 let expected = if preserve.len() <= maximum {
                     Some(&preserve)
                 } else {

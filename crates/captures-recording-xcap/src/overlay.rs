@@ -1,7 +1,4 @@
-use std::{
-    collections::BTreeMap,
-    time::{Duration, Instant},
-};
+use std::time::{Duration, Instant};
 
 use captures_recording::CaptureRect;
 
@@ -242,8 +239,7 @@ impl PointerOverlay {
                 let index = (y as usize * width as usize + x as usize) * 3;
                 patch
                     .pixels
-                    .entry(index)
-                    .or_insert([rgb[index], rgb[index + 1], rgb[index + 2]]);
+                    .push((index, [rgb[index], rgb[index + 1], rgb[index + 2]]));
             }
         }
         if let Some(mut image) =
@@ -254,9 +250,13 @@ impl PointerOverlay {
     }
 }
 
+/// The original value of every pixel this frame's overlay touched, in the
+/// order they were saved. A pixel drawn twice is saved twice; restoring in
+/// reverse writes its first (unmodified) value last. A map keyed by pixel
+/// cost up to 2 ms per frame for a large cursor and two click ripples.
 #[derive(Default)]
 pub struct OverlayPatch {
-    pixels: BTreeMap<usize, [u8; 3]>,
+    pixels: Vec<(usize, [u8; 3])>,
 }
 
 impl OverlayPatch {
@@ -266,21 +266,21 @@ impl OverlayPatch {
     #[cfg(target_os = "windows")]
     pub fn bounds(&self, width: u32) -> Option<(u32, u32, u32, u32)> {
         let width = width.max(1) as usize;
-        let mut pixels = self.pixels.keys().map(|index| index / 3);
+        let mut pixels = self.pixels.iter().map(|(index, _)| index / 3);
         let first = pixels.next()?;
         let (mut left, mut right) = (first % width, first % width);
-        let (top, mut bottom) = (first / width, first / width);
+        let (mut top, mut bottom) = (first / width, first / width);
         for pixel in pixels {
             left = left.min(pixel % width);
             right = right.max(pixel % width);
-            // Keys are in order, so rows only grow.
-            bottom = pixel / width;
+            top = top.min(pixel / width);
+            bottom = bottom.max(pixel / width);
         }
         Some((left as u32, top as u32, right as u32 + 1, bottom as u32 + 1))
     }
 
     pub fn restore(self, rgb: &mut [u8]) {
-        for (index, pixel) in self.pixels {
+        for (index, pixel) in self.pixels.into_iter().rev() {
             if let Some(destination) = rgb.get_mut(index..index.saturating_add(3)) {
                 destination.copy_from_slice(&pixel);
             }
@@ -430,8 +430,7 @@ fn blend_pixel(
     };
     patch
         .pixels
-        .entry(index)
-        .or_insert([destination[0], destination[1], destination[2]]);
+        .push((index, [destination[0], destination[1], destination[2]]));
     for channel in 0..3 {
         destination[channel] = (f64::from(destination[channel]) * (1.0 - alpha)
             + f64::from(color[channel]) * alpha)
@@ -622,5 +621,28 @@ mod tests {
         assert!(rgb.iter().any(|channel| *channel != 0));
         patch.restore(&mut rgb);
         assert!(rgb.iter().all(|channel| *channel == 0));
+
+        // A second click 50 ms later draws a ripple over the first one, so
+        // those pixels are blended twice; restoring must undo both.
+        let original: Vec<u8> = (0..1_600 * 900 * 3)
+            .map(|index| (index % 251) as u8)
+            .collect();
+        let mut rgb = original.clone();
+        for (millis, down) in [(125, false), (150, true)] {
+            let patch = overlay.draw(
+                &mut rgb,
+                Some(PointerSample {
+                    x: 800,
+                    y: 500,
+                    primary_down: down,
+                    secondary_down: false,
+                }),
+                None,
+                now + Duration::from_millis(millis),
+            );
+            assert_ne!(rgb, original);
+            patch.restore(&mut rgb);
+            assert_eq!(rgb, original);
+        }
     }
 }
