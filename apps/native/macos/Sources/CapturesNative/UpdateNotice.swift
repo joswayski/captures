@@ -656,6 +656,9 @@ final class UpdateNoticeView: NSView {
     /// The rendered card, and the restart bar's track where its dust starts.
     private(set) var card: NSView?
     private(set) var restartBar: NSView?
+    /// When a live restart's bar runs empty; it drains smoothly toward it,
+    /// as on Windows and Linux, instead of stepping once a second.
+    var restartDeadline: Date?
     override var isFlipped: Bool { true }
 
     init(frame: NSRect, tokens: Tokens) {
@@ -690,8 +693,9 @@ final class UpdateNoticeView: NSView {
         return box
     }
 
+    /// `drain`: seconds over which the fill empties from `fraction` to zero.
     @discardableResult
-    private func bar(_ frame: NSRect, fraction: CGFloat?, parent: NSView) -> NSView {
+    private func bar(_ frame: NSRect, fraction: CGFloat?, drain: TimeInterval? = nil, parent: NSView) -> NSView {
         let track = NSView(frame: frame)
         track.wantsLayer = true
         track.layer?.backgroundColor = tokens.color("surface-canvas").cgColor
@@ -700,7 +704,15 @@ final class UpdateNoticeView: NSView {
         fill.backgroundColor = tokens.color("info").cgColor
         fill.cornerRadius = 2
         let width = frame.width * min(max(fraction ?? 0.34, 0), 1)
+        if drain != nil { fill.anchorPoint = .zero } // Shrink toward the left edge.
         fill.frame = CGRect(x: 0, y: 0, width: width, height: frame.height)
+        if let drain, drain > 0 {
+            let empty = CABasicAnimation(keyPath: "bounds.size.width")
+            empty.fromValue = width; empty.toValue = 0
+            empty.duration = drain; empty.timingFunction = CAMediaTimingFunction(name: .linear)
+            fill.bounds.size.width = 0
+            fill.add(empty, forKey: "update-restart-progress")
+        }
         track.layer?.addSublayer(fill)
         if fraction == nil, !NativeMotion.reduceMotion {
             let slide = CABasicAnimation(keyPath: "position.x")
@@ -1095,8 +1107,16 @@ final class UpdateNoticeView: NSView {
             let text = label(message, size: "text-sm", color: "text-subtle")
             text.frame = NSRect(x: s5, y: s5, width: box.frame.width - s5 * 2, height: 17)
             box.addSubview(text)
+            // `update-restart-progress`: full, emptying over the countdown.
+            // Reduced motion keeps the once-a-second steps.
+            var fraction = CGFloat(p.restartSeconds) / 3
+            var drain: TimeInterval?
+            if let deadline = restartDeadline, !NativeMotion.reduceMotion {
+                let left = max(0, deadline.timeIntervalSinceNow)
+                fraction = CGFloat(left / 3); drain = left
+            }
             restartBar = bar(NSRect(x: s5, y: s5 + 17 + s4, width: box.frame.width - s5 * 2, height: 4),
-                fraction: CGFloat(p.restartSeconds) / 3, parent: box)
+                fraction: fraction, drain: drain, parent: box)
             box.setAccessibilityElement(true); box.setAccessibilityRole(.staticText); box.setAccessibilityLabel(message)
             y = box.frame.maxY + (update ? -s5 : s3)
         }
@@ -1250,6 +1270,7 @@ final class UpdateNoticeController {
             }
             // A live restart counts 3, 2, 1 here; the stub ticks its own status.
             var countdownTick: TimeInterval?
+            var restartDeadline: Date?
             if presentation.visualState == "restarting", dustAt != nil {
                 // `--dust-at`: the card as the countdown leaves it.
                 presentation = presentation.counting(1)
@@ -1257,6 +1278,7 @@ final class UpdateNoticeController {
                 let started = restartStarted ?? Date()
                 restartStarted = started
                 let elapsed = floor(max(0, Date().timeIntervalSince(started)))
+                restartDeadline = started.addingTimeInterval(TimeInterval(presentation.restartSeconds))
                 let seconds = max(1, presentation.restartSeconds - Int(elapsed))
                 presentation = presentation.counting(seconds)
                 if seconds > 1 { countdownTick = started.addingTimeInterval(elapsed + 1).timeIntervalSinceNow }
@@ -1295,6 +1317,7 @@ final class UpdateNoticeController {
             }
             panel?.setFrame(frame, display: false)
             view?.frame = NSRect(origin: .zero, size: frame.size)
+            view?.restartDeadline = restartDeadline
             view?.render(presentation, placement: placement)
             // The shared height estimates each change's rows; an update's card
             // shrinks to its rendered list, and holds the offered card's
