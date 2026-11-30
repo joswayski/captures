@@ -370,7 +370,8 @@ impl Morph {
 /// rendered on the first frame that paints them.
 struct Dust {
     particles: Vec<DustParticle>,
-    /// The blurred chips' atlas and the card's hover look they break from.
+    /// The blurred chips' atlas and the card as it looked (controls
+    /// included), which they are pieces of.
     chips: OnceCell<Option<(ID2D1Bitmap1, ID2D1Bitmap1)>>,
 }
 
@@ -2544,12 +2545,13 @@ impl Stack {
                 Some(exit) if exit.kind == ExitKind::Dust => {
                     let elapsed = exit.elapsed_ms(now).max(0.);
                     let frame = preview_motion::dust_frame(elapsed, self.reduced);
+                    // The chips are the card, controls included, from the
+                    // start; only its shadow and outline fade.
                     fade = Fade {
                         frame: preview_motion::delete_frame_opacity(t, elapsed, self.reduced)
                             as f32,
-                        // The chips stand in for the image from the start.
                         source: 0.,
-                        chrome: frame.chrome_opacity as f32,
+                        chrome: 0.,
                     };
                     dust = Some((elapsed, frame));
                 }
@@ -2611,18 +2613,20 @@ impl Stack {
         unsafe { dc.SetTransform(&base) };
         result?;
         match dust {
-            Some((elapsed, frame)) => self.paint_dust(dc, t, index, r, elapsed, frame),
+            Some((elapsed, frame)) => self.paint_dust(dc, g, t, index, r, elapsed, frame),
             None => Ok(()),
         }
     }
 
-    /// A dissolving card's chips (`thumbnail-dust-layer`): each a blurred,
-    /// dimmed piece of its rounded image (`.thumbnail-dust`) that rises,
-    /// turns and fades from the trash control, under a clip that opens from
-    /// the card's rounded rect past the card (`thumbnail-dust-clip`).
+    /// A dissolving card's chips (`thumbnail-dust-layer`): each a piece of
+    /// the card as it looked, controls included, that rises, turns and
+    /// fades from the trash control, under a clip that opens from the
+    /// card's rounded rect past the card (`thumbnail-dust-clip`).
+    #[allow(clippy::too_many_arguments)]
     fn paint_dust(
         &self,
         dc: &ID2D1DeviceContext,
+        g: &Gfx,
         t: &Tokens,
         index: usize,
         r: Rect,
@@ -2630,7 +2634,7 @@ impl Stack {
         frame: preview_motion::DustFrame,
     ) -> Result<()> {
         let card = &self.cards[index];
-        let (Some(dust), Some(image)) = (self.dust.get(&card.entry.id), &card.image) else {
+        let (Some(dust), Some(_)) = (self.dust.get(&card.entry.id), &card.image) else {
             return Ok(());
         };
         if frame.layer_opacity <= 0. {
@@ -2641,10 +2645,9 @@ impl Stack {
         unsafe { dc.GetTransform(&mut base) };
         let Some(chips) = dust.chips.get_or_init(|| {
             let scale = base.M11.hypot(base.M12).max(1.);
-            let shade = preview_chrome::HOVER_MEDIA_BRIGHTNESS as f32;
+            let surface = self.dust_surface(dc, g, t, index, radius, scale).ok()?;
             let card = (CARD_W, CARD_H, radius);
-            let chips = dust_chips(dc, image, &dust.particles, card, shade, scale).ok()?;
-            let surface = dust_surface(dc, image, card, shade, scale).ok()?;
+            let chips = dust_chips(dc, &surface, &dust.particles, card, 0., scale).ok()?;
             Some((chips, surface))
         }) else {
             return Ok(());
@@ -2657,6 +2660,69 @@ impl Stack {
             (elapsed, frame),
             radius,
         )
+    }
+
+    /// Card `index` as it looks at its Delete (its hover look and
+    /// controls), painted at `scale` into its own card-sized bitmap and cut
+    /// to its rounded rect: what its dust chips are pieces of, so the
+    /// controls break apart with the card instead of fading over it.
+    fn dust_surface(
+        &self,
+        dc: &ID2D1DeviceContext,
+        g: &Gfx,
+        t: &Tokens,
+        index: usize,
+        radius: f32,
+        scale: f32,
+    ) -> Result<ID2D1Bitmap1> {
+        let px = D2D_SIZE_U {
+            width: (CARD_W * scale).ceil() as u32,
+            height: (CARD_H * scale).ceil() as u32,
+        };
+        let props = D2D1_BITMAP_PROPERTIES1 {
+            pixelFormat: D2D1_PIXEL_FORMAT {
+                format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM,
+                alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+            },
+            dpiX: 96. * scale,
+            dpiY: 96. * scale,
+            bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET,
+            colorContext: std::mem::ManuallyDrop::new(None),
+        };
+        unsafe {
+            // A context of our own: the window's is mid-draw on its surface.
+            let ctx = dc
+                .GetDevice()?
+                .CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE)?;
+            let painted = ctx.CreateBitmap(px, None, 0, &props)?;
+            ctx.SetTarget(&painted);
+            ctx.SetDpi(96. * scale, 96. * scale);
+            ctx.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+            ctx.BeginDraw();
+            ctx.Clear(Some(&D2D1_COLOR_F::default()));
+            let result =
+                self.paint_card(&ctx, g, t, index, rect(0., 0., CARD_W, CARD_H), Fade::NONE);
+            ctx.EndDraw(None, None)?;
+            result?;
+            // Only the card's rounded rect: its shadow would square the
+            // corners.
+            let rounded = ctx.CreateBitmap(px, None, 0, &props)?;
+            ctx.SetTarget(&rounded);
+            ctx.BeginDraw();
+            ctx.Clear(Some(&D2D1_COLOR_F::default()));
+            let brush = ctx.CreateBitmapBrush(&painted, None, None)?;
+            ctx.FillRoundedRectangle(
+                &D2D1_ROUNDED_RECT {
+                    rect: rect(0., 0., CARD_W, CARD_H),
+                    radiusX: radius,
+                    radiusY: radius,
+                },
+                &brush,
+            );
+            ctx.EndDraw(None, None)?;
+            ctx.SetTarget(None);
+            Ok(rounded)
+        }
     }
 
     fn paint_card(
@@ -4115,107 +4181,6 @@ pub(crate) fn dust_chips(
         })();
         ctx.SetTarget(None);
         Ok(blurred.unwrap_or(slices))
-    }
-}
-
-/// The card as a dissolving preview showed it, card-sized at `scale`: its
-/// `object-fit: cover`, `radius`-rounded image under a black `shade` (the
-/// hover `brightness(.5)`), blurred as a whole (`blur(2px)`), so the sharp
-/// pieces [`draw_dust`] cuts from it tile the card without seams.
-pub(crate) fn dust_surface(
-    dc: &ID2D1DeviceContext,
-    image: &ID2D1Bitmap1,
-    (card_w, card_h, radius): (f32, f32, f32),
-    shade: f32,
-    scale: f32,
-) -> Result<ID2D1Bitmap1> {
-    let size = unsafe { image.GetSize() };
-    if size.width <= 0. || size.height <= 0. {
-        return Err(Error::empty());
-    }
-    let px = D2D_SIZE_U {
-        width: (card_w * scale).ceil() as u32,
-        height: (card_h * scale).ceil() as u32,
-    };
-    let props = D2D1_BITMAP_PROPERTIES1 {
-        pixelFormat: D2D1_PIXEL_FORMAT {
-            format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM,
-            alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
-        },
-        dpiX: 96. * scale,
-        dpiY: 96. * scale,
-        bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET,
-        colorContext: std::mem::ManuallyDrop::new(None),
-    };
-    let k = (card_w / size.width).max(card_h / size.height);
-    let card = D2D1_ROUNDED_RECT {
-        rect: rect(0., 0., card_w, card_h),
-        radiusX: radius,
-        radiusY: radius,
-    };
-    unsafe {
-        // A context of our own: the window's is mid-draw on its surface.
-        let ctx = dc
-            .GetDevice()?
-            .CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE)?;
-        let sharp = ctx.CreateBitmap(px, None, 0, &props)?;
-        ctx.SetTarget(&sharp);
-        ctx.SetDpi(96. * scale, 96. * scale);
-        let brush = ctx.CreateBitmapBrush(
-            image,
-            Some(&D2D1_BITMAP_BRUSH_PROPERTIES1 {
-                extendModeX: D2D1_EXTEND_MODE_CLAMP,
-                extendModeY: D2D1_EXTEND_MODE_CLAMP,
-                interpolationMode: D2D1_INTERPOLATION_MODE_LINEAR,
-            }),
-            None,
-        )?;
-        brush.SetTransform(&Matrix3x2 {
-            M11: k,
-            M12: 0.,
-            M21: 0.,
-            M22: k,
-            M31: (card_w - size.width * k) / 2.,
-            M32: (card_h - size.height * k) / 2.,
-        });
-        let shade = ctx.CreateSolidColorBrush(
-            &D2D1_COLOR_F {
-                r: 0.,
-                g: 0.,
-                b: 0.,
-                a: shade,
-            },
-            None,
-        )?;
-        ctx.BeginDraw();
-        ctx.Clear(Some(&D2D1_COLOR_F::default()));
-        ctx.FillRoundedRectangle(&card, &brush);
-        ctx.FillRoundedRectangle(&card, &shade);
-        ctx.EndDraw(None, None)?;
-        let blurred = (|| -> Result<ID2D1Bitmap1> {
-            let effect = ctx.CreateEffect(&CLSID_D2D1GaussianBlur)?;
-            effect.SetInput(0, &sharp, true);
-            effect.SetValue(
-                D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION.0 as u32,
-                D2D1_PROPERTY_TYPE_FLOAT,
-                &DUST_CHIP_BLUR.to_le_bytes(),
-            )?;
-            let out = ctx.CreateBitmap(px, None, 0, &props)?;
-            ctx.SetTarget(&out);
-            ctx.BeginDraw();
-            ctx.Clear(Some(&D2D1_COLOR_F::default()));
-            ctx.DrawImage(
-                &effect.cast::<ID2D1Image>()?,
-                None,
-                None,
-                D2D1_INTERPOLATION_MODE_LINEAR,
-                D2D1_COMPOSITE_MODE_SOURCE_OVER,
-            );
-            ctx.EndDraw(None, None)?;
-            Ok(out)
-        })();
-        ctx.SetTarget(None);
-        Ok(blurred.unwrap_or(sharp))
     }
 }
 

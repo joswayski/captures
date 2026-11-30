@@ -1019,25 +1019,18 @@ pub fn dust_visual_at(particle: &DustParticle, elapsed_ms: f64) -> DustVisual {
     }
 }
 
-/// `cubic-bezier(0.33, 0, 0.2, 1)` (dust clip) and `(0.22, 0.1, 0.25, 1)`
-/// (source and chrome fades).
+/// `cubic-bezier(0.33, 0, 0.2, 1)`: the dust clip.
 const CLIP_EASE: CubicBezier = CubicBezier {
     x1: 0.33,
     y1: 0.0,
     x2: 0.2,
     y2: 1.0,
 };
-const FADE_EASE: CubicBezier = CubicBezier {
-    x1: 0.22,
-    y1: 0.1,
-    x2: 0.25,
-    y2: 1.0,
-};
 
-/// A dissolving card's layers `elapsed` after Delete. Its own image is
-/// hidden from the first frame: the chips that have not left yet replicate
-/// it (sharp, [`DustVisual::ash`] 0), so the card breaks apart only where
-/// the ash front has reached.
+/// A dissolving card's dust layer `elapsed` after Delete. The card itself,
+/// controls included, is hidden from the first frame: the chips are pieces
+/// of a snapshot of it (sharp until they leave, [`DustVisual::ash`]), so the
+/// card and its controls break apart only where the ash front has reached.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct DustFrame {
     /// How far the dust clip has opened: 0 clips chips to the card's rounded
@@ -1045,8 +1038,6 @@ pub struct DustFrame {
     pub clip_open: f64,
     /// `thumbnail-dust-clip` opacity of the whole dust layer.
     pub layer_opacity: f64,
-    /// `thumbnail-chrome-fade-*`: the card's controls.
-    pub chrome_opacity: f64,
 }
 
 pub fn dust_frame(elapsed_ms: f64, reduced_motion: bool) -> DustFrame {
@@ -1054,7 +1045,6 @@ pub fn dust_frame(elapsed_ms: f64, reduced_motion: bool) -> DustFrame {
         return DustFrame {
             clip_open: 1.0,
             layer_opacity: 0.0,
-            chrome_opacity: 0.0,
         };
     }
     let clip = (elapsed_ms / DUST_CLIP_MS).clamp(0.0, 1.0);
@@ -1068,18 +1058,9 @@ pub fn dust_frame(elapsed_ms: f64, reduced_motion: bool) -> DustFrame {
     } else {
         1.0 - CLIP_EASE.ease(((clip - 0.7) / 0.2).min(1.0))
     };
-    let hold_then_fade = |duration: f64, hold: f64| {
-        let linear = (elapsed_ms / duration).clamp(0.0, 1.0);
-        if linear <= hold {
-            1.0
-        } else {
-            1.0 - FADE_EASE.ease((linear - hold) / (1.0 - hold))
-        }
-    };
     DustFrame {
         clip_open,
         layer_opacity,
-        chrome_opacity: hold_then_fade(850.0, 0.16),
     }
 }
 
@@ -1912,14 +1893,9 @@ mod tests {
     #[test]
     fn dust_frame_opens_the_clip_then_fades_the_layer() {
         let start = dust_frame(0., false);
-        assert_eq!(
-            (start.clip_open, start.layer_opacity, start.chrome_opacity),
-            (0., 1., 1.)
-        );
-        assert_eq!(dust_frame(100., false).chrome_opacity, 1., "16 % hold");
+        assert_eq!((start.clip_open, start.layer_opacity), (0., 1.));
         let open = dust_frame(0.7 * DUST_CLIP_MS, false);
         assert!((open.clip_open - 1.).abs() < 1e-6 && (open.layer_opacity - 1.).abs() < 1e-6);
-        assert_eq!(open.chrome_opacity, 0.);
         assert!(dust_frame(0.9 * DUST_CLIP_MS, false).layer_opacity.abs() < 1e-6);
         assert_eq!(dust_frame(DUST_CLIP_MS, false).layer_opacity, 0.);
         assert_eq!(dust_frame(0., true).layer_opacity, 0.);
