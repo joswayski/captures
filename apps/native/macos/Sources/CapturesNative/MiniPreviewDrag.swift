@@ -224,6 +224,8 @@ final class MiniPreviewDragDemoView: NSView {
     }
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
+    deinit { timer?.invalidate() }
+
     /// The tile and its cards are decorative; the tile button takes clicks.
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
 
@@ -238,7 +240,10 @@ final class MiniPreviewDragDemoView: NSView {
         timer?.invalidate(); timer = nil
         if run {
             let timer = Timer(timeInterval: 1.0 / 60, repeats: true) { [weak self] _ in
-                guard let self, self.window?.occlusionState.contains(.visible) == true else { return }
+                // Skip covered windows and tiles scrolled out of view; the
+                // shared epoch puts the next visible frame at the right pose.
+                guard let self, self.window?.occlusionState.contains(.visible) == true,
+                      !self.visibleRect.isEmpty else { return }
                 self.render()
             }
             RunLoop.main.add(timer, forMode: .common)
