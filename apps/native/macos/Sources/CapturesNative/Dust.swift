@@ -60,6 +60,22 @@ final class DustTextures {
         let size: CGSize
     }
 
+    /// The whole card as a preview shows it while it dissolves (blurred, and
+    /// darkened unless `darken` is false), card-sized at `scale`: the sharp
+    /// pieces `DustDissolve` cuts from it tile the card without seams.
+    func surface(source: CGImage, card: CGSize, scale: CGFloat, darken: Bool = true) throws -> CGImage {
+        let whole = ThumbnailDustParticle(id: 0, left: 0, top: 0, width: card.width, height: card.height,
+            cardWidth: card.width, cardHeight: card.height, sourceLeft: 0, sourceTop: 0,
+            surfaceWidth: card.width, surfaceHeight: card.height, surfaceOffsetX: 0, surfaceOffsetY: 0,
+            dx: 0, dy: 0, rotate: 0, delayMs: 0, durationMs: 0)
+        guard let padded = try prepare(source: source, particles: [whole], scale: scale, reference: false,
+                                       darken: darken).first?.image,
+              let image = padded.cropping(to: CGRect(x: (8 * scale).rounded(), y: (8 * scale).rounded(),
+                                                     width: CGFloat(source.width), height: CGFloat(source.height)))
+        else { throw NativeError.renderFailed }
+        return image
+    }
+
     /// `darken`: a preview's hover `brightness(.5)`; the update notice's
     /// restart dust keeps the card's own colours.
     func prepare(source: CGImage, particles: [ThumbnailDustParticle], scale: CGFloat,
@@ -425,12 +441,20 @@ struct PreviewMotionTables {
 /// dissolve: pre-filtered chips sampled from the tested scalar pose, the clip
 /// opening from the card's rounded rect, then the layer fading
 /// (`thumbnail-dust-clip`). No display link or CPU raster loop.
+///
+/// The chips stand in for the card from the first frame: each is a sharp
+/// piece of `surface` (the card as it looked, card-sized at `scale`, top row
+/// first) until the ash front reaches it, then turns into its blurred chip
+/// as it flies (`ash`), so the card breaks apart only where the front is.
 enum DustDissolve {
+    /// The gooey necks' layers among the chips.
+    static let neckName = "dust-neck"
+
     /// Adds chip layers to `layer` (geometry-flipped, covering the card padded
     /// by `pad` on every side) and returns the seconds the dissolve plays.
     @discardableResult
     static func play(in layer: CALayer, chips: [DustTextures.Chip], particles: [ThumbnailDustParticle],
-                     pad: CGFloat, radius: CGFloat, scale: CGFloat) -> Double {
+                     surface: CGImage, pad: CGFloat, radius: CGFloat, scale: CGFloat) -> Double {
         let duration = 2.55
         let times = (0...306).map { Double($0) / 306 * duration }
         CATransaction.begin()
@@ -438,14 +462,88 @@ enum DustDissolve {
         defer { CATransaction.commit() }
         layer.sublayers = nil
         layer.opacity = 0 // Final model state; the animation supplies visibility.
+        // Gooey necks between pieces breaking off, under the pieces: each
+        // lives a fraction of a second, sampled only while it can.
+        for pair in thumbnailDustNeighbours(particles) {
+            let start = min(particles[pair.a].delayMs, particles[pair.b].delayMs) / 1000
+            let window = stride(from: start, through: min(duration, start + 0.52), by: 1.0 / 120)
+            let necks = window.map { (time: $0, neck: thumbnailDustBridgeAt(particles, pair, elapsedMs: $0 * 1000)) }
+            guard let first = necks.lazy.compactMap({ $0.neck }).first else { continue }
+            let (sw, sh) = (first.sourceWidth, first.sourceHeight)
+            let pixels = CGRect(x: first.sourceLeft * scale, y: first.sourceTop * scale,
+                                width: sw * scale, height: sh * scale).integral
+                .intersection(CGRect(x: 0, y: 0, width: surface.width, height: surface.height))
+            guard !pixels.isEmpty, let strip = surface.cropping(to: pixels) else { continue }
+            let neckLayer = CALayer()
+            neckLayer.bounds = CGRect(x: 0, y: 0, width: sw, height: sh)
+            neckLayer.position = .zero
+            neckLayer.contents = strip
+            neckLayer.contentsGravity = .resize
+            neckLayer.opacity = 0
+            neckLayer.name = DustDissolve.neckName
+            // Until it forms it waits, hidden, where it will form.
+            var transform = CATransform3DMakeTranslation(first.x, first.y, 0)
+            transform = CATransform3DRotate(transform, first.rotate * .pi / 180, 0, 0, 1)
+            transform = CATransform3DScale(transform, first.width / sw, first.height / sh, 1)
+            var transforms: [NSValue] = [], opacities: [NSNumber] = [], keyTimes: [NSNumber] = []
+            for (time, neck) in necks {
+                if let neck {
+                    transform = CATransform3DMakeTranslation(neck.x, neck.y, 0)
+                    transform = CATransform3DRotate(transform, neck.rotate * .pi / 180, 0, 0, 1)
+                    transform = CATransform3DScale(transform, neck.width / sw, neck.height / sh, 1)
+                }
+                if transforms.isEmpty {
+                    // Hidden until it forms.
+                    transforms.append(NSValue(caTransform3D: transform)); opacities.append(0); keyTimes.append(0)
+                }
+                transforms.append(NSValue(caTransform3D: transform))
+                opacities.append(NSNumber(value: neck?.opacity ?? 0))
+                keyTimes.append(NSNumber(value: max(time / duration, keyTimes.last!.doubleValue)))
+            }
+            transforms.append(NSValue(caTransform3D: transform)); opacities.append(0); keyTimes.append(1)
+            animate(neckLayer, key: "transform", values: transforms, keyTimes: keyTimes, duration: duration)
+            animate(neckLayer, key: "opacity", values: opacities, keyTimes: keyTimes, duration: duration)
+            layer.addSublayer(neckLayer)
+        }
         for (particle, chip) in zip(particles, chips) {
             let sublayer = CALayer()
             sublayer.bounds = CGRect(origin: .zero, size: chip.size)
             sublayer.position = CGPoint(x: particle.left + particle.width / 2,
                                         y: particle.top + particle.height / 2)
-            sublayer.contents = chip.image
-            sublayer.contentsScale = scale
+            let ash = CALayer()
+            ash.frame = sublayer.bounds
+            ash.contents = chip.image
+            ash.contentsScale = scale
+            // The sharp piece runs 1 pt past its cell (`DUST_PIECE_BLEED`),
+            // inside the card, so resting pieces leave no seams; it is cut
+            // at whole pixels and placed at exactly those pixels. The chip's
+            // 8 pt blur fringe is even on every side.
+            let piece = CALayer()
+            let bleed: CGFloat = 1
+            let cell = CGRect(x: particle.sourceLeft, y: particle.sourceTop,
+                              width: particle.width, height: particle.height)
+            let pixels = CGRect(x: (cell.minX - bleed) * scale, y: (cell.minY - bleed) * scale,
+                                width: (cell.width + 2 * bleed) * scale, height: (cell.height + 2 * bleed) * scale)
+                .integral.intersection(CGRect(x: 0, y: 0, width: surface.width, height: surface.height))
+            let fringe = (chip.size.width - particle.width) / 2
+            piece.frame = CGRect(x: fringe + pixels.minX / scale - cell.minX,
+                                 y: fringe + pixels.minY / scale - cell.minY,
+                                 width: pixels.width / scale, height: pixels.height / scale)
+            piece.contents = pixels.isEmpty ? nil : surface.cropping(to: pixels)
+            piece.contentsGravity = .resize
+            sublayer.addSublayer(ash)
+            sublayer.addSublayer(piece)
             let poses = times.map { thumbnailDustVisualAt(particle, elapsedMs: $0 * 1000) }
+            animate(ash, key: "opacity", values: poses.map { NSNumber(value: min(1, 2 * $0.ash)) },
+                    duration: duration)
+            animate(piece, key: "opacity", values: poses.map { NSNumber(value: min(1, 2 * (1 - $0.ash))) },
+                    duration: duration)
+            // Its corners round off as it breaks away, so the break reads
+            // soft and gooey; square at rest, so the card stays seamless.
+            piece.masksToBounds = true
+            let side = min(particle.width, particle.height) / 2
+            animate(piece, key: "cornerRadius", values: poses.map { NSNumber(value: $0.round * side) },
+                    duration: duration)
             animate(sublayer, key: "transform", values: poses.map { pose -> NSValue in
                 var t = CATransform3DMakeTranslation(pose.dx, pose.dy, 0)
                 t = CATransform3DRotate(t, pose.rotate * .pi / 180, 0, 0, 1)
@@ -488,9 +586,11 @@ enum DustDissolve {
         return duration
     }
 
-    private static func animate(_ layer: CALayer, key: String, values: [Any], duration: Double) {
+    private static func animate(_ layer: CALayer, key: String, values: [Any], keyTimes: [NSNumber]? = nil,
+                                duration: Double) {
         let animation = CAKeyframeAnimation(keyPath: key)
         animation.values = values
+        animation.keyTimes = keyTimes
         animation.duration = duration
         animation.calculationMode = .linear
         animation.fillMode = .forwards

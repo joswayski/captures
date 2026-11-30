@@ -898,14 +898,7 @@ fn paint_dust(
         tokens.shadow("thumbnail-card-shadow"),
         border,
     );
-    if frame.source_opacity > 0. {
-        ui.painter()
-            .with_clip_rect(ui.clip_rect().intersect(card))
-            .add(
-                egui::epaint::RectShape::filled(card, radius, tint(frame.source_opacity as f32))
-                    .with_texture(texture, base),
-            );
-    }
+    // The chips stand in for the card from the start.
     if frame.layer_opacity > 0. {
         let pad = DUST_LAYER_PAD as f32;
         let layer = card.min - egui::vec2(pad, pad);

@@ -492,8 +492,8 @@ impl RestartDust {
         })
     }
 
-    /// The card fading over its chips (`thumbnail-delete-img-fade`), then
-    /// the chips, `elapsed` milliseconds in, over card rect `r`.
+    /// The chips, `elapsed` milliseconds in, over card rect `r`: sharp
+    /// pieces of the card until the ash front reaches them.
     fn draw(
         &self,
         dc: &ID2D1DeviceContext,
@@ -502,20 +502,9 @@ impl RestartDust {
         radius: f32,
     ) -> Result<()> {
         let frame = preview_motion::dust_frame(elapsed, false);
-        crate::previews::faded(dc, frame.source_opacity as f32, || unsafe {
-            dc.DrawBitmap(
-                &self.source,
-                Some(&r),
-                1.,
-                D2D1_INTERPOLATION_MODE_LINEAR,
-                None,
-                None,
-            );
-            Ok(())
-        })?;
         crate::previews::draw_dust(
             dc,
-            &self.chips,
+            (&self.chips, &self.source),
             &self.particles,
             r,
             (elapsed, frame),

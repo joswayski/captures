@@ -1427,15 +1427,14 @@ final class UpdateNoticeController {
         CATransaction.commit()
         let overlay = PreviewMotionOverlay(frame: card.frame.insetBy(dx: -pad, dy: -pad))
         view.addSubview(overlay, positioned: .above, relativeTo: card)
-        DustDissolve.play(in: overlay.content, chips: chips, particles: particles, pad: pad,
+        DustDissolve.play(in: overlay.content, chips: chips, particles: particles, surface: source, pad: pad,
                           radius: tokens.number("r-xl"), scale: scale)
-        // `thumbnail-delete-img-fade`: the card fades over its chips.
-        let fade = CAKeyframeAnimation(keyPath: "opacity")
-        fade.values = [1, 1, 0]; fade.keyTimes = [0, 0.2, 1]
-        fade.timingFunctions = [CAMediaTimingFunction(name: .linear),
-                                CAMediaTimingFunction(controlPoints: 0.22, 0.1, 0.25, 1)]
-        fade.duration = 0.55; fade.fillMode = .forwards; fade.isRemovedOnCompletion = false
-        card.layer?.add(fade, forKey: "update-dust-source")
+        // The chips are the card now: sharp pieces until the ash front
+        // reaches them, so the card itself leaves at once.
+        let hide = CABasicAnimation(keyPath: "opacity")
+        hide.fromValue = 0; hide.toValue = 0
+        hide.duration = 1; hide.fillMode = .forwards; hide.isRemovedOnCompletion = false
+        card.layer?.add(hide, forKey: "update-dust-source")
         dustOverlay = overlay
         if let dustAt {
             // Workbench `--dust-at`: once committed (when the animations get

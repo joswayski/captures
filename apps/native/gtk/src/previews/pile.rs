@@ -35,6 +35,10 @@ type CardCallback = Box<dyn Fn(&str)>;
 type ReorderCallback = Box<dyn Fn(&str, usize)>;
 
 /// One card the pile places.
+/// A Delete's dust chips, and the card as it looked (controls included)
+/// that they are pieces of.
+type PileDust = (Vec<DustParticle>, Option<gtk::gdk::Texture>);
+
 pub struct PileCard {
     pub id: String,
     pub root: gtk::Widget,
@@ -281,8 +285,9 @@ mod imp {
         pub right_anchor: Cell<bool>,
         /// Cards playing an exit keep their slot here until it ends.
         pub exits: RefCell<StackExits>,
-        /// A Delete's dust chips, by card id.
-        pub dust: RefCell<HashMap<String, Vec<DustParticle>>>,
+        /// A Delete's dust chips, and the card as it looked (controls
+        /// included) that they are pieces of, by card id.
+        pub dust: RefCell<HashMap<String, super::PileDust>>,
         /// Each card's top-left in the pile at the latest layout.
         pub origins: RefCell<HashMap<String, (f32, f32)>>,
         pub exit_motion: Cell<Option<super::ExitMotion>>,
@@ -856,10 +861,18 @@ impl Pile {
                 (origin, preview_motion::DELETE_ORIGIN_Y),
                 seed,
             );
-            imp.dust.borrow_mut().insert(id.to_owned(), particles);
-            if let Some(card) = imp.cards.borrow().iter().find(|card| card.id == id) {
-                card.root.add_css_class("exit-dust");
-            }
+            let texture = imp
+                .cards
+                .borrow()
+                .iter()
+                .find(|card| card.id == id)
+                .and_then(|card| {
+                    card.root.add_css_class("exit-dust");
+                    self.dust_texture(&card.root)
+                });
+            imp.dust
+                .borrow_mut()
+                .insert(id.to_owned(), (particles, texture));
         }
         self.update_cards();
         self.animate();
@@ -1826,13 +1839,41 @@ impl Pile {
         self.imp().exit_motion.get().expect("exit motion")
     }
 
+    /// The card as it looks at its Delete, controls included, over the glass
+    /// fill and cut to its rounded rect: what its dust chips are pieces of,
+    /// so the controls break apart with the card instead of fading over it.
+    fn dust_texture(&self, root: &gtk::Widget) -> Option<gtk::gdk::Texture> {
+        let renderer = self.native()?.renderer()?;
+        let scale = self.scale_factor() as f32;
+        let bounds = graphene::Rect::new(0., 0., WIDTH, HEIGHT);
+        let snapshot = gtk::Snapshot::new();
+        snapshot.scale(scale, scale);
+        snapshot.push_rounded_clip(&gsk::RoundedRect::from_rect(bounds, 12.));
+        // The media palette's fixed fill, so the card's edge stays opaque.
+        snapshot.append_color(
+            &Tokens::variant("dark", "mustard").rgba("glass-strong-solid"),
+            &bounds,
+        );
+        gtk::WidgetPaintable::new(Some(root)).snapshot(
+            &snapshot,
+            f64::from(WIDTH),
+            f64::from(HEIGHT),
+        );
+        snapshot.pop();
+        let node = snapshot.to_node()?;
+        Some(renderer.render_texture(
+            &node,
+            Some(&graphene::Rect::new(0., 0., WIDTH * scale, HEIGHT * scale)),
+        ))
+    }
+
     /// A dissolving card's chips (`thumbnail-dust-layer`): each a piece of
-    /// the frozen hover image that rises, turns and fades from the trash
+    /// the card as it looked that rises, turns and fades from the trash
     /// control while the layer's clip opens past the card.
     fn snapshot_dust(&self, id: &str, snapshot: &gtk::Snapshot) {
         let imp = self.imp();
         let dust = imp.dust.borrow();
-        let Some(particles) = dust.get(id) else {
+        let Some((particles, look)) = dust.get(id) else {
             return;
         };
         let Some(elapsed) = imp
@@ -1848,10 +1889,15 @@ impl Pile {
             return;
         };
         let cards = imp.cards.borrow();
-        let Some((texture, drawn)) = cards
-            .iter()
-            .find(|card| card.id == id)
-            .and_then(|card| card.image.drawn())
+        let Some((texture, drawn)) = look
+            .clone()
+            .map(|look| (look, graphene::Rect::new(0., 0., WIDTH, HEIGHT)))
+            .or_else(|| {
+                cards
+                    .iter()
+                    .find(|card| card.id == id)
+                    .and_then(|card| card.image.drawn())
+            })
         else {
             return;
         };
@@ -1998,18 +2044,13 @@ impl Pile {
             let mut slide = 0.;
             match exits.exiting(&card.id) {
                 Some(exit) if exit.kind == ExitKind::Dust => {
-                    let frame = preview_motion::dust_frame(exit.elapsed_ms(now).max(0.), reduced);
+                    // The chips are the card, controls included, until they
+                    // leave; only its shadow fades (`exit-dust`).
                     let mut child = card.root.first_child();
                     while let Some(widget) = child {
-                        widget.set_opacity(
-                            if widget == card.image.clone().upcast::<gtk::Widget>() {
-                                frame.source_opacity
-                            } else if widget == card.dim {
-                                widget.opacity()
-                            } else {
-                                frame.chrome_opacity
-                            },
-                        );
+                        if widget != card.dim {
+                            widget.set_opacity(0.);
+                        }
                         child = widget.next_sibling();
                     }
                 }
@@ -2114,6 +2155,34 @@ pub fn snapshot_chips(
         graphene::Rect::new(-open, -open, width + 2. * open, height + 2. * open),
         radius,
     ));
+    // Gooey necks between pieces breaking off, under the pieces.
+    for pair in preview_motion::dust_neighbours(particles) {
+        let Some(neck) = preview_motion::dust_bridge_at(particles, pair, elapsed) else {
+            continue;
+        };
+        let (sw, sh) = (neck.source_width as f32, neck.source_height as f32);
+        snapshot.save();
+        snapshot.translate(&graphene::Point::new(
+            neck.x as f32 - pad,
+            neck.y as f32 - pad,
+        ));
+        snapshot.rotate(neck.rotate as f32);
+        snapshot.scale(neck.width as f32 / sw, neck.height as f32 / sh);
+        snapshot.push_opacity(neck.opacity * frame.layer_opacity);
+        snapshot.push_clip(&graphene::Rect::new(-sw / 2., -sh / 2., sw, sh));
+        snapshot.append_texture(
+            texture,
+            &graphene::Rect::new(
+                drawn.x() - neck.source_left as f32 - sw / 2.,
+                drawn.y() - neck.source_top as f32 - sh / 2.,
+                drawn.width(),
+                drawn.height(),
+            ),
+        );
+        snapshot.pop();
+        snapshot.pop();
+        snapshot.restore();
+    }
     for particle in particles {
         let visual = preview_motion::dust_visual_at(particle, elapsed);
         let alpha = visual.opacity * frame.layer_opacity;
@@ -2129,7 +2198,18 @@ pub fn snapshot_chips(
         snapshot.rotate(visual.rotate as f32);
         snapshot.scale(visual.scale as f32, visual.scale as f32);
         snapshot.push_opacity(alpha);
-        snapshot.push_clip(&graphene::Rect::new(-w / 2., -h / 2., w, h));
+        // Past the cell, so resting pieces leave no seams between them, with
+        // corners that round off as the piece breaks away.
+        let bleed = preview_motion::DUST_PIECE_BLEED as f32;
+        snapshot.push_rounded_clip(&gsk::RoundedRect::from_rect(
+            graphene::Rect::new(
+                -w / 2. - bleed,
+                -h / 2. - bleed,
+                w + 2. * bleed,
+                h + 2. * bleed,
+            ),
+            visual.round as f32 * w.min(h) / 2.,
+        ));
         snapshot.append_texture(
             texture,
             &graphene::Rect::new(

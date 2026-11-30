@@ -1218,7 +1218,11 @@ Stack motion follows shipping and the shared `captures-app::preview_motion`
 data. Close streaks the card toward the pile's screen edge; Delete dissolves it
 into dust from the trash control (AppKit filters chips with Core Image, wgpu
 paints them as a textured egui mesh; AppKit falls back to the shipping
-scale-and-fade when Metal is unavailable). The exiting card keeps its slot while
+scale-and-fade when Metal is unavailable). AppKit, Win32 and GTK cut the pieces
+from a snapshot of the whole card, controls included: a piece stays sharp and
+square until the ash front reaches it, then rounds off, blurs into ash and
+briefly stretches a gooey neck to its neighbours, so the card breaks apart
+gradually. The exiting card keeps its slot while
 older cards slide into it after the shipping delay, then the window resizes.
 An overlapping deletion freezes the exiting card and affected survivors at their
 current presentation (zero is valid), holds until the new exit is ready, then

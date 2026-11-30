@@ -850,6 +850,14 @@ pub struct DustVisual {
     /// Degrees.
     pub rotate: f64,
     pub scale: f64,
+    /// How far the chip has turned to ash: 0 draws it as a sharp piece of
+    /// the card, so chips that have not left yet tile the card seamlessly;
+    /// 1 as its blurred chip. Hosts with blurred chips crossfade the two.
+    pub ash: f64,
+    /// How round the chip's corners have gone, as a fraction of half its
+    /// shorter side: 0 at rest, so the card stays seamless, growing as it
+    /// breaks off so its edges read soft and gooey rather than cut.
+    pub round: f64,
 }
 
 /// `mulberry32`: a small deterministic generator so a host can rebuild the
@@ -954,6 +962,16 @@ const DUST_EASE: CubicBezier = CubicBezier {
     y2: 1.0,
 };
 const DUST_LIFT_AT: f64 = 0.14;
+/// A chip breaks off sharp and has turned to ash this far into its eased
+/// flight (about 0.2 s).
+pub const DUST_ASH_AT: f64 = 0.3;
+/// How round a chip that has broken off gets ([`DustVisual::round`]).
+pub const DUST_ROUND: f64 = 0.5;
+
+/// Hosts draw a chip's sharp piece this many points past its cell on every
+/// side (clamped to the card). Resting pieces show the same pixels where
+/// they overlap, so antialiased piece edges cannot open seams in the card.
+pub const DUST_PIECE_BLEED: f64 = 1.0;
 
 /// `thumbnailDustVisualAt`: the flight eases once, then the explicit keys mix
 /// linearly (opacity 1 → .72 at half → 0 at 82 %).
@@ -966,6 +984,8 @@ pub fn dust_visual_at(particle: &DustParticle, elapsed_ms: f64) -> DustVisual {
             dy: 0.0,
             rotate: 0.0,
             scale: 1.0,
+            ash: 0.0,
+            round: 0.0,
         };
     }
     let t = DUST_EASE.ease((local / particle.duration_ms.max(1.0)).min(1.0));
@@ -1003,25 +1023,181 @@ pub fn dust_visual_at(particle: &DustParticle, elapsed_ms: f64) -> DustVisual {
         dy: particle.dy * mix(from.1, to.1, f),
         rotate: particle.rotate * mix(from.2, to.2, f),
         scale: mix(from.3, to.3, f),
+        ash: (t / DUST_ASH_AT).min(1.0),
+        round: {
+            let f = (t / DUST_ASH_AT).min(1.0);
+            DUST_ROUND * f * f * (3.0 - 2.0 * f)
+        },
     }
 }
 
-/// `cubic-bezier(0.33, 0, 0.2, 1)` (dust clip) and `(0.22, 0.1, 0.25, 1)`
-/// (source and chrome fades).
+/// Goo between neighbouring chips: as one breaks off, a neck of the card
+/// stretches from its edge to its neighbour's, thins, and snaps once the
+/// edges are this many points apart.
+pub const DUST_GOO_REACH: f64 = 8.0;
+/// The neck runs this far under each chip, so it joins them.
+const DUST_GOO_TUCK: f64 = 1.5;
+/// The neck is this wide a strip of the card across the shared edge,
+/// stretched between the chips.
+pub const DUST_GOO_STRIP: f64 = 3.0;
+
+/// Two chips sharing an edge: `b` right of `a`, or below it (`vertical`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DustNeighbours {
+    pub a: usize,
+    pub b: usize,
+    pub vertical: bool,
+}
+
+/// Every pair of chips sharing an edge in [`dust_particles`]' row-major grid.
+pub fn dust_neighbours(particles: &[DustParticle]) -> Vec<DustNeighbours> {
+    let Some(first) = particles.first() else {
+        return Vec::new();
+    };
+    let cols = particles
+        .iter()
+        .take_while(|p| p.source_top == first.source_top)
+        .count()
+        .max(1);
+    let mut pairs = Vec::with_capacity(particles.len() * 2);
+    for a in 0..particles.len() {
+        if (a + 1) % cols != 0 && a + 1 < particles.len() {
+            pairs.push(DustNeighbours {
+                a,
+                b: a + 1,
+                vertical: false,
+            });
+        }
+        if a + cols < particles.len() {
+            pairs.push(DustNeighbours {
+                a,
+                b: a + cols,
+                vertical: true,
+            });
+        }
+    }
+    pairs
+}
+
+/// A neck between two chips `elapsed` after the delete: a strip of the card
+/// across their shared edge (`source_*`, card points), drawn `width` by
+/// `height` around (`x`, `y`) in the padded dust layer and turned `rotate`
+/// degrees clockwise, as the chips are, under the chips.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+pub struct DustBridge {
+    pub x: f64,
+    pub y: f64,
+    pub rotate: f64,
+    pub width: f64,
+    pub height: f64,
+    pub opacity: f64,
+    pub source_left: f64,
+    pub source_top: f64,
+    pub source_width: f64,
+    pub source_height: f64,
+}
+
+/// Where a point `offset` from a chip's centre is drawn at `visual`.
+fn dust_posed(p: &DustParticle, v: &DustVisual, (x, y): (f64, f64)) -> (f64, f64) {
+    let (sin, cos) = v.rotate.to_radians().sin_cos();
+    let (x, y) = (x * v.scale, y * v.scale);
+    (
+        p.left + p.width / 2.0 + v.dx + cos * x - sin * y,
+        p.top + p.height / 2.0 + v.dy + sin * x + cos * y,
+    )
+}
+
+/// The neck between `pair` `elapsed` after the delete, while one of them
+/// has started to leave, their facing edges are within [`DUST_GOO_REACH`]
+/// and neither has turned to ash. It thins and fades as it stretches.
+pub fn dust_bridge_at(
+    particles: &[DustParticle],
+    pair: DustNeighbours,
+    elapsed_ms: f64,
+) -> Option<DustBridge> {
+    let (a, b) = (particles.get(pair.a)?, particles.get(pair.b)?);
+    if elapsed_ms.is_nan() || elapsed_ms <= a.delay_ms.min(b.delay_ms) {
+        return None;
+    }
+    let (va, vb) = (dust_visual_at(a, elapsed_ms), dust_visual_at(b, elapsed_ms));
+    let ash = va.ash.max(vb.ash);
+    let (from, to) = if pair.vertical {
+        (
+            dust_posed(a, &va, (0.0, a.height / 2.0)),
+            dust_posed(b, &vb, (0.0, -b.height / 2.0)),
+        )
+    } else {
+        (
+            dust_posed(a, &va, (a.width / 2.0, 0.0)),
+            dust_posed(b, &vb, (-b.width / 2.0, 0.0)),
+        )
+    };
+    let gap = (to.0 - from.0).hypot(to.1 - from.1);
+    let stretch = gap / DUST_GOO_REACH;
+    if stretch >= 1.0 || ash >= 1.0 {
+        return None;
+    }
+    // Gone before the pieces have turned to ash.
+    let melt = ((ash - 0.6) / 0.4).clamp(0.0, 1.0);
+    let opacity = va.opacity.min(vb.opacity)
+        * (1.0 - stretch).powf(1.5)
+        * (1.0 - melt * melt * (3.0 - 2.0 * melt));
+    if opacity <= 0.0 {
+        return None;
+    }
+    // Along the line between the chips' centres, so it never flips.
+    let (ca, cb) = (
+        dust_posed(a, &va, (0.0, 0.0)),
+        dust_posed(b, &vb, (0.0, 0.0)),
+    );
+    let along = (cb.1 - ca.1).atan2(cb.0 - ca.0).to_degrees();
+    let scale = va.scale.min(vb.scale);
+    let length = gap + 2.0 * DUST_GOO_TUCK;
+    let (x, y) = ((from.0 + to.0) / 2.0, (from.1 + to.1) / 2.0);
+    let half = DUST_GOO_STRIP / 2.0;
+    Some(if pair.vertical {
+        let edge = a.width.min(b.width);
+        DustBridge {
+            x,
+            y,
+            rotate: along - 90.0,
+            width: edge * scale * (0.85 - 0.5 * stretch),
+            height: length,
+            opacity,
+            source_left: a.source_left,
+            source_top: b.source_top - half,
+            source_width: edge,
+            source_height: DUST_GOO_STRIP,
+        }
+    } else {
+        let edge = a.height.min(b.height);
+        DustBridge {
+            x,
+            y,
+            rotate: along,
+            width: length,
+            height: edge * scale * (0.85 - 0.5 * stretch),
+            opacity,
+            source_left: b.source_left - half,
+            source_top: a.source_top,
+            source_width: DUST_GOO_STRIP,
+            source_height: edge,
+        }
+    })
+}
+
+/// `cubic-bezier(0.33, 0, 0.2, 1)`: the dust clip.
 const CLIP_EASE: CubicBezier = CubicBezier {
     x1: 0.33,
     y1: 0.0,
     x2: 0.2,
     y2: 1.0,
 };
-const FADE_EASE: CubicBezier = CubicBezier {
-    x1: 0.22,
-    y1: 0.1,
-    x2: 0.25,
-    y2: 1.0,
-};
 
-/// A dissolving card's layers `elapsed` after Delete.
+/// A dissolving card's dust layer `elapsed` after Delete. The card itself,
+/// controls included, is hidden from the first frame: the chips are pieces
+/// of a snapshot of it (sharp until they leave, [`DustVisual::ash`]), so the
+/// card and its controls break apart only where the ash front has reached.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct DustFrame {
     /// How far the dust clip has opened: 0 clips chips to the card's rounded
@@ -1029,10 +1205,6 @@ pub struct DustFrame {
     pub clip_open: f64,
     /// `thumbnail-dust-clip` opacity of the whole dust layer.
     pub layer_opacity: f64,
-    /// `thumbnail-delete-img-fade`: the frozen hover image over the chips.
-    pub source_opacity: f64,
-    /// `thumbnail-chrome-fade-*`: the card's controls.
-    pub chrome_opacity: f64,
 }
 
 pub fn dust_frame(elapsed_ms: f64, reduced_motion: bool) -> DustFrame {
@@ -1040,8 +1212,6 @@ pub fn dust_frame(elapsed_ms: f64, reduced_motion: bool) -> DustFrame {
         return DustFrame {
             clip_open: 1.0,
             layer_opacity: 0.0,
-            source_opacity: 0.0,
-            chrome_opacity: 0.0,
         };
     }
     let clip = (elapsed_ms / DUST_CLIP_MS).clamp(0.0, 1.0);
@@ -1055,19 +1225,9 @@ pub fn dust_frame(elapsed_ms: f64, reduced_motion: bool) -> DustFrame {
     } else {
         1.0 - CLIP_EASE.ease(((clip - 0.7) / 0.2).min(1.0))
     };
-    let hold_then_fade = |duration: f64, hold: f64| {
-        let linear = (elapsed_ms / duration).clamp(0.0, 1.0);
-        if linear <= hold {
-            1.0
-        } else {
-            1.0 - FADE_EASE.ease((linear - hold) / (1.0 - hold))
-        }
-    };
     DustFrame {
         clip_open,
         layer_opacity,
-        source_opacity: hold_then_fade(550.0, 0.2),
-        chrome_opacity: hold_then_fade(850.0, 0.16),
     }
 }
 
@@ -1882,7 +2042,19 @@ mod tests {
             assert!(particle.delay_ms + particle.duration_ms < DUST_HOLD_MS);
         }
         let rest = dust_visual_at(&first, first.delay_ms);
-        assert_eq!((rest.opacity, rest.scale), (1., 1.));
+        assert_eq!((rest.opacity, rest.scale, rest.ash), (1., 1., 0.));
+        // A chip breaks off as a sharp piece of the card and turns to ash
+        // within a quarter second, well before it fades.
+        let ash = |ms: f64| dust_visual_at(&first, first.delay_ms + ms).ash;
+        assert!(ash(40.) < 0.1, "still a sharp piece just after it leaves");
+        assert!(ash(40.) < ash(120.) && ash(120.) < 1.);
+        assert_eq!(ash(260.), 1.);
+        assert!(dust_visual_at(&first, first.delay_ms + 260.).opacity > 0.7);
+        // Its corners round off as it breaks away, from square at rest.
+        let round = |ms: f64| dust_visual_at(&first, first.delay_ms + ms).round;
+        assert_eq!(rest.round, 0.);
+        assert!(round(40.) < 0.02 && round(120.) > round(40.));
+        assert_eq!(round(260.), DUST_ROUND);
         let end = dust_visual_at(&first, first.delay_ms + first.duration_ms);
         assert_eq!(end.opacity, 0.);
         assert!((end.scale - 0.18).abs() < 1e-9);
@@ -1891,21 +2063,69 @@ mod tests {
     }
 
     #[test]
+    fn goo_stretches_between_neighbours_then_snaps() {
+        let particles = dust_particles(284., 160., (284., 160.), (22.5, 22.5), 7);
+        let pairs = dust_neighbours(&particles);
+        let (cols, rows) = (18, 11);
+        assert_eq!(particles.len(), cols * rows);
+        assert_eq!(pairs.len(), (cols - 1) * rows + cols * (rows - 1));
+        // Row ends have no right neighbour; the last row has none below.
+        assert!(!pairs.iter().any(|p| !p.vertical && p.a % cols == cols - 1));
+        assert!(pairs.iter().all(|p| p.b < particles.len()));
+        let mut seen = 0;
+        for pair in &pairs {
+            let (a, b) = (&particles[pair.a], &particles[pair.b]);
+            let start = a.delay_ms.min(b.delay_ms);
+            assert_eq!(
+                dust_bridge_at(&particles, *pair, start),
+                None,
+                "no neck at rest"
+            );
+            // A neck forms as the first one breaks off.
+            if dust_bridge_at(&particles, *pair, start + 60.).is_some() {
+                seen += 1;
+            }
+            for step in 0..300 {
+                let Some(bridge) = dust_bridge_at(&particles, *pair, start + f64::from(step) * 8.)
+                else {
+                    continue;
+                };
+                // Never longer than the reach, and turned only a little
+                // from its edge's axis.
+                let length = if pair.vertical {
+                    bridge.height
+                } else {
+                    bridge.width
+                };
+                assert!(length < DUST_GOO_REACH + 2. * DUST_GOO_TUCK + 1e-9);
+                assert!(bridge.rotate.abs() < 60., "{bridge:?}");
+                assert!(bridge.opacity > 0. && bridge.opacity <= 1.);
+            }
+            // Long gone once both pieces are ash.
+            let end = a.delay_ms.max(b.delay_ms) + a.duration_ms.max(b.duration_ms);
+            assert_eq!(dust_bridge_at(&particles, *pair, end), None);
+        }
+        assert!(
+            seen > pairs.len() / 2,
+            "{seen} of {} pairs neck",
+            pairs.len()
+        );
+        // The neck's strip straddles the shared edge.
+        let right = pairs.iter().find(|p| !p.vertical).unwrap();
+        let start = particles[right.a].delay_ms.min(particles[right.b].delay_ms);
+        let bridge = (1..40)
+            .find_map(|i| dust_bridge_at(&particles, *right, start + f64::from(i) * 5.))
+            .unwrap();
+        let edge = particles[right.b].source_left;
+        assert!((bridge.source_left + bridge.source_width / 2. - edge).abs() < 1e-9);
+    }
+
+    #[test]
     fn dust_frame_opens_the_clip_then_fades_the_layer() {
         let start = dust_frame(0., false);
-        assert_eq!(
-            (
-                start.clip_open,
-                start.layer_opacity,
-                start.source_opacity,
-                start.chrome_opacity
-            ),
-            (0., 1., 1., 1.)
-        );
-        assert_eq!(dust_frame(100., false).source_opacity, 1., "20 % hold");
+        assert_eq!((start.clip_open, start.layer_opacity), (0., 1.));
         let open = dust_frame(0.7 * DUST_CLIP_MS, false);
         assert!((open.clip_open - 1.).abs() < 1e-6 && (open.layer_opacity - 1.).abs() < 1e-6);
-        assert_eq!(open.source_opacity, 0.);
         assert!(dust_frame(0.9 * DUST_CLIP_MS, false).layer_opacity.abs() < 1e-6);
         assert_eq!(dust_frame(DUST_CLIP_MS, false).layer_opacity, 0.);
         assert_eq!(dust_frame(0., true).layer_opacity, 0.);

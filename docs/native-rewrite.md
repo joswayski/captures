@@ -1557,9 +1557,14 @@ card's slot while it streaks toward its anchored edge (`PreviewDismiss`,
 118 px out, and `PreviewDismissStreak`: horizontal stretch over the stepped
 3.5, 8 and 14 px motion blurs, baked once per step into a texture, from the
 locked hover look). Delete dissolves the card into `dust_particles` from the
-trash control: the frozen hover image fades, up to 220 chips rise, turn and
-fade while the dust clip opens 120 px past the card, and the elevation and
-outline fade with them. Survivors slide into the hole with `settle_tween`
+trash control: the chips are pieces of a snapshot of the card as it looked,
+controls included, and replace it at once. Each stays a sharp, square piece
+until the ash front reaches it, so only the reached part breaks away; it then
+rounds its corners (`DustVisual::round`), turns into its blurred chip
+(`DustVisual::ash`) and rises, turns and fades while the dust clip opens
+120 px past the card, with brief gooey necks (`dust_bridge_at`) stretching
+between neighbours that have just separated. Only the elevation and outline
+fade on their own. Survivors slide into the hole with `settle_tween`
 after each exit's settle delay. Clear all streaks every card out with the
 36 ms bottom-first stagger and no settle, and the window hides once the last
 exit ends. An exiting card takes no input and leaves the accessibility tree
@@ -3693,7 +3698,9 @@ them. wgpu draws the hover blur and the Close streak with real separable Gaussia
 (see the preview effects slice below). Dust chips follow shipping's canvas path on
 both hosts: each chip is cut sharp from the card media, padded with 8 pt of
 transparency and blurred on its own (`blur(2px) brightness(.5)`), so flying chips
-keep soft edges. AppKit filters one Core Image atlas; wgpu blurs one atlas at a
+keep soft edges. On AppKit, Win32 and GTK a chip is drawn as a sharp piece of the
+whole card (controls included) until it breaks off, so the card breaks apart only
+where the ash front is, never as a grid of blurred tiles. AppKit filters one Core Image atlas; wgpu blurs one atlas at a
 pixel per point when the exit first paints. A saved card's Delete now runs in
 shipping's order: the card dissolves at once, the Trash request goes out after the
 dust has played and the stack settled (at once under Reduce Motion), and a failed

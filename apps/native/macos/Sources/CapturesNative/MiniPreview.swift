@@ -1120,16 +1120,63 @@ final class MiniPreviewCardView: NSView, NSDraggingSource {
         return CGPoint(x: mirrored ? bounds.width - left : left, y: tables.deleteOriginY)
     }
 
-    /// `thumbnail-delete-img-fade`: the frozen card fades over its dust chips
-    /// (hold 20 % of 0.55 s, then `cubic-bezier(0.22, 0.1, 0.25, 1)`).
+    /// The card as it looks at its Delete, for its dust: the solid glass
+    /// fill, `media` (its hover look, card-sized at `scale`), then its
+    /// outline and controls, cut to its crisp rounded rect, top row first.
+    /// The chips are pieces of it, so the controls break apart with the card
+    /// and its edge stays opaque where neighbouring pieces overlap.
+    func dustLook(media: CGImage, scale: CGFloat) -> CGImage? {
+        guard let layer else { return nil }
+        let size = bounds.size
+        let width = Int((size.width * scale).rounded()), height = Int((size.height * scale).rounded())
+        guard width > 0, height > 0, let space = CGColorSpace(name: CGColorSpace.sRGB),
+              let context = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8,
+                                      bytesPerRow: width * 4, space: space,
+                                      bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return nil }
+        context.scaleBy(x: scale, y: scale)
+        let rect = CGRect(origin: .zero, size: size)
+        let radius = tokens.number("thumbnail-card-radius")
+        context.addPath(CGPath(roundedRect: rect, cornerWidth: radius, cornerHeight: radius, transform: nil))
+        context.clip()
+        context.setFillColor(tokens.color("glass-strong-solid").cgColor)
+        context.fill(rect)
+        context.draw(media, in: rect)
+        // The outline and controls, top-down, without the media or the fill.
+        displayIfNeeded()
+        let fill = layer.backgroundColor
+        CATransaction.begin(); CATransaction.setDisableActions(true)
+        mediaClip.layer?.isHidden = true; layer.backgroundColor = nil
+        context.saveGState()
+        context.translateBy(x: 0, y: size.height)
+        context.scaleBy(x: 1, y: -1)
+        layer.render(in: context)
+        context.restoreGState()
+        mediaClip.layer?.isHidden = false; layer.backgroundColor = fill
+        CATransaction.commit()
+        return context.makeImage()
+    }
+
+    /// The dust chips are the card, controls included, from the first
+    /// frame: everything inside the card leaves at once, and only its
+    /// shadow outside fades (`thumbnail-delete-frame-fade`, 0.5 s).
     func fadeForDust() {
         guard let layer else { return }
-        let duration = 0.55
+        CATransaction.begin(); CATransaction.setDisableActions(true)
+        // Only what lies outside the card's rounded rect: its shadow.
+        let mask = CAShapeLayer()
+        let outside = CGMutablePath()
+        outside.addRect(bounds.insetBy(dx: -64, dy: -64))
+        outside.addPath(BoxShadowLayers.roundedPath(bounds, radius: tokens.number("thumbnail-card-radius")))
+        mask.frame = bounds
+        mask.path = outside
+        mask.fillRule = .evenOdd
+        layer.mask = mask
+        CATransaction.commit()
+        let duration = 0.5
         let fade = CAKeyframeAnimation(keyPath: "opacity")
-        fade.values = [1, 1, 0]
-        fade.keyTimes = [0, 0.2, 1]
-        fade.timingFunctions = [CAMediaTimingFunction(name: .linear),
-                                CAMediaTimingFunction(controlPoints: 0.22, 0.1, 0.25, 1)]
+        fade.values = [1, 0]
+        fade.keyTimes = [0, 1]
+        fade.timingFunctions = [CAMediaTimingFunction(controlPoints: 0.22, 0.1, 0.25, 1)]
         fade.duration = duration
         fade.fillMode = .forwards
         fade.isRemovedOnCompletion = false
@@ -1925,7 +1972,11 @@ final class MiniPreviewView: NSView {
     /// An old toolbar entrance cannot unlock a newer leaving/clearing toolbar.
     private var toolbarToken = 0
     /// Dust chips on screen, for tests.
-    var dustChipCount: Int { dustOverlays.values.reduce(0) { $0 + ($1.content.sublayers?.count ?? 0) } }
+    var dustChipCount: Int {
+        dustOverlays.values.reduce(0) { count, overlay in
+            count + (overlay.content.sublayers?.filter { $0.name != DustDissolve.neckName }.count ?? 0)
+        }
+    }
     /// `.thumbnail-collapsed-hit-target::before/::after` sparkles.
     private var sparkles: PreviewMotionOverlay?
     private(set) var sparkling = false
@@ -2223,17 +2274,23 @@ final class MiniPreviewView: NSView {
     private func playDust(on card: MiniPreviewCardView) -> Bool {
         let scale = window?.backingScaleFactor ?? 2
         let pad = PreviewMotionTables.shared.dustPad
-        guard pad > 0, let source = card.dustSource(scale: scale),
-              let textures = try? DustTextures() else { return false }
+        // The card as it looks at the click: its hover-look media under its
+        // outline and controls, which break apart with it.
+        guard pad > 0, let media = card.dustSource(scale: scale),
+              let textures = try? DustTextures(),
+              let hovered = try? textures.surface(source: media, card: card.bounds.size, scale: scale),
+              let source = card.dustLook(media: hovered, scale: scale) else { return false }
         let seed = UInt32(truncatingIfNeeded: card.artifactID.unicodeScalars.reduce(5381) { ($0 &* 33) &+ Int($1.value) })
         let particles = PreviewMotionTables.dustParticles(card: card.bounds.size,
             image: NSSize(width: source.width, height: source.height), origin: card.deleteOrigin, seed: seed)
         guard !particles.isEmpty,
-              let chips = try? textures.prepare(source: source, particles: particles, scale: scale, reference: false),
-              chips.count == particles.count else { return false }
+              let chips = try? textures.prepare(source: source, particles: particles, scale: scale,
+                                                reference: false, darken: false),
+              chips.count == particles.count
+        else { return false }
         let overlay = PreviewMotionOverlay(frame: card.frame.insetBy(dx: -pad, dy: -pad))
         card.superview?.addSubview(overlay, positioned: .above, relativeTo: card)
-        DustDissolve.play(in: overlay.content, chips: chips, particles: particles, pad: pad,
+        DustDissolve.play(in: overlay.content, chips: chips, particles: particles, surface: source, pad: pad,
                           radius: tokens.number("thumbnail-card-radius"), scale: scale)
         card.fadeForDust()
         dustOverlays[card.artifactID] = overlay
