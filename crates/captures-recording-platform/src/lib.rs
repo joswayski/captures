@@ -57,6 +57,7 @@ impl RecordingCapabilities {
             recording_controls_are_excluded(include_recording_controls_in_captures);
         #[cfg(target_os = "macos")]
         {
+            warm_video_encoding();
             Self {
                 system_audio: true,
                 microphone: true,
@@ -170,6 +171,24 @@ fn start_segment(
         let _ = exclude_captures_app;
         NativeRecordingSegment::start(options, path, display)
             .map_err(|error| StartFailure::Failed(error.to_string()))
+    }
+}
+
+/// Measures, off the UI thread, the encoder speed the capture bar's FPS
+/// label and the recorder need for each display at full resolution. Hosts
+/// load capabilities on a worker just before the capture bar opens; without
+/// this the first label on a large panel ran the 0.9 s HEVC measurement on
+/// the main thread. Cached per size, so later calls cost nothing.
+#[cfg(target_os = "macos")]
+fn warm_video_encoding() {
+    for display in XcapBackend.displays().unwrap_or_default() {
+        let pixels = |points: u32| (f64::from(points) * display.scale_factor).round() as u32;
+        let fps = display_frames_per_second(XcapBackend.refresh_rate_hz(&display.id));
+        captures_recording_macos::video_encoding(
+            pixels(display.width),
+            pixels(display.height),
+            fps.max(60),
+        );
     }
 }
 
