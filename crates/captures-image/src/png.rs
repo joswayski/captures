@@ -210,10 +210,12 @@ fn quantette_rgb(
     max_colors: u16,
     dither: bool,
 ) -> Result<quantette::IndexedImage<quantette::deps::palette::Srgb<u8>>, String> {
-    let rgb = RgbImage::from_fn(image.width(), image.height(), |x, y| {
-        let pixel = image.get_pixel(x, y);
-        image::Rgb([pixel[0], pixel[1], pixel[2]])
-    });
+    let mut raw = Vec::with_capacity(image.as_raw().len() / 4 * 3);
+    for pixel in image.as_raw().chunks_exact(4) {
+        raw.extend_from_slice(&pixel[..3]);
+    }
+    let rgb = RgbImage::from_raw(image.width(), image.height(), raw)
+        .ok_or("could not prepare image for PNG compression")?;
     let quant_image = ImageBuf::try_from(rgb)
         .map_err(|error| format!("could not prepare image for PNG compression: {error}"))?;
     let pipeline = Pipeline::new()

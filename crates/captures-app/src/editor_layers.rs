@@ -227,7 +227,8 @@ impl ThumbnailCache {
 /// Visibility, lock and blend do not change shipping's preview. Image rows use
 /// the source image without layer opacity; annotation canvases keep opacity.
 fn thumbnail_key_matches(cached: &Element, current: &Element) -> bool {
-    normalized(cached) == normalized(current)
+    // Most layers are unchanged: compare them before cloning to normalize.
+    cached == current || normalized(cached) == normalized(current)
 }
 
 fn normalized(element: &Element) -> Element {

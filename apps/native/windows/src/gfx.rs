@@ -1719,6 +1719,9 @@ pub fn trailing_icon(
     )
 }
 
+/// One path's flattened polylines, shared by every paint that draws it.
+type Polylines = Rc<Vec<Vec<[f32; 2]>>>;
+
 /// An SVG path `d` at `(x, y)` scaled by `scale`, stroked `width` DIPs wide
 /// with round caps and joins, or filled.
 pub fn path(
@@ -1730,11 +1733,32 @@ pub fn path(
     width: f32,
     color: D2D1_COLOR_F,
 ) -> Result<()> {
+    thread_local! {
+        /// Flattened path data by `d`: icons repaint every animation frame,
+        /// and parsing the SVG again each time gives the same points.
+        static FLATTENED: RefCell<std::collections::HashMap<String, Polylines>> =
+            RefCell::default();
+        /// The round stroke style, which depends only on its factory.
+        static ROUND: RefCell<Option<(ID2D1Factory1, ID2D1StrokeStyle1)>> =
+            const { RefCell::new(None) };
+    }
+    let lines = FLATTENED.with_borrow_mut(|cache| {
+        if let Some(lines) = cache.get(d) {
+            return lines.clone();
+        }
+        // Computed shapes (a notice caret) vary, so bound the cache.
+        if cache.len() >= 512 {
+            cache.clear();
+        }
+        let lines = Rc::new(captures_app::icons::flatten(d));
+        cache.insert(d.to_owned(), lines.clone());
+        lines
+    });
     let brush = brush(dc, color)?;
     unsafe {
         let geometry = factory.CreatePathGeometry()?;
         let sink = geometry.Open()?;
-        for line in captures_app::icons::flatten(d) {
+        for line in lines.iter() {
             let points: Vec<Vector2> = line
                 .iter()
                 .map(|p| Vector2 {
@@ -1764,17 +1788,26 @@ pub fn path(
         if fill {
             dc.FillGeometry(&geometry, &brush, None);
         } else {
-            let style = factory.CreateStrokeStyle(
-                &D2D1_STROKE_STYLE_PROPERTIES1 {
-                    startCap: D2D1_CAP_STYLE_ROUND,
-                    endCap: D2D1_CAP_STYLE_ROUND,
-                    dashCap: D2D1_CAP_STYLE_ROUND,
-                    lineJoin: D2D1_LINE_JOIN_ROUND,
-                    miterLimit: 10.,
-                    ..Default::default()
-                },
-                None,
-            )?;
+            let style = ROUND.with_borrow_mut(|round| -> Result<ID2D1StrokeStyle1> {
+                if let Some((owner, style)) = round.as_ref()
+                    && owner == factory
+                {
+                    return Ok(style.clone());
+                }
+                let style = factory.CreateStrokeStyle(
+                    &D2D1_STROKE_STYLE_PROPERTIES1 {
+                        startCap: D2D1_CAP_STYLE_ROUND,
+                        endCap: D2D1_CAP_STYLE_ROUND,
+                        dashCap: D2D1_CAP_STYLE_ROUND,
+                        lineJoin: D2D1_LINE_JOIN_ROUND,
+                        miterLimit: 10.,
+                        ..Default::default()
+                    },
+                    None,
+                )?;
+                *round = Some((factory.clone(), style.clone()));
+                Ok(style)
+            })?;
             dc.DrawGeometry(&geometry, &brush, width, &style);
         }
     }

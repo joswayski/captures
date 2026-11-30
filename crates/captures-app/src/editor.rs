@@ -6,6 +6,7 @@
 //! crop-preview, and rendering state do not belong here.
 
 use std::collections::{BTreeMap, VecDeque};
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -3227,11 +3228,14 @@ fn clamp(value: f64, minimum: f64, maximum: f64) -> f64 {
     value.max(minimum).min(maximum)
 }
 
+/// The editor's document with its undo and redo steps. Sessions clone the
+/// whole history on every edit to stage a change, so past steps are shared
+/// (`Arc`) rather than deep-copied: up to 200 documents with every pen stroke.
 #[derive(Clone, Debug)]
 pub struct DocumentHistory {
     current: Document,
-    undo: VecDeque<Document>,
-    redo: VecDeque<Document>,
+    undo: VecDeque<Arc<Document>>,
+    redo: VecDeque<Arc<Document>>,
 }
 
 impl DocumentHistory {
@@ -3274,9 +3278,9 @@ impl DocumentHistory {
         if self.current == next {
             return false;
         }
-        push_back_bounded(&mut self.undo, self.current.clone());
+        let previous = std::mem::replace(&mut self.current, next);
+        push_back_bounded(&mut self.undo, Arc::new(previous));
         self.redo.clear();
-        self.current = next;
         true
     }
 
@@ -3284,8 +3288,8 @@ impl DocumentHistory {
         let Some(previous) = self.undo.pop_back() else {
             return false;
         };
-        push_front_bounded(&mut self.redo, self.current.clone());
-        self.current = previous;
+        let current = std::mem::replace(&mut self.current, Arc::unwrap_or_clone(previous));
+        push_front_bounded(&mut self.redo, Arc::new(current));
         true
     }
 
@@ -3293,20 +3297,20 @@ impl DocumentHistory {
         let Some(next) = self.redo.pop_front() else {
             return false;
         };
-        push_back_bounded(&mut self.undo, self.current.clone());
-        self.current = next;
+        let current = std::mem::replace(&mut self.current, Arc::unwrap_or_clone(next));
+        push_back_bounded(&mut self.undo, Arc::new(current));
         true
     }
 }
 
-fn push_back_bounded(stack: &mut VecDeque<Document>, document: Document) {
+fn push_back_bounded(stack: &mut VecDeque<Arc<Document>>, document: Arc<Document>) {
     if stack.len() == HISTORY_LIMIT {
         stack.pop_front();
     }
     stack.push_back(document);
 }
 
-fn push_front_bounded(stack: &mut VecDeque<Document>, document: Document) {
+fn push_front_bounded(stack: &mut VecDeque<Arc<Document>>, document: Arc<Document>) {
     if stack.len() == HISTORY_LIMIT {
         stack.pop_back();
     }
