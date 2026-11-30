@@ -414,6 +414,10 @@ pub struct Gfx {
     /// Bundled cross-platform UI faces (`Figtree` + `JetBrains Mono`).
     ui_fonts: Option<IDWriteFontCollection>,
     formats: Vec<(Style, IDWriteTextFormat)>,
+    /// [`Gfx::text_sized`] formats by `(size, weight)` bits, newest last:
+    /// mini previews, the capture overlay and the recording controls lay
+    /// these out on every paint.
+    sized: Rc<RefCell<SizedFormats>>,
     /// The UI family, for sizes no fixed [`Style`] covers.
     family: HSTRING,
     axes: Option<IDWriteFactory6>,
@@ -421,6 +425,9 @@ pub struct Gfx {
     ascent: f32,
     descent: f32,
 }
+
+/// `(size, weight)` bits and their format, newest last.
+type SizedFormats = Vec<((u32, u32), IDWriteTextFormat)>;
 
 const FAMILIES: [&str; 2] = ["Segoe UI Variable Text", "Segoe UI"];
 /// The Windows entries of shipping `--font-mono`, then a last resort.
@@ -922,6 +929,7 @@ impl Gfx {
                 dwrite,
                 ui_fonts: ui_collection,
                 formats,
+                sized: Rc::default(),
                 family: HSTRING::from(family),
                 axes,
                 ascent,
@@ -995,32 +1003,8 @@ impl Gfx {
     ) -> Result<Text> {
         let weight = t.n(weight);
         let wide: Vec<u16> = text.encode_utf16().collect();
+        let format = self.sized_format(size, weight)?;
         unsafe {
-            let format: IDWriteTextFormat = match self.axes.as_ref().and_then(|f| {
-                f.CreateTextFormat(
-                    &self.family,
-                    None,
-                    &[DWRITE_FONT_AXIS_VALUE {
-                        axisTag: DWRITE_FONT_AXIS_TAG_WEIGHT,
-                        value: weight,
-                    }],
-                    size,
-                    w!("en-us"),
-                )
-                .ok()
-            }) {
-                Some(format) => format.cast()?,
-                None => self.dwrite.CreateTextFormat(
-                    &self.family,
-                    self.ui_fonts.as_ref(),
-                    DWRITE_FONT_WEIGHT(weight as i32),
-                    DWRITE_FONT_STYLE_NORMAL,
-                    DWRITE_FONT_STRETCH_NORMAL,
-                    size,
-                    w!("en-us"),
-                )?,
-            };
-            format.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
             let layout = self
                 .dwrite
                 .CreateTextLayout(&wide, &format, 100_000., 100_000.)?;
@@ -1045,6 +1029,52 @@ impl Gfx {
                 units: wide,
             })
         }
+    }
+
+    /// The unwrapped UI-face format for [`Gfx::text_sized`], created once per
+    /// `(size, weight)`. Callers change wrapping and spacing on their layouts,
+    /// never on the shared format.
+    fn sized_format(&self, size: f32, weight: f32) -> Result<IDWriteTextFormat> {
+        /// `clamp()` sizes follow the window, so keep only the recent ones.
+        const LIMIT: usize = 32;
+        let key = (size.to_bits(), weight.to_bits());
+        let mut sized = self.sized.borrow_mut();
+        if let Some((_, format)) = sized.iter().find(|(cached, _)| *cached == key) {
+            return Ok(format.clone());
+        }
+        let format: IDWriteTextFormat = unsafe {
+            let format = match self.axes.as_ref().and_then(|f| {
+                f.CreateTextFormat(
+                    &self.family,
+                    None,
+                    &[DWRITE_FONT_AXIS_VALUE {
+                        axisTag: DWRITE_FONT_AXIS_TAG_WEIGHT,
+                        value: weight,
+                    }],
+                    size,
+                    w!("en-us"),
+                )
+                .ok()
+            }) {
+                Some(format) => format.cast()?,
+                None => self.dwrite.CreateTextFormat(
+                    &self.family,
+                    self.ui_fonts.as_ref(),
+                    DWRITE_FONT_WEIGHT(weight as i32),
+                    DWRITE_FONT_STYLE_NORMAL,
+                    DWRITE_FONT_STRETCH_NORMAL,
+                    size,
+                    w!("en-us"),
+                )?,
+            };
+            format.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
+            format
+        };
+        if sized.len() == LIMIT {
+            sized.remove(0);
+        }
+        sized.push((key, format.clone()));
+        Ok(format)
     }
 
     /// Clip one-line `text` at `width` with a trailing ellipsis (CSS

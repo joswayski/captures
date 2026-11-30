@@ -544,7 +544,11 @@ impl Controls {
         if view.pulsing && self.dot.settings().is_gtk_enable_animations() {
             classes.push("pulsing");
         }
-        self.dot.set_css_classes(&classes);
+        // This runs every 50 ms, and setting classes restyles the dot even
+        // when they are unchanged.
+        if self.dot.css_classes() != classes {
+            self.dot.set_css_classes(&classes);
+        }
         let elapsed = self.snapshot.borrow().as_ref().map_or(0, |s| s.elapsed_ms)
             + if view.timer_running && self.pending.get() != Pending::Finish {
                 self.clock.get().elapsed().as_millis() as u64

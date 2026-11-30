@@ -7351,9 +7351,13 @@ final class ScreenshotEditorController: NSObject, NSWindowDelegate, NSTableViewD
                                                         point: point, radius: radius))?.hint {
             return hint
         }
+        // This runs on every mouse move, and the hit test parses the whole
+        // document; only an unselected curve layer can produce the hint.
+        let selectedID = selectedLayer?.id
         guard sectionControl.selectedSegment == Section.layers,
+              state.snapshot?.curveHandles.keys.contains(where: { $0 != selectedID }) == true,
               let id = try? NativeEditorHitTesting.hit(documentJSON: json, textBoundsJSON: state.snapshot?.textBoundsJSON, point: point, tolerance: radius),
-              id != selectedLayer?.id, state.snapshot?.curveHandles[id] != nil,
+              id != selectedID, state.snapshot?.curveHandles[id] != nil,
               let hit = try? NativeEditorCanvas.curveHit(documentJSON: json, layerID: id, point: point, radius: radius),
               hit.onPath else { return nil }
         return "Click to select · double-click path to add curve points"

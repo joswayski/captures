@@ -1083,15 +1083,23 @@ final class HistoryGridView: NSView {
             let item = items[index]
             retained.insert(item.id)
             let view: HistoryCardView
-            if let existing = cards[item.id] { view = existing }
+            let created: Bool
+            if let existing = cards[item.id] { view = existing; created = false }
             else {
                 view = HistoryCardView(tokens: tokens)
                 cards[item.id] = view; addSubview(view)
                 if item.image == nil { onNeedsThumbnail(index) }
+                created = true
             }
             view.isHidden = false
             view.baseHeight = layout.cardHeight
-            view.frame = layout.frame(index, extras: extras)
+            let cardFrame = layout.frame(index, extras: extras)
+            let resized = view.frame.size != cardFrame.size
+            view.frame = cardFrame
+            // A scroll only moves cards; every item, selection or enabled
+            // change tiles with `force`. Reconfiguring redraws each visible
+            // card, which made every scroll frame re-render them all.
+            guard force || created || resized else { continue }
             view.configure(item, selected: index == selectedRow, enabled: enabled, copy: copy)
             let id = item.id
             view.onSelect = { [weak self] in self?.userSelect(id) }

@@ -4607,6 +4607,14 @@ impl Previews {
 
     /// Size and place the window with `thumbnail_geometry` on its display.
     fn place(&mut self) -> Result<()> {
+        self.place_window()?;
+        self.sync_visibility();
+        Ok(())
+    }
+
+    /// `place` without re-deciding visibility, which reads the settings
+    /// file: a carried pile moves on every pointer move and stays shown.
+    fn place_window(&mut self) -> Result<()> {
         unsafe {
             let monitor = self.monitor;
             let mut info = MONITORINFO {
@@ -4685,7 +4693,6 @@ impl Previews {
                 self.px = px;
             }
         }
-        self.sync_visibility();
         Ok(())
     }
 
@@ -5038,7 +5045,7 @@ impl Previews {
             placement,
         );
         self.dragged = Some(moved);
-        let _ = self.place();
+        let _ = self.place_window();
         let _ = self.render();
         self.animate();
     }

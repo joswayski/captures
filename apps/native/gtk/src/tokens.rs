@@ -29,13 +29,19 @@ pub struct Tokens {
 impl Tokens {
     /// The `{appearance}-{theme}` variant, such as `light-mustard`.
     pub fn variant(appearance: &str, theme: &str) -> Tokens {
-        let mut all: BTreeMap<String, Tokens> =
-            serde_json::from_str(include_str!("../resources/tokens.json"))
-                .expect("build-generated tokens");
-        let key = format!("{appearance}-{theme}");
-        all.remove(&key)
-            .or_else(|| all.remove(&format!("{appearance}-mustard")))
-            .expect("mustard tokens")
+        thread_local! {
+            // Parsed once: Preferences' theme swatches ask for a variant in
+            // their draw functions.
+            static ALL: BTreeMap<String, Tokens> =
+                serde_json::from_str(include_str!("../resources/tokens.json"))
+                    .expect("build-generated tokens");
+        }
+        ALL.with(|all| {
+            all.get(&format!("{appearance}-{theme}"))
+                .or_else(|| all.get(&format!("{appearance}-mustard")))
+                .expect("mustard tokens")
+                .clone()
+        })
     }
 
     /// The look `settings` asks for: `appearance` (`light` or `dark`, with

@@ -1,6 +1,6 @@
 //! Retained recording preview: one replaceable decoded frame, a cached GPU
 //! bitmap, Fit/actual sizing and the shipping playback controls.
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::sync::{Arc, atomic::Ordering};
 
 use image::RgbaImage;
@@ -66,6 +66,9 @@ impl Frame {
 pub(super) struct Preview {
     pub frame: Option<Arc<Frame>>,
     bitmap: RefCell<Option<ID2D1Bitmap1>>,
+    /// `bitmap` still holds an earlier frame's pixels; the next paint copies
+    /// the new frame into it instead of allocating a texture per frame.
+    stale: Cell<bool>,
     pub actual: bool,
     pub scroll: (f32, f32),
     pub playing: bool,
@@ -100,7 +103,7 @@ impl Recording {
 
     pub(super) fn set_preview_frame(&mut self, frame: Arc<Frame>) {
         self.preview.frame = Some(frame);
-        self.preview.bitmap.take();
+        self.preview.stale.set(true);
         self.dirty[PREVIEW] = true;
     }
 
@@ -377,6 +380,17 @@ impl Recording {
         };
         let mut cache = self.preview.bitmap.borrow_mut();
         unsafe {
+            if self.preview.stale.replace(false)
+                && !cache.as_ref().is_some_and(|bitmap| {
+                    let size = bitmap.GetPixelSize();
+                    (size.width, size.height) == (frame.width, frame.height)
+                        && bitmap
+                            .CopyFromMemory(None, frame.bgra.as_ptr().cast(), frame.width * 4)
+                            .is_ok()
+                })
+            {
+                cache.take();
+            }
             if cache.is_none() {
                 *cache = Some(frame.bitmap(dc)?);
             }

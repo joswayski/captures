@@ -21,7 +21,7 @@
 //! software path.
 
 use std::fs::{self, File};
-use std::io::Write;
+use std::io::{BufWriter, Write};
 use std::mem::ManuallyDrop;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -1076,7 +1076,9 @@ struct Mux {
     path: PathBuf,
     size: (u32, u32),
     frame_rate: u16,
-    writer: Option<Mp4Writer<File>>,
+    /// Buffered like captures-video's writer: the sample tables are
+    /// written one integer at a time at stop.
+    writer: Option<Mp4Writer<BufWriter<File>>>,
     pending: Option<PendingSample>,
     encoded: u64,
 }
@@ -1140,11 +1142,15 @@ impl Mux {
         Ok(())
     }
 
-    fn create(&self, sps: Vec<u8>, pps: Vec<u8>) -> std::result::Result<Mp4Writer<File>, String> {
+    fn create(
+        &self,
+        sps: Vec<u8>,
+        pps: Vec<u8>,
+    ) -> std::result::Result<Mp4Writer<BufWriter<File>>, String> {
         if let Some(parent) = self.path.parent() {
             fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         }
-        let file = File::create(&self.path).map_err(|e| e.to_string())?;
+        let file = BufWriter::new(File::create(&self.path).map_err(|e| e.to_string())?);
         let config = Mp4Config {
             major_brand: FourCC::from(*b"isom"),
             minor_version: 512,

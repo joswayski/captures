@@ -935,20 +935,26 @@ fn decode_frame(
     if stride < row_bytes || required > size {
         return Err(error("truncated video rows"));
     }
-    let mut output = Vec::with_capacity(length);
+    // Runs for every PipeWire buffer, so the format checks stay out of the
+    // pixel loop and each pixel is one little-endian `u32` swizzle.
+    let swap = matches!(format, VideoFormat::BGRA | VideoFormat::BGRx);
+    let opaque = if matches!(format, VideoFormat::RGBx | VideoFormat::BGRx) {
+        0xFF00_0000
+    } else {
+        0
+    };
+    let mut output = vec![0; length];
     let source = &bytes[offset..end];
-    for row in 0..height as usize {
-        for pixel in source[row * stride..row * stride + row_bytes].chunks_exact(4) {
-            let alpha = if matches!(format, VideoFormat::RGBx | VideoFormat::BGRx) {
-                255
+    for (row, output) in output.chunks_exact_mut(row_bytes).enumerate() {
+        let input = &source[row * stride..row * stride + row_bytes];
+        for (output, pixel) in output.chunks_exact_mut(4).zip(input.chunks_exact(4)) {
+            let pixel = u32::from_le_bytes([pixel[0], pixel[1], pixel[2], pixel[3]]);
+            let pixel = if swap {
+                (pixel & 0xFF00_FF00) | ((pixel >> 16) & 0xFF) | ((pixel & 0xFF) << 16)
             } else {
-                pixel[3]
+                pixel
             };
-            if matches!(format, VideoFormat::BGRA | VideoFormat::BGRx) {
-                output.extend_from_slice(&[pixel[2], pixel[1], pixel[0], alpha]);
-            } else {
-                output.extend_from_slice(&[pixel[0], pixel[1], pixel[2], alpha]);
-            }
+            output.copy_from_slice(&(pixel | opaque).to_le_bytes());
         }
     }
     RgbaImage::from_raw(width, height, output).ok_or_else(|| error("invalid decoded video frame"))

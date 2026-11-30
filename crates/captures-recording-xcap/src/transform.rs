@@ -155,7 +155,11 @@ fn copy_rgb(rgba: &[u8], stride: usize, width: usize, rgb: &mut [u8]) {
         return;
     }
     let rows = rgb.len() / row_len;
-    let threads = std::thread::available_parallelism().map_or(1, |threads| threads.get().min(4));
+    // Read once: on Linux each call reads cgroup files, and this runs per frame.
+    static THREADS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    let threads = *THREADS.get_or_init(|| {
+        std::thread::available_parallelism().map_or(1, |threads| threads.get().min(4))
+    });
     let per_band = rows.div_ceil(threads.min(rows / 64).max(1)).max(1);
     let copy = |band: usize, rgb: &mut [u8]| {
         for (row, output) in rgb.chunks_exact_mut(row_len).enumerate() {

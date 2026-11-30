@@ -368,6 +368,17 @@ pub fn list(root: &Path) -> Result<Vec<Artifact>, Error> {
         .collect()
 }
 
+/// The screenshot `list` would include for `id`, reading only its entry:
+/// Preview Save and Trash run per click, and a full load reads every entry.
+fn screenshot(root: &Path, id: &str) -> Result<Artifact, Error> {
+    let entry = captures_history::load_entry(root, id, Utc::now())
+        .ok()
+        .flatten()
+        .filter(|entry| entry.kind == ArtifactKind::Screenshot)
+        .ok_or(Error::Missing)?;
+    artifact(root, entry)
+}
+
 fn open_image(root: &Path, path: &Path, open_artifact_ids: &[String]) -> Result<Response, Error> {
     let source = path.canonicalize()?;
     if !source.is_file() {
@@ -742,10 +753,7 @@ fn trash_preview(
     expected_path: Option<&Path>,
     move_to_trash: impl FnOnce(&Path) -> Result<(), String>,
 ) -> Result<Response, Error> {
-    let item = list(root)?
-        .into_iter()
-        .find(|item| item.entry.id == id && item.entry.kind == ArtifactKind::Screenshot)
-        .ok_or(Error::Missing)?;
+    let item = screenshot(root, id)?;
     let path = item.entry.saved_path.as_deref().map(Path::new);
     if path != expected_path {
         return Err(Error::Trash(
@@ -787,10 +795,7 @@ fn save_screenshot(
     directory: &Path,
     format: ScreenshotFormat,
 ) -> Result<Response, Error> {
-    let item = list(root)?
-        .into_iter()
-        .find(|item| item.entry.id == id)
-        .ok_or(Error::Missing)?;
+    let item = screenshot(root, id)?;
     // Like shipping Save, a second click reuses the exported file. If it was
     // removed outside Captures, the lossless history copy can recreate it.
     if let Some(path) = item

@@ -2,7 +2,7 @@
 
 use std::{
     fs::{self, File},
-    io::Write,
+    io::{BufWriter, Write},
     path::{Path, PathBuf},
 };
 
@@ -71,7 +71,9 @@ pub struct H264Mp4Writer {
     encoder: Encoder,
     /// I420 planes, reused for every frame.
     yuv: [Vec<u8>; 3],
-    writer: Option<Mp4Writer<File>>,
+    /// Buffered: at stop, mp4 writes the sample tables one integer at a
+    /// time, about three syscalls per frame on an unbuffered file.
+    writer: Option<Mp4Writer<BufWriter<File>>>,
     pending: Option<PendingSample>,
     encoded_frames: u64,
     skipped_frames: u64,
@@ -108,8 +110,7 @@ impl H264Mp4Writer {
         // Screen-content mode spent 35-85 ms per 1440p-4K frame, so 60 FPS
         // recordings encoded only every third to fifth frame. Camera mode with
         // sliced, threaded encoding is 2-3x faster at the same PSNR on UI.
-        let threads =
-            std::thread::available_parallelism().map_or(1, |threads| threads.get().min(4));
+        let threads = worker_threads();
         let config = EncoderConfig::new()
             .usage_type(UsageType::CameraVideoRealTime)
             .num_threads(u16::try_from(threads).unwrap_or(1))
@@ -277,8 +278,8 @@ fn create_mp4_writer(
     height: u32,
     sequence_parameter_set: Vec<u8>,
     picture_parameter_set: Vec<u8>,
-) -> Result<Mp4Writer<File>, H264Mp4Error> {
-    let file = File::create(output_path)?;
+) -> Result<Mp4Writer<BufWriter<File>>, H264Mp4Error> {
+    let file = BufWriter::new(File::create(output_path)?);
     let config = Mp4Config {
         major_brand: FourCC::from(*b"isom"),
         minor_version: 512,
@@ -314,8 +315,16 @@ fn create_mp4_writer(
 /// conversion took about 17 ms per 4K frame, more than half the encode.
 fn rgb_to_i420(rgb: &[u8], width: usize, y: &mut [u8], u: &mut [u8], v: &mut [u8]) {
     let pairs = y.len() / width.max(1) / 2;
-    let threads = std::thread::available_parallelism().map_or(1, |threads| threads.get().min(4));
-    i420_bands(rgb, width, threads.min(pairs / 32).max(1), y, u, v);
+    i420_bands(rgb, width, worker_threads().min(pairs / 32).max(1), y, u, v);
+}
+
+/// Up to four, read once: on Linux each `available_parallelism` call reads
+/// cgroup files, and `rgb_to_i420` runs for every frame.
+fn worker_threads() -> usize {
+    static THREADS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *THREADS.get_or_init(|| {
+        std::thread::available_parallelism().map_or(1, |threads| threads.get().min(4))
+    })
 }
 
 fn i420_bands(rgb: &[u8], width: usize, bands: usize, y: &mut [u8], u: &mut [u8], v: &mut [u8]) {

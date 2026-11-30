@@ -295,16 +295,25 @@ pub fn estimate_export(
     original_bytes: Option<u64>,
 ) -> Result<ExportEstimate, String> {
     validate_options(options, image.width(), image.height())?;
-    let bytes = captures_image::encode_export(image, options)?.len() as u64;
-    let baseline_bytes = if options.quality == ExportQuality::Preserve {
-        original_bytes.filter(|bytes| *bytes > 0)
-    } else {
-        Some(
-            captures_history::encode_png(image)
-                .map_err(|error| error.to_string())?
-                .len() as u64,
+    if options.quality == ExportQuality::Preserve {
+        return Ok(ExportEstimate {
+            bytes: captures_image::encode_export(image, options)?.len() as u64,
+            baseline_bytes: original_bytes.filter(|bytes| *bytes > 0),
+        });
+    }
+    // Hosts re-estimate on every options change; encode the lossless
+    // baseline alongside the export, as Save encodes its PNG and thumbnail.
+    let (bytes, baseline) = std::thread::scope(|scope| {
+        let baseline = scope.spawn(|| captures_history::encode_png(image));
+        (
+            captures_image::encode_export(image, options),
+            baseline
+                .join()
+                .unwrap_or_else(|panic| std::panic::resume_unwind(panic)),
         )
-    };
+    });
+    let bytes = bytes?.len() as u64;
+    let baseline_bytes = Some(baseline.map_err(|error| error.to_string())?.len() as u64);
     Ok(ExportEstimate {
         bytes,
         baseline_bytes,

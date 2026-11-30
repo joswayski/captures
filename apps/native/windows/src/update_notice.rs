@@ -544,6 +544,9 @@ struct Notice {
     placement: Placement,
     scale: f32,
     composition: Option<(IDCompositionTarget, IDCompositionVisual2)>,
+    /// The visual's content and its pixel size, reused while the size holds
+    /// so animation ticks redraw instead of allocating a surface each frame.
+    surface: Option<((u32, u32), IDCompositionSurface)>,
     parts: Vec<Part>,
     hover: Option<u32>,
     pressed: Option<u32>,
@@ -654,6 +657,7 @@ fn open(live: Live) -> Result<()> {
                 placement,
                 scale,
                 composition: None,
+                surface: None,
                 parts: Vec::new(),
                 hover: None,
                 pressed: None,
@@ -1044,18 +1048,27 @@ impl Notice {
             (w * self.scale as f64).round().max(1.) as u32,
             (h * self.scale as f64).round().max(1.) as u32,
         );
-        let surface = self.g.surface(px.0, px.1)?;
         unsafe {
             if self.composition.is_none() {
                 let target = dcomp.CreateTargetForHwnd(self.hwnd, true)?;
                 let visual = dcomp.CreateVisual()?;
                 target.SetRoot(&visual)?;
                 self.composition = Some((target, visual));
+                self.surface = None;
             }
-            if let Some((_, visual)) = &self.composition {
-                visual.SetContent(&surface)?;
+            if self.surface.as_ref().is_none_or(|(size, _)| *size != px) {
+                let surface = self.g.surface(px.0, px.1)?;
+                if let Some((_, visual)) = &self.composition {
+                    visual.SetContent(&surface)?;
+                }
+                self.surface = Some((px, surface));
             }
         }
+        let surface = self
+            .surface
+            .as_ref()
+            .map(|(_, surface)| surface.clone())
+            .ok_or_else(Error::empty)?;
         let reduced = crate::appearance::reduced_motion();
         let restart = if let Some(shown) = &mut self.presentation.restart {
             let at = *self.restart_at.get_or_insert_with(Instant::now);

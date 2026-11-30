@@ -180,6 +180,27 @@ fn texture_of(pixels: &RgbaImage) -> gdk::Texture {
     .upcast()
 }
 
+/// A texture over a playback frame without copying it: playback hands every
+/// frame over in a fresh, never-mutated `Arc`, and copying 8 MB (1080p) per
+/// frame on the main thread showed up at 60 FPS.
+fn shared_texture_of(pixels: Arc<RgbaImage>) -> gdk::Texture {
+    struct Shared(Arc<RgbaImage>);
+    impl AsRef<[u8]> for Shared {
+        fn as_ref(&self) -> &[u8] {
+            self.0.as_raw()
+        }
+    }
+    let (width, height) = pixels.dimensions();
+    gdk::MemoryTexture::new(
+        width as i32,
+        height as i32,
+        gdk::MemoryFormat::R8g8b8a8,
+        &glib::Bytes::from_owned(Shared(pixels)),
+        width as usize * 4,
+    )
+    .upcast()
+}
+
 fn worker(
     options: &Options,
     jobs: mpsc::Receiver<Job>,
@@ -1790,7 +1811,7 @@ impl State {
             return;
         };
         self.playhead.set(position);
-        *self.frame.borrow_mut() = Some(texture_of(&pixels));
+        *self.frame.borrow_mut() = Some(shared_texture_of(pixels));
         self.w.preview.queue_draw();
         self.w.track.queue_draw();
     }
