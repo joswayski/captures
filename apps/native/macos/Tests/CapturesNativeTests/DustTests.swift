@@ -22,7 +22,39 @@ final class DustTests: XCTestCase {
                 XCTAssertEqual(actual.opacity, expected.opacity, accuracy: 1e-8)
                 XCTAssertEqual(actual.scale, expected.scale, accuracy: 1e-8)
                 XCTAssertEqual(actual.ash, expected.ash, accuracy: 1e-8)
+                XCTAssertEqual(actual.round, expected.round, accuracy: 1e-8)
             }
+        }
+    }
+
+    func testGooNecksMatchTheSharedRustNecks() throws {
+        // The Rust particles (FFI); expected values from
+        // `preview_motion::dust_bridge_at` for the same chips and times.
+        let particles = PreviewMotionTables.dustParticles(card: CGSize(width: 284, height: 160),
+            image: CGSize(width: 284, height: 160), origin: CGPoint(x: 22.5, y: 22.5), seed: 7)
+        let pairs = thumbnailDustNeighbours(particles)
+        XCTAssertEqual(particles.count, 18 * 11)
+        XCTAssertEqual(pairs.count, 17 * 11 + 18 * 10)
+        let expected: [(Int, Double, [Double])] = [
+            (41, 95 + 120, [183.53820804343925, 139.89049702007074, 7.683207504794312, 4.832664776793778,
+                            10.942611502312417, 0.6768794855827075, 61.611111111111114, 14.545454545454545]),
+            (100, 560 + 120, [373.2820898758467, 154.9928522290395, -6.841258287583932, 5.061172947135365,
+                              10.784349695853432, 0.6396111659428861, 250.94444444444446, 29.09090909090909]),
+            (1, 53 + 120, [128.2926601737281, 131.48052216515015, 0.3892588572375928, 12.666653728966317,
+                           3.9442084517183806, 0.8282923155194019, 0, 13.045454545454545]),
+        ]
+        for (index, time, values) in expected {
+            let neck = try XCTUnwrap(thumbnailDustBridgeAt(particles, pairs[index], elapsedMs: time))
+            let actual = [neck.x, neck.y, neck.rotate, neck.width, neck.height, neck.opacity,
+                          neck.sourceLeft, neck.sourceTop]
+            for (a, e) in zip(actual, values) { XCTAssertEqual(a, e, accuracy: 1e-6, "pair \(index)") }
+        }
+        // No neck before either piece leaves, none once both are ash.
+        for pair in pairs {
+            let a = particles[pair.a], b = particles[pair.b]
+            XCTAssertNil(thumbnailDustBridgeAt(particles, pair, elapsedMs: min(a.delayMs, b.delayMs)))
+            XCTAssertNil(thumbnailDustBridgeAt(particles, pair,
+                elapsedMs: max(a.delayMs, b.delayMs) + max(a.durationMs, b.durationMs)))
         }
     }
 

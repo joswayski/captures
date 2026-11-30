@@ -1972,7 +1972,11 @@ final class MiniPreviewView: NSView {
     /// An old toolbar entrance cannot unlock a newer leaving/clearing toolbar.
     private var toolbarToken = 0
     /// Dust chips on screen, for tests.
-    var dustChipCount: Int { dustOverlays.values.reduce(0) { $0 + ($1.content.sublayers?.count ?? 0) } }
+    var dustChipCount: Int {
+        dustOverlays.values.reduce(0) { count, overlay in
+            count + (overlay.content.sublayers?.filter { $0.name != DustDissolve.neckName }.count ?? 0)
+        }
+    }
     /// `.thumbnail-collapsed-hit-target::before/::after` sparkles.
     private var sparkles: PreviewMotionOverlay?
     private(set) var sparkling = false

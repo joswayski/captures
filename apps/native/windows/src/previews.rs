@@ -3965,6 +3965,46 @@ pub(crate) fn draw_dust(
         } else {
             dc.PushAxisAlignedClip(&clip, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
         }
+        // The card's pixels for pieces drawn through rounded corners.
+        let pieces = dc
+            .CreateBitmapBrush(
+                surface,
+                Some(&D2D1_BITMAP_BRUSH_PROPERTIES1 {
+                    extendModeX: D2D1_EXTEND_MODE_CLAMP,
+                    extendModeY: D2D1_EXTEND_MODE_CLAMP,
+                    interpolationMode: D2D1_INTERPOLATION_MODE_LINEAR,
+                }),
+                None,
+            )
+            .ok();
+        // Gooey necks between pieces breaking off, under the pieces.
+        for pair in preview_motion::dust_neighbours(particles) {
+            let Some(neck) = preview_motion::dust_bridge_at(particles, pair, elapsed) else {
+                continue;
+            };
+            let (sw, sh) = (neck.source_width as f32, neck.source_height as f32);
+            let (sx, sy) = (neck.width as f32 / sw, neck.height as f32 / sh);
+            let (sin, cos) = (neck.rotate as f32).to_radians().sin_cos();
+            // Stretch, rotate clockwise, then move to the neck's centre.
+            let m = Matrix3x2 {
+                M11: sx * cos,
+                M12: sx * sin,
+                M21: -sy * sin,
+                M22: sy * cos,
+                M31: r.left + neck.x as f32 - pad,
+                M32: r.top + neck.y as f32 - pad,
+            } * base;
+            dc.SetTransform(&m);
+            let (l, t) = (neck.source_left as f32, neck.source_top as f32);
+            dc.DrawBitmap(
+                surface,
+                Some(&rect(-sw / 2., -sh / 2., sw / 2., sh / 2.)),
+                (neck.opacity * frame.layer_opacity) as f32,
+                D2D1_INTERPOLATION_MODE_LINEAR,
+                Some(&rect(l, t, l + sw, t + sh)),
+                None,
+            );
+        }
         for (i, particle) in particles.iter().enumerate() {
             let visual = preview_motion::dust_visual_at(particle, elapsed);
             let alpha = (visual.opacity * frame.layer_opacity) as f32;
@@ -4011,19 +4051,36 @@ pub(crate) fn draw_dust(
                     (sy + h + bleed).min(size.height),
                 );
                 if r2 > l && b2 > t {
-                    dc.DrawBitmap(
-                        surface,
-                        Some(&rect(
-                            l - sx - w / 2.,
-                            t - sy - h / 2.,
-                            r2 - sx - w / 2.,
-                            b2 - sy - h / 2.,
-                        )),
-                        sharp,
-                        D2D1_INTERPOLATION_MODE_LINEAR,
-                        Some(&rect(l, t, r2, b2)),
-                        None,
+                    let piece = rect(
+                        l - sx - w / 2.,
+                        t - sy - h / 2.,
+                        r2 - sx - w / 2.,
+                        b2 - sy - h / 2.,
                     );
+                    let round = visual.round as f32 * w.min(h) / 2.;
+                    if round <= 0. {
+                        dc.DrawBitmap(
+                            surface,
+                            Some(&piece),
+                            sharp,
+                            D2D1_INTERPOLATION_MODE_LINEAR,
+                            Some(&rect(l, t, r2, b2)),
+                            None,
+                        );
+                    } else if let Some(brush) = &pieces {
+                        // Breaking away, its corners round off: the card's
+                        // pixels at this piece, through a rounded rect.
+                        brush.SetOpacity(sharp);
+                        brush.SetTransform(&Matrix3x2::translation(-sx - w / 2., -sy - h / 2.));
+                        dc.FillRoundedRectangle(
+                            &D2D1_ROUNDED_RECT {
+                                rect: piece,
+                                radiusX: round,
+                                radiusY: round,
+                            },
+                            brush,
+                        );
+                    }
                 }
             }
         }

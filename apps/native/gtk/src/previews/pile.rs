@@ -35,6 +35,10 @@ type CardCallback = Box<dyn Fn(&str)>;
 type ReorderCallback = Box<dyn Fn(&str, usize)>;
 
 /// One card the pile places.
+/// A Delete's dust chips, and the card as it looked (controls included)
+/// that they are pieces of.
+type PileDust = (Vec<DustParticle>, Option<gtk::gdk::Texture>);
+
 pub struct PileCard {
     pub id: String,
     pub root: gtk::Widget,
@@ -283,7 +287,7 @@ mod imp {
         pub exits: RefCell<StackExits>,
         /// A Delete's dust chips, and the card as it looked (controls
         /// included) that they are pieces of, by card id.
-        pub dust: RefCell<HashMap<String, (Vec<DustParticle>, Option<gtk::gdk::Texture>)>>,
+        pub dust: RefCell<HashMap<String, super::PileDust>>,
         /// Each card's top-left in the pile at the latest layout.
         pub origins: RefCell<HashMap<String, (f32, f32)>>,
         pub exit_motion: Cell<Option<super::ExitMotion>>,
@@ -2151,6 +2155,34 @@ pub fn snapshot_chips(
         graphene::Rect::new(-open, -open, width + 2. * open, height + 2. * open),
         radius,
     ));
+    // Gooey necks between pieces breaking off, under the pieces.
+    for pair in preview_motion::dust_neighbours(particles) {
+        let Some(neck) = preview_motion::dust_bridge_at(particles, pair, elapsed) else {
+            continue;
+        };
+        let (sw, sh) = (neck.source_width as f32, neck.source_height as f32);
+        snapshot.save();
+        snapshot.translate(&graphene::Point::new(
+            neck.x as f32 - pad,
+            neck.y as f32 - pad,
+        ));
+        snapshot.rotate(neck.rotate as f32);
+        snapshot.scale(neck.width as f32 / sw, neck.height as f32 / sh);
+        snapshot.push_opacity(neck.opacity * frame.layer_opacity);
+        snapshot.push_clip(&graphene::Rect::new(-sw / 2., -sh / 2., sw, sh));
+        snapshot.append_texture(
+            texture,
+            &graphene::Rect::new(
+                drawn.x() - neck.source_left as f32 - sw / 2.,
+                drawn.y() - neck.source_top as f32 - sh / 2.,
+                drawn.width(),
+                drawn.height(),
+            ),
+        );
+        snapshot.pop();
+        snapshot.pop();
+        snapshot.restore();
+    }
     for particle in particles {
         let visual = preview_motion::dust_visual_at(particle, elapsed);
         let alpha = visual.opacity * frame.layer_opacity;
@@ -2166,13 +2198,17 @@ pub fn snapshot_chips(
         snapshot.rotate(visual.rotate as f32);
         snapshot.scale(visual.scale as f32, visual.scale as f32);
         snapshot.push_opacity(alpha);
-        // Past the cell, so resting pieces leave no seams between them.
+        // Past the cell, so resting pieces leave no seams between them, with
+        // corners that round off as the piece breaks away.
         let bleed = preview_motion::DUST_PIECE_BLEED as f32;
-        snapshot.push_clip(&graphene::Rect::new(
-            -w / 2. - bleed,
-            -h / 2. - bleed,
-            w + 2. * bleed,
-            h + 2. * bleed,
+        snapshot.push_rounded_clip(&gsk::RoundedRect::from_rect(
+            graphene::Rect::new(
+                -w / 2. - bleed,
+                -h / 2. - bleed,
+                w + 2. * bleed,
+                h + 2. * bleed,
+            ),
+            visual.round as f32 * w.min(h) / 2.,
         ));
         snapshot.append_texture(
             texture,
