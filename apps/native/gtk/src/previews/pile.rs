@@ -2002,8 +2002,9 @@ impl Pile {
                     let mut child = card.root.first_child();
                     while let Some(widget) = child {
                         widget.set_opacity(
+                            // The chips replicate the image until they leave.
                             if widget == card.image.clone().upcast::<gtk::Widget>() {
-                                frame.source_opacity
+                                0.
                             } else if widget == card.dim {
                                 widget.opacity()
                             } else {
@@ -2129,7 +2130,14 @@ pub fn snapshot_chips(
         snapshot.rotate(visual.rotate as f32);
         snapshot.scale(visual.scale as f32, visual.scale as f32);
         snapshot.push_opacity(alpha);
-        snapshot.push_clip(&graphene::Rect::new(-w / 2., -h / 2., w, h));
+        // Past the cell, so resting pieces leave no seams between them.
+        let bleed = preview_motion::DUST_PIECE_BLEED as f32;
+        snapshot.push_clip(&graphene::Rect::new(
+            -w / 2. - bleed,
+            -h / 2. - bleed,
+            w + 2. * bleed,
+            h + 2. * bleed,
+        ));
         snapshot.append_texture(
             texture,
             &graphene::Rect::new(

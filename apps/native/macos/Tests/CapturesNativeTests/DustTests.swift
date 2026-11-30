@@ -21,6 +21,7 @@ final class DustTests: XCTestCase {
                 XCTAssertEqual(actual.rotate, expected.rotate, accuracy: 1e-8)
                 XCTAssertEqual(actual.opacity, expected.opacity, accuracy: 1e-8)
                 XCTAssertEqual(actual.scale, expected.scale, accuracy: 1e-8)
+                XCTAssertEqual(actual.ash, expected.ash, accuracy: 1e-8)
             }
         }
     }

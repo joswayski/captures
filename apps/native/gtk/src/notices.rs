@@ -1463,6 +1463,8 @@ impl UpdateNotice {
             started,
         });
         set_frame_pad(&self.window, preview_motion::DUST_LAYER_PAD);
+        // The chips replicate the card until they leave.
+        card.set_opacity(0.);
         crate::emit("update-notice-dust", serde_json::json!({}));
         let weak = Rc::downgrade(self);
         self.dust_area.add_tick_callback(move |area, _| {
@@ -1473,8 +1475,6 @@ impl UpdateNotice {
             let Some(elapsed) = notice.dust_elapsed() else {
                 return glib::ControlFlow::Break;
             };
-            let frame = captures_app::preview_motion::dust_frame(elapsed, false);
-            notice.card.set_opacity(frame.source_opacity);
             if elapsed >= captures_app::preview_motion::DUST_CLIP_MS {
                 notice.dust_finished();
                 glib::ControlFlow::Break

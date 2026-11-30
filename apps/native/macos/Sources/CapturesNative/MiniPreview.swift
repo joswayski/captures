@@ -1120,14 +1120,20 @@ final class MiniPreviewCardView: NSView, NSDraggingSource {
         return CGPoint(x: mirrored ? bounds.width - left : left, y: tables.deleteOriginY)
     }
 
-    /// `thumbnail-delete-img-fade`: the frozen card fades over its dust chips
-    /// (hold 20 % of 0.55 s, then `cubic-bezier(0.22, 0.1, 0.25, 1)`).
+    /// The dust chips replicate the card's media and fill from the first
+    /// frame, so they leave at once; its controls, outline and shadow fade
+    /// as shipping's chrome does (hold 16 % of 0.85 s, then
+    /// `cubic-bezier(0.22, 0.1, 0.25, 1)`).
     func fadeForDust() {
         guard let layer else { return }
-        let duration = 0.55
+        CATransaction.begin(); CATransaction.setDisableActions(true)
+        mediaClip.alphaValue = 0
+        layer.backgroundColor = NSColor.clear.cgColor
+        CATransaction.commit()
+        let duration = 0.85
         let fade = CAKeyframeAnimation(keyPath: "opacity")
         fade.values = [1, 1, 0]
-        fade.keyTimes = [0, 0.2, 1]
+        fade.keyTimes = [0, 0.16, 1]
         fade.timingFunctions = [CAMediaTimingFunction(name: .linear),
                                 CAMediaTimingFunction(controlPoints: 0.22, 0.1, 0.25, 1)]
         fade.duration = duration
@@ -2230,10 +2236,12 @@ final class MiniPreviewView: NSView {
             image: NSSize(width: source.width, height: source.height), origin: card.deleteOrigin, seed: seed)
         guard !particles.isEmpty,
               let chips = try? textures.prepare(source: source, particles: particles, scale: scale, reference: false),
-              chips.count == particles.count else { return false }
+              chips.count == particles.count,
+              let surface = try? textures.surface(source: source, card: card.bounds.size, scale: scale)
+        else { return false }
         let overlay = PreviewMotionOverlay(frame: card.frame.insetBy(dx: -pad, dy: -pad))
         card.superview?.addSubview(overlay, positioned: .above, relativeTo: card)
-        DustDissolve.play(in: overlay.content, chips: chips, particles: particles, pad: pad,
+        DustDissolve.play(in: overlay.content, chips: chips, particles: particles, surface: surface, pad: pad,
                           radius: tokens.number("thumbnail-card-radius"), scale: scale)
         card.fadeForDust()
         dustOverlays[card.artifactID] = overlay

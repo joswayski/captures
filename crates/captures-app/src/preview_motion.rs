@@ -850,6 +850,10 @@ pub struct DustVisual {
     /// Degrees.
     pub rotate: f64,
     pub scale: f64,
+    /// How far the chip has turned to ash: 0 draws it as a sharp piece of
+    /// the card, so chips that have not left yet tile the card seamlessly;
+    /// 1 as its blurred chip. Hosts with blurred chips crossfade the two.
+    pub ash: f64,
 }
 
 /// `mulberry32`: a small deterministic generator so a host can rebuild the
@@ -954,6 +958,13 @@ const DUST_EASE: CubicBezier = CubicBezier {
     y2: 1.0,
 };
 const DUST_LIFT_AT: f64 = 0.14;
+/// A chip breaks off sharp and has turned to ash this far into its eased
+/// flight (about 0.2 s).
+pub const DUST_ASH_AT: f64 = 0.3;
+/// Hosts draw a chip's sharp piece this many points past its cell on every
+/// side (clamped to the card). Resting pieces show the same pixels where
+/// they overlap, so antialiased piece edges cannot open seams in the card.
+pub const DUST_PIECE_BLEED: f64 = 1.0;
 
 /// `thumbnailDustVisualAt`: the flight eases once, then the explicit keys mix
 /// linearly (opacity 1 → .72 at half → 0 at 82 %).
@@ -966,6 +977,7 @@ pub fn dust_visual_at(particle: &DustParticle, elapsed_ms: f64) -> DustVisual {
             dy: 0.0,
             rotate: 0.0,
             scale: 1.0,
+            ash: 0.0,
         };
     }
     let t = DUST_EASE.ease((local / particle.duration_ms.max(1.0)).min(1.0));
@@ -1003,6 +1015,7 @@ pub fn dust_visual_at(particle: &DustParticle, elapsed_ms: f64) -> DustVisual {
         dy: particle.dy * mix(from.1, to.1, f),
         rotate: particle.rotate * mix(from.2, to.2, f),
         scale: mix(from.3, to.3, f),
+        ash: (t / DUST_ASH_AT).min(1.0),
     }
 }
 
@@ -1021,7 +1034,10 @@ const FADE_EASE: CubicBezier = CubicBezier {
     y2: 1.0,
 };
 
-/// A dissolving card's layers `elapsed` after Delete.
+/// A dissolving card's layers `elapsed` after Delete. Its own image is
+/// hidden from the first frame: the chips that have not left yet replicate
+/// it (sharp, [`DustVisual::ash`] 0), so the card breaks apart only where
+/// the ash front has reached.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct DustFrame {
     /// How far the dust clip has opened: 0 clips chips to the card's rounded
@@ -1029,8 +1045,6 @@ pub struct DustFrame {
     pub clip_open: f64,
     /// `thumbnail-dust-clip` opacity of the whole dust layer.
     pub layer_opacity: f64,
-    /// `thumbnail-delete-img-fade`: the frozen hover image over the chips.
-    pub source_opacity: f64,
     /// `thumbnail-chrome-fade-*`: the card's controls.
     pub chrome_opacity: f64,
 }
@@ -1040,7 +1054,6 @@ pub fn dust_frame(elapsed_ms: f64, reduced_motion: bool) -> DustFrame {
         return DustFrame {
             clip_open: 1.0,
             layer_opacity: 0.0,
-            source_opacity: 0.0,
             chrome_opacity: 0.0,
         };
     }
@@ -1066,7 +1079,6 @@ pub fn dust_frame(elapsed_ms: f64, reduced_motion: bool) -> DustFrame {
     DustFrame {
         clip_open,
         layer_opacity,
-        source_opacity: hold_then_fade(550.0, 0.2),
         chrome_opacity: hold_then_fade(850.0, 0.16),
     }
 }
@@ -1882,7 +1894,14 @@ mod tests {
             assert!(particle.delay_ms + particle.duration_ms < DUST_HOLD_MS);
         }
         let rest = dust_visual_at(&first, first.delay_ms);
-        assert_eq!((rest.opacity, rest.scale), (1., 1.));
+        assert_eq!((rest.opacity, rest.scale, rest.ash), (1., 1., 0.));
+        // A chip breaks off as a sharp piece of the card and turns to ash
+        // within a quarter second, well before it fades.
+        let ash = |ms: f64| dust_visual_at(&first, first.delay_ms + ms).ash;
+        assert!(ash(40.) < 0.1, "still a sharp piece just after it leaves");
+        assert!(ash(40.) < ash(120.) && ash(120.) < 1.);
+        assert_eq!(ash(260.), 1.);
+        assert!(dust_visual_at(&first, first.delay_ms + 260.).opacity > 0.7);
         let end = dust_visual_at(&first, first.delay_ms + first.duration_ms);
         assert_eq!(end.opacity, 0.);
         assert!((end.scale - 0.18).abs() < 1e-9);
@@ -1894,18 +1913,13 @@ mod tests {
     fn dust_frame_opens_the_clip_then_fades_the_layer() {
         let start = dust_frame(0., false);
         assert_eq!(
-            (
-                start.clip_open,
-                start.layer_opacity,
-                start.source_opacity,
-                start.chrome_opacity
-            ),
-            (0., 1., 1., 1.)
+            (start.clip_open, start.layer_opacity, start.chrome_opacity),
+            (0., 1., 1.)
         );
-        assert_eq!(dust_frame(100., false).source_opacity, 1., "20 % hold");
+        assert_eq!(dust_frame(100., false).chrome_opacity, 1., "16 % hold");
         let open = dust_frame(0.7 * DUST_CLIP_MS, false);
         assert!((open.clip_open - 1.).abs() < 1e-6 && (open.layer_opacity - 1.).abs() < 1e-6);
-        assert_eq!(open.source_opacity, 0.);
+        assert_eq!(open.chrome_opacity, 0.);
         assert!(dust_frame(0.9 * DUST_CLIP_MS, false).layer_opacity.abs() < 1e-6);
         assert_eq!(dust_frame(DUST_CLIP_MS, false).layer_opacity, 0.);
         assert_eq!(dust_frame(0., true).layer_opacity, 0.);

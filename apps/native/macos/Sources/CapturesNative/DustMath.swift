@@ -32,6 +32,8 @@ public struct ThumbnailDustParticle: Codable {
 
 public struct ThumbnailDustVisual: Codable {
   public let opacity, dx, dy, rotate, scale: Double
+  /// 0 draws the chip as a sharp piece of the card, 1 as its blurred chip.
+  public let ash: Double
 }
 
 private func bezier(_ t: Double, _ a: Double, _ b: Double) -> Double {
@@ -86,19 +88,21 @@ public func thumbnailDustVisualAt(_ particle: ThumbnailDustParticle, elapsedMs: 
   -> ThumbnailDustVisual
 {
   let local = elapsedMs - particle.delayMs
-  if local <= 0 { return ThumbnailDustVisual(opacity: 1, dx: 0, dy: 0, rotate: 0, scale: 1) }
+  if local <= 0 { return ThumbnailDustVisual(opacity: 1, dx: 0, dy: 0, rotate: 0, scale: 1, ash: 0) }
   let linear = min(1, local / max(1, particle.durationMs))
   let t = cubicBezierProgress(0.28, 0, 0.12, 1, linear)
   let opacity = opacityAt(t)
+  // Sharp until the front reaches the chip, ash 0.3 into its eased flight.
+  let ash = min(1, t / 0.3)
   if t <= 0.14 {
     let f = t / 0.14
     return ThumbnailDustVisual(
       opacity: opacity, dx: mix(0, particle.dx * 0.06, f), dy: mix(0, particle.dy * 0.06, f),
-      rotate: mix(0, particle.rotate * 0.08, f), scale: mix(1, 0.98, f))
+      rotate: mix(0, particle.rotate * 0.08, f), scale: mix(1, 0.98, f), ash: ash)
   }
   let f = (t - 0.14) / 0.86
   return ThumbnailDustVisual(
     opacity: opacity, dx: mix(particle.dx * 0.06, particle.dx, f),
     dy: mix(particle.dy * 0.06, particle.dy, f),
-    rotate: mix(particle.rotate * 0.08, particle.rotate, f), scale: mix(0.98, 0.18, f))
+    rotate: mix(particle.rotate * 0.08, particle.rotate, f), scale: mix(0.98, 0.18, f), ash: ash)
 }

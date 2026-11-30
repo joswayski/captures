@@ -217,6 +217,12 @@ export const THUMBNAIL_DUST_EASE = {
 } as const;
 
 const THUMBNAIL_DUST_TRANSFORM_LIFT_AT = 0.14;
+/**
+ * A chip breaks off as a sharp piece of the card and has turned to ash (its
+ * blurred chip) this far into its eased flight, so chips the front has not
+ * reached yet still tile the card seamlessly.
+ */
+export const THUMBNAIL_DUST_ASH_AT = 0.3;
 const THUMBNAIL_DUST_OPACITY_KEYS = [
   { at: 0, value: 1 },
   { at: THUMBNAIL_DUST_TRANSFORM_LIFT_AT, value: 1 },
@@ -231,6 +237,8 @@ export type ThumbnailDustVisual = {
   dy: number;
   rotate: number;
   scale: number;
+  /** 0 draws the chip as a sharp piece of the card, 1 as its blurred chip. */
+  ash: number;
 };
 
 function lerp(start: number, end: number, t: number): number {
@@ -308,7 +316,7 @@ export function thumbnailDustVisualAt(
 ): ThumbnailDustVisual {
   const localMs = elapsedMs - particle.delayMs;
   if (localMs <= 0) {
-    return { opacity: 1, dx: 0, dy: 0, rotate: 0, scale: 1 };
+    return { opacity: 1, dx: 0, dy: 0, rotate: 0, scale: 1, ash: 0 };
   }
   const linear = Math.min(1, localMs / Math.max(1, particle.durationMs));
   const t = cubicBezierProgress(
@@ -319,6 +327,7 @@ export function thumbnailDustVisualAt(
     linear,
   );
   const opacity = lerpStepped(THUMBNAIL_DUST_OPACITY_KEYS, t);
+  const ash = Math.min(1, t / THUMBNAIL_DUST_ASH_AT);
   const lift = THUMBNAIL_DUST_TRANSFORM_LIFT_AT;
   if (t <= lift) {
     const mix = lift <= 0 ? 1 : t / lift;
@@ -328,6 +337,7 @@ export function thumbnailDustVisualAt(
       dy: lerp(0, particle.dy * 0.06, mix),
       rotate: lerp(0, particle.rotate * 0.08, mix),
       scale: lerp(1, 0.98, mix),
+      ash,
     };
   }
   const mix = (t - lift) / (1 - lift);
@@ -337,5 +347,6 @@ export function thumbnailDustVisualAt(
     dy: lerp(particle.dy * 0.06, particle.dy, mix),
     rotate: lerp(particle.rotate * 0.08, particle.rotate, mix),
     scale: lerp(0.98, 0.18, mix),
+    ash,
   };
 }
