@@ -1608,8 +1608,9 @@ impl Menu {
         // DirectWrite widths drop trailing spaces; add the space back.
         let space = note_text("a a", false)?.width - 2. * note_text("a", false)?.width;
         // The note's flex items, `--s-2` apart; a note with a Preferences
-        // target is a link (`padding: 2px 5px`, then a 5 px gap and the 10 px
-        // external icon).
+        // target is a link (`padding: 2px 5px`, then the external icon tucked
+        // 1 px after the text: its 6.25 px glyph sits 1.875 px into a 10 px
+        // box, so the trailing inset comes off the padding).
         let groups = [
             (
                 vec![
@@ -1643,8 +1644,8 @@ impl Menu {
                 x += w + after;
             }
             if let Some(hit) = link {
-                let icon = x + 5.;
-                x = icon + 10. + 5.;
+                let icon = x + 1.;
+                x = icon + 8. + 5.;
                 note_links.push((start, x, icon, hit));
             }
         }
@@ -2311,8 +2312,10 @@ impl Menu {
             } else {
                 alpha(t.color("glass-text-subtle"), 0.72)
             };
-            // The 16-unit shipping icon drawn 10 DIPs wide, 1.6 units thick.
-            let y = (r.top + r.bottom) / 2. - 5.;
+            // The 16-unit shipping icon drawn 10 DIPs wide, 1.6 units thick,
+            // raised to the text's top right like an external link: its box
+            // starts at the line's top (the link's 2 px padding below `r`).
+            let y = r.top + 2.;
             gfx::icon(
                 dc,
                 &g.factory,

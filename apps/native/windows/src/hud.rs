@@ -265,7 +265,7 @@ impl Hud {
         let text_w = lead.width + space + strong.width + trail.width;
         let link = note.target.is_some();
         let total = if link {
-            text_w + LINK_PAD.0 * 2. + 5. + LINK_ICON
+            text_w + LINK_PAD.0 * 2. + 1. + LINK_ICON - 2.
         } else {
             text_w
         };
@@ -283,15 +283,17 @@ impl Hud {
             if lit {
                 gfx::fill_round(dc, r, t.n("r-sm"), t.color("glass-hover"))?;
             }
-            // The 16-unit shipping icon drawn 10 DIPs wide, 1.6 units thick.
+            // The 16-unit shipping icon drawn 10 DIPs wide, 1.6 units thick,
+            // 1 DIP after the text and raised to its top right (the box
+            // starts at the line's top) like the capture bar's link.
             let icon = if lit { accent } else { alpha(subtle, 0.72) };
-            let ix = left + LINK_PAD.0 + text_w + 5.;
+            let ix = left + LINK_PAD.0 + text_w + 1.;
             gfx::icon(
                 dc,
                 &g.factory,
                 "external-link",
                 &[],
-                (ix, row - LINK_ICON / 2., 15.),
+                (ix, r.top + LINK_PAD.1, 15.),
                 1.6,
                 icon,
             )?;

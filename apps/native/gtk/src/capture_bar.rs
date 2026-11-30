@@ -337,11 +337,13 @@ impl Bar {
         note.append(&confirm);
         let preferences_link = gtk::Button::new();
         preferences_link.add_css_class("capture-bar-preferences-link");
-        let link = gtk::Box::new(gtk::Orientation::Horizontal, 5);
+        // The icon tucks 1 px after the text, raised to its top right like
+        // an external link.
+        let link = gtk::Box::new(gtk::Orientation::Horizontal, 1);
         link.append(&text(capture_menu::AUTO_START_NOTE, None));
         let icon = Icon::new("external-link", 10).with_stroke(1.6);
         icon.add_css_class("capture-bar-preferences-icon");
-        icon.set_valign(gtk::Align::Center);
+        icon.set_valign(gtk::Align::Start);
         link.append(&icon);
         preferences_link.set_child(Some(&link));
         preferences_link.update_property(&[gtk::accessible::Property::Label(

@@ -622,6 +622,11 @@ final class CaptureNoteLink: NSButton {
     private var hoverTracking: NSTrackingArea?
     static let padding = NSSize(width: 5, height: 2)
     static let icon: CGFloat = 10
+    /// The icon box sits 1 pt after the text; its glyph is inset 1.875 pt on
+    /// each side, so the arrow reads about 3 pt from the text, and the
+    /// trailing inset is trimmed from the link's padding.
+    static let iconGap: CGFloat = 1
+    static let iconInset: CGFloat = 1.875
 
     override var isFlipped: Bool { true }
     override func resetCursorRects() {
@@ -656,7 +661,8 @@ final class CaptureNoteLink: NSButton {
 
     override var intrinsicContentSize: NSSize {
         let size = attributed(active: false).size()
-        return NSSize(width: ceil(size.width) + Self.padding.width * 2 + Self.icon + 5,
+        return NSSize(width: ceil(size.width) + Self.padding.width * 2 + Self.iconGap + Self.icon
+                - floor(Self.iconInset),
             height: ceil(size.height) + Self.padding.height * 2)
     }
 
@@ -685,10 +691,12 @@ final class CaptureNoteLink: NSButton {
         }
         let text = attributed(active: active)
         let size = text.size()
-        text.draw(at: NSPoint(x: Self.padding.width, y: (bounds.height - size.height) / 2))
-        // Shipping `ExternalPreferenceIcon`: an open box with an outward arrow.
-        let origin = NSPoint(x: Self.padding.width + ceil(size.width) + 5,
-            y: (bounds.height - Self.icon) / 2)
+        let textY = (bounds.height - size.height) / 2
+        text.draw(at: NSPoint(x: Self.padding.width, y: textY))
+        // Shipping `ExternalPreferenceIcon`: an open box with an outward
+        // arrow, tucked after the text and raised to its top right like an
+        // external link (the glyph's top sits just above the cap height).
+        let origin = NSPoint(x: Self.padding.width + ceil(size.width) + Self.iconGap, y: textY)
         (active ? tokens.color("theme-accent-text-strong")
             : tokens.color("glass-text-subtle").withAlphaComponent(0.72)).setStroke()
         // Shipping's 1.6-unit stroke on a 16-unit viewBox becomes 2.4/24.
