@@ -115,8 +115,11 @@ char *captures_crash_request_v1(const char *request_json);
  * placement {monitor, work_area, tray|null, menu_bar_at_top, card_width,
  * card_height} takes top-left logical rectangles {x, y, width, height} and
  * returns {placement: {x, y, width, height, caret: "none"|"top"|"bottom",
- * caret_x}, card: rect relative to the window}. Envelopes follow
- * captures_app_request_v1; free with captures_settings_free_v1. */
+ * caret_x}, card: rect relative to the window}. restart_dust {card_width,
+ * card_height, origin_x, origin_y, reduced_motion} returns {particles: the
+ * card's dust chips (as captures_preview_dust_particles_v1), delay_ms: when
+ * the dust starts after the restart state, hold_ms: when Captures may quit}.
+ * Envelopes follow captures_app_request_v1; free with captures_settings_free_v1. */
 char *captures_update_notice_request_v1(const char *request_json);
 
 /* Pure recording HUD policy (shipping RecordingHud); safe on the UI thread.

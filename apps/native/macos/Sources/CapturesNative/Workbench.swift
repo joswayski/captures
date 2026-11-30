@@ -2247,6 +2247,7 @@ final class Workbench: NSObject, NSApplicationDelegate, NSTableViewDataSource, N
     private func showUpdateNotice(_ fixture: String) {
         if updateNotice == nil {
             let controller = UpdateNoticeController(tokens: tokens, tray: options.updateTray ?? "top")
+            controller.dustAt = options.dustAt
             if let path = options.settingsFile, let store = try? SettingsStore(path: path) {
                 updateNoticeSettings = store
                 store.load { [weak controller] result in
@@ -2748,9 +2749,24 @@ final class Workbench: NSObject, NSApplicationDelegate, NSTableViewDataSource, N
         // The update scene's subject is the floating notice panel, not the fixture buttons.
         let notice = scene == "update" ? updateNotice?.contentView : nil
         guard let view = notice ?? window.contentView else { return }
-        let representation = view.bitmapImageRepForCachingDisplay(in: view.bounds)
-        guard let representation else { return }
-        view.cacheDisplay(in: view.bounds, to: representation)
+        let representation: NSBitmapImageRep
+        if notice != nil, options.dustAt != nil, let layer = view.layer?.presentation() {
+            // `--dust-at`: the held dust is only in the presentation tree.
+            let scale = view.window?.backingScaleFactor ?? 2
+            let width = Int(ceil(view.bounds.width * scale)), height = Int(ceil(view.bounds.height * scale))
+            guard let context = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8,
+                bytesPerRow: width * 4, space: CGColorSpace(name: CGColorSpace.sRGB)!,
+                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return }
+            context.translateBy(x: 0, y: CGFloat(height))
+            context.scaleBy(x: scale, y: -scale)
+            layer.render(in: context)
+            guard let image = context.makeImage() else { return }
+            representation = NSBitmapImageRep(cgImage: image)
+        } else {
+            guard let cached = view.bitmapImageRepForCachingDisplay(in: view.bounds) else { return }
+            view.cacheDisplay(in: view.bounds, to: cached)
+            representation = cached
+        }
         guard let data = representation.representation(using: .png, properties: [:]) else { return }
         do {
             try data.write(to: URL(fileURLWithPath: path), options: .atomic)

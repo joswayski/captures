@@ -560,8 +560,13 @@ available|highlights|long|single|closing|manual|downloading|restarting|error|che
 [--tool fallback] [--select notes-hidden|notes-scrolled] --screenshot PATH`, or without
 `--screenshot` as a live notice by the notification area until Not now/Close
 (its buttons reach no worker). It pops in with shipping's `ui-pop-in` and,
-once restarting, fades up and out after 3 s (a failed restart puts it back);
-under reduced motion both are a single step. A Windows 11 recheck at
+once the 3 s restart countdown ends, crumbles into the mini previews' Delete
+dust (shared `update_notice::restart_dust_particles`, from where the restart
+bar drained) in a window grown by `DUST_LAYER_PAD` around the card, and
+Captures quits once the dust has gone (`update_notice::restart_hold_ms`); a
+failed restart puts the card back. `--update restarting --dust-at MS` renders
+the card that far into its dust. Under reduced motion the pop-in is a single
+step and the card leaves as the countdown ends, without dust. A Windows 11 recheck at
 8ce4447b found caret, placement, announcement and live-fixture defects, fixed
 since and not yet rechecked; a real installed update is still untested.
 

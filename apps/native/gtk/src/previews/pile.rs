@@ -1855,47 +1855,16 @@ impl Pile {
         else {
             return;
         };
-        if frame.layer_opacity <= 0. {
-            return;
-        }
-        let pad = preview_motion::DUST_LAYER_PAD as f32;
-        let open = pad * frame.clip_open as f32;
         snapshot.save();
         snapshot.translate(&graphene::Point::new(x, y));
-        snapshot.push_rounded_clip(&gsk::RoundedRect::from_rect(
-            graphene::Rect::new(-open, -open, WIDTH + 2. * open, HEIGHT + 2. * open),
-            12.,
-        ));
-        for particle in particles {
-            let visual = preview_motion::dust_visual_at(particle, elapsed);
-            let alpha = visual.opacity * frame.layer_opacity;
-            if alpha <= 0. {
-                continue;
-            }
-            let (w, h) = (particle.width as f32, particle.height as f32);
-            snapshot.save();
-            snapshot.translate(&graphene::Point::new(
-                (particle.left + visual.dx) as f32 - pad + w / 2.,
-                (particle.top + visual.dy) as f32 - pad + h / 2.,
-            ));
-            snapshot.rotate(visual.rotate as f32);
-            snapshot.scale(visual.scale as f32, visual.scale as f32);
-            snapshot.push_opacity(alpha);
-            snapshot.push_clip(&graphene::Rect::new(-w / 2., -h / 2., w, h));
-            snapshot.append_texture(
-                &texture,
-                &graphene::Rect::new(
-                    drawn.x() - particle.source_left as f32 - w / 2.,
-                    drawn.y() - particle.source_top as f32 - h / 2.,
-                    drawn.width(),
-                    drawn.height(),
-                ),
-            );
-            snapshot.pop();
-            snapshot.pop();
-            snapshot.restore();
-        }
-        snapshot.pop();
+        snapshot_chips(
+            snapshot,
+            &texture,
+            drawn,
+            particles,
+            (elapsed, frame),
+            (WIDTH, HEIGHT, 12.),
+        );
         snapshot.restore();
     }
 
@@ -2121,6 +2090,60 @@ impl Pile {
             );
         }
     }
+}
+
+/// Dust chips over a card at the snapshot's origin (`thumbnail-dust-layer`):
+/// each a piece of `texture`, drawn at `drawn` in the card, that rises, turns
+/// and fades from the dust origin while the layer's clip opens from the
+/// card's `radius`-rounded rect past it. The update notice's restart exit
+/// crumbles the same way.
+pub fn snapshot_chips(
+    snapshot: &gtk::Snapshot,
+    texture: &gtk::gdk::Texture,
+    drawn: graphene::Rect,
+    particles: &[DustParticle],
+    (elapsed, frame): (f64, preview_motion::DustFrame),
+    (width, height, radius): (f32, f32, f32),
+) {
+    if frame.layer_opacity <= 0. {
+        return;
+    }
+    let pad = preview_motion::DUST_LAYER_PAD as f32;
+    let open = pad * frame.clip_open as f32;
+    snapshot.push_rounded_clip(&gsk::RoundedRect::from_rect(
+        graphene::Rect::new(-open, -open, width + 2. * open, height + 2. * open),
+        radius,
+    ));
+    for particle in particles {
+        let visual = preview_motion::dust_visual_at(particle, elapsed);
+        let alpha = visual.opacity * frame.layer_opacity;
+        if alpha <= 0. {
+            continue;
+        }
+        let (w, h) = (particle.width as f32, particle.height as f32);
+        snapshot.save();
+        snapshot.translate(&graphene::Point::new(
+            (particle.left + visual.dx) as f32 - pad + w / 2.,
+            (particle.top + visual.dy) as f32 - pad + h / 2.,
+        ));
+        snapshot.rotate(visual.rotate as f32);
+        snapshot.scale(visual.scale as f32, visual.scale as f32);
+        snapshot.push_opacity(alpha);
+        snapshot.push_clip(&graphene::Rect::new(-w / 2., -h / 2., w, h));
+        snapshot.append_texture(
+            texture,
+            &graphene::Rect::new(
+                drawn.x() - particle.source_left as f32 - w / 2.,
+                drawn.y() - particle.source_top as f32 - h / 2.,
+                drawn.width(),
+                drawn.height(),
+            ),
+        );
+        snapshot.pop();
+        snapshot.pop();
+        snapshot.restore();
+    }
+    snapshot.pop();
 }
 
 #[cfg(test)]

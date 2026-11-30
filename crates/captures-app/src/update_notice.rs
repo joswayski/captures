@@ -1659,8 +1659,88 @@ pub fn placement(
     )
 }
 
+// --------------------------------------------------------- restart dust ----
+
+/// The restart exit: once "Restarting in 1…" runs out, the card crumbles into
+/// the mini previews' Delete dust ([`crate::preview_motion::dust_particles`],
+/// its poses and [`crate::preview_motion::dust_frame`]) instead of shipping's
+/// `update-restart-exit` fade, and Captures quits once the dust has gone.
+/// This many milliseconds after the restart state begins, as that fade's delay.
+pub const RESTART_DUST_DELAY_MS: f64 = RESTART_COUNTDOWN_SECONDS as f64 * 1_000.0;
+/// One seed, so the notice always crumbles the same way.
+pub const RESTART_DUST_SEED: u32 = 0x5245_5354;
+
+/// The notice's chips: the card as the countdown left it, sliced like a
+/// preview (hosts draw the chips as their preview dust does, without the
+/// hovered preview's darkening), the ash front starting at `origin`, where
+/// the restart bar drained, in card points. Chip `left`/`top` are in the card
+/// padded by [`crate::preview_motion::DUST_LAYER_PAD`].
+pub fn restart_dust_particles(
+    card_width: f64,
+    card_height: f64,
+    origin: (f64, f64),
+) -> Vec<crate::preview_motion::DustParticle> {
+    crate::preview_motion::dust_particles(
+        card_width,
+        card_height,
+        (card_width, card_height),
+        origin,
+        RESTART_DUST_SEED,
+    )
+}
+
+/// How long after the restart state begins Captures stays open: the countdown,
+/// then the dust until its layer has faded (`thumbnail-dust-clip`). With
+/// reduced motion there is no dust and the card leaves as the countdown ends.
+pub fn restart_hold_ms(reduced_motion: bool) -> f64 {
+    if reduced_motion {
+        RESTART_DUST_DELAY_MS
+    } else {
+        RESTART_DUST_DELAY_MS + crate::preview_motion::DUST_CLIP_MS
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn restart_dust_starts_at_the_bar_and_is_gone_before_captures_quits() {
+        use super::*;
+        use crate::preview_motion::{DUST_LAYER_PAD, dust_frame, dust_visual_at};
+        let (width, height) = (420.0, 236.0);
+        let origin = (24.0, 200.0);
+        let chips = restart_dust_particles(width, height, origin);
+        assert_eq!(chips, restart_dust_particles(width, height, origin));
+        // The chips tile the whole card, in the padded layer.
+        let right = chips.iter().map(|p| p.left + p.width).fold(0., f64::max);
+        let bottom = chips.iter().map(|p| p.top + p.height).fold(0., f64::max);
+        assert!((right - DUST_LAYER_PAD - width).abs() < 1.0);
+        assert!((bottom - DUST_LAYER_PAD - height).abs() < 1.0);
+        // The ash front leaves from the bar: its chip goes before the far corner's.
+        let at = |x: f64, y: f64| {
+            chips
+                .iter()
+                .find(|p| {
+                    let (l, t) = (p.left - DUST_LAYER_PAD, p.top - DUST_LAYER_PAD);
+                    x >= l && x < l + p.width && y >= t && y < t + p.height
+                })
+                .expect("a chip")
+        };
+        assert!(at(origin.0, origin.1).delay_ms + 300. < at(width - 1., 1.).delay_ms);
+        // Captures holds its quit until every chip and the layer have faded.
+        let dust_ms = restart_hold_ms(false) - RESTART_DUST_DELAY_MS;
+        assert_eq!(dust_frame(dust_ms, false).layer_opacity, 0.);
+        assert!(dust_frame(dust_ms * 0.85, false).layer_opacity > 0.);
+        assert!(chips.iter().all(|p| p.delay_ms + p.duration_ms <= dust_ms));
+        assert!(
+            chips
+                .iter()
+                .all(|p| dust_visual_at(p, p.delay_ms + p.duration_ms).opacity == 0.)
+        );
+        // Reduced motion: no dust, the card leaves as the countdown ends.
+        assert_eq!(restart_hold_ms(true), 3_000.);
+        assert_eq!(dust_frame(0., true).layer_opacity, 0.);
+    }
+
     #[test]
     fn tray_update_item_counts_listed_changes_and_pins_active_updates() {
         use super::*;

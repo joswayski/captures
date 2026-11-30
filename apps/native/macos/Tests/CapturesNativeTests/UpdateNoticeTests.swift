@@ -57,7 +57,7 @@ final class UpdateNoticeTests: XCTestCase {
         try controller.model.receiveCheck(presentation, generation: 1)
         XCTAssertTrue(texts(controller.contentView).contains("Restarting in 3…"))
         let hold = try XCTUnwrap(controller.restartExitEnd?.timeIntervalSinceNow, "the quit hold")
-        XCTAssertGreaterThan(hold, 2.5, "the hold covers the countdown (and its fade)")
+        XCTAssertGreaterThan(hold, 2.5, "the hold covers the countdown (and its dust)")
         spin(1.2)
         XCTAssertTrue(texts(controller.contentView).contains("Restarting in 2…"))
         // A refresh with the same three-second status keeps counting.
@@ -65,6 +65,73 @@ final class UpdateNoticeTests: XCTestCase {
         XCTAssertTrue(texts(controller.contentView).contains("Restarting in 2…"))
         spin(1.0)
         XCTAssertTrue(texts(controller.contentView).contains("Restarting in 1…"))
+    }
+
+    func testLiveRestartCrumblesIntoDustAroundTheCardBeforeTheQuit() throws {
+        _ = NSApplication.shared
+        guard NSScreen.main != nil else { throw XCTSkip("A window server is required") }
+        guard (try? DustTextures()) != nil else { throw XCTSkip("A Metal device is required for dust") }
+        let preference = NativeMotion.motionPreference
+        NativeMotion.motionPreference = { false }
+        defer { NativeMotion.motionPreference = preference }
+        let bridge = UpdateNoticeBridge()
+        let status = try XCTUnwrap(bridge.request(["operation": "fixture", "name": "restarting"])["status"])
+        let presentation = try bridge.request(["operation": "present", "status": status,
+            "view": ["show_changelog": true, "action_error": NSNull(), "installing": true]])
+        let controller = UpdateNoticeController(tokens: Tokens.variants["light-mustard"]!, tray: "top")
+        defer { controller.close() }
+        controller.model.event = { _, _ in }
+        func spin(_ seconds: TimeInterval) {
+            let end = Date(timeIntervalSinceNow: seconds)
+            while Date() < end {
+                if !RunLoop.main.run(mode: .modalPanel, before: end) { Thread.sleep(forTimeInterval: 0.01) }
+            }
+        }
+        try controller.model.receiveCheck(presentation, generation: 1)
+        let view = try XCTUnwrap(controller.contentView as? UpdateNoticeView)
+        let window = try XCTUnwrap(view.window)
+        let counting = try XCTUnwrap(view.card)
+        let before = window.convertToScreen(counting.convert(counting.bounds, to: nil))
+        let hold = try XCTUnwrap(controller.restartExitEnd?.timeIntervalSinceNow)
+        XCTAssertEqual(hold, 5.55, accuracy: 0.1, "the quit waits for the countdown and the dust")
+        XCTAssertNil(controller.dustOverlay)
+        // Termination holds the modal panel mode; the dust starts there.
+        spin(3.3)
+        let overlay = try XCTUnwrap(controller.dustOverlay, "the card crumbles as the countdown ends")
+        // The countdown renders the card again each second: read it now.
+        let card = try XCTUnwrap(view.card)
+        XCTAssertGreaterThan(overlay.content.sublayers?.count ?? 0, 100)
+        let after = window.convertToScreen(card.convert(card.bounds, to: nil))
+        XCTAssertEqual(after.minX, before.minX, accuracy: 0.5, "the card stays put")
+        XCTAssertEqual(after.maxY, before.maxY, accuracy: 0.5, "the card stays put")
+        let pad = PreviewMotionTables.shared.dustPad
+        // Room for the dust around the card, as far as the screen goes.
+        XCTAssertEqual(window.frame.minX, before.minX - pad, accuracy: 0.5, "room for the dust")
+        XCTAssertTrue(window.frame.contains(before))
+        XCTAssertTrue(window.ignoresMouseEvents)
+        // Hold two frames mid-dissolve and keep them for review.
+        for (name, offset) in [("update-restart-dust-350ms", 0.35), ("update-restart-dust-900ms", 0.9)] {
+            UpdateNoticeController.hold(overlay: overlay, card: card, at: offset)
+            CATransaction.flush()
+            let image = try XCTUnwrap(render(view))
+            if let directory = ProcessInfo.processInfo.environment["CAPTURES_TEST_ARTIFACTS"] {
+                try XCTUnwrap(image.representation(using: .png, properties: [:]))
+                    .write(to: URL(fileURLWithPath: directory).appendingPathComponent("\(name).png"))
+            }
+        }
+    }
+
+    private func render(_ view: NSView) throws -> NSBitmapImageRep? {
+        guard let layer = view.layer?.presentation() else { return nil }
+        let scale = view.window?.backingScaleFactor ?? 2
+        let width = Int(ceil(view.bounds.width * scale)), height = Int(ceil(view.bounds.height * scale))
+        let context = try XCTUnwrap(CGContext(data: nil, width: width, height: height, bitsPerComponent: 8,
+            bytesPerRow: width * 4, space: CGColorSpace(name: CGColorSpace.sRGB)!,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+        context.translateBy(x: 0, y: CGFloat(height))
+        context.scaleBy(x: scale, y: -scale)
+        layer.render(in: context)
+        return NSBitmapImageRep(cgImage: try XCTUnwrap(context.makeImage()))
     }
 
     func testSignedCheckNoticeDismissalSurvivesResultsAndNeverEntersStubInstall() throws {

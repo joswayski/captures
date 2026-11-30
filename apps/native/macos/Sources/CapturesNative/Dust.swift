@@ -43,8 +43,10 @@ final class DustTextures {
         return result
     }
 
-    func filter(_ image: CIImage, scale: CGFloat) -> CIImage {
-        image.applyingFilter("CIGaussianBlur", parameters: [kCIInputRadiusKey: 2 * scale])
+    func filter(_ image: CIImage, scale: CGFloat, darken: Bool = true) -> CIImage {
+        let blurred = image.applyingFilter("CIGaussianBlur", parameters: [kCIInputRadiusKey: 2 * scale])
+        guard darken else { return blurred }
+        return blurred
             .applyingFilter("CIColorMatrix", parameters: [
                 "inputRVector": CIVector(x: 0.5, y: 0, z: 0, w: 0),
                 "inputGVector": CIVector(x: 0, y: 0.5, z: 0, w: 0),
@@ -58,13 +60,15 @@ final class DustTextures {
         let size: CGSize
     }
 
+    /// `darken`: a preview's hover `brightness(.5)`; the update notice's
+    /// restart dust keeps the card's own colours.
     func prepare(source: CGImage, particles: [ThumbnailDustParticle], scale: CGFloat,
-                 reference: Bool) throws -> [Chip] {
+                 reference: Bool, darken: Bool = true) throws -> [Chip] {
         let pad: CGFloat = 8
         // Slices in Core Image's coordinates (origin bottom-left), padded by
         // the chip's 8pt fringe and read at integral pixel bounds.
         let slices = particles.map { p -> (slice: CGRect, bounds: CGRect, size: CGSize) in
-            let slice = CGRect(x: p.sourceLeft * scale, y: (160 - p.sourceTop - p.height) * scale,
+            let slice = CGRect(x: p.sourceLeft * scale, y: (p.cardHeight - p.sourceTop - p.height) * scale,
                 width: p.width * scale, height: p.height * scale)
             return (slice, slice.insetBy(dx: -pad * scale, dy: -pad * scale).integral,
                     CGSize(width: p.width + 2 * pad, height: p.height + 2 * pad))
@@ -73,7 +77,8 @@ final class DustTextures {
             let image = CIImage(cgImage: source)
             return try slices.map { slice, bounds, size in
                 let clear = CIImage(color: .clear).cropped(to: bounds)
-                let filtered = filter(image.cropped(to: slice).composited(over: clear), scale: scale)
+                let filtered = filter(image.cropped(to: slice).composited(over: clear), scale: scale,
+                                      darken: darken)
                 return Chip(image: try render(filtered, rect: bounds), size: size)
             }
         }
@@ -144,7 +149,7 @@ final class DustTextures {
             }
             guard error == kvImageNoError else { throw NativeError.renderFailed }
             // `CIColorMatrix` halves red, green and blue and keeps alpha.
-            for index in stride(from: 0, to: blurred.count, by: 4) {
+            for index in stride(from: 0, to: darken ? blurred.count : 0, by: 4) {
                 blurred[index] = UInt8((Int(blurred[index]) + 1) / 2)
                 blurred[index + 1] = UInt8((Int(blurred[index + 1]) + 1) / 2)
                 blurred[index + 2] = UInt8((Int(blurred[index + 2]) + 1) / 2)

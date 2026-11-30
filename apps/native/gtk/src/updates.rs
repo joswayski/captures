@@ -1230,8 +1230,8 @@ fn install() -> bool {
     match result {
         Ok(()) => {
             emit("update-install", serde_json::json!({}));
-            // The notice counts "Restarting in 3…" down and fades, as on
-            // Windows, then Captures quits. The helper waits up to two
+            // The notice counts "Restarting in 3…" down and crumbles into
+            // dust, as on macOS and Windows, then Captures quits. The helper waits up to two
             // minutes for the package lock, so the hold is well within it.
             crate::preferences::refresh_updates();
             sync_notice();
@@ -1269,14 +1269,11 @@ fn install() -> bool {
 }
 
 /// How long an update restart keeps Captures open: the notice's "Restarting
-/// in 3…" countdown and its `update-restart-exit` fade (only the countdown
-/// when animations are off), as Windows and shipping.
+/// in 3…" countdown and the dust its card crumbles into (only the countdown
+/// when animations are off), as macOS and Windows.
 fn restart_hold() -> Duration {
     let reduced = !gtk::Settings::default().is_some_and(|s| s.is_gtk_enable_animations());
-    let ms = captures_app::motion::Motion::UpdateNoticeRestartExit
-        .resolve(&crate::tokens::Tokens::variant("light", "mustard"))
-        .map_or(3_000., |exit| exit.total_ms(reduced));
-    Duration::from_secs_f64(ms / 1_000.)
+    Duration::from_secs_f64(captures_app::update_notice::restart_hold_ms(reduced) / 1_000.)
 }
 
 /// Whether Captures is about to quit for an update restart, so nothing new

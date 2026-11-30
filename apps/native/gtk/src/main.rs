@@ -35,7 +35,7 @@ use gtk::prelude::*;
 use gtk::{gio, glib, graphene};
 
 const USAGE: &str = "captures-gtk [--scene preferences|history|editor|recording|preview|feedback|setup|update|startup] [--artifact ID] [--appearance light|dark]\n\
-  [--update available|single|closing|manual|downloading|restarting|error|checking|up-to-date]\n\
+  [--update available|single|closing|manual|downloading|restarting|error|checking|up-to-date] [--dust-at MS]\n\
   [--update-card idle|checking|current|available|closing|manual|downloading|verifying|restarting|failed|check-failed]\n\
   [--update-live available|closing|manual|downloading|verifying|installing|failed|check-failed] [--update-script available|retry]\n\
   [--settings-file PATH] [--history-root PATH] [--size WxH] [--feedback-endpoint URL]\n\
@@ -123,6 +123,9 @@ struct Options {
     health: Option<captures_app::updater::HealthAcknowledgement>,
     /// `--drag KIND`: `--scene preview` held in one frame of a drag.
     drag: Option<String>,
+    /// `--dust-at MS`: `--scene update --update restarting` held this long
+    /// into the restart dust.
+    dust_at: Option<f64>,
 }
 
 /// `--drag` kinds (`previews::Previews::drag_fixture`).
@@ -161,6 +164,7 @@ fn parse_args(args: impl Iterator<Item = String>, preview: bool) -> Result<Optio
         update_script: None,
         health: None,
         drag: None,
+        dust_at: None,
     };
     let (mut ready_file, mut ready_token) = (None, None);
     let mut args = args.skip(1);
@@ -263,6 +267,13 @@ fn parse_args(args: impl Iterator<Item = String>, preview: bool) -> Result<Optio
             // Everything after `--` is a local path (Open With).
             "--" => options.open.extend(args.by_ref().map(PathBuf::from)),
             "--count" => options.count = value()?.parse().map_err(|_| "bad --count")?,
+            "--dust-at" => {
+                let ms = value()?.parse::<f64>().map_err(|_| "bad --dust-at")?;
+                if !(0. ..=captures_app::preview_motion::DUST_CLIP_MS).contains(&ms) {
+                    return Err("--dust-at takes 0 to 2550 milliseconds".into());
+                }
+                options.dust_at = Some(ms);
+            }
             "--drag" => {
                 let kind = value()?;
                 if !DRAG_FIXTURES.contains(&kind.as_str()) {
@@ -327,6 +338,11 @@ fn parse_args(args: impl Iterator<Item = String>, preview: bool) -> Result<Optio
     }
     if options.drag.is_some() && (options.live || options.scene != Scene::Preview) {
         return Err("--drag renders --scene preview only".into());
+    }
+    if options.dust_at.is_some()
+        && (options.live || options.scene != Scene::Update || options.update != "restarting")
+    {
+        return Err("--dust-at renders --scene update --update restarting only".into());
     }
     if options.update_live.is_some() && (options.live || options.scene != Scene::Update) {
         return Err("--update-live renders --scene update only".into());
@@ -1235,7 +1251,12 @@ fn main() -> glib::ExitCode {
                     Some((status, installing)) => {
                         notices::update_live(app, host.settings_file.clone(), status, installing)
                     }
-                    None => notices::update(app, host.settings_file.clone(), &options.update),
+                    None => notices::update(
+                        app,
+                        host.settings_file.clone(),
+                        &options.update,
+                        options.dust_at,
+                    ),
                 };
                 notice.window.present();
                 let window = notice.window.clone();

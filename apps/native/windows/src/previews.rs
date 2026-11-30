@@ -2639,80 +2639,20 @@ impl Stack {
         unsafe { dc.GetTransform(&mut base) };
         let Some(chips) = dust.chips.get_or_init(|| {
             let scale = base.M11.hypot(base.M12).max(1.);
-            dust_chips(dc, image, &dust.particles, radius, scale).ok()
+            let shade = preview_chrome::HOVER_MEDIA_BRIGHTNESS as f32;
+            dust_chips(
+                dc,
+                image,
+                &dust.particles,
+                (CARD_W, CARD_H, radius),
+                shade,
+                scale,
+            )
+            .ok()
         }) else {
             return Ok(());
         };
-        let columns = dust_columns(dust.particles.len());
-        let cell = dust_cell(&dust.particles);
-        let pad = preview_motion::DUST_LAYER_PAD as f32;
-        let open = pad * frame.clip_open as f32;
-        let corner = radius * (1. - frame.clip_open as f32);
-        let clip = rect(r.left - open, r.top - open, r.right + open, r.bottom + open);
-        // Open, the clip is a plain rectangle (from 70 %, while survivors
-        // slide): a scissor clip draws the same without the mask layer's
-        // offscreen pass each frame.
-        let mut layer = (frame.clip_open < 1.).then(|| D2D1_LAYER_PARAMETERS1 {
-            contentBounds: clip,
-            maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
-            maskTransform: Matrix3x2::identity(),
-            opacity: 1.,
-            ..Default::default()
-        });
-        unsafe {
-            if let Some(layer) = layer.as_mut() {
-                let mask = dc
-                    .GetFactory()?
-                    .CreateRoundedRectangleGeometry(&D2D1_ROUNDED_RECT {
-                        rect: clip,
-                        radiusX: corner,
-                        radiusY: corner,
-                    })?;
-                layer.geometricMask = std::mem::ManuallyDrop::new(Some(mask.cast()?));
-                dc.PushLayer(layer, None::<&ID2D1Layer>);
-            } else {
-                dc.PushAxisAlignedClip(&clip, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
-            }
-            for (i, particle) in dust.particles.iter().enumerate() {
-                let visual = preview_motion::dust_visual_at(particle, elapsed);
-                let alpha = (visual.opacity * frame.layer_opacity) as f32;
-                if alpha <= 0. {
-                    continue;
-                }
-                let (w, h) = (particle.width as f32, particle.height as f32);
-                let (sin, cos) = (visual.rotate as f32).to_radians().sin_cos();
-                let s = visual.scale as f32;
-                // Scale, rotate clockwise, then move to the chip's centre.
-                let m = Matrix3x2 {
-                    M11: s * cos,
-                    M12: s * sin,
-                    M21: -s * sin,
-                    M22: s * cos,
-                    M31: r.left + (particle.left + visual.dx) as f32 - pad + w / 2.,
-                    M32: r.top + (particle.top + visual.dy) as f32 - pad + h / 2.,
-                } * base;
-                dc.SetTransform(&m);
-                let (x, y) = dust_chip_origin(i, columns, cell);
-                let (fw, fh) = (w + 2. * DUST_CHIP_PAD, h + 2. * DUST_CHIP_PAD);
-                dc.DrawBitmap(
-                    chips,
-                    Some(&rect(-fw / 2., -fh / 2., fw / 2., fh / 2.)),
-                    alpha,
-                    D2D1_INTERPOLATION_MODE_LINEAR,
-                    Some(&rect(x, y, x + fw, y + fh)),
-                    None,
-                );
-            }
-            dc.SetTransform(&base);
-            if let Some(layer) = layer.as_mut() {
-                dc.PopLayer();
-                // Release the mask reference the parameters own.
-                std::mem::ManuallyDrop::drop(&mut layer.geometricMask);
-            } else {
-                dc.PopAxisAlignedClip();
-            }
-        }
-        Ok(())
+        draw_dust(dc, chips, &dust.particles, r, (elapsed, frame), radius)
     }
 
     fn paint_card(
@@ -3904,6 +3844,96 @@ pub(crate) fn paint_glyph(
     )
 }
 
+/// Dust chips over card `r` (`thumbnail-dust-layer`), from the atlas
+/// [`dust_chips`] built: each rises, turns and fades from the dust origin
+/// under a clip that opens from the card's `radius`-rounded rect past the
+/// card (`thumbnail-dust-clip`). The update notice's restart exit crumbles
+/// the same way.
+pub(crate) fn draw_dust(
+    dc: &ID2D1DeviceContext,
+    chips: &ID2D1Bitmap1,
+    particles: &[DustParticle],
+    r: Rect,
+    (elapsed, frame): (f64, preview_motion::DustFrame),
+    radius: f32,
+) -> Result<()> {
+    if frame.layer_opacity <= 0. {
+        return Ok(());
+    }
+    let mut base = Matrix3x2::identity();
+    unsafe { dc.GetTransform(&mut base) };
+    let columns = dust_columns(particles.len());
+    let cell = dust_cell(particles);
+    let pad = preview_motion::DUST_LAYER_PAD as f32;
+    let open = pad * frame.clip_open as f32;
+    let corner = radius * (1. - frame.clip_open as f32);
+    let clip = rect(r.left - open, r.top - open, r.right + open, r.bottom + open);
+    // Open, the clip is a plain rectangle (from 70 %, while survivors
+    // slide): a scissor clip draws the same without the mask layer's
+    // offscreen pass each frame.
+    let mut layer = (frame.clip_open < 1.).then(|| D2D1_LAYER_PARAMETERS1 {
+        contentBounds: clip,
+        maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+        maskTransform: Matrix3x2::identity(),
+        opacity: 1.,
+        ..Default::default()
+    });
+    unsafe {
+        if let Some(layer) = layer.as_mut() {
+            let mask = dc
+                .GetFactory()?
+                .CreateRoundedRectangleGeometry(&D2D1_ROUNDED_RECT {
+                    rect: clip,
+                    radiusX: corner,
+                    radiusY: corner,
+                })?;
+            layer.geometricMask = std::mem::ManuallyDrop::new(Some(mask.cast()?));
+            dc.PushLayer(layer, None::<&ID2D1Layer>);
+        } else {
+            dc.PushAxisAlignedClip(&clip, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+        }
+        for (i, particle) in particles.iter().enumerate() {
+            let visual = preview_motion::dust_visual_at(particle, elapsed);
+            let alpha = (visual.opacity * frame.layer_opacity) as f32;
+            if alpha <= 0. {
+                continue;
+            }
+            let (w, h) = (particle.width as f32, particle.height as f32);
+            let (sin, cos) = (visual.rotate as f32).to_radians().sin_cos();
+            let s = visual.scale as f32;
+            // Scale, rotate clockwise, then move to the chip's centre.
+            let m = Matrix3x2 {
+                M11: s * cos,
+                M12: s * sin,
+                M21: -s * sin,
+                M22: s * cos,
+                M31: r.left + (particle.left + visual.dx) as f32 - pad + w / 2.,
+                M32: r.top + (particle.top + visual.dy) as f32 - pad + h / 2.,
+            } * base;
+            dc.SetTransform(&m);
+            let (x, y) = dust_chip_origin(i, columns, cell);
+            let (fw, fh) = (w + 2. * DUST_CHIP_PAD, h + 2. * DUST_CHIP_PAD);
+            dc.DrawBitmap(
+                chips,
+                Some(&rect(-fw / 2., -fh / 2., fw / 2., fh / 2.)),
+                alpha,
+                D2D1_INTERPOLATION_MODE_LINEAR,
+                Some(&rect(x, y, x + fw, y + fh)),
+                None,
+            );
+        }
+        dc.SetTransform(&base);
+        if let Some(layer) = layer.as_mut() {
+            dc.PopLayer();
+            // Release the mask reference the parameters own.
+            std::mem::ManuallyDrop::drop(&mut layer.geometricMask);
+        } else {
+            dc.PopAxisAlignedClip();
+        }
+    }
+    Ok(())
+}
+
 /// Columns of the square-ish chip atlas.
 fn dust_columns(count: usize) -> usize {
     ((count as f64).sqrt().ceil() as usize).max(1)
@@ -3927,16 +3957,17 @@ fn dust_chip_origin(index: usize, columns: usize, (w, h): (f32, f32)) -> (f32, f
 }
 
 /// Every chip of a dissolving card, filtered once into one bitmap at
-/// `scale` (macOS `DustTextures`): its slice of the card's `object-fit:
-/// cover`, `radius`-rounded image at `brightness(.5)`, then `blur(2px)`
-/// into a transparent fringe. Slices are cut before the blur, so each chip
-/// gets soft edges of its own. Without the blur effect (Wine) the chips
-/// stay sharp.
-fn dust_chips(
+/// `scale` (macOS `DustTextures`): its slice of the `card`-sized card's
+/// `object-fit: cover`, `radius`-rounded image under a black `shade` (a
+/// preview's hover `brightness(.5)`), then `blur(2px)` into a transparent
+/// fringe. Slices are cut before the blur, so each chip gets soft edges of
+/// its own. Without the blur effect (Wine) the chips stay sharp.
+pub(crate) fn dust_chips(
     dc: &ID2D1DeviceContext,
     image: &ID2D1Bitmap1,
     particles: &[DustParticle],
-    radius: f32,
+    (card_w, card_h, radius): (f32, f32, f32),
+    shade: f32,
     scale: f32,
 ) -> Result<ID2D1Bitmap1> {
     let size = unsafe { image.GetSize() };
@@ -3960,17 +3991,17 @@ fn dust_chips(
         bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET,
         colorContext: std::mem::ManuallyDrop::new(None),
     };
-    let k = (CARD_W / size.width).max(CARD_H / size.height);
+    let k = (card_w / size.width).max(card_h / size.height);
     let placed = Matrix3x2 {
         M11: k,
         M12: 0.,
         M21: 0.,
         M22: k,
-        M31: (CARD_W - size.width * k) / 2.,
-        M32: (CARD_H - size.height * k) / 2.,
+        M31: (card_w - size.width * k) / 2.,
+        M32: (card_h - size.height * k) / 2.,
     };
     let card = D2D1_ROUNDED_RECT {
-        rect: rect(0., 0., CARD_W, CARD_H),
+        rect: rect(0., 0., card_w, card_h),
         radiusX: radius,
         radiusY: radius,
     };
@@ -3997,7 +4028,7 @@ fn dust_chips(
                 r: 0.,
                 g: 0.,
                 b: 0.,
-                a: preview_chrome::HOVER_MEDIA_BRIGHTNESS as f32,
+                a: shade,
             },
             None,
         )?;

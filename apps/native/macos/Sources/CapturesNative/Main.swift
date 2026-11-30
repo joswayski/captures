@@ -26,6 +26,8 @@ struct Options {
     /// Workbench update notice fixture (stub status source; no updater).
     var updateState: String?
     var updateTray: String?
+    /// `--dust-at MS`: `--update-state restarting` held this far into its dust.
+    var dustAt: Double?
     var appearanceOverride = false
     var themeOverride = false
 
@@ -105,6 +107,9 @@ struct Options {
             case "--update-tray":
                 guard let value = iterator.next(), ["top", "bottom", "none"].contains(value) else { throw Usage.invalid }
                 updateTray = value
+            case "--dust-at":
+                guard let raw = iterator.next(), let ms = Double(raw), ms >= 0, ms <= 2550 else { throw Usage.invalid }
+                dustAt = ms / 1000
             case "--quit-after":
                 guard let raw = iterator.next(), let seconds = Double(raw), seconds.isFinite, seconds > 0 else { throw Usage.invalid }
                 quitAfter = seconds
@@ -113,6 +118,7 @@ struct Options {
         }
         guard ["preferences", "history", "hud", "preview", "sharing", "region", "window", "update", "idle"].contains(scene),
             (updateState == nil && updateTray == nil) || scene == "update",
+            dustAt == nil || (scene == "update" && updateState == "restarting"),
             !(["update", "sharing"].contains(scene) && (live || exercise)),
             ["light", "dark", "system"].contains(appearance), Self.themes.contains(theme),
             !(live && (exercise || referenceChips)), historyRoot == nil || live,

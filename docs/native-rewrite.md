@@ -7595,7 +7595,9 @@ Core Animation as presentation-only animations, so model frames and alpha stay
 settled for code and tests that read them. Both hosts now play:
 
 - update notice `ui-pop-in` (`--dur-4`) and the restart exit 3 s into the restart
-  state (the stub keeps the faded card until the fade ends);
+  state, which since November 2026 crumbles the card into the mini previews'
+  Delete dust (`update_notice::restart_dust_particles`) on every host instead of
+  fading it (the stub closes once the dust ends);
 - launch notice `startup-arrive`, rising from below when the caret points down;
 - the recording-saved (15 s) and controls-hidden (6 s) lifecycles: arrive, hold,
   and fade out ending 200 ms before the window closes. A save that extends the
@@ -7921,7 +7923,8 @@ alert, and every button invokable by its shipping name ("Open pull request N"
 for numbers). `--scene update --update NAME [--tool fallback] [--select
 notes-hidden]` renders the shared fixtures offscreen. Not ported: the
 `ui-pop-in` entrance and restart exit fade (the spinner, indeterminate bar and
-emptying restart bar do animate).
+emptying restart bar do animate). The restart exit is now the shared Delete
+dust, drawn with the mini previews' chips (`--dust-at MS` renders it).
 
 Physical recheck at 8ce4447b (Windows 11, 4K at 150%, Narrator, UIA
 inspection) and what changed after it, none physically rechecked:

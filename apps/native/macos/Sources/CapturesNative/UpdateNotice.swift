@@ -653,6 +653,9 @@ final class UpdateNoticeView: NSView {
     /// An update's card height for its rendered content: the header, the
     /// list at its natural height and the footer bar. Nil on other cards.
     private(set) var fittedHeight: CGFloat?
+    /// The rendered card, and the restart bar's track where its dust starts.
+    private(set) var card: NSView?
+    private(set) var restartBar: NSView?
     override var isFlipped: Bool { true }
 
     init(frame: NSRect, tokens: Tokens) {
@@ -687,7 +690,8 @@ final class UpdateNoticeView: NSView {
         return box
     }
 
-    private func bar(_ frame: NSRect, fraction: CGFloat?, parent: NSView) {
+    @discardableResult
+    private func bar(_ frame: NSRect, fraction: CGFloat?, parent: NSView) -> NSView {
         let track = NSView(frame: frame)
         track.wantsLayer = true
         track.layer?.backgroundColor = tokens.color("surface-canvas").cgColor
@@ -705,12 +709,14 @@ final class UpdateNoticeView: NSView {
             fill.add(slide, forKey: "indeterminate")
         }
         parent.addSubview(track)
+        return track
     }
 
     func render(_ p: UpdateNoticePresentation, placement: UpdateNoticePlacement) {
         subviews.forEach { $0.removeFromSuperview() }
         targets.removeAll()
         fittedHeight = nil
+        restartBar = nil
         layer?.sublayers?.filter { $0.name == "update-caret" }.forEach { $0.removeFromSuperlayer() }
         let cardFrame = NSRect(x: placement.card.minX, y: placement.card.minY,
                                width: placement.card.width, height: placement.card.height)
@@ -728,6 +734,7 @@ final class UpdateNoticeView: NSView {
         card.setAccessibilityLabel(p.title)
         card.setAccessibilityHelp(p.description)
         addSubview(card)
+        self.card = card
 
         // CSS-style triangle caret (not a rotated square) toward the tray icon.
         if placement.caret != "none" {
@@ -1088,7 +1095,7 @@ final class UpdateNoticeView: NSView {
             let text = label(message, size: "text-sm", color: "text-subtle")
             text.frame = NSRect(x: s5, y: s5, width: box.frame.width - s5 * 2, height: 17)
             box.addSubview(text)
-            bar(NSRect(x: s5, y: s5 + 17 + s4, width: box.frame.width - s5 * 2, height: 4),
+            restartBar = bar(NSRect(x: s5, y: s5 + 17 + s4, width: box.frame.width - s5 * 2, height: 4),
                 fraction: CGFloat(p.restartSeconds) / 3, parent: box)
             box.setAccessibilityElement(true); box.setAccessibilityRole(.staticText); box.setAccessibilityLabel(message)
             y = box.frame.maxY + (update ? -s5 : s3)
@@ -1179,9 +1186,15 @@ final class UpdateNoticeController {
     private var timer: Timer?
     private var suspended = false
     private var lastReport: [String: Any] = [:]
-    /// When shipping's `update-restart-exit` (3 s into the restart state) ends;
-    /// the stub "restart" keeps the faded card until then.
+    /// When the restart dust (from 3 s into the restart state) has gone, and
+    /// Captures may quit; the stub "restart" keeps the panel until then.
     private(set) var restartExitEnd: Date?
+    /// Starts the dust as the countdown ends.
+    private var dustTimer: Timer?
+    /// The card's dust over the grown panel while it plays.
+    private(set) var dustOverlay: PreviewMotionOverlay?
+    /// Workbench `--dust-at`: the dust held this many seconds in.
+    var dustAt: Double?
     /// When a live restart's countdown began; the checks report it once.
     private var restartStarted: Date?
     /// The offered card's fitted height, held while its list downloads and restarts.
@@ -1200,6 +1213,7 @@ final class UpdateNoticeController {
 
     func close() {
         timer?.invalidate(); timer = nil; panel?.close(); panel = nil; view = nil
+        dustTimer?.invalidate(); dustTimer = nil; dustOverlay = nil
         restartExitEnd = nil; restartStarted = nil
     }
     func refresh() { render() }
@@ -1229,9 +1243,17 @@ final class UpdateNoticeController {
               let primaryHeight = NSScreen.screens.first?.frame.maxY else { close(); return }
         do {
             var presentation = try model.presentation()
+            // The card is dust now; a failed restart brings it back.
+            if dustOverlay != nil {
+                if presentation.visualState == "restarting" { return }
+                endDust()
+            }
             // A live restart counts 3, 2, 1 here; the stub ticks its own status.
             var countdownTick: TimeInterval?
-            if presentation.visualState == "restarting", !model.simulating {
+            if presentation.visualState == "restarting", dustAt != nil {
+                // `--dust-at`: the card as the countdown leaves it.
+                presentation = presentation.counting(1)
+            } else if presentation.visualState == "restarting", !model.simulating {
                 let started = restartStarted ?? Date()
                 restartStarted = started
                 let elapsed = floor(max(0, Date().timeIntervalSince(started)))
@@ -1306,13 +1328,17 @@ final class UpdateNoticeController {
                 }
                 if presentation.visualState == "restarting" {
                     if restartExitEnd == nil {
-                        let seconds = NativeMotion.play("update_notice_restart_exit", on: view,
-                                                        tokens: tokens, holdEnd: true)
-                        restartExitEnd = Date(timeIntervalSinceNow: seconds)
+                        // As the countdown ends the card crumbles into the
+                        // mini previews' Delete dust; Captures quits after.
+                        let timing = Self.restartTiming(reduced: NativeMotion.reduceMotion)
+                        let delay = dustAt == nil ? timing.delay : 0.6
+                        restartExitEnd = Date(timeIntervalSinceNow: delay + timing.hold - timing.delay)
+                        dustTimer = Self.schedule(after: delay) { [weak self] in self?.beginDust() }
                     }
                 } else if restartExitEnd != nil {
                     restartExitEnd = nil
-                    NativeMotion.cancel(on: view)
+                    dustTimer?.invalidate(); dustTimer = nil
+                    view.alphaValue = 1
                 }
             }
             report(presentation, placement: placement)
@@ -1324,6 +1350,127 @@ final class UpdateNoticeController {
         } catch {
             Metrics.write(["event": "update-notice-error", "error": error.localizedDescription])
         }
+    }
+
+    /// The shared restart dust: seconds into the restart state it starts,
+    /// and until Captures may quit.
+    private static func restartTiming(reduced: Bool) -> (delay: Double, hold: Double) {
+        let reply = try? UpdateNoticeBridge().request(["operation": "restart_dust", "card_width": 1,
+            "card_height": 1, "origin_x": 0, "origin_y": 0, "reduced_motion": reduced])
+        let number = { (key: String, fallback: Double) in
+            ((reply?[key] as? NSNumber)?.doubleValue).map { $0 / 1000 } ?? fallback }
+        return (number("delay_ms", 3), number("hold_ms", reduced ? 3 : 5.55))
+    }
+
+    /// The card, as the countdown left it, crumbles from where its restart
+    /// bar drained, in a panel grown by the dust pad around a card that
+    /// stays put (under Reduce Motion it leaves at once). Core Animation
+    /// plays it, so it runs while termination holds the modal panel mode.
+    private func beginDust() {
+        dustTimer = nil
+        guard let panel, let view, let card = view.card, dustOverlay == nil else { return }
+        panel.ignoresMouseEvents = true
+        let pad = PreviewMotionTables.shared.dustPad
+        let scale = panel.backingScaleFactor
+        let size = card.bounds.size
+        guard !NativeMotion.reduceMotion, pad > 0,
+              let source = Self.snapshot(view, scale: scale, card: card.frame,
+                                         radius: tokens.number("r-xl")),
+              let textures = try? DustTextures() else { view.alphaValue = 0; return }
+        let origin = view.restartBar.map { card.convert(NSPoint(x: 0, y: $0.bounds.midY), from: $0) }
+            ?? NSPoint(x: 24, y: size.height - 24)
+        guard let reply = try? UpdateNoticeBridge().request(["operation": "restart_dust",
+                  "card_width": size.width, "card_height": size.height, "origin_x": origin.x,
+                  "origin_y": origin.y, "reduced_motion": false]),
+              let raw = reply["particles"], let data = try? JSONSerialization.data(withJSONObject: raw),
+              let particles = try? JSONDecoder().decode([ThumbnailDustParticle].self, from: data),
+              let chips = try? textures.prepare(source: source, particles: particles, scale: scale,
+                                                reference: false, darken: false),
+              chips.count == particles.count, !particles.isEmpty
+        else { view.alphaValue = 0; return }
+        // Grow the panel around the card, on its screen: AppKit keeps a
+        // panel below the menu bar and on screen, so place the card from the
+        // frame it got. Chips rising past the menu bar's edge are cut there,
+        // as the menu bar would cover them. The caret leaves with the card.
+        let onScreen = panel.convertToScreen(card.convert(card.bounds, to: nil))
+        var grown = onScreen.insetBy(dx: -pad, dy: -pad)
+        if let screen = panel.screen ?? NSScreen.main { grown = grown.intersection(screen.frame) }
+        CATransaction.begin(); CATransaction.setDisableActions(true)
+        view.layer?.sublayers?.filter { $0.name == "update-caret" }.forEach { $0.removeFromSuperlayer() }
+        panel.setFrame(grown, display: false)
+        let frame = panel.frame
+        view.frame = NSRect(origin: .zero, size: frame.size)
+        card.setFrameOrigin(NSPoint(x: onScreen.minX - frame.minX, y: frame.maxY - onScreen.maxY))
+        CATransaction.commit()
+        let overlay = PreviewMotionOverlay(frame: card.frame.insetBy(dx: -pad, dy: -pad))
+        view.addSubview(overlay, positioned: .above, relativeTo: card)
+        DustDissolve.play(in: overlay.content, chips: chips, particles: particles, pad: pad,
+                          radius: tokens.number("r-xl"), scale: scale)
+        // `thumbnail-delete-img-fade`: the card fades over its chips.
+        let fade = CAKeyframeAnimation(keyPath: "opacity")
+        fade.values = [1, 1, 0]; fade.keyTimes = [0, 0.2, 1]
+        fade.timingFunctions = [CAMediaTimingFunction(name: .linear),
+                                CAMediaTimingFunction(controlPoints: 0.22, 0.1, 0.25, 1)]
+        fade.duration = 0.55; fade.fillMode = .forwards; fade.isRemovedOnCompletion = false
+        card.layer?.add(fade, forKey: "update-dust-source")
+        dustOverlay = overlay
+        if let dustAt {
+            // Workbench `--dust-at`: once committed (when the animations get
+            // their begin times), hold the card and its chips that far in.
+            CATransaction.flush()
+            DispatchQueue.main.async { Self.hold(overlay: overlay, card: card, at: dustAt) }
+        }
+        Metrics.write(["event": "update-notice-dust", "chips": chips.count])
+    }
+
+    /// Hold the dust `seconds` after it began, from its committed animations.
+    static func hold(overlay: PreviewMotionOverlay, card: NSView, at seconds: Double) {
+        let chip = overlay.content.sublayers?.first?.animation(forKey: "transform")?.beginTime
+        let fade = card.layer?.animation(forKey: "update-dust-source")?.beginTime
+        for (layer, begin) in [(overlay.content, chip), (card.layer, fade)] {
+            guard let layer, let begin else { continue }
+            layer.speed = 0; layer.timeOffset = begin + seconds
+        }
+    }
+
+    /// A failed restart: the card comes back as the notice renders again.
+    private func endDust() {
+        dustTimer?.invalidate(); dustTimer = nil
+        dustOverlay?.removeFromSuperview(); dustOverlay = nil
+        view?.card?.layer?.removeAnimation(forKey: "update-dust-source")
+        panel?.ignoresMouseEvents = false
+    }
+
+    /// A flipped view's layers as drawn now, top-down, at `scale` (as the
+    /// mini preview tests render their panel), cut to the card's rounded
+    /// rect: its shadow would square the corners.
+    private static func snapshot(_ view: NSView, scale: CGFloat, card: NSRect, radius: CGFloat) -> CGImage? {
+        guard let whole = snapshot(view, scale: scale),
+              let cropped = whole.cropping(to: card.applying(CGAffineTransform(scaleX: scale, y: scale)).integral),
+              let space = CGColorSpace(name: CGColorSpace.sRGB),
+              let context = CGContext(data: nil, width: cropped.width, height: cropped.height, bitsPerComponent: 8,
+                                      bytesPerRow: cropped.width * 4, space: space,
+                                      bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return nil }
+        let bounds = CGRect(x: 0, y: 0, width: cropped.width, height: cropped.height)
+        context.addPath(CGPath(roundedRect: bounds, cornerWidth: radius * scale, cornerHeight: radius * scale,
+                               transform: nil))
+        context.clip()
+        context.draw(cropped, in: bounds)
+        return context.makeImage()
+    }
+
+    private static func snapshot(_ view: NSView, scale: CGFloat) -> CGImage? {
+        view.displayIfNeeded()
+        guard let layer = view.layer else { return nil }
+        let width = Int((view.bounds.width * scale).rounded()), height = Int((view.bounds.height * scale).rounded())
+        guard width > 0, height > 0, let space = CGColorSpace(name: CGColorSpace.sRGB),
+              let context = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8,
+                                      bytesPerRow: width * 4, space: space,
+                                      bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return nil }
+        context.translateBy(x: 0, y: CGFloat(height))
+        context.scaleBy(x: scale, y: -scale)
+        layer.render(in: context)
+        return context.makeImage()
     }
 
     private func report(_ p: UpdateNoticePresentation, placement: UpdateNoticePlacement) {
@@ -1340,5 +1487,5 @@ final class UpdateNoticeController {
         Metrics.write(event)
     }
 
-    deinit { timer?.invalidate(); panel?.close() }
+    deinit { timer?.invalidate(); dustTimer?.invalidate(); panel?.close() }
 }

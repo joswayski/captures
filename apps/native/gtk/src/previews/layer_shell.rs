@@ -144,6 +144,25 @@ pub fn notice(window: &impl IsA<gtk::Window>, top: bool, (right, vertical): (i32
     true
 }
 
+/// Pull a tray notice's right and anchored vertical margins in by `by`
+/// logical pixels (out for a negative `by`) as its window grows by that
+/// much on every side, so its card stays put. False when `window` is not a
+/// layer surface.
+pub fn widen_notice(window: &impl IsA<gtk::Window>, by: i32) -> bool {
+    let window = window.as_ref();
+    if !window.is_layer_window() {
+        return false;
+    }
+    let vertical = if window.is_anchor(Edge::Top) {
+        Edge::Top
+    } else {
+        Edge::Bottom
+    };
+    window.set_margin(Edge::Right, window.margin(Edge::Right) - by);
+    window.set_margin(vertical, window.margin(vertical) - by);
+    true
+}
+
 /// A capture selector as an Overlay layer surface covering the whole
 /// output, above panels, with the keyboard (Escape) while it is up. Must
 /// run before the window is realized; returns whether it did.

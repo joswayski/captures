@@ -17,6 +17,7 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::Duration;
 
+use captures_app::preview_motion;
 use captures_app::tray_notice::{self, TRAY_NOTICE_FRAME_PAD};
 use captures_app::update_notice::{
     self as notice, Action, Presentation, StubEvent, UpdateStatus, ViewState,
@@ -307,17 +308,19 @@ fn place_on_x11(window: &gtk::ApplicationWindow, unmanaged: bool) {
                     return;
                 };
                 // The window sizes to its content; the card is that
-                // minus the frame pad.
+                // minus the frame pad, which the restart dust widens
+                // around a card that stays put.
                 let (_, natural) = window.preferred_size();
-                let pad = TRAY_NOTICE_FRAME_PAD * 2.;
+                let pad = frame_pad(&window);
+                let extra = pad - TRAY_NOTICE_FRAME_PAD;
                 let placement = tray_notice::fallback_tray_notice(
                     monitor,
                     work,
                     tray_notice::FallbackEdge::WorkAreaInsets.resolve(monitor, work),
-                    f64::from(natural.width()) - pad,
-                    f64::from(natural.height()) - pad,
+                    f64::from(natural.width()) - pad * 2.,
+                    f64::from(natural.height()) - pad * 2.,
                 );
-                placer.move_to(surface, placement.x, placement.y);
+                placer.move_to(surface, placement.x - extra, placement.y - extra);
             })
         };
         corner(&surface);
@@ -335,6 +338,47 @@ fn place_on_x11(window: &gtk::ApplicationWindow, unmanaged: bool) {
             });
         }
     });
+}
+
+/// The transparent pad around a notice's card: the frame's margin.
+fn frame_pad(window: &gtk::ApplicationWindow) -> f64 {
+    let child = window.child();
+    let frame = match child
+        .as_ref()
+        .and_then(|c| c.downcast_ref::<gtk::Overlay>())
+    {
+        Some(overlay) => overlay.child(),
+        None => child,
+    };
+    frame.map_or(TRAY_NOTICE_FRAME_PAD, |frame| f64::from(frame.margin_top()))
+}
+
+/// Set the update notice's frame pad to `pad` (the dust layer's
+/// `DUST_LAYER_PAD` while its restart dust plays, the shadow's otherwise)
+/// while its card stays where it is: X11 moves the window by the change,
+/// wlr-layer-shell moves its margins. A compositor-placed toplevel would
+/// move the card, so it keeps its pad and the dust is clipped closer to
+/// the card.
+fn set_frame_pad(window: &gtk::ApplicationWindow, pad: f64) {
+    let Some(frame) = window
+        .child()
+        .and_downcast::<gtk::Overlay>()
+        .and_then(|overlay| overlay.child())
+    else {
+        return;
+    };
+    let by = pad as i32 - frame.margin_top();
+    #[cfg(feature = "layer-shell")]
+    let room = crate::previews::layer_shell::widen_notice(window, by);
+    #[cfg(not(feature = "layer-shell"))]
+    let room = false;
+    let x11 = cfg!(feature = "x11") && WidgetExt::display(window).type_().name() == "GdkX11Display";
+    if by != 0 && (room || x11) {
+        frame.set_margin_top(pad as i32);
+        frame.set_margin_bottom(pad as i32);
+        frame.set_margin_start(pad as i32);
+        frame.set_margin_end(pad as i32);
+    }
 }
 
 fn button(text: &str, classes: &[&str]) -> gtk::Button {
@@ -669,6 +713,20 @@ struct Live {
     percent: Option<gtk::Label>,
     bar: Option<gtk::ProgressBar>,
     restart: Option<gtk::Label>,
+    /// The restart bar, where the dust starts as it drains.
+    restart_bar: Option<gtk::ProgressBar>,
+}
+
+/// The card crumbling into the mini previews' Delete dust as the restart
+/// countdown ends (`update_notice::restart_dust_particles`).
+struct Dust {
+    /// The card as the countdown left it, and where it was drawn.
+    texture: gtk::gdk::Texture,
+    drawn: graphene::Rect,
+    particles: Vec<captures_app::preview_motion::DustParticle>,
+    radius: f32,
+    /// When it began (monotonic microseconds).
+    started: i64,
 }
 
 /// "Restarting in N…" for a countdown that began at `started` (monotonic
@@ -695,10 +753,29 @@ pub struct UpdateNotice {
     restart_started: Cell<Option<i64>>,
     /// The offered card's fitted height, held while its list downloads and restarts.
     held: Cell<i32>,
+    /// Draws the restart dust over the whole window.
+    dust_area: SnapshotArea,
+    dust: RefCell<Option<Dust>>,
+    /// Starts the dust as the countdown ends.
+    dust_timer: RefCell<Option<glib::SourceId>>,
+    /// `--dust-at`: the dust held this many milliseconds in.
+    dust_at: Option<f64>,
 }
 
-pub fn update(app: &gtk::Application, settings_file: PathBuf, fixture: &str) -> Rc<UpdateNotice> {
-    update_notice(app, settings_file, notice::fixture(fixture), false, false)
+pub fn update(
+    app: &gtk::Application,
+    settings_file: PathBuf,
+    fixture: &str,
+    dust_at: Option<f64>,
+) -> Rc<UpdateNotice> {
+    update_notice(
+        app,
+        settings_file,
+        notice::fixture(fixture),
+        false,
+        false,
+        dust_at,
+    )
 }
 
 /// The notice on a live status. Like shipping's non-focusable notice
@@ -710,7 +787,7 @@ pub fn update_live(
     status: UpdateStatus,
     installing: bool,
 ) -> Rc<UpdateNotice> {
-    let notice = update_notice(app, settings_file, Some(status), installing, true);
+    let notice = update_notice(app, settings_file, Some(status), installing, true, None);
     #[cfg(feature = "x11")]
     notice.window.connect_realize(|window| {
         if let Some(surface) = window.surface().and_downcast::<gdk4_x11::X11Surface>() {
@@ -726,6 +803,7 @@ fn update_notice(
     status: Option<UpdateStatus>,
     installing: bool,
     live_source: bool,
+    dust_at: Option<f64>,
 ) -> Rc<UpdateNotice> {
     let card = gtk::Box::builder()
         .orientation(gtk::Orientation::Vertical)
@@ -735,6 +813,16 @@ fn update_notice(
     card.add_css_class("update-notice");
     card.set_overflow(gtk::Overflow::Hidden);
     let window = window(app, UPDATE_TITLE, &card, notice::CARD_WIDTH);
+    // The restart dust draws over the card and the pad around it.
+    let dust_area = SnapshotArea::new(|_, _, _| {});
+    dust_area.set_can_target(false);
+    dust_area.set_accessible_role(gtk::AccessibleRole::Presentation);
+    let overlay = gtk::Overlay::new();
+    let frame = window.child();
+    window.set_child(None::<&gtk::Widget>);
+    overlay.set_child(frame.as_ref());
+    overlay.add_overlay(&dust_area);
+    window.set_child(Some(&overlay));
     place(&window, false);
     let show_changelog = captures_settings::load(&settings_file)
         .map(|settings| settings.show_update_changelog)
@@ -753,6 +841,16 @@ fn update_notice(
         tick: RefCell::default(),
         restart_started: Cell::default(),
         held: Cell::default(),
+        dust_area,
+        dust: RefCell::default(),
+        dust_timer: RefCell::default(),
+        dust_at,
+    });
+    let weak = Rc::downgrade(&notice);
+    notice.dust_area.set_draw(move |snapshot, _, _| {
+        if let Some(notice) = weak.upgrade() {
+            notice.snapshot_dust(snapshot);
+        }
     });
     // Escape dismisses unless a download or restart is running.
     let keys = gtk::EventControllerKey::new();
@@ -851,7 +949,10 @@ impl UpdateNotice {
             source.remove();
         }
         let Some(next) = next else {
-            self.close();
+            // The stub restart ran out: the card crumbles, then closes.
+            if self.restart_started.get().is_none() {
+                self.close();
+            }
             return;
         };
         let interval = notice::stub_tick_interval_ms(&next);
@@ -879,6 +980,9 @@ impl UpdateNotice {
 
     fn close(&self) {
         if let Some(source) = self.tick.borrow_mut().take() {
+            source.remove();
+        }
+        if let Some(source) = self.dust_timer.borrow_mut().take() {
             source.remove();
         }
         crate::emit("update-notice-dismissed", serde_json::json!({}));
@@ -1158,10 +1262,13 @@ impl UpdateNotice {
             let bar = gtk::ProgressBar::new();
             bar.add_css_class("update-progress");
             bar.set_accessible_role(gtk::AccessibleRole::Presentation);
-            let started = self
-                .restart_started
-                .get()
-                .unwrap_or_else(glib::monotonic_time);
+            // `--dust-at` holds the clock that far into the dust.
+            let started = self.restart_started.get().unwrap_or_else(|| {
+                let back = self
+                    .dust_at
+                    .map_or(0., |ms| notice::RESTART_DUST_DELAY_MS + ms);
+                glib::monotonic_time() - (back * 1_000.) as i64
+            });
             self.restart_started.set(Some(started));
             message.set_text(&restart_copy(started, glib::monotonic_time()).message);
             bar.set_fraction(1.);
@@ -1183,13 +1290,13 @@ impl UpdateNotice {
             section.append(&bar);
             lower.append(&section);
             live.restart = Some(message);
-            // `.update-notice:has(.update-restarting)`: the card leaves as
-            // the countdown ends; a failed restart drops the class and it
-            // comes back.
-            self.card.add_css_class("restarting");
+            live.restart_bar = Some(bar);
+            // As the countdown ends the card crumbles into dust; a failed
+            // restart drops the state and the card comes back.
+            self.schedule_dust(started);
         } else {
             self.restart_started.set(None);
-            self.card.remove_css_class("restarting");
+            self.stop_dust();
         }
         if let Some(error) = &p.error {
             let message = description(&error.message, "update-error");
@@ -1286,6 +1393,178 @@ impl UpdateNotice {
         if update_layout {
             self.fit(p, fitted_list.as_ref());
         }
+    }
+
+    /// Start the dust when the countdown that began at `started` ends.
+    fn schedule_dust(self: &Rc<Self>, started: i64) {
+        if self.dust.borrow().is_some() || self.dust_timer.borrow().is_some() {
+            return;
+        }
+        let due = started + (notice::RESTART_DUST_DELAY_MS * 1_000.) as i64;
+        let mut wait = (due - glib::monotonic_time()).max(0) as u64;
+        if self.dust_at.is_some() {
+            // `--dust-at`: once the card has popped in.
+            wait = wait.max(600_000);
+        }
+        let weak = Rc::downgrade(self);
+        // After the restart section has laid out, even when it is due now.
+        let source = glib::timeout_add_local_once(Duration::from_micros(wait.max(1)), move || {
+            if let Some(notice) = weak.upgrade() {
+                notice.dust_timer.borrow_mut().take();
+                notice.begin_dust(due);
+            }
+        });
+        *self.dust_timer.borrow_mut() = Some(source);
+    }
+
+    /// The card, as the countdown left it, crumbles from where the restart
+    /// bar drained (reduced motion: it leaves at once).
+    fn begin_dust(self: &Rc<Self>, started: i64) {
+        let card = &self.card;
+        if !card.settings().is_gtk_enable_animations() {
+            card.set_opacity(0.);
+            self.dust_finished();
+            return;
+        }
+        let (w, h) = (card.width() as f32, card.height() as f32);
+        if !card.is_mapped() || w <= 0. {
+            // `--dust-at` is due before the window has shown.
+            let weak = Rc::downgrade(self);
+            let source = glib::timeout_add_local_once(Duration::from_millis(50), move || {
+                if let Some(notice) = weak.upgrade() {
+                    notice.dust_timer.borrow_mut().take();
+                    notice.begin_dust(started);
+                }
+            });
+            *self.dust_timer.borrow_mut() = Some(source);
+            return;
+        }
+        let Some(texture) = self.card_texture(w, h) else {
+            card.set_opacity(0.);
+            self.dust_finished();
+            return;
+        };
+        let origin = self
+            .live
+            .borrow()
+            .restart_bar
+            .as_ref()
+            .and_then(|bar| {
+                bar.compute_point(card, &graphene::Point::new(0., bar.height() as f32 / 2.))
+            })
+            .map_or((24., f64::from(h) - 24.), |point| {
+                (f64::from(point.x()), f64::from(point.y()))
+            });
+        *self.dust.borrow_mut() = Some(Dust {
+            texture,
+            drawn: graphene::Rect::new(0., 0., w, h),
+            particles: notice::restart_dust_particles(f64::from(w), f64::from(h), origin),
+            radius: crate::tokens::Tokens::variant("light", "mustard").number("r-xl"),
+            started,
+        });
+        set_frame_pad(&self.window, preview_motion::DUST_LAYER_PAD);
+        crate::emit("update-notice-dust", serde_json::json!({}));
+        let weak = Rc::downgrade(self);
+        self.dust_area.add_tick_callback(move |area, _| {
+            let Some(notice) = weak.upgrade() else {
+                return glib::ControlFlow::Break;
+            };
+            area.queue_draw();
+            let Some(elapsed) = notice.dust_elapsed() else {
+                return glib::ControlFlow::Break;
+            };
+            let frame = captures_app::preview_motion::dust_frame(elapsed, false);
+            notice.card.set_opacity(frame.source_opacity);
+            if elapsed >= captures_app::preview_motion::DUST_CLIP_MS {
+                notice.dust_finished();
+                glib::ControlFlow::Break
+            } else {
+                glib::ControlFlow::Continue
+            }
+        });
+    }
+
+    /// The live app quits once the dust has gone; the fixture closes.
+    fn dust_finished(&self) {
+        if !self.live_source && self.dust_at.is_none() {
+            self.close();
+        }
+    }
+
+    /// A failed restart: the card comes back.
+    fn stop_dust(&self) {
+        if let Some(source) = self.dust_timer.borrow_mut().take() {
+            source.remove();
+        }
+        if self.dust.borrow_mut().take().is_some() {
+            self.card.set_opacity(1.);
+            set_frame_pad(&self.window, TRAY_NOTICE_FRAME_PAD);
+            self.dust_area.queue_draw();
+        }
+    }
+
+    /// Milliseconds into the dust, held by `--dust-at`.
+    fn dust_elapsed(&self) -> Option<f64> {
+        let started = self.dust.borrow().as_ref()?.started;
+        let now = self
+            .dust_area
+            .frame_clock()
+            .map_or_else(glib::monotonic_time, |clock| clock.frame_time());
+        Some(
+            self.dust_at
+                .unwrap_or(((now - started).max(0) as f64) / 1_000.),
+        )
+    }
+
+    /// The card's pixels at the display scale, inside its rounded rect.
+    fn card_texture(&self, w: f32, h: f32) -> Option<gtk::gdk::Texture> {
+        if w <= 0. || h <= 0. {
+            return None;
+        }
+        let scale = self.card.scale_factor() as f32;
+        let snapshot = gtk::Snapshot::new();
+        snapshot.scale(scale, scale);
+        // Only the card's rounded rect: its shadow would square the corners.
+        let radius = crate::tokens::Tokens::variant("light", "mustard").number("r-xl");
+        snapshot.push_rounded_clip(&gtk::gsk::RoundedRect::from_rect(
+            graphene::Rect::new(0., 0., w, h),
+            radius,
+        ));
+        gtk::WidgetPaintable::new(Some(&self.card)).snapshot(&snapshot, f64::from(w), f64::from(h));
+        snapshot.pop();
+        let node = snapshot.to_node()?;
+        let renderer = self.window.renderer()?;
+        Some(renderer.render_texture(
+            &node,
+            Some(&graphene::Rect::new(0., 0., w * scale, h * scale)),
+        ))
+    }
+
+    /// The dust chips over the card's place.
+    fn snapshot_dust(&self, snapshot: &gtk::Snapshot) {
+        let Some(elapsed) = self.dust_elapsed() else {
+            return;
+        };
+        let dust = self.dust.borrow();
+        let Some(dust) = dust.as_ref() else { return };
+        let Some(at) = self
+            .card
+            .compute_point(&self.dust_area, &graphene::Point::new(0., 0.))
+        else {
+            return;
+        };
+        let frame = captures_app::preview_motion::dust_frame(elapsed, false);
+        snapshot.save();
+        snapshot.translate(&at);
+        crate::previews::pile::snapshot_chips(
+            snapshot,
+            &dust.texture,
+            dust.drawn,
+            &dust.particles,
+            (elapsed, frame),
+            (dust.drawn.width(), dust.drawn.height(), dust.radius),
+        );
+        snapshot.restore();
     }
 
     /// Shrink an update's card from the shared estimate to its content, the

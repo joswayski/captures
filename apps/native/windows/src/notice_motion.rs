@@ -1,5 +1,5 @@
 //! Shipping's notice keyframes (`captures_app::motion`: the launch notice's
-//! arrive, the update notice's pop-in and restart exit, the hidden recording
+//! arrive, the update notice's pop-in, the hidden recording
 //! controls' lifecycle) played on a notice window's root DirectComposition
 //! visual: opacity, `translateY` and `scale` about the window's centre, sampled
 //! from the shared pose curve into compositor animations so no frame is
@@ -119,15 +119,6 @@ pub fn play(
         visual.SetTransform(&group)?;
     }
     Ok(())
-}
-
-/// Put `visual` back at rest: fully visible, untransformed.
-pub fn rest(dcomp: &IDCompositionDesktopDevice, visual: &IDCompositionVisual2) -> Result<()> {
-    unsafe {
-        visual.cast::<IDCompositionVisual3>()?.SetOpacity2(1.)?;
-        visual.SetTransform2(&windows_numerics::Matrix3x2::identity())?;
-        dcomp.Commit()
-    }
 }
 
 #[cfg(test)]

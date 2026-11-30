@@ -32,6 +32,13 @@ enum Request {
         card_width: f64,
         card_height: f64,
     },
+    RestartDust {
+        card_width: f64,
+        card_height: f64,
+        origin_x: f64,
+        origin_y: f64,
+        reduced_motion: bool,
+    },
 }
 
 fn finite(rect: &LogicalRect) -> bool {
@@ -80,6 +87,31 @@ fn respond(bytes: &[u8]) -> Result<Value, String> {
                 card_height,
             );
             Ok(json!({"placement": placement, "card": placement.card_rect()}))
+        }
+        Request::RestartDust {
+            card_width,
+            card_height,
+            origin_x,
+            origin_y,
+            reduced_motion,
+        } => {
+            if ![card_width, card_height, origin_x, origin_y]
+                .iter()
+                .all(|value| value.is_finite())
+                || card_width <= 0.
+                || card_height <= 0.
+            {
+                return Err("Restart dust needs a finite, positive card".into());
+            }
+            Ok(json!({
+                "particles": update_notice::restart_dust_particles(
+                    card_width,
+                    card_height,
+                    (origin_x, origin_y),
+                ),
+                "delay_ms": update_notice::RESTART_DUST_DELAY_MS,
+                "hold_ms": update_notice::restart_hold_ms(reduced_motion),
+            }))
         }
     }
 }
@@ -168,7 +200,18 @@ mod tests {
         assert_eq!(placed["result"]["placement"]["caret"], "top");
         assert_eq!(placed["result"]["card"]["x"], 28.0);
 
+        let dust = call(
+            r#"{"operation":"restart_dust","card_width":400,"card_height":168,
+            "origin_x":24,"origin_y":150,"reduced_motion":false}"#,
+        );
+        assert_eq!(dust["result"]["delay_ms"], 3_000.0);
+        assert_eq!(dust["result"]["hold_ms"], 5_550.0);
+        // AppKit decodes the chips with the preview dust's camelCase keys.
+        assert_eq!(dust["result"]["particles"][0]["cardWidth"], 400.0);
+
         for request in [
+            r#"{"operation":"restart_dust","card_width":0,"card_height":1,
+            "origin_x":0,"origin_y":0,"reduced_motion":true}"#,
             r#"{"operation":"fixture","name":"nope"}"#,
             r#"{"operation":"stub","status":{"state":"idle"},"event":"tick"}"#,
             r#"{"operation":"placement","monitor":{"x":0,"y":0,"width":1,"height":1},

@@ -23,7 +23,7 @@ use crate::history::{drag_path, media_path, reveal};
 use crate::tokens::Tokens;
 use crate::widgets::{Icon, Thumbnail, icon_button};
 
-mod pile;
+pub(crate) mod pile;
 pub(crate) use pile::draw_imprint;
 use pile::{Imprint, Pile, PileCard};
 #[cfg(feature = "layer-shell")]

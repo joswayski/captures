@@ -131,6 +131,8 @@ pub struct Options {
     crop: Option<[f64; 4]>,
     /// `--update NAME`: the `--scene update` fixture.
     update: Option<String>,
+    /// `--dust-at MS`: `--update restarting` this far into its restart dust.
+    dust_at: Option<f64>,
     /// `--profile DIR` or `CAPTURES_NATIVE_PROFILE`: a disposable profile for
     /// tests on a real PC. Settings, history and saves stay under DIR, and the
     /// launch-at-login registry entry is never touched.
@@ -174,6 +176,7 @@ fn parse_args(args: impl Iterator<Item = String>, preview: bool) -> Result<Optio
         select: None,
         crop: None,
         update: None,
+        dust_at: None,
         profile: false,
         // An installed Preview is the resident app, as its launchers expect.
         live: preview,
@@ -259,6 +262,13 @@ fn parse_args(args: impl Iterator<Item = String>, preview: bool) -> Result<Optio
                     ));
                 }
                 options.update = Some(name);
+            }
+            "--dust-at" => {
+                let ms = value()?
+                    .parse::<f64>()
+                    .ok()
+                    .filter(|ms| (0. ..=captures_app::preview_motion::DUST_CLIP_MS).contains(ms));
+                options.dust_at = Some(ms.ok_or("--dust-at takes 0 to 2550 milliseconds")?);
             }
             "--crop" => {
                 let crop = value()?;

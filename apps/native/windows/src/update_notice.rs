@@ -18,6 +18,7 @@ use std::path::PathBuf;
 use std::time::Instant;
 
 use captures_app::motion::{CubicBezier, Motion};
+use captures_app::preview_motion::{self, DustParticle};
 use captures_app::tray_notice::{self, Caret, LogicalRect, Placement};
 use captures_app::update_notice::{
     self as notice, Action, Icon, IconTone, Presentation, UpdateStatus, ViewState,
@@ -391,16 +392,145 @@ fn with_notice<R>(f: impl FnOnce(&mut Notice) -> R) -> Option<R> {
 }
 
 /// How long an update restart keeps Captures open: the notice's "Restarting
-/// in 3…" countdown and its `update-restart-exit` fade, as shipping held
-/// them before relaunching.
+/// in 3…" countdown and the dust its card crumbles into (only the countdown
+/// under reduced motion), as on macOS and Linux.
 pub fn restart_hold() -> std::time::Duration {
     let reduced = crate::appearance::reduced_motion();
-    let ms = with_notice(|n| Motion::UpdateNoticeRestartExit.resolve(&n.t))
-        .flatten()
-        .map_or(f64::from(RESTART_SECONDS) * 1_000., |exit| {
-            exit.total_ms(reduced)
+    std::time::Duration::from_secs_f64(notice::restart_hold_ms(reduced) / 1_000.)
+}
+
+/// The card crumbling into the mini previews' Delete dust as the restart
+/// countdown ends (`update_notice::restart_dust_particles`): its pixels as
+/// the countdown left them, sliced and blurred once like a preview's, but
+/// not darkened.
+struct RestartDust {
+    particles: Vec<DustParticle>,
+    source: ID2D1Bitmap1,
+    chips: ID2D1Bitmap1,
+}
+
+impl RestartDust {
+    /// Paint the card at `placement` into its own bitmap at `scale` and
+    /// slice it from the start of its restart bar.
+    fn new(
+        dc: &ID2D1DeviceContext,
+        scale: f32,
+        paint_card: impl FnOnce(&ID2D1DeviceContext) -> Result<Painted>,
+        card: LogicalRect,
+        radius: f32,
+    ) -> Result<Self> {
+        let (source, bar) = unsafe {
+            let ctx = dc
+                .GetDevice()?
+                .CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE)?;
+            let px = D2D_SIZE_U {
+                width: ((card.width as f32) * scale).ceil().max(1.) as u32,
+                height: ((card.height as f32) * scale).ceil().max(1.) as u32,
+            };
+            let props = D2D1_BITMAP_PROPERTIES1 {
+                pixelFormat: D2D1_PIXEL_FORMAT {
+                    format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM,
+                    alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                },
+                dpiX: 96. * scale,
+                dpiY: 96. * scale,
+                bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET,
+                colorContext: std::mem::ManuallyDrop::new(None),
+            };
+            let bitmap = ctx.CreateBitmap(px, None, 0, &props)?;
+            ctx.SetTarget(&bitmap);
+            ctx.SetDpi(96. * scale, 96. * scale);
+            ctx.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+            ctx.BeginDraw();
+            ctx.Clear(Some(&D2D1_COLOR_F::default()));
+            // Window DIPs, moved so the card lands at the bitmap's origin.
+            ctx.SetTransform(&windows_numerics::Matrix3x2::translation(
+                -card.x as f32,
+                -card.y as f32,
+            ));
+            let painted = paint_card(&ctx);
+            ctx.EndDraw(None, None)?;
+            // Keep only the card's rounded rect: its shadow would square the
+            // corners. A bitmap brush clips it as `dust_chips` cuts slices.
+            let rounded = ctx.CreateBitmap(px, None, 0, &props)?;
+            ctx.SetTarget(&rounded);
+            ctx.BeginDraw();
+            ctx.Clear(Some(&D2D1_COLOR_F::default()));
+            ctx.SetTransform(&windows_numerics::Matrix3x2::identity());
+            let brush = ctx.CreateBitmapBrush(&bitmap, None, None)?;
+            ctx.FillRoundedRectangle(
+                &D2D1_ROUNDED_RECT {
+                    rect: rect(0., 0., card.width as f32, card.height as f32),
+                    radiusX: radius,
+                    radiusY: radius,
+                },
+                &brush,
+            );
+            ctx.EndDraw(None, None)?;
+            ctx.SetTarget(None);
+            (rounded, painted?.restart_bar)
+        };
+        let origin = bar.map_or((24., card.height - 24.), |bar| {
+            (
+                f64::from(bar.left) - card.x,
+                f64::from(bar.top + bar.bottom) / 2. - card.y,
+            )
         });
-    std::time::Duration::from_secs_f64(ms / 1_000.)
+        let particles = notice::restart_dust_particles(card.width, card.height, origin);
+        let chips = crate::previews::dust_chips(
+            dc,
+            &source,
+            &particles,
+            (card.width as f32, card.height as f32, radius),
+            0.,
+            scale,
+        )?;
+        Ok(Self {
+            particles,
+            source,
+            chips,
+        })
+    }
+
+    /// The card fading over its chips (`thumbnail-delete-img-fade`), then
+    /// the chips, `elapsed` milliseconds in, over card rect `r`.
+    fn draw(
+        &self,
+        dc: &ID2D1DeviceContext,
+        r: D2D_RECT_F,
+        elapsed: f64,
+        radius: f32,
+    ) -> Result<()> {
+        let frame = preview_motion::dust_frame(elapsed, false);
+        crate::previews::faded(dc, frame.source_opacity as f32, || unsafe {
+            dc.DrawBitmap(
+                &self.source,
+                Some(&r),
+                1.,
+                D2D1_INTERPOLATION_MODE_LINEAR,
+                None,
+                None,
+            );
+            Ok(())
+        })?;
+        crate::previews::draw_dust(
+            dc,
+            &self.chips,
+            &self.particles,
+            r,
+            (elapsed, frame),
+            radius,
+        )
+    }
+}
+
+/// The restart dust on the live notice.
+struct Dust {
+    /// Built on the first frame that draws it.
+    built: Option<RestartDust>,
+    started: Instant,
+    /// Gone: the window is hidden until Captures quits.
+    finished: bool,
 }
 
 struct Notice {
@@ -439,6 +569,8 @@ struct Notice {
     glow: (f32, bool, Instant),
     started: Instant,
     restart_at: Option<Instant>,
+    /// The card crumbling once the restart countdown ends.
+    dust: Option<Dust>,
     animating: bool,
     /// An update's card height fitted to its painted content; the shared
     /// estimate is the most it takes.
@@ -542,6 +674,7 @@ fn open(live: Live) -> Result<()> {
                 glow: (0., false, Instant::now()),
                 started: Instant::now(),
                 restart_at: None,
+                dust: None,
                 animating: false,
                 fit: None,
                 held: 0.,
@@ -770,41 +903,104 @@ impl Notice {
     }
 
     fn place(&mut self) {
-        let p = self.placement;
+        let (x, y, w, h) = self.frame();
         let s = self.scale as f64;
         unsafe {
             let _ = SetWindowPos(
                 self.hwnd,
                 Some(HWND_TOPMOST),
-                (p.x * s).round() as i32,
-                (p.y * s).round() as i32,
-                (p.width * s).round() as i32,
-                (p.height * s).round() as i32,
+                (x * s).round() as i32,
+                (y * s).round() as i32,
+                (w * s).round() as i32,
+                (h * s).round() as i32,
                 SWP_NOACTIVATE,
             );
         }
         self.render_logged();
     }
 
+    /// The window in screen DIPs: the placement, or while the restart dust
+    /// plays, the card where it was with `DUST_LAYER_PAD` around it.
+    fn frame(&self) -> (f64, f64, f64, f64) {
+        let p = self.placement;
+        if self.dust.as_ref().is_some_and(|dust| !dust.finished) {
+            let card = p.card_rect();
+            let pad = preview_motion::DUST_LAYER_PAD;
+            (
+                p.x + card.x - pad,
+                p.y + card.y - pad,
+                card.width + 2. * pad,
+                card.height + 2. * pad,
+            )
+        } else {
+            (p.x, p.y, p.width, p.height)
+        }
+    }
+
+    /// As the countdown ends the card crumbles into dust in a window grown
+    /// around it (under reduced motion it leaves at once); nothing answers
+    /// the pointer any more.
+    fn begin_dust(&mut self) {
+        let reduced = crate::appearance::reduced_motion();
+        self.dust = Some(Dust {
+            built: None,
+            started: Instant::now(),
+            finished: reduced,
+        });
+        self.parts.clear();
+        self.copy.clear();
+        (self.hover, self.pressed, self.selection, self.press) = (None, None, None, None);
+        if reduced {
+            self.finish_dust();
+        } else {
+            self.place();
+        }
+    }
+
+    /// The dust has gone: hide the window until Captures quits (a fixture
+    /// quits now).
+    fn finish_dust(&mut self) {
+        if let Some(dust) = &mut self.dust {
+            dust.finished = true;
+            dust.built = None;
+        }
+        unsafe {
+            let _ = ShowWindow(self.hwnd, SW_HIDE);
+            if FIXTURE.get() {
+                PostQuitMessage(0);
+            }
+        }
+    }
+
     fn render_logged(&mut self) {
-        // The restart state starts shipping's `update-restart-exit` (a 3 s
-        // hold, then a fade up and out); a failed restart drops the state and
-        // the animation with it, as `:has(.update-restarting)`.
-        let restarting = self.presentation.restart.is_some();
-        let changed = restarting != self.restart_at.is_some();
+        // A failed restart drops the state and the dust with it: the card
+        // comes back where it was.
+        let dropped = self.presentation.restart.is_none() && self.dust.take().is_some();
+        if dropped && self.shown {
+            unsafe {
+                let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
+            }
+        }
         if let Err(error) = self.render() {
             eprintln!("failed to draw the Captures update notice: {error}");
         }
-        if std::mem::take(&mut self.refit) {
+        if std::mem::take(&mut self.refit) || dropped {
             self.replace();
         }
-        if changed && restarting {
-            self.play(Motion::UpdateNoticeRestartExit);
-        } else if changed
-            && let (Some(dcomp), Some((_, visual))) = (&self.g.dcomp, &self.composition)
-            && let Err(error) = notice_motion::rest(dcomp, visual)
-        {
-            eprintln!("failed to animate the Captures update notice: {error}");
+        let restart_ms = |at: Instant| at.elapsed().as_secs_f64() * 1_000.;
+        match &self.dust {
+            None if self
+                .restart_at
+                .is_some_and(|at| restart_ms(at) >= notice::RESTART_DUST_DELAY_MS) =>
+            {
+                self.begin_dust();
+            }
+            Some(dust)
+                if !dust.finished && restart_ms(dust.started) >= preview_motion::DUST_CLIP_MS =>
+            {
+                self.finish_dust();
+            }
+            _ => {}
         }
     }
 
@@ -836,9 +1032,10 @@ impl Notice {
     fn render(&mut self) -> Result<()> {
         let dcomp = self.g.dcomp.clone().ok_or_else(Error::empty)?;
         let p = self.placement;
+        let (_, _, w, h) = self.frame();
         let px = (
-            (p.width * self.scale as f64).round().max(1.) as u32,
-            (p.height * self.scale as f64).round().max(1.) as u32,
+            (w * self.scale as f64).round().max(1.) as u32,
+            (h * self.scale as f64).round().max(1.) as u32,
         );
         let surface = self.g.surface(px.0, px.1)?;
         unsafe {
@@ -884,6 +1081,31 @@ impl Notice {
                 (*index, a, b)
             }),
         };
+        if let Some(dust) = self.dust.as_mut().filter(|dust| !dust.finished) {
+            // The card, then its chips, `DUST_LAYER_PAD` inside the window.
+            let elapsed = dust.started.elapsed().as_secs_f64() * 1_000.;
+            let card = p.card_rect();
+            let pad = preview_motion::DUST_LAYER_PAD as f32;
+            let r = rect(pad, pad, pad + card.width as f32, pad + card.height as f32);
+            let radius = self.t.n("r-xl");
+            let (g, t, presentation, scale) = (&self.g, &self.t, &self.presentation, self.scale);
+            gfx::draw_surface(&surface, px, (scale, scale), 0., |dc| {
+                if dust.built.is_none() {
+                    let paint_card =
+                        |ctx: &ID2D1DeviceContext| paint(ctx, g, t, presentation, &p, &ui);
+                    dust.built = Some(RestartDust::new(dc, scale, paint_card, card, radius)?);
+                }
+                match &dust.built {
+                    Some(built) => built.draw(dc, r, elapsed, radius),
+                    None => Ok(()),
+                }
+            })?;
+            if !self.animating {
+                self.animating = true;
+                unsafe { SetTimer(Some(self.hwnd), ANIMATION_TIMER, 33, None) };
+            }
+            return unsafe { dcomp.Commit() };
+        }
         let mut painted = None;
         gfx::draw_surface(&surface, px, (self.scale, self.scale), 0., |dc| {
             painted = Some(paint(dc, &self.g, &self.t, &self.presentation, &p, &ui)?);
@@ -1258,6 +1480,8 @@ pub struct Painted {
     /// An update's card height for its content: the header, the list at its
     /// natural height and the footer bar. `None` on other cards.
     pub fitted: Option<f32>,
+    /// The restart bar's track, where the restart dust starts.
+    pub restart_bar: Option<D2D_RECT_F>,
 }
 
 /// Wrapped text at `size`/`weight`, with a CSS `line-height` multiplier.
@@ -2570,6 +2794,7 @@ pub fn paint(
         );
         py = r.bottom;
     }
+    let mut restart_bar = None;
     if let (Some(message), Some(source)) = (&restart, &p.restart) {
         let gap = if update { s4 } else { 0. };
         let (r, iy) = progress_box(py, message.height + gap + bar)?;
@@ -2578,6 +2803,7 @@ pub fn paint(
         // `update-restart-progress`: full, emptying over the countdown.
         let ty = iy + message.height + gap;
         let track = rect(ix, ty, ix + iw, ty + bar);
+        restart_bar = Some(track);
         gfx::fill_round(dc, track, bar / 2., c("surface-canvas"))?;
         let w = (track.right - track.left) * ui.restart;
         if w > 0. {
@@ -2740,6 +2966,7 @@ pub fn paint(
         link: version_link,
         // Inside the 1-DIP border.
         fitted: update.then_some(header_h + body_need + footer_h + 2.),
+        restart_bar,
     })
 }
 
@@ -2908,7 +3135,8 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
 /// `--scene update --update NAME`: the shared fixture on the canvas, above a
 /// tray icon at the bottom right (`--tool fallback`: no icon, the caretless
 /// corner). `--select notes-hidden` collapses What's new; `notes-scrolled`
-/// scrolls the list part way down.
+/// scrolls the list part way down. `--update restarting --dust-at MS` shows
+/// the card that far into its restart dust.
 pub fn render_offscreen(
     options: &crate::Options,
     g: Gfx,
@@ -2938,12 +3166,16 @@ pub fn render_offscreen(
     } else {
         0.
     };
+    // `--dust-at MS` (`--update restarting`): the card that far into its
+    // restart dust, with the bar drained.
+    let dust_at = options.dust_at.filter(|_| presentation.restart.is_some());
+    let dust = std::cell::OnceCell::new();
     Ok(move |dc: &ID2D1DeviceContext| {
         let ui = Ui {
             hover: None,
             scroll,
             time: 0.,
-            restart: 1.,
+            restart: if dust_at.is_some() { 0. } else { 1. },
             link: 0.,
             selection: None,
         };
@@ -2961,7 +3193,30 @@ pub fn render_offscreen(
         unsafe { dc.GetTransform(&mut base) };
         let at = windows_numerics::Matrix3x2::translation(placement.x as f32, placement.y as f32);
         unsafe { dc.SetTransform(&(at * base)) };
-        let result = paint(dc, &g, &t, &presentation, &placement, &ui).map(|_| ());
+        let result = match dust_at {
+            Some(elapsed) => {
+                let card = placement.card_rect();
+                let radius = t.n("r-xl");
+                let scale = base.M11.hypot(base.M12).max(1.);
+                let built = dust.get_or_init(|| {
+                    let paint_card = |ctx: &ID2D1DeviceContext| {
+                        paint(ctx, &g, &t, &presentation, &placement, &ui)
+                    };
+                    RestartDust::new(dc, scale, paint_card, card, radius).ok()
+                });
+                let r = rect(
+                    card.x as f32,
+                    card.y as f32,
+                    (card.x + card.width) as f32,
+                    (card.y + card.height) as f32,
+                );
+                match built {
+                    Some(built) => built.draw(dc, r, elapsed, radius),
+                    None => Err(Error::empty()),
+                }
+            }
+            None => paint(dc, &g, &t, &presentation, &placement, &ui).map(|_| ()),
+        };
         unsafe { dc.SetTransform(&base) };
         result
     })

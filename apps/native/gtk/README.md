@@ -236,7 +236,12 @@ the helper's relaunch; a development build needs explicit absolute
 (`--scene update --update NAME`, one of `captures_app::update_notice::FIXTURES`)
 renders shipping's card from the shared presentation and walks the shared
 stub (Update downloads, restarts and closes; nothing is downloaded or
-installed). `--scene update --update-live NAME` (`available`, `closing`,
+installed). As the restart countdown ends the card crumbles into the mini
+previews' Delete dust (`previews::pile::snapshot_chips` over the shared
+`update_notice::restart_dust_particles`); X11 and wlr-layer-shell widen the
+window by `DUST_LAYER_PAD` around a card that stays put, and with GTK
+animations off it leaves without dust. `--scene update --update restarting
+--dust-at MS` holds the dust that far in (`--screenshot` captures it). `--scene update --update-live NAME` (`available`, `closing`,
 `manual`, `downloading`, `verifying`, `installing`, `failed`, `check-failed`)
 renders the live notice for one worker state, and a development `--live` app
 with `--update-script available|retry` runs a scripted update source (no
