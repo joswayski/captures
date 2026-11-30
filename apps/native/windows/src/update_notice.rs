@@ -569,6 +569,8 @@ struct Notice {
     held: f64,
     /// The last paint fitted a new height: place the card again.
     refit: bool,
+    /// `place` moved the card: move the window with the next commit.
+    moving: bool,
     /// The copy the last paint drew, for selecting it.
     copy: Vec<Selectable>,
     /// Selected copy: its index in `copy` and the selection in its text.
@@ -668,6 +670,7 @@ fn open(live: Live) -> Result<()> {
                 fit: None,
                 held: 0.,
                 refit: false,
+                moving: false,
                 copy: Vec::new(),
                 selection: None,
                 press: None,
@@ -891,7 +894,21 @@ impl Notice {
         self.fit.unwrap_or(self.presentation.card_height)
     }
 
+    /// Draw the card at its placement, then move the window just before the
+    /// frame is committed. Moving first showed the previous frame for a
+    /// moment in the moved window: as the restart dust began (the window
+    /// grows by `DUST_LAYER_PAD` and the dust is cut first) the card
+    /// jumped up and left before it crumbled.
     fn place(&mut self) {
+        self.moving = true;
+        self.render_logged();
+    }
+
+    /// Move the window to `frame` if `place` asked for it.
+    fn position(&mut self) {
+        if !std::mem::take(&mut self.moving) {
+            return;
+        }
         let (x, y, w, h) = self.frame();
         let s = self.scale as f64;
         unsafe {
@@ -905,7 +922,6 @@ impl Notice {
                 SWP_NOACTIVATE,
             );
         }
-        self.render_logged();
     }
 
     /// The window in screen DIPs: the placement, or while the restart dust
@@ -973,6 +989,8 @@ impl Notice {
         if let Err(error) = self.render() {
             eprintln!("failed to draw the Captures update notice: {error}");
         }
+        // A frame that failed to draw still moves.
+        self.position();
         if std::mem::take(&mut self.refit) || dropped {
             self.replace();
         }
@@ -1093,6 +1111,7 @@ impl Notice {
                 self.animating = true;
                 unsafe { SetTimer(Some(self.hwnd), ANIMATION_TIMER, 33, None) };
             }
+            self.position();
             return unsafe { dcomp.Commit() };
         }
         let mut painted = None;
@@ -1152,6 +1171,7 @@ impl Notice {
                 }
             }
         }
+        self.position();
         unsafe { dcomp.Commit() }
     }
 

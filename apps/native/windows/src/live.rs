@@ -277,17 +277,17 @@ pub fn start(options: &Options, instance: Instance) {
         })
     });
     sync_shortcuts(&settings);
-    // Open With opens only the files' editors, and an update restart only
-    // what was open before, as shipping; unfinished setup still shows.
-    let launch = match &options.restart {
-        Some(_) if settings.onboarding_completed => None,
-        _ => app_windows::interactive_launch(
-            settings.onboarding_completed,
-            options.quiet,
-            !options.open.is_empty(),
-            false,
-        ),
-    };
+    // Open With opens only the files' editors. An update restart is a quiet
+    // launch, as shipping: the launch notice says Captures is back, and
+    // `restore` reopens only what was open before; unfinished setup still
+    // shows.
+    let quiet = options.quiet || options.restart.is_some();
+    let launch = app_windows::interactive_launch(
+        settings.onboarding_completed,
+        quiet,
+        !options.open.is_empty(),
+        false,
+    );
     if let Some(restart) = &options.restart {
         restore(options, restart);
     }
@@ -295,7 +295,7 @@ pub fn start(options: &Options, instance: Instance) {
     // A visible launch after an unclean exit opens Send Feedback with the
     // local review, as the GTK and wgpu hosts; nothing is sent or added
     // unasked.
-    if !options.quiet
+    if !quiet
         && launch.is_some_and(|launch| launch != InteractiveLaunch::Setup)
         && crash().is_some_and(|session| session.preview().is_some())
         && let Err(error) = crate::feedback::open(options)

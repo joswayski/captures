@@ -118,12 +118,11 @@ pub fn start(
     }
     // An installed Preview checks for updates at launch and every 5 minutes.
     crate::updates::start(host);
-    // An update restart reopens only what was open before, as shipping;
-    // unfinished setup still shows.
-    let launch = match &update.restart {
-        Some(_) if onboarded(host) => None,
-        _ => app_windows::interactive_launch(onboarded(host), quiet, opening_files, false),
-    };
+    // An update restart is a quiet launch, as shipping: the launch notice
+    // says Captures is back, and `restore` reopens only what was open
+    // before; unfinished setup still shows.
+    let quiet = quiet || update.restart.is_some();
+    let launch = app_windows::interactive_launch(onboarded(host), quiet, opening_files, false);
     // A visible launch after an unclean exit opens Send Feedback with the
     // local review, as the wgpu host; nothing is sent or added unasked.
     let review = !quiet
