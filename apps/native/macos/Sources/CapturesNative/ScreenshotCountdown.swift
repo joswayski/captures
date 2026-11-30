@@ -152,6 +152,9 @@ final class ScreenshotCountdownPanel: NSPanel {
             tokens: tokens, remaining: remaining, kind: kind)
         super.init(contentRect: screen.frame, styleMask: [.borderless], backing: .buffered, defer: false)
         isReleasedWhenClosed = false; isOpaque = false; backgroundColor = .clear; hasShadow = false
+        // Capture flows no longer activate Captures, and an inactive app's
+        // panels hide by default, which left the countdown running unseen.
+        hidesOnDeactivate = false
         level = .screenSaver; collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
         sharingType = .none; contentView = countdownContent
     }

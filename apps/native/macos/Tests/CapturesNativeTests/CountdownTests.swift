@@ -61,4 +61,22 @@ final class CountdownTests: XCTestCase {
         XCTAssertEqual(labels.map(\.stringValue), ["RECORDING STARTS IN", "3", "Cancelling…"])
         XCTAssertEqual(view.accessibilityLabel(), "Recording starts in 3. Cancelling…")
     }
+
+    /// Capture flows leave Captures inactive (nonactivating selectors), so the
+    /// countdown must reach the screen without Captures being the active app.
+    func testCountdownIsOnScreenWhileCapturesIsInactive() throws {
+        _ = NSApplication.shared
+        let screen = try XCTUnwrap(NSScreen.main, "needs a display")
+        try XCTSkipIf(NSApp.isActive, "the test process must be inactive")
+        let panel = ScreenshotCountdownPanel(screen: screen, tokens: try XCTUnwrap(Tokens.variants["dark-mustard"]),
+                                             remaining: 3, kind: .recording)
+        defer { panel.close() }
+        panel.orderFrontRegardless()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.2))
+        let windows = CGWindowListCopyWindowInfo([.optionAll], kCGNullWindowID) as? [[String: Any]] ?? []
+        let info = try XCTUnwrap(windows.first { $0[kCGWindowNumber as String] as? Int == panel.windowNumber })
+        XCTAssertEqual(info[kCGWindowIsOnscreen as String] as? Bool, true,
+                       "an inactive app's panel hides unless it opts out")
+        XCTAssertEqual(info[kCGWindowAlpha as String] as? Double, 1)
+    }
 }
