@@ -98,6 +98,37 @@ struct EncoderContext {
 /// most frames at large sizes instead of encoding them.
 const SOFTWARE_MAX_FRAME_RATE: u16 = 60;
 
+/// The rate a recording of this output size records at: `frame_rate` with a
+/// hardware encoder, otherwise at most [`SOFTWARE_MAX_FRAME_RATE`]. With
+/// `probe` it runs the encoder probes this needs (on Linux an FFmpeg test
+/// encode each, up to seconds; keep it off UI threads); without, a size not
+/// probed yet returns `None`.
+pub fn recorded_frame_rate(width: u32, height: u32, frame_rate: u16, probe: bool) -> Option<u16> {
+    if frame_rate <= SOFTWARE_MAX_FRAME_RATE {
+        return Some(frame_rate);
+    }
+    #[cfg(target_os = "linux")]
+    let hardware = if probe {
+        Some(captures_video::FfmpegH264Writer::hardware_available(
+            width, height, frame_rate,
+        ))
+    } else {
+        captures_video::FfmpegH264Writer::hardware_available_cached(width, height, frame_rate)
+    };
+    #[cfg(target_os = "windows")]
+    let hardware = {
+        let _ = (width, height, probe);
+        Some(crate::windows_hw::hardware_h264_registered())
+    };
+    hardware.map(|hardware| {
+        if hardware {
+            frame_rate
+        } else {
+            SOFTWARE_MAX_FRAME_RATE
+        }
+    })
+}
+
 /// The software openh264 writer, or on Linux the system FFmpeg's VA-API or
 /// NVENC encoder when it handles this size: openh264 at 4K costs several cores.
 enum VideoWriter {

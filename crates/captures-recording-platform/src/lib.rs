@@ -55,9 +55,9 @@ impl RecordingCapabilities {
         let can_exclude_controls = platform_can_exclude_recording_controls();
         let controls_excluded =
             recording_controls_are_excluded(include_recording_controls_in_captures);
+        warm_video_encoding();
         #[cfg(target_os = "macos")]
         {
-            warm_video_encoding();
             Self {
                 system_audio: true,
                 microphone: true,
@@ -174,30 +174,44 @@ fn start_segment(
     }
 }
 
-/// Measures, off the UI thread, the encoder speed the capture bar's FPS
-/// label and the recorder need for each display at full resolution. Hosts
-/// load capabilities on a worker just before the capture bar opens; without
-/// this the first label on a large panel ran the 0.9 s HEVC measurement on
-/// the main thread. Cached per size, so later calls cost nothing.
-#[cfg(target_os = "macos")]
+/// Measures the encoder speed the capture bar's FPS label and the recorder
+/// need for each display at full resolution and refresh rate, so the label
+/// shows the rate the file gets. Cached per size, so later calls cost
+/// nothing. macOS measures here, since hosts load capabilities on a worker
+/// before the capture bar opens; Windows and Linux probe on a background
+/// thread, since their hosts load capabilities on the UI thread.
 fn warm_video_encoding() {
     for display in XcapBackend.displays().unwrap_or_default() {
-        let pixels = |points: u32| (f64::from(points) * display.scale_factor).round() as u32;
+        let (width, height) = display.pixel_size();
         let fps = display_frames_per_second(XcapBackend.refresh_rate_hz(&display.id));
-        captures_recording_macos::video_encoding(
-            pixels(display.width),
-            pixels(display.height),
-            fps.max(60),
-        );
+        #[cfg(target_os = "macos")]
+        captures_recording_macos::video_encoding(width & !1, height & !1, fps.max(60));
+        #[cfg(any(target_os = "windows", target_os = "linux"))]
+        if captures_recording_xcap::recorded_frame_rate(width & !1, height & !1, fps, false)
+            .is_none()
+        {
+            static STARTED: std::sync::Mutex<Vec<(u32, u32, u16)>> =
+                std::sync::Mutex::new(Vec::new());
+            let key = (width & !1, height & !1, fps);
+            let mut started = STARTED.lock().unwrap_or_else(|error| error.into_inner());
+            if !started.contains(&key) {
+                started.push(key);
+                let _ = std::thread::Builder::new()
+                    .name("captures-encoder-probe".into())
+                    .spawn(move || {
+                        captures_recording_xcap::recorded_frame_rate(key.0, key.1, key.2, true);
+                    });
+            }
+        }
     }
 }
 
 /// A video set to match the display, at the target display's current refresh
-/// rate. Each segment resolves it again, so a take resumed on a display at
-/// another rate records at that rate. A portal stream names no display, so
-/// it gets the fastest one's rate; the compositor sends no more than its
-/// display shows.
-fn matches_display(
+/// rate. A portal stream names no display, so it gets the fastest one's
+/// rate; the compositor sends no more than its display shows.
+/// `RecordingSession` pins the result for the whole take, so every segment
+/// has the same rate and codec and they join without re-encoding.
+pub(crate) fn matches_display(
     options: &RecordingOptions,
     display: Option<&DisplayDescriptor>,
 ) -> Option<RecordingOptions> {

@@ -223,8 +223,7 @@ pub fn recording_fps(setting: u16, display_id: &str, max_resolution: MaxResoluti
     } else {
         setting
     };
-    #[cfg(target_os = "macos")]
-    if let Some(display) = captures_capture::XcapBackend
+    let Some(display) = captures_capture::XcapBackend
         .displays()
         .ok()
         .and_then(|displays| {
@@ -232,14 +231,21 @@ pub fn recording_fps(setting: u16, display_id: &str, max_resolution: MaxResoluti
                 .into_iter()
                 .find(|display| display.id == display_id)
         })
+    else {
+        return fps;
+    };
+    let (width, height) = display.pixel_size();
+    let (width, height) = max_resolution.constrain(width, height);
+    #[cfg(target_os = "macos")]
     {
-        let pixels = |points: u32| (f64::from(points) * display.scale_factor).round() as u32;
-        let (width, height) =
-            max_resolution.constrain(pixels(display.width), pixels(display.height));
-        return captures_recording_macos::video_encoding(width, height, fps).frames_per_second;
+        captures_recording_macos::video_encoding(width, height, fps).frames_per_second
     }
-    let _ = max_resolution;
-    fps
+    // Recording capabilities probe the encoder in the background; until that
+    // answers, show the requested rate.
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
+    {
+        captures_recording_xcap::recorded_frame_rate(width, height, fps, false).unwrap_or(fps)
+    }
 }
 /// Persisted `MaxResolution` value and label.
 pub const RESOLUTION_OPTIONS: [(&str, &str); 3] = [

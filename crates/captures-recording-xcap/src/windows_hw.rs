@@ -68,7 +68,7 @@ use windows::Win32::Media::MediaFoundation::{
     MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, MFT_MESSAGE_NOTIFY_END_OF_STREAM,
     MFT_MESSAGE_NOTIFY_END_STREAMING, MFT_MESSAGE_NOTIFY_START_OF_STREAM,
     MFT_MESSAGE_SET_D3D_MANAGER, MFT_OUTPUT_DATA_BUFFER, MFT_OUTPUT_STREAM_PROVIDES_SAMPLES,
-    MFT_REGISTER_TYPE_INFO, MFTEnum2, MFVideoFormat_H264, MFVideoFormat_NV12,
+    MFT_REGISTER_TYPE_INFO, MFTEnum2, MFTEnumEx, MFVideoFormat_H264, MFVideoFormat_NV12,
     MFVideoInterlace_Progressive, MFVideoPrimaries_SMPTE170M, MFVideoTransFunc_709,
     MFVideoTransferMatrix_BT601, eAVEncCommonRateControlMode_UnconstrainedVBR,
     eAVEncH264VProfile_Main,
@@ -117,6 +117,46 @@ pub(crate) struct HardwareEncoder {
 // on and the encoder is an asynchronous MFT); they move to the encoder
 // thread once and are used only there.
 unsafe impl Send for HardwareEncoder {}
+
+/// Whether Windows has a hardware H.264 encoder (any GPU's Media Foundation
+/// transform), cached for the process. Recording uses the GPU encoder only
+/// when one exists; this says so without creating a device.
+pub(crate) fn hardware_h264_registered() -> bool {
+    static REGISTERED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *REGISTERED.get_or_init(|| {
+        if unsafe { MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET) }.is_err() {
+            return false;
+        }
+        let output_info = MFT_REGISTER_TYPE_INFO {
+            guidMajorType: MFMediaType_Video,
+            guidSubtype: MFVideoFormat_H264,
+        };
+        let mut list: *mut Option<IMFActivate> = std::ptr::null_mut();
+        let mut count = 0;
+        let enumerated = unsafe {
+            MFTEnumEx(
+                MFT_CATEGORY_VIDEO_ENCODER,
+                MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SORTANDFILTER,
+                None,
+                Some(&output_info),
+                &mut list,
+                &mut count,
+            )
+        }
+        .is_ok();
+        if !list.is_null() {
+            // Release each activation object, then the array.
+            unsafe { std::slice::from_raw_parts_mut(list, count as usize) }
+                .iter_mut()
+                .for_each(|activate| drop(activate.take()));
+            unsafe { CoTaskMemFree(Some(list.cast())) };
+        }
+        unsafe {
+            let _ = MFShutdown();
+        }
+        enumerated && count > 0
+    })
+}
 
 impl HardwareEncoder {
     /// Sets up hardware encoding of `source` (in capture-surface pixels)

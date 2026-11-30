@@ -54,6 +54,7 @@ jpeg-encoder = "0.6"
 minisign = "0.8"
 
 [target.'cfg(windows)'.dependencies]
+captures-recording-xcap = { path = "../captures-recording-xcap" }
 winreg = "0.55"
 
 [target.'cfg(target_os = "linux")'.dependencies]

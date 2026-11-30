@@ -21,6 +21,13 @@ use crate::{H264Mp4Error, H264Mp4Info, MAX_FRAME_RATE, rgb_to_i420};
 
 const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// A probe's size and frame rate.
+type ProbeKey = (u32, u32, u16);
+/// Render nodes whose VA-API encoded a test clip, per size and rate.
+static VAAPI_PROBES: Mutex<Vec<(ProbeKey, Option<PathBuf>)>> = Mutex::new(Vec::new());
+/// Whether NVENC encoded a test clip, per size and rate.
+static NVENC_PROBES: Mutex<Vec<(ProbeKey, bool)>> = Mutex::new(Vec::new());
+
 /// A frame for the pipe-writer thread: a new I420 frame written `n` times,
 /// or `n` more copies of the last one.
 enum PipeWrite {
@@ -84,26 +91,7 @@ impl FfmpegH264Writer {
         frame_rate: u16,
         bitrate_bps: u32,
     ) -> Option<Self> {
-        type Probe = ((u32, u32, u16), bool);
-        static PROBES: Mutex<Vec<Probe>> = Mutex::new(Vec::new());
-        let key = (width, height, frame_rate);
-        let available = {
-            let mut probes = PROBES.lock().unwrap_or_else(|error| error.into_inner());
-            match probes.iter().find(|(probed, _)| *probed == key) {
-                Some((_, available)) => *available,
-                None => {
-                    let available = encodes_test_clip(
-                        &[],
-                        &[],
-                        &nvenc_encoder_args(1_000_000, frame_rate),
-                        key,
-                    );
-                    probes.push((key, available));
-                    available
-                }
-            }
-        };
-        if !available {
+        if !nvenc_available((width, height, frame_rate)) {
             return None;
         }
         Self::create(
@@ -117,6 +105,30 @@ impl FfmpegH264Writer {
             frame_rate,
         )
         .ok()
+    }
+
+    /// Whether VA-API or NVENC encodes this size and rate, probing them
+    /// (each up to `PROBE_TIMEOUT`) when they have not been yet.
+    pub fn hardware_available(width: u32, height: u32, frame_rate: u16) -> bool {
+        vaapi_device(width, height, frame_rate).is_some()
+            || nvenc_available((width, height, frame_rate))
+    }
+
+    /// [`Self::hardware_available`] from earlier probes, without probing or
+    /// waiting for one in progress; `None` when that is not known yet.
+    pub fn hardware_available_cached(width: u32, height: u32, frame_rate: u16) -> Option<bool> {
+        let key = (width, height, frame_rate);
+        let vaapi = VAAPI_PROBES.try_lock().ok()?;
+        match vaapi.iter().find(|(probed, _)| *probed == key)? {
+            (_, Some(_)) => Some(true),
+            (_, None) => {
+                let nvenc = NVENC_PROBES.try_lock().ok()?;
+                nvenc
+                    .iter()
+                    .find(|(probed, _)| *probed == key)
+                    .map(|(_, available)| *available)
+            }
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -377,11 +389,23 @@ fn nvenc_encoder_args(bitrate_bps: u32, frame_rate: u16) -> Vec<String> {
 
 /// The first render node whose VA-API driver encoded a test clip of this
 /// size with the system FFmpeg, cached per size and rate for the process.
+fn nvenc_available(key: ProbeKey) -> bool {
+    let mut probes = NVENC_PROBES
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    if let Some((_, available)) = probes.iter().find(|(probed, _)| *probed == key) {
+        return *available;
+    }
+    let available = encodes_test_clip(&[], &[], &nvenc_encoder_args(1_000_000, key.2), key);
+    probes.push((key, available));
+    available
+}
+
 fn vaapi_device(width: u32, height: u32, frame_rate: u16) -> Option<PathBuf> {
-    type Probe = ((u32, u32, u16), Option<PathBuf>);
-    static PROBES: Mutex<Vec<Probe>> = Mutex::new(Vec::new());
     let key = (width, height, frame_rate);
-    let mut probes = PROBES.lock().unwrap_or_else(|error| error.into_inner());
+    let mut probes = VAAPI_PROBES
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
     if let Some((_, device)) = probes.iter().find(|(probed, _)| *probed == key) {
         return device.clone();
     }

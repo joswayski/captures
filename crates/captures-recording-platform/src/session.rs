@@ -190,6 +190,13 @@ impl RecordingSession {
             }
             return Err("Recording cancelled".into());
         }
+        // Pin the Display rate on the first start: a later segment at another
+        // refresh rate (or codec, on macOS) would not join this one.
+        if let Some(options) = crate::matches_display(&self.manifest.options, self.display.as_ref())
+            && let Err(error) = self.persist_options(options)
+        {
+            return Err(self.fail(error));
+        }
         let path = self
             .directory
             .join(format!("segment-{:03}.mp4", self.manifest.segments.len()));
@@ -1367,6 +1374,38 @@ mod tests {
         assert_eq!(
             session.store.load(&session.manifest.session_id).unwrap(),
             session.manifest
+        );
+    }
+
+    #[test]
+    fn a_display_rate_take_keeps_its_first_resolved_rate() {
+        let root = tempfile::tempdir().unwrap();
+        let display = display();
+        let mut options = options(&display);
+        options.frames_per_second = captures_recording::MATCH_DISPLAY_FPS;
+        let mut session = RecordingSession::prepare(root.path().into(), options, display).unwrap();
+        let opened = std::cell::Cell::new(None);
+        let open = |options: &RecordingOptions,
+                    _: &Path,
+                    _: Option<&DisplayDescriptor>,
+                    _,
+                    _: &dyn Fn() -> bool| {
+            opened.set(Some(options.frames_per_second));
+            Err(StartFailure::Failed("no engine in tests".into()))
+        };
+        session.start_with(false, || true, open).unwrap_err();
+        // The fixture display has no refresh rate, so the take records at 60
+        // and keeps that rate in its recovery manifest.
+        assert_eq!(opened.get(), Some(60));
+        assert_eq!(session.manifest.options.frames_per_second, 60);
+        assert_eq!(
+            session
+                .store
+                .load(&session.manifest.session_id)
+                .unwrap()
+                .options
+                .frames_per_second,
+            60
         );
     }
 

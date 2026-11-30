@@ -31,6 +31,17 @@ impl DisplayDescriptor {
         cfg!(target_os = "windows")
     }
 
+    /// The display's size in device pixels, the size a full-screen recording
+    /// captures before Max resolution.
+    #[must_use]
+    pub fn pixel_size(&self) -> (u32, u32) {
+        if Self::reports_physical_geometry() {
+            return (self.width, self.height);
+        }
+        let pixels = |points: u32| (f64::from(points) * self.scale_factor).round() as u32;
+        (pixels(self.width), pixels(self.height))
+    }
+
     /// Size of the fullscreen capture overlay / CSS coordinate space.
     ///
     /// On Windows, xcap reports physical pixels for `width`/`height` while the
