@@ -234,6 +234,10 @@ final class LiveCaptureController: NSObject {
     private var unifiedDisplay: DisplayItem?
     private var unifiedScreen: NSScreen?
     private var unifiedControlsState = UnifiedCaptureControlsState.initial
+    /// The New Capture menu a screenshot shortcut recaptured, reopened with
+    /// its selections once that screenshot saves.
+    private var menuAfterRecapture: (controls: UnifiedCaptureControlsState,
+                                     recording: RecordingControlState)?
     /// The menu's Screenshot target as its shortcuts and tray items last set
     /// it, or nil in Record mode. Like shipping's selection summary
     /// (`open_menu_screenshot_target`), picks inside the menu leave it as is.
@@ -632,6 +636,9 @@ final class LiveCaptureController: NSObject {
               let preferences = capturePreferences?.recapturing(),
               let display = pointerDisplay(or: fallback), let screen = screen(for: display)
         else { return }
+        if case .selector = kind, let menu = unifiedPanel {
+            menuAfterRecapture = (menu.selector.controlsState, recordingControlState)
+        }
         holdForRecapture([regionPanel, windowPanel, unifiedPanel])
         regionPanel = nil; windowPanel = nil; unifiedPanel = nil
         selectorShortcutGeneration = nil
@@ -1763,7 +1770,9 @@ final class LiveCaptureController: NSObject {
 
     private func newCapture(recordingTarget: UnifiedCaptureTarget?,
                             screenshotTarget: UnifiedCaptureTarget?,
-                            refreshingDisplays: Bool) -> Bool {
+                            refreshingDisplays: Bool,
+                            restoring: (controls: UnifiedCaptureControlsState,
+                                        recording: RecordingControlState)? = nil) -> Bool {
         recordingSavedNotice.dismiss()
         if refreshingDisplays,
            refreshDisplaysBeforeCapture(.menu(recordingTarget: recordingTarget,
@@ -1785,6 +1794,10 @@ final class LiveCaptureController: NSObject {
             unifiedControlsState.target = screenshotTarget
         }
         unifiedRouteTarget = recordingTarget == nil ? (screenshotTarget ?? .region) : nil
+        if let restoring {
+            unifiedControlsState = restoring.controls
+            unifiedRouteTarget = restoring.controls.mode == .record ? nil : restoring.controls.target
+        }
         setBusy(true, message: "Preparing capture controls…")
         let request = unifiedPreparation.begin()
         run({ [settingsPath] in
@@ -1797,6 +1810,8 @@ final class LiveCaptureController: NSObject {
             do {
                 let (preferences, capabilities) = try result.get()
                 self.applyMenuState(preferences, capabilities: capabilities)
+                // The reopened menu keeps the Record options chosen before.
+                if let restoring { self.recordingControlState = restoring.recording }
                 self.capturePreferences = preferences
                 let response = try AppBridge.flow(["operation": "begin", "seconds": 0])
                 guard let generation = response["generation"] as? NSNumber else {
@@ -2290,12 +2305,19 @@ final class LiveCaptureController: NSObject {
                     switch result { case .success(let artifact):
                         let previewGeneration = self.previewCaptureGeneration
                         self.previewCaptureGeneration = nil
+                        let menu = self.menuAfterRecapture
                         self.finishCapture(restorePreview: false)
                         self.miniPreviews?.present(artifact, on: display.id,
                             settings: preferences.miniPreviewSettings,
                             generation: previewGeneration)
                         self.loadHistory(select: artifact.id)
                         if preferences.autoCopy { self.copyImage(at: artifact.imagePath, artifactID: artifact.id) }
+                        // A screenshot of the open menu brings that menu back
+                        // instead of leaving the user to open it again.
+                        if let menu {
+                            _ = self.newCapture(recordingTarget: nil, screenshotTarget: nil,
+                                refreshingDisplays: false, restoring: menu)
+                        }
                     case .failure(let error):
                         self.finishCapture(); self.showCaptureError("Capture failed", error)
                     }
@@ -3457,7 +3479,7 @@ final class LiveCaptureController: NSObject {
         regionSession = nil; regionRect = nil; preparingRegion = false
         windowSession = nil; windowTarget = nil; preparingWindow = false
         unifiedSession = nil; unifiedTarget = nil; unifiedDisplay = nil; unifiedScreen = nil
-        unifiedControlsState = .initial
+        unifiedControlsState = .initial; menuAfterRecapture = nil
         preparingUnified = false; preparingRecording = false; recordingPendingStart = false
         recordingDisplay = nil; recordingPreferences = nil
         recordingCapabilities = nil; microphoneDevices = []; microphonesLoaded = false

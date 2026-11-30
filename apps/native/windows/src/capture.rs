@@ -225,7 +225,7 @@ const RESOLUTIONS: [MaxResolution; 3] = [
 
 /// Shipping `.recording-options-row` columns: `76px 132px 92px 92px 118px
 /// minmax(180px, 240px)` with `--s-4` gaps inside `--s-5` padding.
-const OPTION_COLUMNS: [f32; 6] = [76., 132., 92., 92., 118., 240.];
+const OPTION_COLUMNS: [f32; 6] = [76., 132., 92., 92., 118., 180.];
 /// `.recording-field > span`: a `--text-2xs` caption's line box.
 const CAPTION_H: f32 = 11.;
 

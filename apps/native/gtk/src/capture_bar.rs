@@ -624,8 +624,9 @@ impl RecordingFields {
         )]);
         microphone.set("");
         microphone.set_sensitive(false);
-        // Shipping's `minmax(180px, 240px)` column: the bar always has room.
-        let microphone_field = Self::field(capture_menu::FIELD_MICROPHONE, &microphone.root, 240);
+        // Shipping's `minmax(180px, 240px)` column at its minimum, so the
+        // microphone doesn't dominate the row.
+        let microphone_field = Self::field(capture_menu::FIELD_MICROPHONE, &microphone.root, 180);
         root.append(&microphone_field);
         let fields = Rc::new(Self {
             root,

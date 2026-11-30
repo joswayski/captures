@@ -571,6 +571,21 @@ impl Recording {
         }
     }
 
+    /// Each scrub or trim-handle step decodes a frame, and Play refuses while
+    /// that decode is pending. Keep Play's look steady for the whole timeline
+    /// drag instead of dimming it per step: `enabled` still refuses it, and
+    /// the release redraws it (`end_timeline_drag`).
+    fn play_steady_while_dragging(&self, target: Target) -> bool {
+        target == Target::Play
+            && (self.timeline.scrubbing || self.timeline.drag.is_some())
+            && self.timeline.pending
+            && !self.closing
+            && !self.loading
+            && self.shown(target)
+            && self.usable_while_saving(target)
+            && self.presented.as_ref().is_some_and(|p| p.duration_ms > 0)
+    }
+
     /// As in Tauri, a save disables only its own row: the filename, folder,
     /// format, copy switch and a second Save. A new-file save exports from
     /// its own session, so editing, playback and comparison carry on. Replace
@@ -1512,7 +1527,7 @@ impl Recording {
                     && !(self.focus == Some(target) && self.focus_visible))
             {
                 0.
-            } else if !self.enabled(target) {
+            } else if !self.enabled(target) && !self.play_steady_while_dragging(target) {
                 0.5
             } else {
                 1.

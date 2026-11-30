@@ -2187,11 +2187,18 @@ final class RecordingEditorController: NSObject, NSWindowDelegate, NSTextFieldDe
             audioPanel.frame.size = NSSize(width: width, height: gifAudioNote.frame.maxY + padding)
             return
         }
+        let rowHeight = tokens.number("h-sm")
         for (toggle, slider, field) in [(systemAudio, systemVolumeSlider, systemVolume),
                                         (microphoneAudio, microphoneVolumeSlider, microphoneVolume)]
             where !toggle.isHidden {
             toggle.frame = NSRect(x: padding, y: y + 4, width: 130, height: 20)
-            field.frame = NSRect(x: width - padding - 72, y: y, width: 72, height: tokens.number("h-sm"))
+            // A bezeled single-line field draws its text at the top, so a
+            // row-tall frame leaves the percent high. Keep the field at its
+            // natural height, centred on the row like the toggle and slider.
+            let natural = field.intrinsicContentSize.height
+            let fieldHeight = natural > 0 ? min(rowHeight, ceil(natural)) : rowHeight
+            field.frame = NSRect(x: width - padding - 72, y: y + floor((rowHeight - fieldHeight) / 2),
+                                 width: 72, height: fieldHeight)
             slider.frame = NSRect(x: toggle.frame.maxX + gap, y: y + 4,
                                   width: max(0, field.frame.minX - gap - toggle.frame.maxX - gap),
                                   height: 20)
@@ -2933,10 +2940,13 @@ final class RecordingEditorController: NSObject, NSWindowDelegate, NSTextFieldDe
     @objc func mouseExited(with event: NSEvent) { previewHovered = false; updatePlaybackButtonFade() }
 
     /// `.recording-preview-overlay-play.playing { opacity: 0 }`, shown again on
-    /// media hover, over `var(--dur-2) var(--ease-standard)`.
+    /// media hover, over `var(--dur-2) var(--ease-standard)`. A seek that will
+    /// resume playback (each step of a scrub or trim drag while playing)
+    /// still shows Pause, so it stays faded rather than flashing in and out.
     private func updatePlaybackButtonFade() {
         guard let button = playbackButton else { return }
-        let target: CGFloat = playbackState == .playing && !previewHovered ? 0 : 1
+        let playing = playbackState == .playing || resumeAfterSeek
+        let target: CGFloat = playing && !previewHovered ? 0 : 1
         guard button.alphaValue != target else { return }
         let points = tokens.easing("ease-standard").map { Float($0) }
         NSAnimationContext.runAnimationGroup { context in
@@ -4135,9 +4145,16 @@ final class RecordingEditorController: NSObject, NSWindowDelegate, NSTextFieldDe
             playbackButton?.title = "Play"
             playbackButton?.icon = .shipping("resume")
             playbackButton?.setAccessibilityLabel("Play recording preview")
-            playbackButton?.toolTip = stagedDiffers ? "Updating the edited preview…" : "Play (Space)"
-            playbackButton?.isEnabled = available && valid && !stagedDiffers
-                && !cropAdjustmentActive
+            // Each scrub or trim-handle step decodes a frame, which makes the
+            // worker busy (past its grace) or the staged trim differ for a
+            // moment. Keep Play as it was for the whole timeline drag; the
+            // drag's end (`onScrubEnd`) refreshes it once. `startPlayback`
+            // still refuses while the worker is busy.
+            if !trimTimeline.scrubbing && !trimTimeline.trimming {
+                playbackButton?.toolTip = stagedDiffers ? "Updating the edited preview…" : "Play (Space)"
+                playbackButton?.isEnabled = available && valid && !stagedDiffers
+                    && !cropAdjustmentActive
+            }
         case (.playing, _), (_, true):
             playbackButton?.title = "Pause"
             playbackButton?.icon = .shipping("pause")

@@ -210,6 +210,8 @@ impl Recording {
     pub(super) fn end_timeline_drag(&mut self) {
         self.timeline.drag = None;
         self.timeline.scrubbing = false;
+        // Play held its look during the drag; show its current state.
+        self.dirty[slot(Target::Play)] = true;
         self.resume_timeline();
     }
 

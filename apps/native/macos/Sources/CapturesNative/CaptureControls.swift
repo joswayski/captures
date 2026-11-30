@@ -807,6 +807,8 @@ final class CaptureControlsView: NSView {
     /// when the note or Record row makes the panel wider than the row.
     private var topRow: [NSView] = []
     private var topRowShift: CGFloat = 0
+    /// How far the Record options row is shifted to stay centered.
+    private var optionsRowShift: CGFloat = 0
     private(set) var menuState: CaptureMenuPolicy.Menu?
     var switchTarget: (UnifiedCaptureTarget) -> Void = { _ in }
     var switchMode: (UnifiedCaptureMode) -> Void = { _ in }
@@ -1042,7 +1044,10 @@ final class CaptureControlsView: NSView {
     func cursor(at point: NSPoint) -> NSCursor {
         if panelDragOffset != nil { return .closedHand }
         guard let superview else { return .openHand }
-        let hit = hitTest(convert(point, to: superview))
+        let location = convert(point, to: superview)
+        // A drag clamped at the screen edge can end with the pointer off the panel.
+        if !frame.contains(location), let outside = cursorOutside(location) { return outside }
+        let hit = hitTest(location)
         return (hit as? NSControl)?.isEnabled == true ? .pointingHand : .openHand
     }
 
@@ -1073,6 +1078,9 @@ final class CaptureControlsView: NSView {
         updateCursor(event)
     }
 
+    /// The selector's cursor once the pointer is off the panel.
+    var cursorOutside: (NSPoint) -> NSCursor? = { _ in nil }
+
     override func viewDidMoveToSuperview() {
         super.viewDidMoveToSuperview()
         if superview != nil { layoutPanel(keepingBottom: true) }
@@ -1101,11 +1109,15 @@ final class CaptureControlsView: NSView {
     }
 
     /// Shipping `recording-options-row` columns: FPS, Max resolution, three
-    /// switches, then the microphone select taking the remaining width.
+    /// switches, then the microphone select at shipping's `minmax(180px, 240px)`
+    /// minimum so it no longer stretches across the spare width.
     private static let fieldColumns: [(x: CGFloat, width: CGFloat)] = [
         (16, 76), (100, 124), (232, 100), (340, 100), (448, 112),
     ]
     private static let microphoneX: CGFloat = 568
+    private static let microphoneWidth: CGFloat = 180
+    /// The options row's width with 16 pt on each side.
+    private static let optionsRowWidth: CGFloat = microphoneX + microphoneWidth + 16
     private static let fieldLabelY: CGFloat = 56
     private static let fieldControlY: CGFloat = 74
 
@@ -1167,8 +1179,7 @@ final class CaptureControlsView: NSView {
             }
             recordingSwitches.append(button); addSubview(button)
         }
-        fieldLabel(copy.microphoneLabel, column: (x: Self.microphoneX,
-            width: max(116, frame.width - Self.microphoneX - 16)))
+        fieldLabel(copy.microphoneLabel, column: (x: Self.microphoneX, width: Self.microphoneWidth))
         configureMicrophoneMenu()
     }
 
@@ -1370,7 +1381,7 @@ final class CaptureControlsView: NSView {
         if let superview {
             // Shipping's `max-content` panel: the top row's last control plus
             // the same 8 pt the close button sits from the leading edge, and
-            // at least the note (16 pt each side) and Record options row (816 pt).
+            // at least the note (16 pt each side) and the Record options row.
             var rowEnd: CGFloat
             switch target {
             case .region: rowEnd = aspectMenu.frame.maxX
@@ -1382,7 +1393,7 @@ final class CaptureControlsView: NSView {
             let trailing: CGFloat = 8
             let rowWidth = captureButton.isHidden ? rowEnd + trailing : rowEnd + 12 + primaryWidth + trailing
             var width = max(rowWidth, noteWidth + 32)
-            if mode == .record { width = max(width, 816) }
+            if mode == .record { width = max(width, Self.optionsRowWidth) }
             width = min(superview.bounds.width - 32, width)
             // Unlike shipping's start-aligned row, center it so the glass
             // after the last control matches the glass before the close button.
@@ -1399,8 +1410,12 @@ final class CaptureControlsView: NSView {
             frame = NSRect(x: x, y: y, width: width, height: height)
             captureButton.frame = NSRect(x: min(rowEnd + 12, width - primaryWidth - trailing),
                 y: 8, width: primaryWidth, height: 40)
-            microphoneMenu.frame.size.width = max(116, width - microphoneMenu.frame.minX - 16)
-            if let label = fieldLabels.last { label.frame.size.width = microphoneMenu.frame.width }
+            // A wider top row centers the options row under it.
+            let optionsShift = max(0, ((width - Self.optionsRowWidth) / 2).rounded(.down))
+            let optionsRow: [NSView] = [fpsMenu, resolutionMenu, microphoneMenu]
+                + (fieldLabels as [NSView]) + (recordingSwitches as [NSView])
+            for view in optionsRow { view.frame.origin.x += optionsShift - optionsRowShift }
+            optionsRowShift = optionsShift
         } else if let inlineError {
             bandHeight = errorBand.setMessage(inlineError, width: bounds.width)
             frame.size.height = baseHeight + bandHeight
@@ -1475,7 +1490,7 @@ final class CaptureControlsView: NSView {
 
     private func configureMicrophoneMenu() {
         microphoneMenu.frame = NSRect(x: Self.microphoneX, y: Self.fieldControlY,
-            width: max(116, frame.width - Self.microphoneX - 16), height: 36)
+            width: Self.microphoneWidth, height: 36)
         microphoneMenu.tokens = tokens
         microphoneMenu.setAccessibilityLabel(CaptureMenuPolicy.copy.microphoneLabel)
         microphoneMenu.autoenablesItems = false
@@ -1798,6 +1813,7 @@ final class UnifiedCaptureSelectionView: NSView {
             self.changeDisplay(index)
         }
         controls.openPreference = { [weak self] setting in self?.openPreference(setting) }
+        controls.cursorOutside = { [weak self] point in self?.canvasCursor(at: point) }
         controls.frameChanged = { [weak self] in
             guard let self else { return }
             self.window?.invalidateCursorRects(for: self.canvas)
@@ -1988,6 +2004,26 @@ final class UnifiedCaptureSelectionView: NSView {
         let point = convert(event.locationInWindow, from: nil)
         if target == .window { _ = hoverWindow(point) }
         duckGuidance(at: point)
+        // Cursor rects alone miss the move off the menu after a panel drag,
+        // which left the grab cursor stuck over the screen.
+        if !controls.frame.contains(point) { canvasCursor(at: point).set() }
+    }
+
+    /// The cursor `UnifiedCaptureCanvas.resetCursorRects` gives this point
+    /// outside the menu.
+    func canvasCursor(at point: NSPoint) -> NSCursor {
+        if target == .region, region.capturable {
+            for (corner, center) in region.corners.enumerated()
+            where abs(point.x - center.x) <= handleRadius && abs(point.y - center.y) <= handleRadius {
+                return CaptureCursors.resize(corner: corner)
+            }
+            if region.nsRect.contains(point) { return .openHand }
+        }
+        return switch target {
+        case .region: .crosshair
+        case .window: CaptureCursors.window
+        case .display: .arrow
+        }
     }
 
     /// Shipping guidance ducking: fade when the pointer nears the chip (28 pt),
