@@ -227,7 +227,7 @@ pub fn save_entry(
         fs::write(temporary.join(HISTORY_PREVIEW_FILE), preview)?;
         let recovery = if let Some((source, name)) = media {
             let target = temporary.join(name);
-            if source != target && fs::hard_link(source, &target).is_err() {
+            if source != target {
                 fs::copy(source, &target)?;
             }
             Some(target)

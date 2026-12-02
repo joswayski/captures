@@ -756,7 +756,7 @@ impl RecordingEditorSession {
             .map_err(|error| error.to_string())?;
         let key = (position_ms, filter);
         if self.frame_key == key {
-            return Ok((self.frame.clone(), key));
+            return Ok((Arc::new((*self.frame).clone()), key));
         }
         let frame = extract_preview(
             &self.tools,
