@@ -83,6 +83,17 @@ fn record_prepared(path: &Path, id: &str) {
 /// export (`captures_app::Request::PreparePreviewDrag`) and the drag image
 /// from its preview. Shipping's `prepare_artifact_drag`.
 pub fn prepare(root: &Path, id: &str) -> std::result::Result<Payload, String> {
+    prepare_with_image(root, id, None)
+}
+
+/// Like [`prepare`], reusing an already-decoded preview image when there is
+/// no editor draft render on disk so pre-preparation avoids a second PNG
+/// decode.
+pub fn prepare_with_image(
+    root: &Path,
+    id: &str,
+    preview: Option<image::RgbaImage>,
+) -> std::result::Result<Payload, String> {
     let request = captures_app::Request::PreparePreviewDrag {
         root: root.to_path_buf(),
         id: id.to_owned(),
@@ -97,8 +108,13 @@ pub fn prepare(root: &Path, id: &str) -> std::result::Result<Payload, String> {
     let icon =
         captures_history::editor_draft::render_path(&root.with_file_name("editor-drafts"), id)
             .and_then(|render| std::fs::read(render).ok())
-            .or_else(|| captures_history::read_image(root, id, true).ok())
-            .and_then(|png| icon(&png));
+            .and_then(|png| icon(&png))
+            .or_else(|| preview.map(|rgba| icon_from_image(image::DynamicImage::ImageRgba8(rgba))))
+            .or_else(|| {
+                captures_history::read_image(root, id, true)
+                    .ok()
+                    .and_then(|png| icon(&png))
+            });
     Ok(Payload { path, icon })
 }
 
@@ -115,6 +131,10 @@ pub fn clear_previous_exports(root: &Path) {
 /// Shipping's drag image: the preview PNG resized to fill 284 × 160.
 pub fn icon(preview_png: &[u8]) -> Option<Icon> {
     let preview = image::load_from_memory(preview_png).ok()?;
+    Some(icon_from_image(preview))
+}
+
+fn icon_from_image(preview: image::DynamicImage) -> Icon {
     let rgba = preview
         .resize_to_fill(
             ICON_WIDTH,
@@ -132,11 +152,11 @@ pub fn icon(preview_png: &[u8]) -> Option<Icon> {
         px[1] = premultiply(g);
         px[2] = premultiply(r);
     }
-    Some(Icon {
+    Icon {
         width,
         height,
         bgra,
-    })
+    }
 }
 
 /// Whether the pointer moved far enough from the press to start a drag

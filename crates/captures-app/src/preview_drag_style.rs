@@ -39,7 +39,7 @@ const SLOT: CubicBezier = CubicBezier {
 };
 
 /// Frosted: blur in, sharpen back.
-const FROST_IN_MS: f64 = 260.;
+const FROST_IN_MS: f64 = 160.;
 /// The media's Gaussian radius in points at full frost.
 pub const FROST_BLUR: f64 = 14.;
 const FROST_MEDIA_OPACITY: f64 = 0.5;
@@ -47,16 +47,16 @@ const FROST_MEDIA_SCALE: f64 = 1.08;
 const FROST_CARD_SCALE: f64 = 0.97;
 /// Dock: a short lift, a brief beat, then the card leaves and its slot
 /// eases shut, all on the symmetric [`DOCK_EASE`].
-const DOCK_LIFT_MS: f64 = 150.;
+const DOCK_LIFT_MS: f64 = 70.;
 const DOCK_LIFT_SCALE: f64 = 1.03;
-const DOCK_BEAT_MS: f64 = 50.;
-const DOCK_LEAVE_MS: f64 = 260.;
+const DOCK_BEAT_MS: f64 = 20.;
+const DOCK_LEAVE_MS: f64 = 160.;
 const DOCK_AWAY_SCALE: f64 = 0.94;
 /// The slot starts closing a moment after the card starts leaving.
-const DOCK_CLOSE_DELAY_MS: f64 = 60.;
-const DOCK_CLOSE_MS: f64 = 460.;
+const DOCK_CLOSE_DELAY_MS: f64 = 30.;
+const DOCK_CLOSE_MS: f64 = 280.;
 /// Returning, the slot eases open over this long.
-const DOCK_OPEN_MS: f64 = 400.;
+const DOCK_OPEN_MS: f64 = 280.;
 /// CSS `ease-in-out`: the dock's gap opens and closes without a lurch.
 const DOCK_EASE: CubicBezier = CubicBezier {
     x1: 0.42,
@@ -65,10 +65,12 @@ const DOCK_EASE: CubicBezier = CubicBezier {
     y2: 1.0,
 };
 /// Well: the card empties into a recessed tile.
-const WELL_IN_MS: f64 = 220.;
+const WELL_IN_MS: f64 = 140.;
+/// Extra time the well's arrow glyph takes to settle into scale.
+const WELL_GLYPH_EXTRA_MS: f64 = 60.;
 /// Returning reverses the style; the dock reopens its slot first, and its
 /// card re-forms once the slot is [`DOCK_REFORM_AT`] open.
-const RETURN_MS: f64 = 300.;
+const RETURN_MS: f64 = 220.;
 const DOCK_REFORM_AT: f64 = 0.45;
 /// An accepted drop: the imprint shrinks away, then its slot closes.
 const HANDOFF_MS: f64 = 220.;
@@ -204,6 +206,10 @@ pub enum DragEnd {
 pub struct DragOut {
     style: DragStyle,
     began_ms: f64,
+    /// True while the pointer has not yet left its own stack since the drag
+    /// started: initial drop-target enter/over events keep playing the style
+    /// instead of reversing back to rest until the file leaves and returns.
+    departing: bool,
     /// Whether the file is over its own stack, since when, and the pose it
     /// eased from.
     hover: Option<(bool, f64, CardPose)>,
@@ -216,14 +222,29 @@ impl DragOut {
         Self {
             style,
             began_ms: now_ms,
+            departing: false,
             hover: None,
             end: None,
             reduced: reduced_motion,
         }
     }
 
+    /// Mark whether the drag started with the pointer still over its own
+    /// stack. While `true`, [`Self::hover`]`(true, _)` is ignored so the
+    /// style animation plays immediately instead of snapping back to rest;
+    /// the first [`Self::hover`]`(false, _)` clears it without restarting the
+    /// animation.
+    pub fn set_departing(&mut self, departing: bool) {
+        self.departing = departing;
+    }
+
     pub fn style(&self) -> DragStyle {
         self.style
+    }
+
+    /// Whether the file is currently hovering back over its own stack.
+    pub fn is_hovering(&self) -> bool {
+        self.end.is_none() && self.hover.is_some_and(|(over, ..)| over)
     }
 
     /// The drag ended; only the first end counts.
@@ -241,14 +262,26 @@ impl DragOut {
     /// The file came back over its own stack (`over`) or left it again:
     /// the card eases back into view, slot open, as it would return (hosts
     /// open its slot where it would land with [`Reorder::hovering`]), or
-    /// back into the style's imprint. Ignored after an end or when nothing
-    /// changes.
-    pub fn hover(&mut self, over: bool, now_ms: f64) {
+    /// back into the style's imprint. Ignored while departing (until the
+    /// first `over == false` clears departure), after an end, or when
+    /// nothing changes. Returns whether the card is now hovering back over
+    /// its own stack.
+    pub fn hover(&mut self, over: bool, now_ms: f64) -> bool {
+        if self.end.is_some() {
+            return false;
+        }
+        if self.departing {
+            if !over {
+                self.departing = false;
+            }
+            return false;
+        }
         let hovering = self.hover.is_some_and(|(over, ..)| over);
-        if self.end.is_none() && over != hovering {
+        if over != hovering {
             let from = self.away_pose(now_ms);
             self.hover = Some((over, now_ms, from));
         }
+        over
     }
 
     /// Whether the card's slot is mostly closed at `now_ms`, as the dock
@@ -282,15 +315,18 @@ impl DragOut {
                 let ms = if over {
                     Self::end_ms(self.style, DragEnd::Returned)
                 } else {
-                    RETURN_MS
+                    match self.style {
+                        DragStyle::Frosted => FROST_IN_MS,
+                        DragStyle::Well => WELL_IN_MS,
+                        DragStyle::Dock => DOCK_LEAVE_MS.max(DOCK_CLOSE_DELAY_MS + DOCK_CLOSE_MS),
+                    }
                 };
                 !self.reduced && now_ms - at < ms
             }),
             None => {
                 let away_ms = match self.style {
                     DragStyle::Frosted => FROST_IN_MS,
-                    // The glyph settles 80 ms after the well.
-                    DragStyle::Well => WELL_IN_MS + 80.,
+                    DragStyle::Well => WELL_IN_MS + WELL_GLYPH_EXTRA_MS,
                     DragStyle::Dock => {
                         DOCK_LIFT_MS
                             + DOCK_BEAT_MS
@@ -323,11 +359,27 @@ impl DragOut {
         match self.hover {
             None => self.style_pose(now_ms),
             Some((true, at, from)) => self.returning(from, (now_ms - at).max(0.)),
-            Some((false, at, from)) => CardPose::lerp(
-                from,
-                CardPose::away(self.style),
-                self.progress(now_ms - at, RETURN_MS, SETTLE),
-            ),
+            Some((false, at, from)) => {
+                let t = (now_ms - at).max(0.);
+                if self.style == DragStyle::Dock && !self.reduced {
+                    let leave = self.progress(t, DOCK_LEAVE_MS, DOCK_EASE);
+                    let close = self.progress(t - DOCK_CLOSE_DELAY_MS, DOCK_CLOSE_MS, DOCK_EASE);
+                    let mut pose = CardPose::lerp(from, CardPose::away(self.style), leave);
+                    pose.slot = from.slot * (1. - close);
+                    pose
+                } else {
+                    let ms = match self.style {
+                        DragStyle::Frosted => FROST_IN_MS,
+                        DragStyle::Well => WELL_IN_MS,
+                        DragStyle::Dock => RETURN_MS,
+                    };
+                    CardPose::lerp(
+                        from,
+                        CardPose::away(self.style),
+                        self.progress(t, ms, SETTLE),
+                    )
+                }
+            }
         }
     }
 
@@ -357,7 +409,8 @@ impl DragOut {
                 let mut pose =
                     CardPose::lerp(CardPose::REST, away, self.progress(t, WELL_IN_MS, SETTLE));
                 // The glyph settles in from a little smaller.
-                pose.glyph_scale = 0.8 + 0.2 * self.progress(t, WELL_IN_MS + 80., SETTLE);
+                pose.glyph_scale =
+                    0.8 + 0.2 * self.progress(t, WELL_IN_MS + WELL_GLYPH_EXTRA_MS, SETTLE);
                 pose
             }
             DragStyle::Dock => {
@@ -1114,6 +1167,37 @@ mod tests {
         }
         assert_eq!((hover.from(), hover.to()), (3, 1));
         assert_eq!(hover.frame(now).0, open);
+    }
+
+    #[test]
+    fn a_departing_drag_plays_its_style_immediately_until_it_leaves_and_returns() {
+        for style in [DragStyle::Frosted, DragStyle::Dock, DragStyle::Well] {
+            let plain = DragOut::new(style, 0., false);
+            let mut drag = DragOut::new(style, 0., false);
+            drag.set_departing(true);
+            // OS drop-target enter/over while the pointer is still crossing
+            // its own card on the way out must never reverse or pause the
+            // style animation.
+            assert!(!drag.hover(true, 16.), "{style:?} enter while departing");
+            assert!(!drag.is_hovering(), "{style:?}");
+            assert_eq!(drag.pose(80.), plain.pose(80.), "{style:?} mid-departure");
+            assert!(!drag.hover(true, 100.), "{style:?} over while departing");
+            assert_eq!(drag.pose(120.), plain.pose(120.), "{style:?}");
+            // Leaving the stack clears departure without restarting the style.
+            assert!(!drag.hover(false, 140.), "{style:?} leave clears departing");
+            assert_eq!(drag.pose(140.), plain.pose(140.), "{style:?}");
+            assert_eq!(drag.pose(1_000.), CardPose::away(style), "{style:?}");
+            // Bringing the file back over the stack now shows the card again.
+            assert!(drag.hover(true, 1_000.), "{style:?} re-enter hovers");
+            assert!(drag.is_hovering(), "{style:?}");
+            assert_eq!(drag.pose(2_000.), CardPose::REST, "{style:?}");
+            // Leaving again eases smoothly back into the style.
+            assert!(!drag.hover(false, 2_000.), "{style:?} second leave");
+            assert!(!drag.is_hovering(), "{style:?}");
+            assert!(drag.moving(2_050.), "{style:?} re-leave moves");
+            assert_eq!(drag.pose(3_000.), CardPose::away(style), "{style:?}");
+            assert!(!drag.moving(3_000.), "{style:?} re-leave settles");
+        }
     }
 
     #[test]

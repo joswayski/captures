@@ -633,6 +633,15 @@ impl Stack {
         self.pressed = None;
     }
 
+    /// Mark whether `id`'s file drag started with the pointer still over the
+    /// stack so initial drop-target enter/over events keep playing the style
+    /// until the pointer leaves and returns.
+    pub fn set_drag_out_departing(&mut self, id: &str, departing: bool) {
+        if let Some(imprint) = self.imprints.iter_mut().find(|imprint| imprint.id == id) {
+            imprint.drag.set_departing(departing);
+        }
+    }
+
     /// The card's file drag ended: play `end` from the pose it has now.
     pub fn end_drag_out(&mut self, id: &str, end: DragEnd, now: f64) {
         if let Some(imprint) = self.imprints.iter_mut().find(|imprint| imprint.id == id) {
@@ -657,7 +666,12 @@ impl Stack {
         else {
             return false;
         };
-        imprint.drag.hover(y.is_some(), now);
+        let was_hovering = imprint.drag.is_hovering();
+        let hovering = imprint.drag.hover(y.is_some(), now);
+        if !hovering && !was_hovering {
+            return false;
+        }
+        let y = hovering.then_some(y).flatten();
         let count = self.cards.len();
         let Some(from) = self.cards.iter().position(|c| c.entry.id == id) else {
             return true;
@@ -4244,7 +4258,11 @@ pub(crate) fn dust_chips(
 enum Done {
     Saved(String, std::result::Result<String, String>),
     Deleted(String, std::result::Result<(), String>),
-    DragReady(String, std::result::Result<crate::drag::Payload, String>),
+    DragPrepared(
+        String,
+        u64,
+        std::result::Result<crate::drag::Payload, String>,
+    ),
 }
 
 struct Previews {
@@ -4282,6 +4300,15 @@ struct Previews {
         preview::ThumbnailStackOrigin,
         captures_settings::MiniPreviewPlacement,
     )>,
+    /// Cached Preferences drag style, kept up to date via `settings_changed`
+    /// so drag start avoids reading settings from disk.
+    drag_style: DragStyle,
+    /// Monotonic generation for pre-prepared drag exports per card.
+    drag_serial: u64,
+    /// Pre-prepared file export + drag icon per live card id (`None` while
+    /// preparation is in flight), so drags start immediately without blocking
+    /// on file copy or PNG decode.
+    prepared: HashMap<String, (u64, Option<Arc<crate::drag::Payload>>)>,
     /// A press on the pile: where in the window (DIPs) and on the screen
     /// (px), and whether it moved far enough to carry instead of expand.
     carry: Option<Carry>,
@@ -4295,7 +4322,7 @@ struct Previews {
     /// The card whose file drag is preparing or running.
     dragging: Option<String>,
     /// The prepared file, waiting for the drag loop outside the borrow.
-    drag_ready: Option<crate::drag::Payload>,
+    drag_ready: Option<Arc<crate::drag::Payload>>,
 }
 
 #[derive(Clone, Copy)]
@@ -4404,6 +4431,8 @@ pub fn show(
         let g = previews.g.clone();
         previews.stack.reduced = crate::appearance::reduced_motion();
         previews.stack.push(&g, entry.clone(), image.as_ref());
+        previews.prepare_card_drag(entry.id.clone(), image);
+        previews.prune_prepared();
         // Follows editors only while a card shows; `sync_presence` stops it.
         unsafe {
             SetTimer(
@@ -4522,6 +4551,20 @@ pub fn show_edited(id: &str, image: &image::RgbaImage) {
     });
 }
 
+/// The editor saved a draft or export for `id`: refresh its pre-prepared drag
+/// export in the background so the next drag carries the latest edits.
+pub fn refresh_drag(id: &str) {
+    PREVIEWS.with(|p| {
+        let Ok(mut p) = p.try_borrow_mut() else {
+            return;
+        };
+        let Some(previews) = p.as_mut() else { return };
+        if previews.stack.cards.iter().any(|c| c.entry.id == id) {
+            previews.prepare_card_drag(id.to_owned(), None);
+        }
+    });
+}
+
 /// Settings changed elsewhere: redraw the stack in the saved appearance and
 /// accent.
 pub fn settings_changed(settings: &captures_settings::AppSettings) {
@@ -4530,6 +4573,7 @@ pub fn settings_changed(settings: &captures_settings::AppSettings) {
             return;
         };
         let Some(previews) = p.as_mut() else { return };
+        previews.drag_style = settings.mini_preview_drag_style;
         previews.tokens =
             crate::appearance::tokens(previews.options.appearance.as_deref(), settings);
         if let Err(error) = previews.render() {
@@ -4577,6 +4621,9 @@ impl Previews {
             suppressed: false,
             bounds: None,
             dragged: None,
+            drag_style: settings.mini_preview_drag_style,
+            drag_serial: 0,
+            prepared: HashMap::new(),
             carry: None,
             drag_press: None,
             reorder_press: None,
@@ -5079,6 +5126,7 @@ impl Previews {
         // Finished exits leave and the window shrinks to the smaller stack;
         // the pointer finds its card again in the new order.
         if self.stack.prune_exits() {
+            self.prune_prepared();
             let _ = self.relayout();
             self.stack.pointer(self.cursor());
         }
@@ -5092,6 +5140,7 @@ impl Previews {
         // already closed, so the window shrinks without anything moving.
         match self.stack.prune_imprints(now) {
             Some(true) => {
+                self.prune_prepared();
                 let _ = self.relayout();
                 self.rearm();
             }
@@ -5109,23 +5158,59 @@ impl Previews {
         }
     }
 
+    /// Pre-prepare `id`'s file export and drag image off the UI thread so
+    /// starting a drag does not wait on disk copy or PNG decoding.
+    fn prepare_card_drag(&mut self, id: String, preview: Option<image::RgbaImage>) {
+        self.drag_serial = self.drag_serial.wrapping_add(1);
+        let serial = self.drag_serial;
+        self.prepared.insert(id.clone(), (serial, None));
+        let (root, sender, hwnd) = (self.root.clone(), self.sender.clone(), self.hwnd.0 as isize);
+        std::thread::spawn(move || {
+            let _ = sender.send(Done::DragPrepared(
+                id.clone(),
+                serial,
+                crate::drag::prepare_with_image(&root, &id, preview),
+            ));
+            post(hwnd);
+        });
+    }
+
+    fn prune_prepared(&mut self) {
+        self.prepared
+            .retain(|id, _| self.stack.cards.iter().any(|c| c.entry.id == *id));
+    }
+
+    fn post_drag(&self) {
+        unsafe {
+            let _ = PostMessageW(Some(self.hwnd), WM_APP_PREVIEW_DRAG, WPARAM(0), LPARAM(0));
+        }
+    }
+
     fn finish(&mut self) {
+        let mut layout_dirty = false;
         while let Ok(done) = self.results.try_recv() {
             match done {
                 Done::Saved(id, result) => {
+                    layout_dirty = true;
+                    let mut saved = false;
                     if let Some(card) = self.stack.cards.iter_mut().find(|c| c.entry.id == id) {
                         card.busy = false;
                         match result {
                             Ok(path) => {
                                 card.entry.saved_path = Some(path);
                                 card.saved = true;
+                                saved = true;
                             }
                             Err(error) => card.error = Some(error),
                         }
                     }
+                    if saved {
+                        self.prepare_card_drag(id, None);
+                    }
                     crate::history::with_history(|h| h.reload());
                 }
                 Done::Deleted(id, result) => {
+                    layout_dirty = true;
                     let index = self.stack.cards.iter().position(|c| c.entry.id == id);
                     match (index, result) {
                         (Some(_), Ok(())) => self.stack.leave(&id, ExitKind::Dust, 0., true),
@@ -5137,31 +5222,42 @@ impl Previews {
                     }
                     crate::history::with_history(|h| h.reload());
                 }
-                Done::DragReady(id, result) => {
-                    // Shipping drops a drag released before its file was ready.
-                    if self.dragging.as_deref() != Some(id.as_str()) {
+                Done::DragPrepared(id, serial, result) => {
+                    if self
+                        .prepared
+                        .get(&id)
+                        .is_none_or(|(current, _)| *current != serial)
+                    {
                         continue;
                     }
+                    let active = self.dragging.as_deref() == Some(id.as_str());
                     match result {
-                        Ok(payload) if crate::drag::button_down() => {
-                            self.drag_ready = Some(payload);
-                            unsafe {
-                                let _ = PostMessageW(
-                                    Some(self.hwnd),
-                                    WM_APP_PREVIEW_DRAG,
-                                    WPARAM(0),
-                                    LPARAM(0),
-                                );
+                        Ok(payload) => {
+                            let payload = Arc::new(payload);
+                            self.prepared.insert(id, (serial, Some(payload.clone())));
+                            if active && self.drag_ready.is_none() {
+                                if crate::drag::button_down() {
+                                    self.drag_ready = Some(payload);
+                                    self.post_drag();
+                                } else {
+                                    self.end_drag(None);
+                                }
                             }
                         }
-                        Ok(_) => self.end_drag(None),
-                        Err(error) => self.end_drag(Some(Err(error))),
+                        Err(error) => {
+                            self.prepared.remove(&id);
+                            if active {
+                                self.end_drag(Some(Err(error)));
+                            }
+                        }
                     }
                 }
             }
         }
-        let _ = self.relayout();
-        self.animate();
+        if layout_dirty {
+            let _ = self.relayout();
+            self.animate();
+        }
     }
 
     /// Hover and click-through follow the pointer again.
@@ -5172,10 +5268,10 @@ impl Previews {
     }
 
     /// The press on a card's image moved past the drag threshold: its slot
-    /// eases into the Preferences drag style's imprint and the file exports
-    /// off the UI thread (shipping `beginFileDrag`). The style is read now,
-    /// so a change in Preferences applies to the next drag.
-    fn begin_drag(&mut self, id: String) {
+    /// eases into the Preferences drag style's imprint and the OLE drag
+    /// starts immediately when the pre-prepared file is ready (or as soon
+    /// as the in-flight preparation completes).
+    fn begin_drag(&mut self, id: String, departing: bool) {
         self.drag_press = None;
         self.reorder_press = None;
         self.stack.pressed = None;
@@ -5189,21 +5285,19 @@ impl Previews {
         // The drag finds the stack's drop target only while the window
         // takes the pointer.
         self.set_passthrough(false);
-        let style = captures_settings::load(&self.options.settings_file)
-            .unwrap_or_default()
-            .mini_preview_drag_style;
         self.stack.reduced = crate::appearance::reduced_motion();
-        self.stack.begin_drag_out(&id, style, now_ms());
+        self.stack.begin_drag_out(&id, self.drag_style, now_ms());
+        self.stack.set_drag_out_departing(&id, departing);
         let _ = self.render();
         self.animate();
-        let (root, sender, hwnd) = (self.root.clone(), self.sender.clone(), self.hwnd.0 as isize);
-        std::thread::spawn(move || {
-            let _ = sender.send(Done::DragReady(
-                id.clone(),
-                crate::drag::prepare(&root, &id),
-            ));
-            post(hwnd);
-        });
+        match self.prepared.get(&id).and_then(|(_, ready)| ready.clone()) {
+            Some(payload) => {
+                self.drag_ready = Some(payload);
+                self.post_drag();
+            }
+            None if self.prepared.contains_key(&id) => {}
+            None => self.prepare_card_drag(id, None),
+        }
     }
 
     /// A card's file drag is over the stack at screen `point`, or left it
@@ -5316,7 +5410,8 @@ impl Previews {
                     let (x, y) = point(lp, self.scale);
                     if self.stack.reorder_escapes(x, y) {
                         self.stack.reorder_cancel(now_ms());
-                        self.begin_drag(id);
+                        let departing = self.cursor().is_some();
+                        self.begin_drag(id, departing);
                     } else {
                         // The carry moves on the frame timer (`reorder_frame`);
                         // a paint per mouse move would only repeat the last one.
@@ -5342,7 +5437,8 @@ impl Previews {
                             return Some(LRESULT(0));
                         }
                         Some(_) if crate::drag::beyond_threshold(press, cursor) => {
-                            self.begin_drag(id);
+                            let departing = self.cursor().is_some();
+                            self.begin_drag(id, departing);
                             return Some(LRESULT(0));
                         }
                         _ => {}
@@ -5691,7 +5787,15 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
             })
         };
         let mut ready = None;
-        with(&mut |p| ready = p.drag_ready.take());
+        with(&mut |p| {
+            ready = p.drag_ready.take();
+            if ready.is_some()
+                && p.cursor().is_none()
+                && let Some(id) = p.dragging.clone()
+            {
+                p.stack.set_drag_out_departing(&id, false);
+            }
+        });
         if let Some(payload) = ready {
             let mut result = crate::drag::button_down()
                 .then(|| crate::drag::run(&payload).map_err(|e| e.message().to_string()));
@@ -6527,5 +6631,28 @@ mod tests {
         let newest = s.card_rect(2).unwrap();
         assert_eq!(newest.bottom, 300. - GUTTER);
         assert_eq!(s.clear_rect().top, 300. - GUTTER + 8.);
+    }
+
+    #[test]
+    fn departing_drag_ignores_initial_stack_hover_until_leaving_and_returning() {
+        use captures_settings::MiniPreviewPlacement as P;
+        let mut s = stack(P::BottomLeft, &[false, false]);
+        let now = now_ms();
+        s.begin_drag_out("a1", DragStyle::Well, now);
+        s.set_drag_out_departing("a1", true);
+        let first = s.card_rect(0).unwrap();
+        let y = (first.top + first.bottom) / 2.;
+        // Initial OLE DragEnter/DragOver while still crossing the stack
+        // must neither reverse the imprint nor open a reorder slot.
+        assert!(!s.hover_drag_out("a1", Some(y), now + 16.));
+        assert!(s.carried.is_none());
+        assert!(s.drag_pose(1, now + 80.).unwrap().well > 0.5);
+        // DragLeave clears departure without restarting the style.
+        assert!(!s.hover_drag_out("a1", None, now + 100.));
+        assert!(s.drag_pose(1, now + 100.).unwrap().well > 0.7);
+        // Re-entering over another slot now shows the card and opens the slot.
+        assert!(s.hover_drag_out("a1", Some(y), now + 300.));
+        assert!(s.carried.is_some());
+        assert!(s.hover_drag_out("a1", None, now + 600.));
     }
 }

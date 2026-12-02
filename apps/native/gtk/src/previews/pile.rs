@@ -913,7 +913,7 @@ impl Pile {
 
     /// `id`'s file left the stack: its slot shows `style` until the drag
     /// ends. A collapsed pile has no slot to show it in.
-    pub fn drag_out_begin(&self, id: &str, style: DragStyle, hovered: bool) {
+    pub fn drag_out_begin(&self, id: &str, style: DragStyle, hovered: bool, departing: bool) {
         let imp = self.imp();
         if imp.collapsed.get() {
             return;
@@ -922,11 +922,13 @@ impl Pile {
             return;
         };
         let now = self.drag_now();
+        let mut model = DragOut::new(style, now, self.reduced());
+        model.set_departing(departing);
         let mut drags = imp.drags.borrow_mut();
         drags.retain(|drag| drag.id != id);
         drags.push(FileDrag {
             id: id.to_owned(),
-            model: DragOut::new(style, now, self.reduced()),
+            model,
             began: now,
             hovered: hovered && !self.reduced(),
         });
@@ -986,18 +988,25 @@ impl Pile {
     pub fn drag_out_hover(&self, y: Option<f64>) {
         let imp = self.imp();
         let now = self.drag_now();
-        let Some((id, style)) = imp.drags.borrow_mut().iter_mut().find_map(|drag| {
-            drag.model.ended().is_none().then(|| {
-                drag.model.hover(y.is_some(), now);
-                (drag.id.clone(), drag.model.style())
+        let Some((id, style, was_hovering, hovering)) =
+            imp.drags.borrow_mut().iter_mut().find_map(|drag| {
+                drag.model.ended().is_none().then(|| {
+                    let was_hovering = drag.model.is_hovering();
+                    let hovering = drag.model.hover(y.is_some(), now);
+                    (drag.id.clone(), drag.model.style(), was_hovering, hovering)
+                })
             })
-        }) else {
+        else {
             return;
         };
+        if !hovering && !was_hovering {
+            return;
+        }
+        let y = hovering.then_some(y).flatten();
         if style != DragStyle::Dock
             && let Some(root) = self.card_root(&id)
         {
-            let (on, off) = if y.is_some() {
+            let (on, off) = if hovering {
                 ("drag-returning", "drag-imprint")
             } else {
                 ("drag-imprint", "drag-returning")

@@ -28,9 +28,10 @@ final class MiniPreviewDragOut {
     /// with its slot closed.
     var completed: (Bool) -> Void = { _ in }
 
-    init(artifactID: String, style: UInt32, reducedMotion: Bool) {
+    init(artifactID: String, style: UInt32, reducedMotion: Bool, departing: Bool = false) {
         self.artifactID = artifactID
         handle = captures_preview_drag_out_new_v1(style, Self.now, reducedMotion)
+        if departing, let handle { captures_preview_drag_out_set_departing_v1(handle, true) }
     }
 
     deinit {
@@ -55,11 +56,14 @@ final class MiniPreviewDragOut {
     }
 
     /// The file is back over its own stack (`over`) or left it: the card
-    /// eases back into view, or back into the style.
-    func hover(_ over: Bool) {
-        guard let handle, !ended else { return }
-        captures_preview_drag_out_hover_v1(handle, over, Self.now)
+    /// eases back into view, or back into the style. Returns whether the
+    /// card is now hovering back over its stack.
+    @discardableResult
+    func hover(_ over: Bool) -> Bool {
+        guard let handle, !ended else { return false }
+        let hovering = captures_preview_drag_out_hover_v1(handle, over, Self.now)
         tick()
+        return hovering
     }
 
     /// Stop at once (another drag began): settle as the drag ended.

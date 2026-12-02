@@ -555,6 +555,8 @@ enum Outcome {
     Saved(std::result::Result<(SavePlan, SavedExport), String>),
     Copied(std::result::Result<(Vec<u8>, Vec<u8>), String>),
     Failed(String),
+    /// `Job::Autosave` wrote the draft to disk.
+    DraftSaved,
     /// `Job::Flush` finished.
     Flushed,
     /// `Job::Import` added layers; the last one's ID.
@@ -1371,12 +1373,15 @@ fn spawn_worker(
                         )
                     }
                     Job::Autosave => {
-                        if let Err(error) = session.execute(Request::AutosaveDraft {
+                        match session.execute(Request::AutosaveDraft {
                             updated_at_ms: now_ms(),
                         }) {
-                            eprintln!("draft autosave failed: {error}");
+                            Ok(_) => Outcome::DraftSaved,
+                            Err(error) => {
+                                eprintln!("draft autosave failed: {error}");
+                                continue;
+                            }
                         }
-                        continue;
                     }
                     Job::Flush => {
                         if let Err(error) = session.execute(Request::AutosaveDraft {
@@ -2784,6 +2789,7 @@ impl Editor {
                         if let Some(target) = self.target.as_mut() {
                             target.record_saved(&saved);
                         }
+                        crate::previews::refresh_drag(&self.artifact_id);
                         self.set_notice(Some((text, false)));
                     }
                     Err(error) => self.set_notice(Some((error, true))),
@@ -2795,7 +2801,14 @@ impl Editor {
                 Ok(()) => self.set_notice(Some(("Copied image".into(), false))),
                 Err(error) => self.set_notice(Some((format!("Couldn’t copy: {error}"), true))),
             },
-            Outcome::Flushed => self.close_ready = self.closing,
+            Outcome::DraftSaved => {
+                crate::previews::refresh_drag(&self.artifact_id);
+                return;
+            }
+            Outcome::Flushed => {
+                crate::previews::refresh_drag(&self.artifact_id);
+                self.close_ready = self.closing;
+            }
             Outcome::Imported(..) => unreachable!("mapped to Presented above"),
             Outcome::Failed(error) => {
                 self.busy = false;

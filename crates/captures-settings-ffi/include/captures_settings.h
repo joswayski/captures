@@ -432,16 +432,19 @@ bool captures_preview_drag_sway_tick_v1(CapturesDragSway *sway, double dx, doubl
  * (chronological, up to capacity), the carried card's lift and from/to, and
  * returns whether it settled after release; then commit from -> to with
  * captures_preview_stack_move_v1. reorder_landing_v1 is a reorder already
- * let go at `to` (a file dropped back on the stack). While the file is back
- * over its stack, drag_out_hover_v1(true) shows the card again (false when
- * it leaves), and reorder_hovering_v1 opens the slot aim_v1 names (its home
- * slot once the file left) until release_v1 lands it or cancels. While the
- * card's file is out, set_slot_v1(pose.slot) before each frame hands its
- * closing slot to the reorder: leave that card out of closing_shift_v1
- * until the reorder ends. A host may stop ticking while drag_out_moving_v1
- * or reorder_moving_v1 is false (the pose or slot holds), until the next
- * hover, end, aim, pointer, set_slot or release. Calls on one handle must
- * never overlap; free each handle exactly once. */
+ * let go at `to` (a file dropped back on the stack). Call
+ * drag_out_set_departing_v1(true) when a drag starts with the pointer still
+ * over its stack so initial drop-target enter/over events keep playing the
+ * style until the first hover_v1(false) clears departure. Once back over its
+ * stack, drag_out_hover_v1(true) returns true and shows the card again (false
+ * while departing or once it leaves), and reorder_hovering_v1 opens the slot
+ * aim_v1 names (its home slot once the file left) until release_v1 lands it
+ * or cancels. While the card's file is out, set_slot_v1(pose.slot) before
+ * each frame hands its closing slot to the reorder: leave that card out of
+ * closing_shift_v1 until the reorder ends. A host may stop ticking while
+ * drag_out_moving_v1 or reorder_moving_v1 is false (the pose or slot holds),
+ * until the next hover, end, aim, pointer, set_slot or release. Calls on one
+ * handle must never overlap; free each handle exactly once. */
 typedef struct {
     double opacity, scale, media_blur, media_opacity, media_scale, fill_opacity,
         chrome_opacity, hairline, well, glyph, glyph_scale, slot;
@@ -451,7 +454,8 @@ CapturesPreviewDragOut *captures_preview_drag_out_new_v1(uint32_t style, double 
     bool reduced_motion);
 void captures_preview_drag_out_free_v1(CapturesPreviewDragOut *handle);
 void captures_preview_drag_out_end_v1(CapturesPreviewDragOut *handle, bool dropped, double now_ms);
-void captures_preview_drag_out_hover_v1(CapturesPreviewDragOut *handle, bool over, double now_ms);
+void captures_preview_drag_out_set_departing_v1(CapturesPreviewDragOut *handle, bool departing);
+bool captures_preview_drag_out_hover_v1(CapturesPreviewDragOut *handle, bool over, double now_ms);
 bool captures_preview_drag_out_pose_v1(const CapturesPreviewDragOut *handle, double now_ms,
     CapturesPreviewDragPose *output);
 bool captures_preview_drag_out_moving_v1(const CapturesPreviewDragOut *handle, double now_ms);

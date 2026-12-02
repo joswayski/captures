@@ -1318,8 +1318,24 @@ pub unsafe extern "C" fn captures_preview_drag_out_end_v1(
     }
 }
 
+/// Mark whether the drag started with the pointer still over its own stack
+/// (see `DragOut::set_departing`).
+/// # Safety
+/// Handle is live and exclusive, or null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn captures_preview_drag_out_set_departing_v1(
+    handle: *mut CapturesPreviewDragOut,
+    departing: bool,
+) {
+    // SAFETY: Caller guarantees null or exclusive live storage.
+    if let Some(handle) = unsafe { handle.as_mut() } {
+        handle.0.set_departing(departing);
+    }
+}
+
 /// The file came back over its own stack (`over`) or left it again (see
-/// `DragOut::hover`).
+/// `DragOut::hover`). Returns whether the card is now hovering back over
+/// its own stack.
 /// # Safety
 /// Handle is live and exclusive, or null.
 #[unsafe(no_mangle)]
@@ -1327,11 +1343,9 @@ pub unsafe extern "C" fn captures_preview_drag_out_hover_v1(
     handle: *mut CapturesPreviewDragOut,
     over: bool,
     now_ms: f64,
-) {
+) -> bool {
     // SAFETY: Caller guarantees null or exclusive live storage.
-    if let Some(handle) = unsafe { handle.as_mut() } {
-        handle.0.hover(over, now_ms);
-    }
+    unsafe { handle.as_mut() }.is_some_and(|handle| handle.0.hover(over, now_ms))
 }
 
 /// The pose at `now_ms`; returns whether the end has finished playing (the
@@ -2354,6 +2368,9 @@ mod tests {
         unsafe {
             // Dock (1): away, then a return plays out and finishes at rest.
             let drag = captures_preview_drag_out_new_v1(1, 0., false);
+            captures_preview_drag_out_set_departing_v1(drag, true);
+            assert!(!captures_preview_drag_out_hover_v1(drag, true, 20.));
+            assert!(!captures_preview_drag_out_hover_v1(drag, false, 60.));
             let mut pose = CapturesPreviewDragPose::default();
             // It moves while it leaves, holds once away, and moves again
             // once it ends.
@@ -2361,12 +2378,16 @@ mod tests {
             assert!(!captures_preview_drag_out_pose_v1(drag, 1_000., &mut pose));
             assert_eq!((pose.opacity, pose.slot), (0., 0.));
             assert!(!captures_preview_drag_out_moving_v1(drag, 1_000.));
-            captures_preview_drag_out_end_v1(drag, false, 1_000.);
-            assert!(captures_preview_drag_out_moving_v1(drag, 1_000.));
-            assert!(!captures_preview_drag_out_moving_v1(null(), 1_000.));
-            assert!(captures_preview_drag_out_pose_v1(drag, 5_000., &mut pose));
+            assert!(captures_preview_drag_out_hover_v1(drag, true, 1_000.));
+            assert!(!captures_preview_drag_out_hover_v1(drag, false, 2_000.));
+            captures_preview_drag_out_end_v1(drag, false, 3_000.);
+            assert!(captures_preview_drag_out_moving_v1(drag, 3_000.));
+            assert!(!captures_preview_drag_out_moving_v1(null(), 3_000.));
+            assert!(captures_preview_drag_out_pose_v1(drag, 7_000., &mut pose));
             assert_eq!(pose, CardPose::REST.into());
             captures_preview_drag_out_free_v1(drag);
+            captures_preview_drag_out_set_departing_v1(null_mut(), true);
+            assert!(!captures_preview_drag_out_hover_v1(null_mut(), true, 0.));
             // Unknown styles are the dock, the default.
             let unknown = captures_preview_drag_out_new_v1(99, 0., true);
             captures_preview_drag_out_pose_v1(unknown, 0., &mut pose);

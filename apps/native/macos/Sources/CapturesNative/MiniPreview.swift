@@ -3943,8 +3943,9 @@ final class MiniPreviewController {
     private func beginDragOut(_ artifactID: String) {
         dragOut?.finish()
         let generation = cardGenerations[artifactID]
+        let departing = panel?.frame.contains(NSEvent.mouseLocation) ?? false
         let drag = MiniPreviewDragOut(artifactID: artifactID, style: settings.dragStyleCode,
-                                      reducedMotion: NativeMotion.reduceMotion)
+                                      reducedMotion: NativeMotion.reduceMotion, departing: departing)
         drag.apply = { [weak self] pose in
             guard let self, self.cardGenerations[artifactID] == generation else { return }
             self.panel?.previewView.setDragOut(artifactID, pose: pose)
@@ -3968,8 +3969,8 @@ final class MiniPreviewController {
     /// it (nil): the card shows again in the slot it would land in.
     private func hoverDragOut(at point: NSPoint?) {
         guard let drag = dragOut else { return }
-        drag.hover(point != nil)
-        panel?.previewView.hoverDragOut(drag.artifactID, at: point)
+        let hovering = drag.hover(point != nil)
+        panel?.previewView.hoverDragOut(drag.artifactID, at: hovering ? point : nil)
     }
 
     /// Returns whether this card's drag style was playing.

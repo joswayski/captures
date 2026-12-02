@@ -503,8 +503,10 @@ fn reorder_cards(state: &Rc<State>) {
             current.card.image.set_cursor_from_name(Some("grab"));
             state.pile.reorder_cancel();
             let (card, hot) = (current.card.clone(), current.in_card);
+            let departing = (0.0..=f64::from(state.pile.width())).contains(&x)
+                && (0.0..=f64::from(state.pile.height())).contains(&y);
             drop(press);
-            state.hand_off(gesture, &card, hot, (dx, dy));
+            state.hand_off(gesture, &card, hot, (dx, dy), departing);
         }
     });
     let weak = Rc::downgrade(state);
@@ -631,7 +633,7 @@ impl Previews {
         pile.set_drag_clock(Some(0.));
         card.held.set(true);
         card.refresh();
-        pile.drag_out_begin(&card.entry.id, style, false);
+        pile.drag_out_begin(&card.entry.id, style, false, false);
         pile.set_drag_clock(Some(at));
         if kind == "close" {
             pile.drag_out_end(&card.entry.id, DragEnd::Dropped);
@@ -672,7 +674,7 @@ impl State {
     /// A card's file left the stack: its slot shows the drag style from
     /// the settings saved now, so a Preferences change applies to the
     /// next drag.
-    fn file_drag_began(&self, card: &Rc<Card>) {
+    fn file_drag_began(&self, card: &Rc<Card>, departing: bool) {
         crate::live::file_drag(true);
         self.self_drop.set(None);
         let style = captures_settings::load(&self.settings_file)
@@ -683,7 +685,8 @@ impl State {
         card.root.remove_css_class("capture-highlight");
         card.held.set(true);
         card.refresh();
-        self.pile.drag_out_begin(&card.entry.id, style, hovered);
+        self.pile
+            .drag_out_begin(&card.entry.id, style, hovered, departing);
     }
 
     /// An accepted copy elsewhere lets the card go once its slot has
@@ -727,6 +730,7 @@ impl State {
         card: &Rc<Card>,
         (hot_x, hot_y): (f64, f64),
         (dx, dy): (f64, f64),
+        departing: bool,
     ) {
         let (Some(surface), Some(device)) = (self.window.surface(), gesture.device()) else {
             return;
@@ -740,7 +744,7 @@ impl State {
         };
         let still = gtk::WidgetPaintable::new(Some(&card.image)).current_image();
         gtk::DragIcon::set_from_paintable(&drag, &still, hot_x as i32, hot_y as i32);
-        self.file_drag_began(card);
+        self.file_drag_began(card, departing);
         let done = Rc::new(Cell::new(false));
         let (weak, weak_card, ended) = (Rc::downgrade(self), Rc::downgrade(card), done.clone());
         drag.connect_dnd_finished(move |drag| {
@@ -1313,7 +1317,7 @@ impl State {
             let still = gtk::WidgetPaintable::new(Some(&card.image)).current_image();
             let (x, y) = grab.get();
             source.set_icon(Some(&still), x as i32, y as i32);
-            state.file_drag_began(&card);
+            state.file_drag_began(&card, true);
         });
         let cancelled = Rc::new(Cell::new(false));
         let flag = cancelled.clone();
