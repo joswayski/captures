@@ -2503,7 +2503,13 @@ impl Editor {
     fn export_changed(&mut self) {
         self.relayout = true;
         self.nodes[self.bar].dirty = true;
-        for target in [Target::Save, Target::SaveAsNew, Target::Copy] {
+        // Export settings shows the format · size · estimate summary.
+        for target in [
+            Target::Save,
+            Target::SaveAsNew,
+            Target::Copy,
+            Target::ExportSettings,
+        ] {
             let base = self.layered(target).base;
             self.nodes[base].dirty = true;
         }
