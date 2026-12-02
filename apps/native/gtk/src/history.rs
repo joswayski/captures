@@ -102,6 +102,9 @@ struct State {
     confirming_all: RefCell<Option<glib::SourceId>>,
     deleting_all: Cell<bool>,
     card_errors: RefCell<HashMap<String, String>>,
+    card_busy: RefCell<HashMap<String, CardAction>>,
+    card_done: RefCell<HashMap<String, (CardAction, glib::SourceId)>>,
+    selected: RefCell<Option<String>>,
     model: gtk::StringList,
     header: Header,
     toolbar: Toolbar,
@@ -159,6 +162,9 @@ pub fn build(
         confirming_all: RefCell::default(),
         deleting_all: Cell::new(false),
         card_errors: RefCell::default(),
+        card_busy: RefCell::default(),
+        card_done: RefCell::default(),
+        selected: RefCell::default(),
         model: model.clone(),
         header: Header::new(),
         toolbar: Toolbar::new(),
@@ -246,23 +252,31 @@ pub fn build(
     window.connect_realize(|w| crate::capture_bar::point_at_buttons(w.upcast_ref()));
     // Escape backs out of an armed Delete, Delete all or recovery Discard
     // before its four seconds run out, as the macOS History does.
+    // Ctrl+C copies the focused or selected screenshot card.
     let keys = gtk::EventControllerKey::new();
     let weak = Rc::downgrade(&state);
+    let weak_window = window.downgrade();
     keys.connect_key_pressed(move |_, key, _, modifiers| {
-        if key != gdk::Key::Escape
-            || modifiers.intersects(
-                gdk::ModifierType::CONTROL_MASK
-                    | gdk::ModifierType::SHIFT_MASK
-                    | gdk::ModifierType::ALT_MASK
-                    | gdk::ModifierType::SUPER_MASK,
+        let disallowed = gdk::ModifierType::ALT_MASK | gdk::ModifierType::SUPER_MASK;
+        if key == gdk::Key::Escape
+            && !modifiers.intersects(
+                gdk::ModifierType::CONTROL_MASK | gdk::ModifierType::SHIFT_MASK | disallowed,
             )
         {
-            return glib::Propagation::Proceed;
+            return match weak.upgrade() {
+                Some(state) if state.cancel_confirmations() => glib::Propagation::Stop,
+                _ => glib::Propagation::Proceed,
+            };
         }
-        match weak.upgrade() {
-            Some(state) if state.cancel_confirmations() => glib::Propagation::Stop,
-            _ => glib::Propagation::Proceed,
+        if (key == gdk::Key::c || key == gdk::Key::C)
+            && modifiers.contains(gdk::ModifierType::CONTROL_MASK)
+            && !modifiers.intersects(disallowed)
+            && let (Some(state), Some(window)) = (weak.upgrade(), weak_window.upgrade())
+            && state.copy_selected(&window)
+        {
+            return glib::Propagation::Stop;
         }
+        glib::Propagation::Proceed
     });
     window.add_controller(keys);
 
@@ -564,6 +578,70 @@ impl State {
             card.restyle(self);
             true
         });
+    }
+
+    fn clear_card_done(&self, id: &str) {
+        if let Some((_, timer)) = self.card_done.borrow_mut().remove(id) {
+            timer.remove();
+        }
+    }
+
+    fn set_card_done(self: &Rc<Self>, id: &str, action: CardAction) {
+        self.clear_card_done(id);
+        let key = id.to_owned();
+        let weak = Rc::downgrade(self);
+        let timer = glib::timeout_add_local_once(
+            std::time::Duration::from_millis(history_view::ACTION_FEEDBACK_MS),
+            move || {
+                if let Some(state) = weak.upgrade() {
+                    state.card_done.borrow_mut().remove(&key);
+                    state.restyle_cards();
+                }
+            },
+        );
+        self.card_done
+            .borrow_mut()
+            .insert(id.to_owned(), (action, timer));
+        self.restyle_cards();
+    }
+
+    /// Copy the focused or last-selected screenshot card (Ctrl+C).
+    fn copy_selected(self: &Rc<Self>, window: &gtk::ApplicationWindow) -> bool {
+        let focused_id = gtk::prelude::GtkWindowExt::focus(window).and_then(|focus| {
+            self.cards.borrow().iter().find_map(|weak| {
+                let card = weak.upgrade()?;
+                let id = card.id.borrow();
+                (!id.is_empty() && (focus == card.root || focus.is_ancestor(&card.root)))
+                    .then(|| id.clone())
+            })
+        });
+        let id = focused_id.or_else(|| {
+            let selected = self.selected.borrow().clone()?;
+            let items = self.items.borrow();
+            let shown = self.shown.borrow();
+            shown
+                .iter()
+                .any(|&i| items[i].entry.id == selected)
+                .then_some(selected)
+        });
+        let Some(id) = id else {
+            return false;
+        };
+        let target = self
+            .items
+            .borrow()
+            .iter()
+            .find(|item| item.entry.id == id)
+            .filter(|item| item.card.menu.contains(&CardAction::Copy))
+            .map(|item| item.entry.clone());
+        let Some(entry) = target else {
+            return false;
+        };
+        if self.card_busy.borrow().contains_key(&entry.id) {
+            return true;
+        }
+        run_action(self, &entry, CardAction::Copy);
+        true
     }
 
     /// Disarm every pending two-step confirmation; false when none was armed.
@@ -1264,7 +1342,8 @@ struct CardView {
     date: gtk::Label,
     details: gtk::Label,
     warning: gtk::Label,
-    actions: [(gtk::Button, Icon, gtk::Label); 2],
+    actions: [(gtk::Button, Icon, gtk::Label); history_view::MAX_CARD_ACTIONS],
+    action_size_group: gtk::SizeGroup,
     action_kinds: RefCell<Vec<CardAction>>,
     error: gtk::Label,
     /// A thumbnail request is in flight.
@@ -1315,9 +1394,10 @@ impl CardView {
         let warning = label("", "history-warning");
         let actions_box = gtk::Box::new(gtk::Orientation::Horizontal, 6);
         actions_box.add_css_class("history-actions");
-        actions_box.set_homogeneous(true);
+        let action_size_group = gtk::SizeGroup::new(gtk::SizeGroupMode::Horizontal);
         let actions = [
             icon_button("edit", "Edit", &["ui-btn", "primary"]),
+            icon_button("copy", "Copy", &["ui-btn"]),
             icon_button("restore", "Restore", &["ui-btn"]),
         ];
         for (button, _, text) in &actions {
@@ -1346,6 +1426,7 @@ impl CardView {
             details,
             warning,
             actions,
+            action_size_group,
             action_kinds: RefCell::default(),
             error,
             loading: Cell::new(false),
@@ -1366,13 +1447,24 @@ impl CardView {
             }
         };
         let with = Rc::new(with);
-        for slot in 0..2 {
+        // Track the last interacted card so Ctrl+C works even after clicking
+        // the card body rather than focusing a button.
+        let select = gtk::GestureClick::new();
+        select.set_propagation_phase(gtk::PropagationPhase::Capture);
+        let on_select = with.clone();
+        select.connect_pressed(move |_, _, _, _| {
+            on_select(&|state, _, entry| {
+                *state.selected.borrow_mut() = Some(entry.id);
+            });
+        });
+        self.root.add_controller(select);
+        for (slot, (button, _, _)) in self.actions.iter().enumerate() {
             let with = with.clone();
-            self.actions[slot].0.connect_clicked(move |_| {
+            button.connect_clicked(move |_| {
                 with(&|state, card, entry| {
                     let action = card.action_kinds.borrow().get(slot).copied();
                     if let Some(action) = action {
-                        run_action(state, card, &entry, action);
+                        run_action(state, &entry, action);
                     }
                 });
             });
@@ -1381,7 +1473,7 @@ impl CardView {
         self.open.connect_clicked(move |_| {
             open(&|state, card, entry| {
                 if !card.action_kinds.borrow().is_empty() {
-                    run_action(state, card, &entry, CardAction::Edit);
+                    run_action(state, &entry, CardAction::Edit);
                 }
             });
         });
@@ -1447,6 +1539,19 @@ impl CardView {
         self.open.add_controller(drag);
     }
 
+    fn set_in_size_group(&self, button: &gtk::Button, grouped: bool) {
+        let present = self
+            .action_size_group
+            .widgets()
+            .iter()
+            .any(|widget| widget == button.upcast_ref::<gtk::Widget>());
+        if grouped && !present {
+            self.action_size_group.add_widget(button);
+        } else if !grouped && present {
+            self.action_size_group.remove_widget(button);
+        }
+    }
+
     fn bind(self: &Rc<Self>, state: &Rc<State>, item: &Item) {
         let card = &item.card;
         let previous = self.id.replace(item.entry.id.clone());
@@ -1464,7 +1569,6 @@ impl CardView {
         set_class(&self.wrap, "history-image-missing", card.missing);
         self.thumbnail
             .update_property(&[gtk::accessible::Property::Label(card.image_label)]);
-        self.open.set_sensitive(card.open_label.is_some());
         self.open
             .update_property(&[gtk::accessible::Property::Label(
                 card.open_label.unwrap_or(card.image_label),
@@ -1472,19 +1576,20 @@ impl CardView {
         *self.action_kinds.borrow_mut() = card.actions.clone();
         let actions_box = self.actions[0].0.parent().expect("actions box");
         actions_box.set_visible(!card.actions.is_empty());
-        for (slot, (button, icon, text)) in self.actions.iter().enumerate() {
-            let Some(action) = card.actions.get(slot) else {
+        for (slot, (button, _, text)) in self.actions.iter().enumerate() {
+            let Some(&action) = card.actions.get(slot) else {
+                button.set_visible(false);
+                self.set_in_size_group(button, false);
                 continue;
             };
-            text.set_label(action.label());
-            // Copy and Show in Folder are text-only, as shipping.
-            icon.set_visible(action.icon().is_some());
-            if let Some(name) = action.icon() {
-                icon.set_name(name);
-            }
+            button.set_visible(true);
+            let icon_only = action.icon_only();
+            button.set_hexpand(!icon_only);
+            set_class(button, "icon-only", icon_only);
+            text.set_visible(!icon_only);
+            self.set_in_size_group(button, !icon_only);
             button.set_tooltip_text(action.tooltip());
-            button.update_property(&[gtk::accessible::Property::Label(action.label())]);
-            set_class(button, "primary", slot == 0);
+            set_class(button, "primary", action == CardAction::Edit);
         }
         self.restyle(state);
     }
@@ -1522,7 +1627,7 @@ impl CardView {
             });
     }
 
-    /// Delete confirmation and inline errors, which change without rebinding.
+    /// Busy/done action feedback, delete confirmation, and inline errors.
     fn restyle(&self, state: &State) {
         let id = self.id.borrow();
         let Some(card) = state
@@ -1534,6 +1639,45 @@ impl CardView {
         else {
             return;
         };
+        let busy = state.card_busy.borrow().get(&*id).copied();
+        let done = state
+            .card_done
+            .borrow()
+            .get(&*id)
+            .map(|(action, _)| *action);
+        let idle = busy.is_none();
+        self.open.set_sensitive(idle && card.open_label.is_some());
+        self.delete.set_sensitive(idle);
+        for (slot, (button, icon, text)) in self.actions.iter().enumerate() {
+            let Some(&action) = card.actions.get(slot) else {
+                continue;
+            };
+            let is_done = done == Some(action) && action.done_label().is_some();
+            let is_busy = busy == Some(action);
+            let label = if is_done {
+                action.done_label().unwrap()
+            } else if is_busy {
+                action.busy_label()
+            } else {
+                action.label()
+            };
+            let icon_name = if is_done {
+                Some("check")
+            } else {
+                action
+                    .icon()
+                    .filter(|_| !(is_busy && action == CardAction::SaveFile))
+            };
+            icon.set_visible(icon_name.is_some());
+            if let Some(name) = icon_name {
+                icon.set_name(name);
+            }
+            if !action.icon_only() {
+                text.set_label(label);
+            }
+            button.update_property(&[gtk::accessible::Property::Label(label)]);
+            button.set_sensitive(idle);
+        }
         let confirming = state
             .confirming
             .borrow()
@@ -1581,30 +1725,22 @@ impl CardView {
             if let Some(label) = button.child().and_downcast::<gtk::Label>() {
                 label.set_xalign(0.);
             }
-            let (weak_state, weak_card) = (Rc::downgrade(state), Rc::downgrade(self));
+            let weak_state = Rc::downgrade(state);
             let entry = entry.clone();
             let popover = menu.downgrade();
             button.connect_clicked(move |_| {
                 if let Some(menu) = popover.upgrade() {
                     menu.popdown();
                 }
-                let (Some(state), Some(card)) = (weak_state.upgrade(), weak_card.upgrade()) else {
+                let Some(state) = weak_state.upgrade() else {
                     return;
                 };
-                run_action(&state, &card, &entry, action);
+                run_action(&state, &entry, action);
             });
             menu_box.append(&button);
         }
         menu.set_pointing_to(Some(&gdk::Rectangle::new(x as i32, y as i32, 1, 1)));
         menu.popup();
-    }
-
-    fn fail(&self, state: &State, error: String) {
-        state
-            .card_errors
-            .borrow_mut()
-            .insert(self.id.borrow().clone(), error);
-        self.restyle(state);
     }
 }
 
@@ -1656,28 +1792,62 @@ pub fn media_path(root: &Path, entry: &HistoryEntry) -> PathBuf {
     }
 }
 
-fn run_action(state: &Rc<State>, card: &Rc<CardView>, entry: &HistoryEntry, action: CardAction) {
+fn run_action(state: &Rc<State>, entry: &HistoryEntry, action: CardAction) {
+    if state.card_busy.borrow().contains_key(&entry.id) {
+        return;
+    }
+    *state.selected.borrow_mut() = Some(entry.id.clone());
     state.card_errors.borrow_mut().remove(&entry.id);
-    card.restyle(state);
+    state.restyle_cards();
     match action {
         CardAction::Edit => (state.actions.edit)(entry),
-        CardAction::Restore => (state.actions.restore)(entry),
+        CardAction::Restore => {
+            (state.actions.restore)(entry);
+            state.set_card_done(&entry.id, CardAction::Restore);
+        }
         CardAction::Copy => {
             let path = media_path(&state.root, entry);
-            let weak = Rc::downgrade(card);
+            let id = entry.id.clone();
+            state.clear_card_done(&id);
+            state.card_busy.borrow_mut().insert(id.clone(), action);
+            state.restyle_cards();
             let weak_state = Rc::downgrade(state);
             glib::spawn_future_local(async move {
-                let texture = gio::spawn_blocking(move || {
-                    gdk::Texture::from_filename(&path).map_err(|e| e.to_string())
-                })
-                .await
-                .unwrap_or_else(|_| Err("the copy worker stopped".into()));
-                let (Some(card), Some(state)) = (weak.upgrade(), weak_state.upgrade()) else {
+                // Prefer the shared arboard path (works on X11 and wlroots
+                // Wayland without an input serial and updates the preview
+                // stack's clipboard chip), falling back to GDK's clipboard on
+                // compositors without wlr-data-control.
+                let copied = match crate::capture::copy_image(path.clone()).await {
+                    Ok(_) => Ok(()),
+                    Err(arboard_error) => {
+                        let texture = gio::spawn_blocking(move || {
+                            gdk::Texture::from_filename(&path).map_err(|e| e.to_string())
+                        })
+                        .await
+                        .unwrap_or_else(|_| Err("the copy worker stopped".into()));
+                        match (texture, gdk::Display::default()) {
+                            (Ok(texture), Some(display)) => {
+                                display.clipboard().set_texture(&texture);
+                                Ok(())
+                            }
+                            (Err(error), _) => Err(error),
+                            (Ok(_), None) => Err(arboard_error),
+                        }
+                    }
+                };
+                let Some(state) = weak_state.upgrade() else {
                     return;
                 };
-                match texture {
-                    Ok(texture) => card.root.clipboard().set_texture(&texture),
-                    Err(error) => card.fail(&state, format!("Couldn’t copy the image: {error}")),
+                state.card_busy.borrow_mut().remove(&id);
+                match copied {
+                    Ok(()) => state.set_card_done(&id, CardAction::Copy),
+                    Err(error) => {
+                        state
+                            .card_errors
+                            .borrow_mut()
+                            .insert(id, format!("Couldn’t copy the image: {error}"));
+                        state.restyle_cards();
+                    }
                 }
             });
         }
@@ -1691,43 +1861,38 @@ fn run_action(state: &Rc<State>, card: &Rc<CardView>, entry: &HistoryEntry, acti
             let request = if action == CardAction::SaveImage {
                 captures_app::Request::SaveScreenshot {
                     root,
-                    id,
+                    id: id.clone(),
                     directory,
                     format,
                 }
             } else {
                 captures_app::Request::SaveRecording {
                     root,
-                    id,
+                    id: id.clone(),
                     directory,
                 }
             };
-            let slot = card.action_kinds.borrow().iter().position(|a| *a == action);
-            let busy = slot.map(|slot| card.actions[slot].clone());
-            if let Some((button, _, text)) = &busy {
-                button.set_sensitive(false);
-                text.set_label(action.busy_label());
-            }
-            let weak = Rc::downgrade(card);
+            state.clear_card_done(&id);
+            state.card_busy.borrow_mut().insert(id.clone(), action);
+            state.restyle_cards();
             let weak_state = Rc::downgrade(state);
             glib::spawn_future_local(async move {
                 let result = gio::spawn_blocking(move || captures_app::execute(request))
                     .await
                     .map_err(|_| "the save worker stopped".to_owned())
                     .and_then(|result| result.map_err(|error| error.to_string()));
-                if let Some((button, _, text)) = &busy {
-                    button.set_sensitive(true);
-                    text.set_label(action.label());
-                }
                 let Some(state) = weak_state.upgrade() else {
                     return;
                 };
+                state.card_busy.borrow_mut().remove(&id);
                 match result {
                     Ok(_) => state.reload(),
                     Err(error) => {
-                        if let Some(card) = weak.upgrade() {
-                            card.fail(&state, format!("Couldn’t save: {error}"));
-                        }
+                        state
+                            .card_errors
+                            .borrow_mut()
+                            .insert(id, format!("Couldn’t save: {error}"));
+                        state.restyle_cards();
                     }
                 }
             });

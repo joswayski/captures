@@ -77,10 +77,16 @@ final class HistoryClearTests: XCTestCase {
         XCTAssertEqual(copy.label(.saveFile), "Save file")
         XCTAssertEqual(copy.busyLabel(.edit), "Opening…")
         XCTAssertEqual(copy.confirmTimeout, 4, accuracy: 0.001)
+        XCTAssertEqual(copy.label(.copy), "Copy")
+        XCTAssertEqual(copy.busyLabel(.copy), "Copying…")
+        XCTAssertEqual(copy.doneLabel(.copy), "Copied")
+        XCTAssertEqual(copy.tooltip(.copy), "Copy image to clipboard")
+        XCTAssertFalse(copy.isIconOnly(.copy))
         XCTAssertEqual(copy.label(.restore), "Restore")
         XCTAssertEqual(copy.busyLabel(.restore), "Restoring…")
         XCTAssertEqual(copy.doneLabel(.restore), "Restored")
         XCTAssertEqual(copy.tooltip(.restore), "Bring this screenshot back as a floating preview")
+        XCTAssertTrue(copy.isIconOnly(.restore))
         XCTAssertNil(copy.doneLabel(.saveFile))
         XCTAssertEqual(copy.tooltip(.saveFile), "Save a permanent copy to your Captures folder")
         XCTAssertEqual(copy.feedbackDuration, 2.5, accuracy: 0.001)
@@ -170,7 +176,9 @@ final class HistoryClearTests: XCTestCase {
 
             try button("Screenshots 2").performClick(nil)
             try waitUntil { grid.numberOfRows == 2 }
-            XCTAssertEqual(actions(0), ["Edit", "Restore"], "shipping screenshot cards offer Restore")
+            XCTAssertEqual(actions(0), ["Edit", "Copy", ""], "screenshot cards offer Edit, Copy, and icon-only Restore")
+            XCTAssertEqual(grid.card(at: 0)?.actionButtons.filter { !$0.isHidden }.compactMap { $0.accessibilityLabel() },
+                           ["Edit", "Copy", "Restore"])
             grid.selectRowIndexes([1], byExtendingSelection: false)
             XCTAssertEqual(grid.selectedRow, 1)
             XCTAssertTrue(try XCTUnwrap(grid.card(at: 1)).selected)
@@ -464,43 +472,48 @@ final class HistoryClearTests: XCTestCase {
         window.makeKeyAndOrderFront(nil)
         let grid = try historyGrid(root)
         try waitUntil { grid.numberOfRows == 2 && grid.visibleCards.count == 2 }
-        func restoreTitle() -> String? { grid.card(at: 0)?.actionButtons[1].title }
-        func clickRestore() throws { try XCTUnwrap(grid.card(at: 0)).actionButtons[1].performClick(nil) }
+        func restoreLabel() -> String? { grid.card(at: 0)?.actionButtons[2].accessibilityLabel() }
+        func clickRestore() throws { try XCTUnwrap(grid.card(at: 0)).actionButtons[2].performClick(nil) }
         XCTAssertEqual(grid.card(at: 0)?.artifactID, "item-0")
-        XCTAssertEqual(restoreTitle(), "Restore")
-        XCTAssertEqual(grid.card(at: 0)?.actionButtons[1].toolTip, "Bring this screenshot back as a floating preview")
+        XCTAssertEqual(grid.card(at: 0)?.actionButtons[1].title, "Copy")
+        XCTAssertEqual(grid.card(at: 0)?.actionButtons[1].toolTip, "Copy image to clipboard")
+        XCTAssertEqual(grid.card(at: 0)?.actionButtons[2].title, "", "Restore renders as a compact icon button")
+        XCTAssertEqual(restoreLabel(), "Restore")
+        XCTAssertEqual(grid.card(at: 0)?.actionButtons[2].toolTip, "Bring this screenshot back as a floating preview")
         XCTAssertEqual(grid.card(at: 1)?.actionButtons.filter { !$0.isHidden }.map(\.title) ?? [], ["Edit", "Save file"],
-                       "recordings never offer Restore")
+                       "recordings never offer Copy or Restore")
         XCTAssertTrue(previews.presentedArtifactIDs.isEmpty)
 
         try clickRestore()
-        try waitUntil { previews.decodedArtifactIDs == ["item-0"] && restoreTitle() == "Restored" }
+        try waitUntil { previews.decodedArtifactIDs == ["item-0"] && restoreLabel() == "Restored" }
+        XCTAssertEqual(grid.card(at: 0)?.actionButtons[2].glyph, .check)
         XCTAssertTrue(previews.isPanelVisible)
         XCTAssertFalse(previews.isClipboardCurrent(for: "item-0"), "Restore never copies")
         // "✓ Restored" reverts after the shipping 2.5 s.
-        try waitUntil { restoreTitle() == "Restore" }
+        try waitUntil { restoreLabel() == "Restore" }
+        XCTAssertEqual(grid.card(at: 0)?.actionButtons[2].glyph, .restore)
 
         // Already showing: no duplicate or reorder, but still confirmed.
         try clickRestore()
-        try waitUntil { restoreTitle() == "Restored" }
+        try waitUntil { restoreLabel() == "Restored" }
         XCTAssertEqual(previews.presentedArtifactIDs, ["item-0"])
 
         // An unreadable preview reports the error on its card, like shipping's
         // `.history-card-error`, and leaves no preview behind.
         previews.dismiss("item-0")
-        let actionsTop = try XCTUnwrap(grid.card(at: 0)).actionButtons[1].frame.minY
+        let actionsTop = try XCTUnwrap(grid.card(at: 0)).actionButtons[2].frame.minY
         let baseHeight = try XCTUnwrap(grid.card(at: 0)).frame.height
         loader.setFailing(true)
         try clickRestore()
-        try waitUntil { restoreTitle() == "Restore" && grid.card(at: 0)?.errorBox.isHidden == false }
+        try waitUntil { restoreLabel() == "Restore" && grid.card(at: 0)?.errorBox.isHidden == false }
         let failed = try XCTUnwrap(grid.card(at: 0))
         XCTAssertFalse(failed.errorLabel.stringValue.isEmpty)
         XCTAssertFalse(root.subviews.contains {
             ($0 as? NSTextField)?.stringValue.hasPrefix("Couldn’t restore screenshot") == true
         }, "the workspace status line stays clear")
         XCTAssertGreaterThan(failed.frame.height, baseHeight, "the error grows its row")
-        XCTAssertEqual(failed.actionButtons[1].frame.minY, actionsTop, accuracy: 0.5)
-        XCTAssertGreaterThanOrEqual(failed.errorBox.frame.minY, failed.actionButtons[1].frame.maxY)
+        XCTAssertEqual(failed.actionButtons[2].frame.minY, actionsTop, accuracy: 0.5)
+        XCTAssertGreaterThanOrEqual(failed.errorBox.frame.minY, failed.actionButtons[2].frame.maxY)
         XCTAssertLessThanOrEqual(failed.errorBox.frame.maxY, failed.frame.height)
         let sibling = try XCTUnwrap(grid.card(at: 1))
         XCTAssertEqual(sibling.frame.height, failed.frame.height, accuracy: 0.5,
@@ -510,10 +523,64 @@ final class HistoryClearTests: XCTestCase {
         // The next action on that card clears it.
         loader.setFailing(false)
         try clickRestore()
-        try waitUntil { restoreTitle() == "Restored" && grid.card(at: 0)?.errorBox.isHidden == true }
+        try waitUntil { restoreLabel() == "Restored" && grid.card(at: 0)?.errorBox.isHidden == true }
         XCTAssertEqual(try XCTUnwrap(grid.card(at: 0)).frame.height, baseHeight, accuracy: 0.5)
         XCTAssertEqual(transport.saveCount, 0)
         XCTAssertEqual(transport.deletedIDs, [], "Restore never changes History")
+    }
+
+    func testCopyButtonAndCommandCCopyScreenshotImageWithFeedback() throws {
+        _ = NSApplication.shared
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let image = PreviewView.fixtureImage(scale: 1)
+        let png = try XCTUnwrap(NSBitmapImageRep(cgImage: image).representation(using: .png, properties: [:]))
+        let path = directory.appendingPathComponent("fixture.png")
+        try png.write(to: path)
+        let frame = NSRect(x: 0, y: 0, width: 1000, height: 600)
+        let window = NSWindow(contentRect: frame, styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        defer { window.close() }
+        let root = Surface(frame: frame); window.contentView = root
+        let tokens = try XCTUnwrap(Tokens.variants["light-mustard"])
+        let transport = HistoryTransport(path: path.path, width: image.width, height: image.height,
+            failPartway: false, kinds: ["screenshot", "video"])
+        let controller = LiveCaptureController(root: root, window: window, tokens: tokens,
+            historyRoot: directory.path, settingsPath: nil, transport: transport,
+            recoveryWorker: EmptyRecoveryWorker())
+        defer { withExtendedLifetime(controller) {} }
+        window.makeKeyAndOrderFront(nil)
+        let grid = try historyGrid(root)
+        try waitUntil { grid.numberOfRows == 2 && grid.visibleCards.count == 2 }
+        root.layoutSubtreeIfNeeded()
+
+        let screenshot = try XCTUnwrap(grid.card(at: 0))
+        let copyButton = screenshot.actionButtons[1]
+        let restoreButton = screenshot.actionButtons[2]
+        XCTAssertEqual(copyButton.title, "Copy")
+        XCTAssertEqual(copyButton.glyph, .copy)
+        XCTAssertEqual(restoreButton.frame.width, restoreButton.frame.height, accuracy: 0.5,
+                       "Restore renders as a square icon button")
+        XCTAssertEqual(screenshot.actionButtons[0].frame.width, copyButton.frame.width, accuracy: 0.5,
+                       "Edit and Copy share the remaining width equally")
+
+        NSPasteboard.general.clearContents()
+        copyButton.performClick(nil)
+        try waitUntil { copyButton.title == "Copied" && copyButton.glyph == .check }
+        XCTAssertEqual(NSPasteboard.general.data(forType: .png), png)
+        try waitUntil { copyButton.title == "Copy" && copyButton.glyph == .copy }
+
+        // Cmd+C / Edit -> Copy validates only for screenshot cards and copies the selected one.
+        let copyMenuItem = NSMenuItem(title: "Copy", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
+        grid.selectRowIndexes([1], byExtendingSelection: false)
+        XCTAssertFalse(grid.validateMenuItem(copyMenuItem), "recordings are not copyable with Cmd+C")
+        grid.selectRowIndexes([0], byExtendingSelection: false)
+        XCTAssertTrue(grid.validateMenuItem(copyMenuItem))
+        NSPasteboard.general.clearContents()
+        grid.copy(nil)
+        try waitUntil { copyButton.title == "Copied" }
+        XCTAssertEqual(NSPasteboard.general.data(forType: .png), png)
     }
 
     func testEditRestoresTheFloatingPreviewBeforeOpeningTheEditor() throws {
@@ -553,7 +620,8 @@ final class HistoryClearTests: XCTestCase {
         edit.performClick(nil)
         try waitUntil { previews.decodedArtifactIDs == ["item-0"] }
         XCTAssertTrue(previews.isPanelVisible)
-        XCTAssertEqual(grid.card(at: 0)?.actionButtons[1].title, "Restore")
+        XCTAssertEqual(grid.card(at: 0)?.actionButtons[1].title, "Copy")
+        XCTAssertEqual(grid.card(at: 0)?.actionButtons[2].accessibilityLabel(), "Restore")
         XCTAssertFalse(previews.isClipboardCurrent(for: "item-0"))
         XCTAssertEqual(transport.deletedIDs, [], "Edit never changes History")
     }

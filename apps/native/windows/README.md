@@ -24,14 +24,16 @@ History thumbnail carries the capture's file into another app like shipping's
 copy only, with the 284 × 160 preview as the drag image (`src/drag.rs`, shared
 with mini previews; the file comes from the shared `PreparePreviewDrag` export). A right-click
 (or Shift+F10 / the Menu key on a focused card) opens the card's native menu
-from the shared `history_view` list, as GTK and macOS do: Edit, Restore, Copy
-image (PNG and `CF_DIB`), Save image (the Captures folder in the screenshot
-format, like macOS) and Show in Folder for screenshots; Edit and Save file or Show
-in Folder for recordings. Cards show the macOS and GTK tooltips after the
+from the shared `history_view` list, as GTK and macOS do: Edit, Copy (PNG and
+`CF_DIB`), Restore, Save image (the Captures folder in the screenshot format,
+like macOS) and Show in Folder for screenshots; Edit and Save file or Show in
+Folder for recordings. Screenshot cards show Edit, Copy (with brief "Copied"
+confirmation) and a compact icon-only Restore button, and `Ctrl+C` copies the
+focused screenshot card. Cards show the macOS and GTK tooltips after the
 system hover delay on the shared glass tooltip (`src/history/tips.rs`): "Drag
-this capture into an editor or another app" on a draggable thumbnail,
-Restore's and Save file's shipping `title`, and the trash button's label
-("Delete forever" while armed); UI Automation gives them as help text.
+this capture into an editor or another app" on a draggable thumbnail, Copy's,
+Restore's and Save file's tooltips, and the trash button's label ("Delete
+forever" while armed); UI Automation gives them as help text.
 `--scene history --select tip-open|tip-delete|tip-delete-armed|tip-restore`
 renders the first card's at rest.
 

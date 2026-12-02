@@ -20,12 +20,13 @@ struct HistoryCopy: Equatable {
     let recoveryTitle, recoveryHelp: String
     let actionLabels: [HistoryCardAction: String]
     let actionBusyLabels: [HistoryCardAction: String]
-    /// Shipping success labels ("Restored") and button tooltips.
+    /// Success labels ("Copied", "Restored") and button tooltips.
     let actionDoneLabels: [HistoryCardAction: String]
     let actionTooltips: [HistoryCardAction: String]
+    let actionIconOnly: [HistoryCardAction: Bool]
     /// Two-step Delete / Delete all revert after this many seconds.
     let confirmTimeout: TimeInterval
-    /// "✓ Restored" shows for this many seconds.
+    /// "✓ Copied" / "✓ Restored" shows for this many seconds.
     let feedbackDuration: TimeInterval
 
     static let current: HistoryCopy = {
@@ -58,6 +59,7 @@ struct HistoryCopy: Equatable {
         var busy: [HistoryCardAction: String] = [:]
         var done: [HistoryCardAction: String] = [:]
         var tooltips: [HistoryCardAction: String] = [:]
+        var iconOnly: [HistoryCardAction: Bool] = [:]
         for action in HistoryCardAction.allCases {
             guard let value = actions[action.rawValue] as? [String: Any],
                   let label = value["label"] as? String,
@@ -65,9 +67,10 @@ struct HistoryCopy: Equatable {
             else { throw SettingsStoreError.invalidResponse }
             labels[action] = label; busy[action] = busyLabel
             done[action] = value["done"] as? String; tooltips[action] = value["tooltip"] as? String
+            iconOnly[action] = value["icon_only"] as? Bool ?? false
         }
         actionLabels = labels; actionBusyLabels = busy
-        actionDoneLabels = done; actionTooltips = tooltips
+        actionDoneLabels = done; actionTooltips = tooltips; actionIconOnly = iconOnly
         confirmTimeout = timeout.doubleValue / 1_000
         feedbackDuration = feedback.doubleValue / 1_000
     }
@@ -76,6 +79,7 @@ struct HistoryCopy: Equatable {
     func busyLabel(_ action: HistoryCardAction) -> String { actionBusyLabels[action] ?? label(action) }
     func doneLabel(_ action: HistoryCardAction) -> String? { actionDoneLabels[action] }
     func tooltip(_ action: HistoryCardAction) -> String? { actionTooltips[action] }
+    func isIconOnly(_ action: HistoryCardAction) -> Bool { actionIconOnly[action] ?? false }
 }
 
 /// One card's shared presentation (`history_view::Card`).
@@ -212,7 +216,7 @@ struct HistoryGridLayout: Equatable {
 /// accessibility behavior; only the drawing is custom.
 final class HistoryButton: NSButton {
     enum Style { case primary, secondary, danger, confirm, ghost, overlay, confirmOverlay }
-    enum Glyph { case edit, save, trash, restore, check, back }
+    enum Glyph { case edit, copy, save, trash, restore, check, back }
 
     var tokens: Tokens { didSet { refreshElevation(); needsDisplay = true } }
     var style: Style { didSet { refreshElevation(); needsDisplay = true } }
@@ -382,6 +386,7 @@ enum HistoryGlyph {
         switch glyph {
         case .trash: name = "trash"
         case .edit: name = "edit"
+        case .copy: name = "copy"
         case .save: name = "save"
         case .restore: name = "restore"
         case .check: name = "check"
@@ -615,6 +620,7 @@ final class HistoryCardView: NSView {
     /// The unstretched card height; actions stay at its bottom in a grown row.
     var baseHeight: CGFloat = 273 { didSet { needsLayout = true } }
     private(set) var actionButtons: [HistoryButton] = []
+    private var actionIconOnly: [Bool] = []
     private(set) var deleteButton: HistoryButton!
     var selected = false { didSet { needsDisplay = true; needsLayout = true } }
     var enabled = true
@@ -670,7 +676,7 @@ final class HistoryCardView: NSView {
         errorLabel.setAccessibilityRole(.staticText)
         errorBox.addSubview(errorLabel)
         addSubview(errorBox)
-        for slot in 0..<2 {
+        for slot in 0..<3 {
             let button = HistoryButton("", frame: .zero, tokens: tokens, style: .secondary) { [weak self] in
                 guard let self, let card = self.card, card.actions.indices.contains(slot) else { return }
                 self.requestSelection(); self.onAction(card.actions[slot])
@@ -713,20 +719,23 @@ final class HistoryCardView: NSView {
         warningLabel.stringValue = item.card?.warning ?? ""
         warningLabel.isHidden = item.card?.warning == nil
         let actions = item.card?.actions ?? []
+        actionIconOnly = actions.map { copy.isIconOnly($0) }
         for (slot, button) in actionButtons.enumerated() {
             button.isHidden = !actions.indices.contains(slot)
             guard actions.indices.contains(slot) else { continue }
             let action = actions[slot]
             let done = item.done == action ? copy.doneLabel(action) : nil
-            button.title = done ?? (item.busy == action ? copy.busyLabel(action) : copy.label(action))
-            button.setAccessibilityLabel(button.title)
+            let label = done ?? (item.busy == action ? copy.busyLabel(action) : copy.label(action))
+            button.title = actionIconOnly[slot] ? "" : label
+            button.setAccessibilityLabel(label)
             button.toolTip = copy.tooltip(action)
             button.style = action == .edit ? .primary : .secondary
             switch action {
             case .edit: button.glyph = HistoryButton.Glyph.edit
+            case .copy: button.glyph = done == nil ? HistoryButton.Glyph.copy : HistoryButton.Glyph.check
             case .restore: button.glyph = done == nil ? HistoryButton.Glyph.restore : HistoryButton.Glyph.check
             case .saveImage, .saveFile: button.glyph = HistoryButton.Glyph.save
-            case .copy, .showInFolder: button.glyph = nil
+            case .showInFolder: button.glyph = nil
             }
             button.isEnabled = idle
         }
@@ -776,13 +785,25 @@ final class HistoryCardView: NSView {
         y += Self.lineHeight + tokens.number("s-2")
         warningLabel.frame = NSRect(x: pad, y: y, width: inner, height: Self.lineHeight + 2)
         let gap = tokens.number("s-3"), height = tokens.number("h-md")
-        let width = (inner - gap) / 2
         // `align-content: start`: only a card with a warning moves its actions down.
         let actionsTop = min(bounds.height, baseHeight) - pad - height
             + (warningLabel.isHidden ? 0 : Self.warningExtra)
+        let visibleCount = min(actionButtons.count, actionIconOnly.count)
+        let iconCount = actionIconOnly.prefix(visibleCount).filter { $0 }.count
+        let textCount = visibleCount - iconCount
+        let totalGaps = gap * CGFloat(max(0, visibleCount - 1))
+        let textWidth = textCount > 0
+            ? max(0, (inner - totalGaps - CGFloat(iconCount) * height) / CGFloat(textCount))
+            : 0
+        var x = pad
         for (slot, button) in actionButtons.enumerated() {
-            button.frame = NSRect(x: pad + CGFloat(slot) * (width + gap), y: actionsTop,
-                                  width: width, height: height)
+            guard slot < visibleCount else {
+                button.frame = .zero
+                continue
+            }
+            let buttonWidth = actionIconOnly[slot] ? height : textWidth
+            button.frame = NSRect(x: x, y: actionsTop, width: buttonWidth, height: height)
+            x += buttonWidth + gap
         }
         deleteButton.frame = NSRect(x: bounds.width - gap - height, y: gap, width: height, height: height)
         if !errorBox.isHidden {
@@ -1144,6 +1165,25 @@ final class HistoryGridView: NSView {
 
     override func mouseDown(with event: NSEvent) { window?.makeFirstResponder(self) }
 
+    private var copyTargetRow: Int? {
+        if let responder = window?.firstResponder as? NSView,
+           let card = sequence(first: responder, next: \.superview).compactMap({ $0 as? HistoryCardView }).first,
+           let row = row(for: card.artifactID) {
+            return row
+        }
+        return items.indices.contains(selectedRow) ? selectedRow : nil
+    }
+
+    private var canCopySelected: Bool {
+        guard enabled, let row = copyTargetRow else { return false }
+        return items[row].card?.menu.contains(.copy) == true && items[row].busy == nil
+    }
+
+    @objc func copy(_ sender: Any?) {
+        guard canCopySelected, let row = copyTargetRow else { NSSound.beep(); return }
+        onAction(row, .copy)
+    }
+
     override func keyDown(with event: NSEvent) {
         // Arrows select even while actions are busy; Return opens only when idle.
         guard !items.isEmpty, let layout = currentLayout() else { super.keyDown(with: event); return }
@@ -1165,6 +1205,13 @@ final class HistoryGridView: NSView {
         } else {
             super.keyDown(with: event)
         }
+    }
+}
+
+extension HistoryGridView: NSMenuItemValidation {
+    func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
+        if menuItem.action == #selector(NSText.copy(_:)) { return canCopySelected }
+        return true
     }
 }
 

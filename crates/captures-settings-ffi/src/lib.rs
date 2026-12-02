@@ -344,6 +344,7 @@ fn response(request: *const c_char) -> Value {
                             "done":action.done_label(),
                             "tooltip":action.tooltip(),
                             "icon":action.icon(),
+                            "icon_only":action.icon_only(),
                         }),
                     )
                 })
@@ -868,6 +869,15 @@ mod tests {
         );
         assert_eq!(copy["actions"]["show_in_folder"]["label"], "Show in Folder");
         assert_eq!(copy["actions"]["show_in_folder"]["done"], Value::Null);
+        assert_eq!(copy["actions"]["copy"]["label"], "Copy");
+        assert_eq!(copy["actions"]["copy"]["busy"], "Copying…");
+        assert_eq!(copy["actions"]["copy"]["done"], "Copied");
+        assert_eq!(
+            copy["actions"]["copy"]["tooltip"],
+            "Copy image to clipboard"
+        );
+        assert_eq!(copy["actions"]["copy"]["icon"], "copy");
+        assert_eq!(copy["actions"]["copy"]["icon_only"], false);
         assert_eq!(copy["actions"]["restore"]["label"], "Restore");
         assert_eq!(copy["actions"]["restore"]["busy"], "Restoring…");
         assert_eq!(copy["actions"]["restore"]["done"], "Restored");
@@ -876,6 +886,7 @@ mod tests {
             "Bring this screenshot back as a floating preview"
         );
         assert_eq!(copy["actions"]["restore"]["icon"], "restore");
+        assert_eq!(copy["actions"]["restore"]["icon_only"], true);
         assert_eq!(copy["feedback_ms"], 2_500);
 
         let entry = |kind: &str, id: &str| {
@@ -892,7 +903,7 @@ mod tests {
         let cards = cards["cards"].as_array().unwrap();
         assert_eq!(cards.len(), 3);
         assert_eq!(cards[0]["details"], "640 × 480 · 2 KB");
-        assert_eq!(cards[0]["actions"], json!(["edit", "restore"]));
+        assert_eq!(cards[0]["actions"], json!(["edit", "copy", "restore"]));
         assert_eq!(cards[0]["warning"], Value::Null);
         assert_eq!(cards[1]["missing"], true);
         assert_eq!(cards[1]["actions"], json!([]));

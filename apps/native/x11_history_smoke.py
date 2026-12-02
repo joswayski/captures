@@ -244,18 +244,18 @@ def main():
                     time.sleep(.3)
                     assert not previews(), "cancelled History drag restored a preview"
                     screenshot("drag-retained")
-                    click(254, 453)  # First card's Restore brings back a floating preview.
+                    click(309, 453)  # First card's Restore brings back a floating preview.
                     preview = wait(previews)[0]
                     time.sleep(.5)  # Arrival motion.
                     screenshot("restored")
                     run("import", "-window", preview, str(output / f"{prefix}-restored-preview.png"))
-                    click(254, 453)  # Already showing: no duplicate window, still confirms.
+                    click(309, 453)  # Already showing: no duplicate window, still confirms.
                     time.sleep(.3)
                     assert len(previews()) == 1, "Restore duplicated the preview window"
                     assert len(list(history.glob("*/metadata.json"))) == 3, "Restore changed History"
                     # An individual Delete is not Clear all. Restore cancels
                     # only that ID's dust, keeping a different Delete's slot.
-                    click(574, 453)
+                    click(638, 453)
                     preview = wait(previews)[0]
                     time.sleep(1.1)
                     def preview_height():
@@ -275,7 +275,7 @@ def main():
                     neighbor_id = json.loads(entries[1].read_text())["id"]
                     wait(lambda: any('"name":"preview-exit"' in line and neighbor_id in line
                                     for line in (output / "processes.log").read_text().splitlines()))
-                    click(254, 453)
+                    click(309, 453)
                     preview = wait(previews)[0]
                     run("xdotool", "mousemove", "--sync", "640", "440")
                     # The restored card is the newest/front slot (bottom).
@@ -330,7 +330,7 @@ def main():
                         "mousedown", "1", "sleep", ".04", "mouseup", "1")
                     cleared_at = time.monotonic()
                     wait(lambda: (output / "processes.log").read_text().count('"settles":false') >= previous_exits + 2)
-                    click(894, 453, settle=False)
+                    click(968, 453, settle=False)
                     # Restore releases Clear all's exit cards before decoding
                     # its new image. The viewport can retire and reopen with a
                     # new XID, so locate the ready window rather than polling

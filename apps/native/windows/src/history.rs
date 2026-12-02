@@ -170,8 +170,8 @@ pub struct Item {
     pub card: Card,
     /// The second Delete click arms until this deadline.
     pub confirm: Option<Instant>,
-    /// Restore succeeded: its button reads "✓ Restored" until this deadline.
-    pub restored: Option<Instant>,
+    /// Copy or Restore succeeded: its button shows its done state until this deadline.
+    pub done: Option<(CardAction, Instant)>,
     pub busy: Option<Busy>,
     pub error: Option<String>,
 }
@@ -191,7 +191,9 @@ impl Item {
     }
 
     pub fn action_label(&self, action: CardAction) -> &'static str {
-        if let (Some(done), Some(_)) = (action.done_label(), self.restored) {
+        if let (Some(done), Some((done_action, _))) = (action.done_label(), self.done)
+            && done_action == action
+        {
             done
         } else if self.busy == Some(Busy::Action(action)) {
             action.busy_label()
@@ -415,7 +417,7 @@ struct Slot {
     outline: usize,
     image: usize,
     delete: [usize; 3],
-    actions: [[usize; 3]; 2],
+    actions: [[usize; 3]; history_view::MAX_CARD_ACTIONS],
 }
 
 impl Slot {
@@ -770,7 +772,7 @@ impl History {
         let outline = self.add(Some(group), Kind::Outline(index), 0.);
         let image = self.add(Some(group), Kind::Image(index), 0.);
         let delete = self.layered(group, Ctl::Delete(index), 4.);
-        let actions = [0, 1].map(|i| self.layered(group, Ctl::Action(index, i), 2.));
+        let actions = std::array::from_fn(|i| self.layered(group, Ctl::Action(index, i), 2.));
         self.nodes[shadow].opacity = 0.;
         self.nodes[outline].opacity = 0.;
         self.slots.push(Slot {
@@ -954,7 +956,7 @@ impl History {
                         entry,
                         card,
                         confirm: None,
-                        restored: None,
+                        done: None,
                         busy: None,
                         error: None,
                     }
@@ -1216,8 +1218,10 @@ impl History {
             let Some(item) = self.item_mut(serial) else {
                 return;
             };
-            item.restored =
-                Some(Instant::now() + Duration::from_millis(history_view::ACTION_FEEDBACK_MS));
+            item.done = Some((
+                CardAction::Restore,
+                Instant::now() + Duration::from_millis(history_view::ACTION_FEEDBACK_MS),
+            ));
             let i = item
                 .card
                 .actions
@@ -1259,6 +1263,7 @@ impl History {
             Err(_) => (PathBuf::new(), Default::default()),
         };
         item.busy = Some(Busy::Action(action));
+        item.done = None;
         item.error = None;
         let (id, saved) = (item.entry.id.clone(), item.entry.saved_path.clone());
         self.restyle(serial);
@@ -1490,14 +1495,32 @@ impl History {
                 });
                 let error = copied.err();
                 let failed = error.is_some();
-                if let Some(item) = self.item_mut(serial) {
+                let copy_slot = if let Some(item) = self.item_mut(serial) {
                     item.busy = None;
                     item.error = error;
+                    if !failed {
+                        item.done = Some((
+                            CardAction::Copy,
+                            Instant::now()
+                                + Duration::from_millis(history_view::ACTION_FEEDBACK_MS),
+                        ));
+                    }
+                    item.card
+                        .actions
+                        .iter()
+                        .position(|&a| a == CardAction::Copy)
+                } else {
+                    None
+                };
+                if let Some(i) = copy_slot {
+                    self.events.push(Event::Name(Target::Action(serial, i)));
                 }
                 if failed {
                     self.relayout = true;
                     self.events.push(Event::Structure);
                     self.events.push(Event::Alert(Some(serial)));
+                } else {
+                    self.arm_timer();
                 }
                 self.restyle(serial);
             }
@@ -1612,15 +1635,23 @@ impl History {
             self.events.push(Event::Name(Target::Delete(serial)));
             self.restyle(serial);
         }
-        let restored: Vec<u32> = self
+        let done_expired: Vec<(u32, Option<usize>)> = self
             .items
             .iter()
-            .filter(|item| item.restored.is_some_and(|at| at <= now))
-            .map(|item| item.serial)
+            .filter_map(|item| {
+                let (action, at) = item.done?;
+                (at <= now).then(|| {
+                    let slot = item.card.actions.iter().position(|&a| a == action);
+                    (item.serial, slot)
+                })
+            })
             .collect();
-        for serial in restored {
+        for (serial, slot) in done_expired {
             if let Some(item) = self.item_mut(serial) {
-                item.restored = None;
+                item.done = None;
+            }
+            if let Some(i) = slot {
+                self.events.push(Event::Name(Target::Action(serial, i)));
             }
             self.restyle(serial);
         }
@@ -1632,7 +1663,7 @@ impl History {
         let next = self
             .items
             .iter()
-            .flat_map(|item| item.confirm.into_iter().chain(item.restored))
+            .flat_map(|item| item.confirm.into_iter().chain(item.done.map(|(_, at)| at)))
             .chain(self.confirm_all)
             .chain(self.discard_deadline)
             .min();
@@ -2054,21 +2085,38 @@ impl History {
         Rect::new(1., 1., card.w - 2., history_view::CARD_IMAGE_HEIGHT as f32)
     }
 
-    /// Card-relative rects of the trash button and the two actions.
-    pub fn card_parts(&self, k: usize) -> (Rect, [Rect; 2]) {
+    /// Card-relative rects of the trash button and the card's action buttons.
+    pub fn card_parts(&self, k: usize) -> (Rect, [Rect; history_view::MAX_CARD_ACTIONS]) {
         let t = &self.t;
         let (s3, s5, h_md) = (t.n("s-3"), t.n("s-5"), t.n("h-md"));
         let w = self.grid.card_width as f32;
         let delete = Rect::new(w - 1. - s3 - h_md, 1. + s3, h_md, h_md);
-        let warning = self.items[self.shown[k]].card.warning.is_some();
+        let card = &self.items[self.shown[k]].card;
+        let warning = card.warning.is_some();
         let top = history_view::CARD_ACTIONS_TOP as f32
             + if warning {
                 history_view::CARD_WARNING_EXTRA as f32
             } else {
                 0.
             };
-        let aw = ((w - 2. - 2. * s5 - s3) / 2.).max(0.);
-        let actions = [0., 1.].map(|i| Rect::new(1. + s5 + i * (aw + s3), top, aw, h_md));
+        let inner = (w - 2. - 2. * s5).max(0.);
+        let widths = history_view::action_widths(
+            &card.actions,
+            f64::from(inner),
+            f64::from(s3),
+            f64::from(h_md),
+        );
+        let mut actions = [Rect::new(1. + s5, top, 0., h_md); history_view::MAX_CARD_ACTIONS];
+        let mut x = 1. + s5;
+        for (i, bw) in widths
+            .into_iter()
+            .take(history_view::MAX_CARD_ACTIONS)
+            .enumerate()
+        {
+            let bw = bw as f32;
+            actions[i] = Rect::new(x, top, bw, h_md);
+            x += bw + s3;
+        }
         (delete, actions)
     }
 
@@ -2089,7 +2137,7 @@ impl History {
                 let card = self.card_rect(k);
                 let (delete, actions) = self.card_parts(k);
                 let part = match target {
-                    Target::Action(_, i) => actions[i.min(1)],
+                    Target::Action(_, i) => actions[i.min(history_view::MAX_CARD_ACTIONS - 1)],
                     Target::Open(_) => Self::card_image(card),
                     _ => delete,
                 };
@@ -3055,33 +3103,49 @@ impl History {
                     c("text")
                 };
                 let busy = item.busy == Some(Busy::Action(action));
-                let label = item.action_label(action);
-                let style = if primary {
-                    Style::Strong
-                } else {
-                    Style::Control
-                };
-                let text = g.text(t, style, label, 1e4)?;
-                // Shipping drops the save icon while saving and shows a check
-                // with "Restored".
-                let icon = if action == CardAction::Restore && item.restored.is_some() {
+                let done =
+                    item.done.is_some_and(|(a, _)| a == action) && action.done_label().is_some();
+                // Drop the save icon while saving and show a check on Copy /
+                // Restore success.
+                let icon = if done {
                     Some("check")
                 } else {
                     action
                         .icon()
                         .filter(|_| !(busy && action == CardAction::SaveFile))
                 };
-                let pad = 1. + t.n("s-4");
-                let icon_w = icon.map_or(0., |_| ICON + s3);
-                let room = (w - 2. * pad - icon_w).max(1.);
-                if text.width > room {
-                    g.ellipsis(&text, room)?;
-                }
-                let content = icon_w + text.width.min(room);
-                let x = ((w - content) / 2.).max(pad);
-                match icon {
-                    Some(name) => icon_label(name, &text, x, ICON, ink)?,
-                    None => gfx::text(dc, &text, x, centered(&text), ink)?,
+                if action.icon_only() {
+                    if let Some(name) = icon {
+                        gfx::icon(
+                            dc,
+                            &g.factory,
+                            name,
+                            &[],
+                            ((w - ICON) / 2., (h - ICON) / 2., ICON),
+                            1.7,
+                            ink,
+                        )?;
+                    }
+                } else {
+                    let label = item.action_label(action);
+                    let style = if primary {
+                        Style::Strong
+                    } else {
+                        Style::Control
+                    };
+                    let text = g.text(t, style, label, 1e4)?;
+                    let pad = 1. + t.n("s-4");
+                    let icon_w = icon.map_or(0., |_| ICON + s3);
+                    let room = (w - 2. * pad - icon_w).max(1.);
+                    if text.width > room {
+                        g.ellipsis(&text, room)?;
+                    }
+                    let content = icon_w + text.width.min(room);
+                    let x = ((w - content) / 2.).max(pad);
+                    match icon {
+                        Some(name) => icon_label(name, &text, x, ICON, ink)?,
+                        None => gfx::text(dc, &text, x, centered(&text), ink)?,
+                    }
                 }
             }
         }
@@ -3660,7 +3724,7 @@ impl History {
             WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
                 unsafe { SetCapture(self.hwnd) };
                 self.dismiss_tip();
-                let (hit, _) = self.hit(x, y);
+                let (hit, card) = self.hit(x, y);
                 self.pressed = hit.filter(|&t| self.enabled(t));
                 // A press on a thumbnail may become a file drag.
                 self.drag_press = match self.pressed {
@@ -3673,8 +3737,13 @@ impl History {
                     }
                     _ => None,
                 };
-                // A click focuses the button without showing the ring.
-                self.set_focus(self.pressed, false);
+                // A click focuses the button (or the clicked card's open target)
+                // without showing the focus ring so Ctrl+C and arrow keys work.
+                let focus = self.pressed.or_else(|| {
+                    card.filter(|&serial| self.enabled(Target::Open(serial)))
+                        .map(Target::Open)
+                });
+                self.set_focus(focus, false);
             }
             WM_LBUTTONUP => {
                 unsafe {
@@ -3710,6 +3779,8 @@ impl History {
             }
             WM_KEYDOWN => {
                 self.dismiss_tip();
+                let ctrl = unsafe { GetKeyState(VK_CONTROL.0 as i32) } < 0;
+                let alt = unsafe { GetKeyState(VK_MENU.0 as i32) } < 0;
                 let vk = VIRTUAL_KEY(wp.0 as u16);
                 let page = self.h * 0.875;
                 match vk {
@@ -3722,6 +3793,13 @@ impl History {
                     // Escape backs out of an armed Delete, Delete all or
                     // recovery Discard, as the macOS History does.
                     VK_ESCAPE if self.cancel_confirmations() => {}
+                    VK_C if ctrl && !alt => {
+                        if let Some(serial) = self.focus.and_then(Target::serial) {
+                            self.menu_action(serial, CardAction::Copy);
+                        } else {
+                            return None;
+                        }
+                    }
                     VK_TAB => self.focus_step(!shift),
                     VK_SPACE | VK_RETURN => {
                         if let Some(focus) = self.focus {

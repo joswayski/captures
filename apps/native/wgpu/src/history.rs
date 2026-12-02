@@ -692,7 +692,12 @@ fn card(
         y += shared::CARD_LINE_HEIGHT as f32 + t.number("s-2");
         line(warning, y, t.number("text-sm"), t.color("caution-text"));
     }
-    let width = (inner - gap) / 2.;
+    let widths = shared::action_widths(
+        &card.actions,
+        f64::from(inner),
+        f64::from(gap),
+        f64::from(height),
+    );
     // `align-content: start`: a warning pushes only its own card's actions
     // down; cards stretched by a grown row keep theirs in place.
     let actions_top = rect.top()
@@ -702,11 +707,16 @@ fn card(
             } else {
                 0.
             }) as f32;
-    for (slot, action) in card.actions.iter().copied().enumerate() {
-        let button_rect = Rect::from_min_size(
-            Pos2::new(rect.left() + pad + slot as f32 * (width + gap), actions_top),
-            Vec2::new(width, height),
-        );
+    let mut x = rect.left() + pad;
+    for (slot, (action, width)) in card
+        .actions
+        .iter()
+        .copied()
+        .zip(widths.into_iter().map(|w| w as f32))
+        .enumerate()
+    {
+        let button_rect = Rect::from_min_size(Pos2::new(x, actions_top), Vec2::new(width, height));
+        x += width + gap;
         let done = item
             .done
             .filter(|done| *done == action)
@@ -729,7 +739,7 @@ fn card(
             t,
             button_rect,
             id.with(("action", slot)),
-            label,
+            if action.icon_only() { "" } else { label },
             icon,
             if action == CardAction::Edit {
                 ButtonStyle::Primary

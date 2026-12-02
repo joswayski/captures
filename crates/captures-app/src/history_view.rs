@@ -202,6 +202,9 @@ pub fn clear_error(error: &str) -> String {
     format!("Couldn’t delete capture history: {error}")
 }
 
+/// Maximum number of action buttons a History card can display.
+pub const MAX_CARD_ACTIONS: usize = 3;
+
 /// A card button or context-menu command. Delete is separate: it is always the
 /// card's trash control.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -231,14 +234,14 @@ impl CardAction {
         match self {
             Self::Edit => "Edit",
             Self::Restore => "Restore",
-            Self::Copy => "Copy image",
+            Self::Copy => "Copy",
             Self::SaveImage => "Save image",
             Self::SaveFile => "Save file",
             Self::ShowInFolder => "Show in Folder",
         }
     }
 
-    /// Shipping in-flight labels ("Opening…", "Saving…", "Showing…").
+    /// In-flight labels ("Opening…", "Copying…", "Saving…", "Showing…").
     pub const fn busy_label(self) -> &'static str {
         match self {
             Self::Edit => "Opening…",
@@ -249,19 +252,21 @@ impl CardAction {
         }
     }
 
-    /// Shipping success label, shown with the check icon for
-    /// [`ACTION_FEEDBACK_MS`] ("✓ Restored"). Other actions have none.
+    /// Success label, shown with the check icon for [`ACTION_FEEDBACK_MS`]
+    /// ("✓ Copied" / "✓ Restored"). Other actions have none.
     pub const fn done_label(self) -> Option<&'static str> {
         match self {
             Self::Restore => Some("Restored"),
+            Self::Copy => Some("Copied"),
             _ => None,
         }
     }
 
-    /// Shipping `title` tooltip on the card button.
+    /// Tooltip on the card button.
     pub const fn tooltip(self) -> Option<&'static str> {
         match self {
             Self::Restore => Some("Bring this screenshot back as a floating preview"),
+            Self::Copy => Some("Copy image to clipboard"),
             Self::SaveFile => Some("Save a permanent copy to your Captures folder"),
             _ => None,
         }
@@ -272,10 +277,43 @@ impl CardAction {
         match self {
             Self::Edit => Some("edit"),
             Self::Restore => Some("restore"),
+            Self::Copy => Some("copy"),
             Self::SaveImage | Self::SaveFile => Some("save"),
-            Self::Copy | Self::ShowInFolder => None,
+            Self::ShowInFolder => None,
         }
     }
+
+    /// Whether the card button renders as a compact square icon button (while
+    /// keeping its label for tooltips, context menus, and accessibility).
+    pub const fn icon_only(self) -> bool {
+        matches!(self, Self::Restore)
+    }
+}
+
+/// Widths for each action button in a card's action row: icon-only actions
+/// take a square `height`, and labeled actions split the remaining width.
+pub fn action_widths(actions: &[CardAction], inner_width: f64, gap: f64, height: f64) -> Vec<f64> {
+    if actions.is_empty() {
+        return Vec::new();
+    }
+    let icon_count = actions.iter().filter(|a| a.icon_only()).count();
+    let text_count = actions.len() - icon_count;
+    let gaps = gap * (actions.len() - 1) as f64;
+    let text_width = if text_count > 0 {
+        ((inner_width - gaps - icon_count as f64 * height) / text_count as f64).max(0.0)
+    } else {
+        0.0
+    };
+    actions
+        .iter()
+        .map(|action| {
+            if action.icon_only() {
+                height
+            } else {
+                text_width
+            }
+        })
+        .collect()
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -295,7 +333,7 @@ pub struct Card {
     pub delete_confirm_title: &'static str,
     /// Missing entries are removed with one click, like shipping.
     pub delete_requires_confirmation: bool,
-    /// The card's two action buttons (empty when the recording is missing).
+    /// The card's action buttons (empty when the recording is missing).
     pub actions: Vec<CardAction>,
     /// Secondary-click commands, excluding Delete.
     pub menu: Vec<CardAction>,
@@ -326,19 +364,22 @@ where
     }
     let (actions, menu) = match (recording, missing) {
         (_, true) => (Vec::new(), Vec::new()),
-        // Shipping screenshot cards show Edit and Restore; Save image and
-        // Show in Folder stay reachable from the native secondary-click menu.
+        // Screenshot cards show Edit, Copy, and a compact icon-only Restore;
+        // Save image and Show in Folder stay reachable from the secondary-click menu.
         (false, false) => {
             let mut menu = vec![
                 CardAction::Edit,
-                CardAction::Restore,
                 CardAction::Copy,
+                CardAction::Restore,
                 CardAction::SaveImage,
             ];
             if saved {
                 menu.push(CardAction::ShowInFolder);
             }
-            (vec![CardAction::Edit, CardAction::Restore], menu)
+            (
+                vec![CardAction::Edit, CardAction::Copy, CardAction::Restore],
+                menu,
+            )
         }
         (true, false) => {
             let export = if saved {
@@ -708,20 +749,26 @@ mod tests {
         assert_eq!(card.open_label, Some("Open screenshot in editor"));
         assert_eq!(card.delete_label, "Delete from History");
         assert!(card.delete_requires_confirmation);
-        assert_eq!(card.actions, [CardAction::Edit, CardAction::Restore]);
+        assert_eq!(
+            card.actions,
+            [CardAction::Edit, CardAction::Copy, CardAction::Restore]
+        );
         assert_eq!(
             card.menu,
             [
                 CardAction::Edit,
-                CardAction::Restore,
                 CardAction::Copy,
+                CardAction::Restore,
                 CardAction::SaveImage
             ]
         );
         screenshot.saved_path = Some("/tmp/export.png".into());
         let saved = card_in(&screenshot, false, &utc);
-        // Shipping keeps Restore after export; Show in Folder is menu-only.
-        assert_eq!(saved.actions, [CardAction::Edit, CardAction::Restore]);
+        // Keep Copy and Restore after export; Show in Folder stays menu-only.
+        assert_eq!(
+            saved.actions,
+            [CardAction::Edit, CardAction::Copy, CardAction::Restore]
+        );
         assert_eq!(saved.menu.last(), Some(&CardAction::ShowInFolder));
         let offset = FixedOffset::west_opt(7 * 3600).unwrap();
         assert_eq!(
@@ -765,7 +812,15 @@ mod tests {
     }
 
     #[test]
-    fn restore_matches_the_shipping_history_button() {
+    fn copy_and_restore_match_history_button_metadata() {
+        let copy = CardAction::Copy;
+        assert_eq!(copy.label(), "Copy");
+        assert_eq!(copy.busy_label(), "Copying…");
+        assert_eq!(copy.done_label(), Some("Copied"));
+        assert_eq!(copy.tooltip(), Some("Copy image to clipboard"));
+        assert_eq!(copy.icon(), Some("copy"));
+        assert!(!copy.icon_only());
+
         let restore = CardAction::Restore;
         assert_eq!(restore.label(), "Restore");
         assert_eq!(restore.busy_label(), "Restoring…");
@@ -774,6 +829,7 @@ mod tests {
             restore.tooltip(),
             Some("Bring this screenshot back as a floating preview")
         );
+        assert!(restore.icon_only());
         assert_eq!(ACTION_FEEDBACK_MS, 2_500);
         // Shipping History recording `Save file` title (App.tsx).
         assert_eq!(
@@ -787,18 +843,40 @@ mod tests {
                     "{icon} is not a shipping icon"
                 );
             }
-            if action != CardAction::Restore {
+            if !matches!(action, CardAction::Restore | CardAction::Copy) {
                 assert_eq!(action.done_label(), None);
             }
-            if !matches!(action, CardAction::Restore | CardAction::SaveFile) {
+            if !matches!(
+                action,
+                CardAction::Restore | CardAction::Copy | CardAction::SaveFile
+            ) {
                 assert_eq!(action.tooltip(), None);
             }
+            if action != CardAction::Restore {
+                assert!(!action.icon_only());
+            }
         }
-        // Recordings never offer Restore (shipping rejects non-screenshots).
+        // Recordings never offer Copy or Restore.
         for kind in [ArtifactKind::Video, ArtifactKind::Gif] {
             let card = card(&entry(kind), false);
+            assert!(!card.actions.contains(&copy) && !card.menu.contains(&copy));
             assert!(!card.actions.contains(&restore) && !card.menu.contains(&restore));
         }
+        // Action row widths: icon-only Restore stays square, labeled buttons split the rest.
+        assert_eq!(
+            action_widths(
+                &[CardAction::Edit, CardAction::Copy, CardAction::Restore],
+                228.0,
+                6.0,
+                32.0
+            ),
+            vec![92.0, 92.0, 32.0]
+        );
+        assert_eq!(
+            action_widths(&[CardAction::Edit, CardAction::SaveFile], 228.0, 6.0, 32.0),
+            vec![111.0, 111.0]
+        );
+        assert_eq!(action_widths(&[], 228.0, 6.0, 32.0), Vec::<f64>::new());
     }
 
     #[test]

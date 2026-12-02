@@ -451,9 +451,9 @@ final class LiveCaptureController: NSObject {
     private var confirmDeleteAll = false
     private var confirmDeleteAllTimer: Timer?
     private var cardBusy: (id: String, action: HistoryCardAction)?
-    /// Shipping "✓ Restored" on one card for `HistoryCopy.feedbackDuration`.
-    private var restoredCardID: String?
-    private var restoredCardReset: DispatchWorkItem?
+    /// "✓ Copied" / "✓ Restored" on one card for `HistoryCopy.feedbackDuration`.
+    private var doneCardAction: (id: String, action: HistoryCardAction)?
+    private var doneCardReset: DispatchWorkItem?
     /// Shipping `HistoryCard` errors (`.history-card-error`) from a failed
     /// Restore or Edit restore, by artifact, until that card acts again.
     private var cardErrors: [String: String] = [:]
@@ -1400,7 +1400,7 @@ final class LiveCaptureController: NSObject {
                                    image: thumbnailKeys[artifact.id] == key ? thumbnails[artifact.id] : nil,
                                    confirmingDelete: confirmDeleteID == artifact.id,
                                    busy: cardBusy?.id == artifact.id ? cardBusy?.action : nil,
-                                   done: restoredCardID == artifact.id ? .restore : nil,
+                                   done: doneCardAction?.id == artifact.id ? doneCardAction?.action : nil,
                                    error: cardErrors[artifact.id])
         })
         grid.setSelectedRow(selectedIndex.flatMap { historyRows.firstIndex(of: $0) } ?? -1, notify: false)
@@ -1538,13 +1538,14 @@ final class LiveCaptureController: NSObject {
             }
         case .restore:
             guard !artifact.isRecording, let miniPreviews else { return }
-            cardBusy = (artifact.id, action); setRestoredCard(nil); updateActions()
+            cardBusy = (artifact.id, action); setCardDone(nil); updateActions()
             restore(artifact, with: miniPreviews) { [weak self] outcome in
                 self?.finishRestore(artifact.id, outcome)
             }
         case .copy:
             guard !artifact.isRecording else { return }
-            copyImage(at: artifact.imagePath, artifactID: artifact.id)
+            cardBusy = (artifact.id, action); setCardDone(nil); updateActions()
+            copyImage(at: artifact.imagePath, artifactID: artifact.id, fromHistory: true)
         case .saveImage, .saveFile:
             cardBusy = (artifact.id, action); updateActions()
             save(artifact)
@@ -1611,23 +1612,23 @@ final class LiveCaptureController: NSObject {
     private func finishRestore(_ id: String, _ outcome: MiniPreviewRestoreOutcome) {
         if cardBusy?.id == id, cardBusy?.action == .restore { cardBusy = nil }
         switch outcome {
-        case .shown, .alreadyShowing: setRestoredCard(id)
+        case .shown, .alreadyShowing: setCardDone((id, .restore))
         case .cancelled: break
         case .failed(let error): cardErrors[id] = error.localizedDescription
         }
         updateActions()
     }
 
-    /// Show "✓ Restored" on `id` (or clear it), reverting after the shipping 2.5 s.
-    private func setRestoredCard(_ id: String?) {
-        restoredCardReset?.cancel(); restoredCardReset = nil
-        restoredCardID = id
-        guard id != nil else { return }
+    /// Show "✓ Copied" / "✓ Restored" on `done.id` (or clear it), reverting after 2.5 s.
+    private func setCardDone(_ done: (id: String, action: HistoryCardAction)?) {
+        doneCardReset?.cancel(); doneCardReset = nil
+        doneCardAction = done
+        guard done != nil else { return }
         let reset = DispatchWorkItem { [weak self] in
             guard let self else { return }
-            self.restoredCardID = nil; self.restoredCardReset = nil; self.updateActions()
+            self.doneCardAction = nil; self.doneCardReset = nil; self.updateActions()
         }
-        restoredCardReset = reset
+        doneCardReset = reset
         DispatchQueue.main.asyncAfter(deadline: .now() + historyCopy.feedbackDuration, execute: reset)
     }
 
@@ -3742,9 +3743,12 @@ final class LiveCaptureController: NSObject {
             }; self.updateActions()
         }
     }
-    private func copyImage(at path: String, artifactID: String) {
+    private func copyImage(at path: String, artifactID: String, fromHistory: Bool = false) {
         run({ try Data(contentsOf: URL(fileURLWithPath: path)) }) { [weak self] result in
             guard let self else { return }
+            if fromHistory, self.cardBusy?.id == artifactID, self.cardBusy?.action == .copy {
+                self.cardBusy = nil
+            }
             switch result {
             case .success(let png):
                 let pasteboard = NSPasteboard.general; pasteboard.clearContents()
@@ -3754,11 +3758,19 @@ final class LiveCaptureController: NSObject {
                 self.miniPreviews?.recordCopyResult(artifactID: artifactID, succeeded: copied)
                 if copied {
                     self.miniPreviews?.recordClipboardCopy(artifactID: artifactID, pasteboard: pasteboard)
+                    if fromHistory { self.setCardDone((artifactID, .copy)) }
+                } else if fromHistory {
+                    self.cardErrors[artifactID] = "Couldn’t copy the selected image."
                 }
             case .failure(let error):
                 self.miniPreviews?.recordCopyResult(artifactID: artifactID, succeeded: false)
-                self.showError("Couldn’t copy image", error)
+                if fromHistory {
+                    self.cardErrors[artifactID] = "Couldn’t copy image: \(error.localizedDescription)"
+                } else {
+                    self.showError("Couldn’t copy image", error)
+                }
             }
+            if fromHistory { self.updateActions() }
         }
     }
     func openPreview(_ artifact: CaptureArtifact) {

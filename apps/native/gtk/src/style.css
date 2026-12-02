@@ -889,6 +889,10 @@ window.captures.countdown-window {
 .captures .history-actions button.ui-btn {
   padding: 0 var(--s-4);
 }
+.captures .history-actions button.ui-btn.icon-only {
+  min-width: calc(var(--h-md) - 2px);
+  padding: 0;
+}
 .captures .history-actions button.ui-btn.primary {
   border-color: rgba(0, 0, 0, 0.1);
   color: var(--solid-ink);

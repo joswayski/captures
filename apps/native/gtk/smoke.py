@@ -429,12 +429,30 @@ def history(binary, scratch):
         assert len(list(root.iterdir())) == before - 1, "Escape deleted entries"
         print("history: Escape disarmed Delete all")
 
+        copy_button = wait(lambda: find(app, "push button", "Copy"), "Copy buttons")[0]
+        DESKTOP.copy("before-history-copy")
+        press(copy_button)
+        wait(lambda: copy_button.get_name() == "Copied", "Copied feedback", 3)
+        wait(lambda: "image/png" in DESKTOP.paste_types(), "copied image on clipboard")
+        wait(lambda: copy_button.get_name() == "Copy", "Copied feedback to revert", 5)
+        print("history: Copy button copied image and reverted feedback")
+
         if isinstance(DESKTOP, X11):
+            DESKTOP.copy("before-history-ctrl-c")
+            window = DESKTOP.window("Capture History")
+            origin_x, origin_y = DESKTOP.origin(window)
+            extents = copy_button.get_extents(Atspi.CoordType.WINDOW)
+            DESKTOP.focus(window)
+            DESKTOP.point_into(window, extents.x + extents.width // 2, extents.y + extents.height // 2)
+            DESKTOP.key("ctrl+c")
+            wait(lambda: copy_button.get_name() == "Copied", "Ctrl+C Copied feedback", 3)
+            wait(lambda: "image/png" in DESKTOP.paste_types(), "Ctrl+C image on clipboard")
+            wait(lambda: copy_button.get_name() == "Copy", "Ctrl+C Copied feedback to revert", 5)
+            print("history: Ctrl+C copied focused screenshot card")
+
             # Save image in a card's secondary-click menu publishes through
             # the shared save into the Captures folder in the screenshot
             # format, then the menu offers Show in Folder.
-            window = DESKTOP.window("Capture History")
-            origin_x, origin_y = DESKTOP.origin(window)
 
             def card_menu():
                 card = find(app, "push button", "Open screenshot in editor")[0]
@@ -1186,12 +1204,12 @@ def previews(binary, scratch):
     try:
         app = wait(lambda: application(process.pid), "the app on the accessibility bus")
         cards = lambda: find(app, "image", "Screenshot preview")
-        restores = wait(lambda: find(app, "push button", "Restore"), "Restore buttons")
+        restores = wait(lambda: len(find(app, "push button", "Restore")) >= 2
+                        and find(app, "push button", "Restore"), "two Restore buttons")
         press(restores[0])
         wait(lambda: len(cards()) == 1, "one preview card")
         assert_accessible(app, "the previews")
-        press(wait(lambda: len(find(app, "push button", "Restore")) > 1
-                   and find(app, "push button", "Restore"), "a second Restore")[1])
+        press(restores[1])
         wait(lambda: len(cards()) == 2, "two preview cards")
         # The chip shows for 2.5 s; walk only the previews window so a slow
         # runner's full-tree walk cannot miss it. The status role differs
@@ -1368,10 +1386,10 @@ def preview_overflow(binary, scratch):
                      "--size", "1260x1000")
     try:
         app = wait(lambda: application(process.pid), "the app on the accessibility bus")
-        for count in range(1, 6):
-            restores = wait(lambda: len(find(app, "push button", "Restore")) >= count
-                            and find(app, "push button", "Restore"), f"{count} Restore buttons")
-            press(restores[count - 1])
+        restores = wait(lambda: len(find(app, "push button", "Restore")) >= 5
+                        and find(app, "push button", "Restore"), "five Restore buttons")
+        for count, restore in enumerate(restores[:5], start=1):
+            press(restore)
             wait(lambda: len(find(app, "image", "Screenshot preview")) == count,
                  f"{count} preview cards")
         stack = wait(lambda: find(app, "frame", "Captures Previews"), "the previews window")[0]
