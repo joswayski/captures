@@ -240,6 +240,45 @@ pub fn polylines(name: &str) -> Option<Vec<Vec<[f32; 2]>>> {
     Some(lines)
 }
 
+/// Cached [`polylines`] for a named shipping icon, avoiding SVG parsing and
+/// curve flattening on every redraw.
+pub type CachedPolylines = std::sync::Arc<[Vec<[f32; 2]>]>;
+
+pub fn polylines_cached(name: &str) -> Option<CachedPolylines> {
+    use std::{
+        collections::HashMap,
+        sync::{LazyLock, Mutex},
+    };
+    static CACHE: LazyLock<Mutex<HashMap<String, CachedPolylines>>> =
+        LazyLock::new(|| Mutex::new(HashMap::new()));
+    let mut cache = CACHE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(lines) = cache.get(name) {
+        return Some(lines.clone());
+    }
+    let lines: CachedPolylines = polylines(name)?.into();
+    cache.insert(name.to_owned(), lines.clone());
+    Some(lines)
+}
+
+/// Cached [`flatten`] for static SVG path literals (e.g. drag-style glyphs).
+pub fn flatten_cached(path: &'static str) -> CachedPolylines {
+    use std::{
+        collections::HashMap,
+        sync::{LazyLock, Mutex},
+    };
+    static CACHE: LazyLock<Mutex<HashMap<&'static str, CachedPolylines>>> =
+        LazyLock::new(|| Mutex::new(HashMap::new()));
+    let mut cache = CACHE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    cache
+        .entry(path)
+        .or_insert_with(|| flatten(path).into())
+        .clone()
+}
+
 /// The side of the viewBox a named icon's [`paths`] use: 16 for the shipping
 /// SVGs drawn on a 16-unit grid, otherwise 24.
 pub fn view_box(name: &str) -> f32 {

@@ -170,39 +170,56 @@ impl H264Mp4Writer {
             .encode_at(&yuv, Timestamp::from_millis(timestamp_ms))
             .map_err(|error| H264Mp4Error::Encoder(error.to_string()))?;
         let frame_type = bitstream.frame_type();
-        if matches!(frame_type, FrameType::Skip | FrameType::Invalid) {
-            self.skipped_frames = self.skipped_frames.saturating_add(1);
-            return Ok(false);
-        }
+        let encoded = collect_sample_bytes(&bitstream)?;
+        self.record_encoded_frame(frame_type, encoded, timestamp_ms)
+    }
 
-        let mut sequence_parameter_set = None;
-        let mut picture_parameter_set = None;
-        let mut sample_bytes = Vec::new();
-        for layer_index in 0..bitstream.num_layers() {
-            let Some(layer) = bitstream.layer(layer_index) else {
-                continue;
-            };
-            for nal_index in 0..layer.nal_count() {
-                let nal = layer
-                    .nal_unit(nal_index)
-                    .ok_or(H264Mp4Error::MalformedNalUnit)?;
-                let payload = strip_annex_b_start_code(nal)?;
-                match payload[0] & 0x1f {
-                    7 => sequence_parameter_set = Some(payload.to_vec()),
-                    8 => picture_parameter_set = Some(payload.to_vec()),
-                    _ => {
-                        let length = u32::try_from(payload.len())
-                            .map_err(|_| H264Mp4Error::MalformedNalUnit)?;
-                        sample_bytes.extend_from_slice(&length.to_be_bytes());
-                        sample_bytes.extend_from_slice(payload);
-                    }
-                }
-            }
+    /// Encode a BT.601 limited-range planar `yuv420p` (`I420`) frame directly,
+    /// avoiding a round-trip through packed RGB when the caller already has YUV.
+    pub fn encode_i420(&mut self, i420: &[u8], timestamp_ms: u64) -> Result<bool, H264Mp4Error> {
+        let (width, height) = (self.width as usize, self.height as usize);
+        let y_len = width
+            .checked_mul(height)
+            .ok_or(H264Mp4Error::InvalidFrame)?;
+        let chroma_len = (width / 2)
+            .checked_mul(height / 2)
+            .ok_or(H264Mp4Error::InvalidFrame)?;
+        let expected = y_len
+            .checked_add(chroma_len)
+            .and_then(|size| size.checked_add(chroma_len))
+            .ok_or(H264Mp4Error::InvalidFrame)?;
+        if i420.len() != expected {
+            return Err(H264Mp4Error::InvalidFrame);
         }
-        if sample_bytes.is_empty() {
+        let (y, uv) = i420.split_at(y_len);
+        let (u, v) = uv.split_at(chroma_len);
+        let yuv = YUVSlices::new((y, u, v), (width, height), (width, width / 2, width / 2));
+        let bitstream = self
+            .encoder
+            .encode_at(&yuv, Timestamp::from_millis(timestamp_ms))
+            .map_err(|error| H264Mp4Error::Encoder(error.to_string()))?;
+        let frame_type = bitstream.frame_type();
+        let encoded = collect_sample_bytes(&bitstream)?;
+        self.record_encoded_frame(frame_type, encoded, timestamp_ms)
+    }
+
+    fn record_encoded_frame(
+        &mut self,
+        frame_type: FrameType,
+        encoded: EncodedNals,
+        timestamp_ms: u64,
+    ) -> Result<bool, H264Mp4Error> {
+        if matches!(frame_type, FrameType::Skip | FrameType::Invalid)
+            || encoded.sample_bytes.is_empty()
+        {
             self.skipped_frames = self.skipped_frames.saturating_add(1);
             return Ok(false);
         }
+        let EncodedNals {
+            sequence_parameter_set,
+            picture_parameter_set,
+            sample_bytes,
+        } = encoded;
 
         if self.writer.is_none() {
             let sequence_parameter_set =
@@ -270,6 +287,64 @@ impl H264Mp4Writer {
             .write_sample(1, &sample)
             .map_err(|error| H264Mp4Error::Mp4(error.to_string()))
     }
+}
+
+struct EncodedNals {
+    sequence_parameter_set: Option<Vec<u8>>,
+    picture_parameter_set: Option<Vec<u8>>,
+    sample_bytes: Vec<u8>,
+}
+
+fn collect_sample_bytes(
+    bitstream: &openh264::encoder::EncodedBitStream<'_>,
+) -> Result<EncodedNals, H264Mp4Error> {
+    if matches!(bitstream.frame_type(), FrameType::Skip | FrameType::Invalid) {
+        return Ok(EncodedNals {
+            sequence_parameter_set: None,
+            picture_parameter_set: None,
+            sample_bytes: Vec::new(),
+        });
+    }
+    let mut sample_capacity = 0_usize;
+    for layer_index in 0..bitstream.num_layers() {
+        let Some(layer) = bitstream.layer(layer_index) else {
+            continue;
+        };
+        for nal_index in 0..layer.nal_count() {
+            if let Some(nal) = layer.nal_unit(nal_index) {
+                sample_capacity = sample_capacity.saturating_add(nal.len()).saturating_add(4);
+            }
+        }
+    }
+    let mut sequence_parameter_set = None;
+    let mut picture_parameter_set = None;
+    let mut sample_bytes = Vec::with_capacity(sample_capacity);
+    for layer_index in 0..bitstream.num_layers() {
+        let Some(layer) = bitstream.layer(layer_index) else {
+            continue;
+        };
+        for nal_index in 0..layer.nal_count() {
+            let nal = layer
+                .nal_unit(nal_index)
+                .ok_or(H264Mp4Error::MalformedNalUnit)?;
+            let payload = strip_annex_b_start_code(nal)?;
+            match payload[0] & 0x1f {
+                7 => sequence_parameter_set = Some(payload.to_vec()),
+                8 => picture_parameter_set = Some(payload.to_vec()),
+                _ => {
+                    let length =
+                        u32::try_from(payload.len()).map_err(|_| H264Mp4Error::MalformedNalUnit)?;
+                    sample_bytes.extend_from_slice(&length.to_be_bytes());
+                    sample_bytes.extend_from_slice(payload);
+                }
+            }
+        }
+    }
+    Ok(EncodedNals {
+        sequence_parameter_set,
+        picture_parameter_set,
+        sample_bytes,
+    })
 }
 
 fn create_mp4_writer(
@@ -349,36 +424,45 @@ fn i420_bands(rgb: &[u8], width: usize, bands: usize, y: &mut [u8], u: &mut [u8]
 
 #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
 fn i420_rows(rgb: &[u8], width: usize, y: &mut [u8], u: &mut [u8], v: &mut [u8]) {
-    for (pixel, luma) in rgb.chunks_exact(3).zip(y.iter_mut()) {
-        let (r, g, b) = (
-            u32::from(pixel[0]),
-            u32::from(pixel[1]),
-            u32::from(pixel[2]),
-        );
-        *luma = (((66 * r + 129 * g + 25 * b) >> 8) + 16) as u8;
-    }
+    // Emit luma and subsampled chroma in a single pass over each row pair so
+    // the 25 MB 4K RGB buffer is read once instead of twice per frame.
     let half = width / 2;
-    for ((pair, u), v) in rgb
-        .chunks_exact(width * 6)
+    let row_bytes = width * 3;
+    for (((pair, y_pair), u_row), v_row) in rgb
+        .chunks_exact(row_bytes * 2)
+        .zip(y.chunks_exact_mut(width * 2))
         .zip(u.chunks_exact_mut(half))
         .zip(v.chunks_exact_mut(half))
     {
-        let (top, bottom) = pair.split_at(width * 3);
-        for (((top, bottom), u), v) in top
+        let (top, bottom) = pair.split_at(row_bytes);
+        let (y_top, y_bottom) = y_pair.split_at_mut(width);
+        for (((((top, bottom), y_top), y_bottom), u), v) in top
             .chunks_exact(6)
             .zip(bottom.chunks_exact(6))
-            .zip(u.iter_mut())
-            .zip(v.iter_mut())
+            .zip(y_top.chunks_exact_mut(2))
+            .zip(y_bottom.chunks_exact_mut(2))
+            .zip(u_row.iter_mut())
+            .zip(v_row.iter_mut())
         {
-            let average = |channel: usize| {
-                (i32::from(top[channel])
-                    + i32::from(top[channel + 3])
-                    + i32::from(bottom[channel])
-                    + i32::from(bottom[channel + 3])
-                    + 2)
-                    / 4
-            };
-            let (r, g, b) = (average(0), average(1), average(2));
+            let (r0, g0, b0) = (u32::from(top[0]), u32::from(top[1]), u32::from(top[2]));
+            let (r1, g1, b1) = (u32::from(top[3]), u32::from(top[4]), u32::from(top[5]));
+            let (r2, g2, b2) = (
+                u32::from(bottom[0]),
+                u32::from(bottom[1]),
+                u32::from(bottom[2]),
+            );
+            let (r3, g3, b3) = (
+                u32::from(bottom[3]),
+                u32::from(bottom[4]),
+                u32::from(bottom[5]),
+            );
+            y_top[0] = (((66 * r0 + 129 * g0 + 25 * b0) >> 8) + 16) as u8;
+            y_top[1] = (((66 * r1 + 129 * g1 + 25 * b1) >> 8) + 16) as u8;
+            y_bottom[0] = (((66 * r2 + 129 * g2 + 25 * b2) >> 8) + 16) as u8;
+            y_bottom[1] = (((66 * r3 + 129 * g3 + 25 * b3) >> 8) + 16) as u8;
+            let r = ((r0 + r1 + r2 + r3 + 2) >> 2) as i32;
+            let g = ((g0 + g1 + g2 + g3 + 2) >> 2) as i32;
+            let b = ((b0 + b1 + b2 + b3 + 2) >> 2) as i32;
             *u = (((-38 * r + 112 * b - 74 * g) >> 8) + 128) as u8;
             *v = (((112 * r - 18 * b - 94 * g) >> 8) + 128) as u8;
         }
@@ -549,5 +633,41 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn encode_i420_matches_encode_rgb_bitstream() {
+        let directory = tempdir().expect("temporary directory");
+        let rgb_path = directory.path().join("rgb.mp4");
+        let yuv_path = directory.path().join("yuv.mp4");
+        let mut rgb_writer =
+            H264Mp4Writer::create(&rgb_path, 64, 64, 30, 500_000).expect("rgb writer starts");
+        let mut yuv_writer =
+            H264Mp4Writer::create(&yuv_path, 64, 64, 30, 500_000).expect("yuv writer starts");
+        let mut yuv = vec![0_u8; 64 * 64 * 3 / 2];
+        for frame_index in 0..4_u64 {
+            let mut rgb = vec![0_u8; 64 * 64 * 3];
+            for (index, pixel) in rgb.chunks_exact_mut(3).enumerate() {
+                pixel[0] = ((index + frame_index as usize * 17) % 256) as u8;
+                pixel[1] = ((index / 64 * 4 + frame_index as usize * 9) % 256) as u8;
+                pixel[2] = ((index % 64 * 4) % 256) as u8;
+            }
+            let (y, uv) = yuv.split_at_mut(64 * 64);
+            let (u, v) = uv.split_at_mut(64 * 64 / 4);
+            crate::rgb_to_i420(&rgb, 64, y, u, v);
+            rgb_writer
+                .encode_rgb(&rgb, frame_index * 33)
+                .expect("rgb frame encodes");
+            yuv_writer
+                .encode_i420(&yuv, frame_index * 33)
+                .expect("i420 frame encodes");
+        }
+        let rgb_info = rgb_writer.finish(132).expect("rgb writer finishes");
+        let yuv_info = yuv_writer.finish(132).expect("yuv writer finishes");
+        assert_eq!(rgb_info.encoded_frames, yuv_info.encoded_frames);
+        assert_eq!(
+            std::fs::read(&rgb_path).expect("rgb mp4"),
+            std::fs::read(&yuv_path).expect("yuv mp4"),
+        );
     }
 }

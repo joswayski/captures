@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     PNG_MAXIMUM_COLOR_STEPS, composite_onto_white, encode_jpeg, encode_png_export, encode_webp,
-    png::{MedianCutPalettes, encode_png_quantized},
+    png::{PngQuantizeCache, encode_png_quantized_shared},
     png_palette_colors_for_quality,
 };
 
@@ -194,20 +194,68 @@ pub fn encode_export(image: &RgbaImage, options: ExportOptions) -> Result<Vec<u8
         }
         ExportFormat::Png => {
             let mut best: Option<Vec<u8>> = None;
-            let mut median_cut = MedianCutPalettes::new(&PNG_MAXIMUM_COLOR_STEPS);
-            'palettes: for colors in PNG_MAXIMUM_COLOR_STEPS {
-                // Dither first (matches Compress), then posterize if diffusion
-                // noise prevents an indexed image from meeting the hard cap.
-                for dither in [true, false] {
-                    // Preserve already exceeds the cap, so its comparison encode
-                    // cannot win. Avoid repeating it for every palette attempt.
-                    let candidate = encode_png_quantized(image, colors, dither, &mut median_cut)?;
+            let mut cache = PngQuantizeCache::new(&PNG_MAXIMUM_COLOR_STEPS);
+            cache.prepare_for_search(image);
+            // Dither first (matches Compress), then posterize if diffusion
+            // noise prevents an indexed image from meeting the hard cap.
+            let steps: Vec<(u16, bool)> = PNG_MAXIMUM_COLOR_STEPS
+                .into_iter()
+                .flat_map(|colors| [(colors, true), (colors, false)])
+                .collect();
+            let max_batch = if cache.is_partial_alpha() {
+                std::thread::available_parallelism().map_or(1, |threads| threads.get().min(4))
+            } else {
+                // quantette already uses rayon internally; pair dither=true/false
+                // so deflate runs in parallel without oversubscribing workers.
+                2
+            };
+            let mut cursor = 0;
+            while cursor < steps.len() {
+                // Start with a 2-step batch (256 dithered/undithered) so caps
+                // that fit at 256 colors never do speculative smaller palettes.
+                let batch_len = if cursor == 0 {
+                    2.min(steps.len())
+                } else {
+                    max_batch.min(steps.len() - cursor)
+                };
+                let batch = &steps[cursor..cursor + batch_len];
+                cursor += batch_len;
+                let results: Vec<Result<Vec<u8>, String>> = if batch.len() == 1 {
+                    let (colors, dither) = batch[0];
+                    vec![encode_png_quantized_shared(image, colors, dither, &cache)]
+                } else {
+                    let cache_ref = &cache;
+                    std::thread::scope(|scope| {
+                        let handles: Vec<_> = batch
+                            .iter()
+                            .map(|&(colors, dither)| {
+                                scope.spawn(move || {
+                                    encode_png_quantized_shared(image, colors, dither, cache_ref)
+                                })
+                            })
+                            .collect();
+                        handles
+                            .into_iter()
+                            .map(|handle| {
+                                handle
+                                    .join()
+                                    .unwrap_or_else(|_| Err("PNG budget search panicked".into()))
+                            })
+                            .collect()
+                    })
+                };
+                let mut found = false;
+                for result in results {
+                    let candidate = result?;
                     let fits = encoded_len(&candidate) <= maximum;
-                    if fits {
-                        best = Some(candidate);
-                        break 'palettes;
-                    }
                     best = Some(candidate);
+                    if fits {
+                        found = true;
+                        break;
+                    }
+                }
+                if found {
+                    break;
                 }
             }
             let best = best.ok_or_else(|| {

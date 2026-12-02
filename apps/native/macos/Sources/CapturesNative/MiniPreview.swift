@@ -2216,7 +2216,10 @@ final class MiniPreviewView: NSView {
         setAccessibilityLabel(resources.count == 1 ? "Screenshot mini preview" : "\(resources.count) screenshot mini previews")
     }
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
-    deinit { carryTimer?.invalidate() }
+    deinit {
+        carryTimer?.invalidate()
+        stopReorder()
+    }
 
     func setStatus(_ value: String, detail: String? = nil, for artifactID: String) {
         cards[artifactID]?.setStatus(value, detail: detail)
@@ -3413,6 +3416,11 @@ final class MiniPreviewController {
     var trashArtifact: ArtifactAction = { _ in }
     var prepareDrag: (CaptureArtifact, @escaping (String?) -> Void) -> Void = { _, completion in
         completion(nil)
+    }
+    deinit {
+        clipboardTimer?.invalidate()
+        editorPresenceWake?.cancel()
+        viewTransition?.cancel()
     }
     var presentedArtifactID: String? { stack.ids.last }
     var presentedArtifactIDs: [String] { stack.ids }

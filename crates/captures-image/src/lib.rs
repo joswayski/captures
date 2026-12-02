@@ -891,23 +891,35 @@ fn draw_shadow(
             }
         }
     }
-    for coverage in mask.data_mut() {
-        *coverage = ((u16::from(*coverage) * u16::from(source_alpha) + 127) / 255) as u8;
+    if source_alpha < 255 {
+        for coverage in mask.data_mut() {
+            *coverage = ((u16::from(*coverage) * u16::from(source_alpha) + 127) / 255) as u8;
+        }
     }
-    let coverage = GrayImage::from_raw(width, height, mask.data().to_vec())
-        .ok_or("Invalid drop shadow raster")?;
-    drop(mask);
-    let coverage = if shadow.blur > 0.0 {
-        image::imageops::fast_blur(&coverage, shadow.blur / 2.0)
+    let mut mask_slot = Some(mask);
+    let blurred = if shadow.blur > 0.0 {
+        let mask = mask_slot.take().expect("mask present");
+        let coverage = GrayImage::from_raw(width, height, mask.data().to_vec())
+            .ok_or("Invalid drop shadow raster")?;
+        drop(mask);
+        Some(image::imageops::fast_blur(&coverage, shadow.blur / 2.0))
     } else {
-        coverage
+        None
     };
+    let coverage_bytes: &[u8] = blurred.as_ref().map_or_else(
+        || mask_slot.as_ref().expect("mask present").data(),
+        |img| img.as_raw().as_slice(),
+    );
+    let lut: [tiny_skia::PremultipliedColorU8; 256] = std::array::from_fn(|coverage| {
+        let alpha = ((coverage as u16 * u16::from(shadow.color[3]) + 127) / 255) as u8;
+        tiny_skia::ColorU8::from_rgba(shadow.color[0], shadow.color[1], shadow.color[2], alpha)
+            .premultiply()
+    });
     let mut pixels = Pixmap::new(width, height).ok_or("Drop shadow raster is too large")?;
-    for (pixel, coverage) in pixels.pixels_mut().iter_mut().zip(coverage.pixels()) {
-        let alpha = ((u16::from(coverage[0]) * u16::from(shadow.color[3]) + 127) / 255) as u8;
-        *pixel =
-            tiny_skia::ColorU8::from_rgba(shadow.color[0], shadow.color[1], shadow.color[2], alpha)
-                .premultiply();
+    for (pixel, &coverage) in pixels.pixels_mut().iter_mut().zip(coverage_bytes) {
+        if coverage != 0 {
+            *pixel = lut[usize::from(coverage)];
+        }
     }
     canvas.draw_pixmap(
         0,
@@ -1345,7 +1357,6 @@ fn demultiply_cached(
 // without changing Pixel::blend's float math or transparent/opaque shortcuts.
 // The finite table is 256 KiB and lives for this composition only.
 struct BackdropCompositor {
-    background: Rgba<u8>,
     channels: Vec<Rgba<u8>>,
 }
 
@@ -1361,10 +1372,7 @@ impl BackdropCompositor {
                 channels[row | usize::from(channel)] = output;
             }
         }
-        Self {
-            background,
-            channels,
-        }
+        Self { channels }
     }
 
     // Called only for partial-alpha pixels over the cached background.
@@ -1377,12 +1385,16 @@ impl BackdropCompositor {
     }
 }
 
+static TRANSPARENT_BACKDROP: LazyLock<BackdropCompositor> =
+    LazyLock::new(|| BackdropCompositor::new(Rgba([0, 0, 0, 0]), &DEMULTIPLY_CHANNELS));
+
 fn composite_normal(output: &mut RgbaImage, canvas: &Pixmap) {
     let channels = &*DEMULTIPLY_CHANNELS;
-    // Avoid setup on small renders; the byte-domain size is a conservative
-    // cutoff. Smaller renders keep the existing path without this allocation.
-    let backdrop = (canvas.pixels().len() > 256 * 256)
-        .then(|| BackdropCompositor::new(*output.get_pixel(0, 0), channels));
+    let first_bg = *output.get_pixel(0, 0);
+    let large = canvas.pixels().len() > 256 * 256;
+    let transparent_bg = first_bg == Rgba([0, 0, 0, 0]);
+    let mut custom_backdrop: Option<BackdropCompositor> = None;
+    let mut custom_hits = 0_u32;
     let width = canvas.width() as usize;
     let stride = width * 4;
     let mut output_rows = output.chunks_exact_mut(stride);
@@ -1404,10 +1416,21 @@ fn composite_normal(output: &mut RgbaImage, canvas: &Pixmap) {
                 0 => {}
                 255 => *source = Rgba([rendered.red(), rendered.green(), rendered.blue(), 255]),
                 _ => {
-                    if let Some(backdrop) = &backdrop
-                        && *source == backdrop.background
-                    {
-                        *source = backdrop.pixel(*rendered);
+                    if *source == Rgba([0, 0, 0, 0]) && large {
+                        *source = TRANSPARENT_BACKDROP.pixel(*rendered);
+                    } else if !transparent_bg && large && *source == first_bg {
+                        if let Some(backdrop) = &custom_backdrop {
+                            *source = backdrop.pixel(*rendered);
+                        } else {
+                            custom_hits += 1;
+                            if custom_hits >= 256 {
+                                let backdrop = custom_backdrop
+                                    .insert(BackdropCompositor::new(first_bg, channels));
+                                *source = backdrop.pixel(*rendered);
+                            } else {
+                                source.blend(&demultiply_cached(*rendered, channels));
+                            }
+                        }
                     } else {
                         source.blend(&demultiply_cached(*rendered, channels));
                     }
@@ -1448,17 +1471,32 @@ fn render_validated(
             }
             _ => None,
         });
+        let byte_len = width as usize * height as usize * 4;
         // Identity SourceOver onto an empty plane is exactly the premultiplied
-        // bitmap. Keep transforms, shadows, reduced opacity and backdrop blends
-        // on the raster path; later layers paint over this plane normally.
-        if let Some(pixels) = first_bitmap
-            .filter(|pixels| layers.len() == 1 && pixels.pixels().all(|pixel| pixel[3] == 255))
+        // bitmap. When that bitmap is fully opaque, premultiplied and straight
+        // RGBA are byte-identical and every subsequent SourceOver layer keeps
+        // alpha == 255, so we can draw directly into `output` with zero second
+        // full-size plane and zero copy-back.
+        let opaque_first = first_bitmap.filter(|pixels| {
+            pixels.as_raw()[..byte_len]
+                .chunks_exact(4)
+                .all(|pixel| pixel[3] == 255)
+        });
+        if let Some(pixels) =
+            opaque_first.filter(|_| layers.len() == 1 || output.as_raw().len() == byte_len)
         {
-            // A single opaque identity image replaces every canvas pixel. Reuse
-            // the owned output directly, avoiding the second full-size plane.
-            // Partial alpha must retain the existing two-step rounding path.
-            let byte_len = width as usize * height as usize * 4;
             output.as_mut()[..byte_len].copy_from_slice(&pixels.as_raw()[..byte_len]);
+            if layers.len() > 1 {
+                let size = tiny_skia::IntSize::from_wh(width, height)
+                    .ok_or("Source image is too large")?;
+                let mut canvas =
+                    Pixmap::from_vec(output.into_raw(), size).ok_or("Source image is too large")?;
+                for layer in &layers[1..] {
+                    draw_layer(&mut canvas, layer, shadows.get(&layer.id))?;
+                }
+                output = RgbaImage::from_raw(width, height, canvas.take())
+                    .ok_or("Source image is too large")?;
+            }
         } else {
             let mut canvas = if let Some(pixels) = first_bitmap {
                 image_pixmap(pixels)

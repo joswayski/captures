@@ -39,7 +39,7 @@ mod icon_imp {
         }
 
         fn snapshot(&self, snapshot: &gtk::Snapshot) {
-            let Some(polylines) = captures_app::icons::polylines(&self.name.borrow()) else {
+            let Some(polylines) = captures_app::icons::polylines_cached(&self.name.borrow()) else {
                 return;
             };
             let widget = self.obj();
@@ -829,15 +829,14 @@ fn frost_backdrop(
             pixels[to..to + 4].copy_from_slice(&source[from..from + 4]);
         }
     }
-    let region_texture: gtk::gdk::Texture = gtk::gdk::MemoryTexture::new(
-        width as i32,
-        height as i32,
-        gtk::gdk::MemoryFormat::B8g8r8a8Premultiplied,
-        &glib::Bytes::from_owned(pixels),
-        width * 4,
-    )
-    .upcast();
-    Some(dim_and_blur(&region_texture, FROST_BLUR * scale, 1., true))
+    Some(dim_and_blur_pixels(
+        pixels,
+        width,
+        height,
+        FROST_BLUR * scale,
+        1.,
+        true,
+    ))
 }
 
 fn dim_and_blur(
@@ -851,6 +850,18 @@ fn dim_and_blur(
     // `download` writes Cairo's native-endian premultiplied ARGB32.
     let mut pixels = vec![0u8; stride * height];
     texture.download(&mut pixels, stride);
+    dim_and_blur_pixels(pixels, width, height, sigma, brightness, vertical)
+}
+
+fn dim_and_blur_pixels(
+    mut pixels: Vec<u8>,
+    width: usize,
+    height: usize,
+    sigma: f32,
+    brightness: f32,
+    vertical: bool,
+) -> gtk::gdk::Texture {
+    let stride = width * 4;
     // n box passes of width w have variance n(w² − 1)/12: three per axis,
     // or six along rows alone.
     let passes = if vertical { 3. } else { 6. };
@@ -863,9 +874,11 @@ fn dim_and_blur(
             box_pass(&scratch, &mut pixels, (width, height), radius, !vertical);
         }
     }
-    for pixel in pixels.chunks_exact_mut(4) {
-        for channel in &mut pixel[..3] {
-            *channel = (f32::from(*channel) * brightness).round() as u8;
+    if (brightness - 1.).abs() > f32::EPSILON {
+        for pixel in pixels.chunks_exact_mut(4) {
+            for channel in &mut pixel[..3] {
+                *channel = (f32::from(*channel) * brightness).round() as u8;
+            }
         }
     }
     gtk::gdk::MemoryTexture::new(
@@ -1018,9 +1031,13 @@ type Draw = Box<dyn Fn(&gtk::Snapshot, f32, f32)>;
 mod area_imp {
     use super::*;
 
+    type Resize = Box<dyn Fn(i32, i32)>;
+
     #[derive(Default)]
     pub struct SnapshotArea {
         pub draw: std::cell::RefCell<Option<Draw>>,
+        pub resize: std::cell::RefCell<Option<Resize>>,
+        pub size: std::cell::Cell<(i32, i32)>,
     }
 
     #[glib::object_subclass]
@@ -1039,6 +1056,16 @@ mod area_imp {
     impl WidgetImpl for SnapshotArea {
         fn measure(&self, _orientation: gtk::Orientation, _for_size: i32) -> (i32, i32, i32, i32) {
             (0, 0, -1, -1)
+        }
+
+        fn size_allocate(&self, width: i32, height: i32, _baseline: i32) {
+            if width > 0
+                && height > 0
+                && self.size.replace((width, height)) != (width, height)
+                && let Some(resize) = self.resize.borrow().as_ref()
+            {
+                resize(width, height);
+            }
         }
 
         fn snapshot(&self, snapshot: &gtk::Snapshot) {
@@ -1070,5 +1097,14 @@ impl SnapshotArea {
     pub fn set_draw(&self, draw: impl Fn(&gtk::Snapshot, f32, f32) + 'static) {
         *self.imp().draw.borrow_mut() = Some(Box::new(draw));
         self.queue_draw();
+    }
+
+    pub fn set_resize(&self, resize: impl Fn(i32, i32) + 'static) {
+        let size = (self.width(), self.height());
+        if size.0 > 0 && size.1 > 0 {
+            resize(size.0, size.1);
+            self.imp().size.set(size);
+        }
+        *self.imp().resize.borrow_mut() = Some(Box::new(resize));
     }
 }

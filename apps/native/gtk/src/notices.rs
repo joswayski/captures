@@ -712,6 +712,7 @@ struct Live {
     detail: Option<gtk::Label>,
     percent: Option<gtk::Label>,
     bar: Option<gtk::ProgressBar>,
+    pulse: Option<gtk::TickCallbackId>,
     restart: Option<gtk::Label>,
     /// The restart bar, where the dust starts as it drains.
     restart_bar: Option<gtk::ProgressBar>,
@@ -1018,22 +1019,41 @@ impl UpdateNotice {
         shape.restart = None;
         let shape = serde_json::to_string(&shape).unwrap_or_default();
         {
-            let live = self.live.borrow();
+            let mut live = self.live.borrow_mut();
             if live.shape == shape {
                 if let (Some(download), Some(detail), Some(bar)) =
-                    (&p.download, &live.detail, &live.bar)
+                    (&p.download, live.detail.as_ref(), live.bar.as_ref())
                 {
                     detail.set_text(&download.detail);
-                    if let (Some(percent), Some(text)) = (&live.percent, &download.percent_label) {
+                    if let (Some(percent), Some(text)) =
+                        (live.percent.as_ref(), &download.percent_label)
+                    {
                         percent.set_text(text);
                     }
                     set_progress(bar, download);
+                    let wants_pulse =
+                        download.percent.is_none() && bar.settings().is_gtk_enable_animations();
+                    if !wants_pulse {
+                        if let Some(id) = live.pulse.take() {
+                            id.remove();
+                        }
+                    } else if live.pulse.is_none() {
+                        live.pulse = Some(bar.add_tick_callback(|bar, _| {
+                            if !bar.is_mapped() || !bar.settings().is_gtk_enable_animations() {
+                                return glib::ControlFlow::Continue;
+                            }
+                            bar.pulse();
+                            glib::ControlFlow::Continue
+                        }));
+                    }
                 }
                 // The countdown follows the clock, not the status: a live
                 // status always reads three seconds.
-                if let (Some(_), Some(message), Some(started)) =
-                    (&p.restart, &live.restart, self.restart_started.get())
-                {
+                if let (Some(_), Some(message), Some(started)) = (
+                    &p.restart,
+                    live.restart.as_ref(),
+                    self.restart_started.get(),
+                ) {
                     message.set_text(&restart_copy(started, glib::monotonic_time()).message);
                 }
                 return;
@@ -1239,11 +1259,14 @@ impl UpdateNotice {
             bar.add_css_class("update-progress");
             bar.update_property(&[gtk::accessible::Property::Label("Downloading update")]);
             set_progress(&bar, download);
-            if download.percent.is_none() {
-                bar.add_tick_callback(|bar, _| {
+            if download.percent.is_none() && bar.settings().is_gtk_enable_animations() {
+                live.pulse = Some(bar.add_tick_callback(|bar, _| {
+                    if !bar.is_mapped() || !bar.settings().is_gtk_enable_animations() {
+                        return glib::ControlFlow::Continue;
+                    }
                     bar.pulse();
                     glib::ControlFlow::Continue
-                });
+                }));
             }
             section.append(&bar);
             lower.append(&section);
@@ -1923,7 +1946,11 @@ fn spinner(side: i32) -> SnapshotArea {
         #[allow(deprecated)] // `gtk_widget_get_color` needs GTK 4.10.
         let color = area.style_context().color();
         let cr = snapshot.append_cairo(&graphene::Rect::new(0., 0., w, h));
-        let turn = (glib::monotonic_time() as f64 / 720_000.).fract() * TAU;
+        let turn = if area.settings().is_gtk_enable_animations() {
+            (glib::monotonic_time() as f64 / 720_000.).fract() * TAU
+        } else {
+            0.
+        };
         cr.set_source_rgba(
             color.red().into(),
             color.green().into(),
@@ -1941,9 +1968,20 @@ fn spinner(side: i32) -> SnapshotArea {
         );
         let _ = cr.stroke();
     });
-    area.add_tick_callback(|area, _| {
-        area.queue_draw();
-        glib::ControlFlow::Continue
+    let ticking = Rc::new(Cell::new(false));
+    area.connect_map(move |area| {
+        if !area.settings().is_gtk_enable_animations() || ticking.replace(true) {
+            return;
+        }
+        let ticking = ticking.clone();
+        area.add_tick_callback(move |area, _| {
+            if !area.is_mapped() || !area.settings().is_gtk_enable_animations() {
+                ticking.set(false);
+                return glib::ControlFlow::Break;
+            }
+            area.queue_draw();
+            glib::ControlFlow::Continue
+        });
     });
     area
 }

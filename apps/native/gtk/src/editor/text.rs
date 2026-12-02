@@ -6,7 +6,7 @@
 //! coalesced into at most one in-flight `UpdateTextInput`; only Finish
 //! publishes document history. Escape and leaving the field commit, as in
 //! shipping (there is no cancel).
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 
 use captures_app::editor::{Element, Point, TextElement};
 use captures_app::editor_session::{Request, TextCreate, TextInputTarget};
@@ -39,6 +39,7 @@ pub(super) struct Inline {
 pub(super) struct TextField {
     pub(super) view: gtk::TextView,
     css: gtk::CssProvider,
+    last_css: RefCell<String>,
     /// Programmatic buffer writes must not read as typing.
     loading: Cell<bool>,
 }
@@ -62,6 +63,7 @@ impl TextField {
         TextField {
             view,
             css,
+            last_css: RefCell::new(String::new()),
             loading: Cell::new(false),
         }
     }
@@ -467,7 +469,12 @@ impl State {
             weight = if element.bold { 700 } else { 400 },
             style = if element.italic { "italic" } else { "normal" },
         );
-        self.text_field.css.load_from_data(&css);
+        let mut last_css = self.text_field.last_css.borrow_mut();
+        if *last_css != css {
+            self.text_field.css.load_from_data(&css);
+            *last_css = css;
+        }
+        drop(last_css);
         let view = &self.text_field.view;
         let [top, right, bottom, left] = layout.padding.map(|value| px(value).round() as i32);
         view.set_top_margin(top);

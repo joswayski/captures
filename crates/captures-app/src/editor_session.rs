@@ -522,6 +522,9 @@ struct BrushStroke {
     document: Document,
     source: String,
     frame: Option<DrawingPreview>,
+    /// True when `frame` is bit-identical to `prepare_frame(&document)` (either
+    /// from a full render or from exact integer 1:1 region patches).
+    frame_exact: bool,
 }
 
 /// Immutable copied contents retained by an accepted Paste. Successful offsets
@@ -531,6 +534,7 @@ struct BrushStroke {
 pub struct CopiedLayer {
     scope: Arc<()>,
     element: Element,
+    assets: BTreeMap<String, Arc<RgbaImage>>,
     paste_count: AtomicU32,
 }
 
@@ -707,6 +711,18 @@ type PastedRegion = (Arc<RgbaImage>, (u32, u32, u32, u32));
 /// Moving by whole pixels keeps the image's sampling phase the same; only
 /// the f32 rounding of a scaled image's bilinear weights can differ, by at
 /// most one level. `None` means render the whole frame instead.
+fn is_exact_region_image(document: &Document, index: usize) -> bool {
+    let Some(Element::Image(image)) = document.elements.get(index) else {
+        return false;
+    };
+    image.base.rotation() == 0.
+        && image.resolved_orientation() == crate::editor::ImageOrientation::Normal
+        && image.base.x.fract() == 0.
+        && image.base.y.fract() == 0.
+        && image.width == image.natural_width
+        && image.height == image.natural_height
+}
+
 fn render_frame_region(
     document: &Document,
     index: usize,
@@ -1038,22 +1054,61 @@ impl EditorSession {
             .map_or_else(|| self.history.current(), |input| &input.document);
         let assets = &self.assets;
         let fonts = &mut self.fonts;
-        self.thumbnails.refresh(document, |document, scale| {
-            crate::editor_render::render_thumbnail_frame(
-                document,
-                assets,
-                fonts
-                    .as_mut()
-                    .map(|fonts| (&mut fonts.renderer, &fonts.assets.families)),
-                scale,
-            )
-        });
+        self.thumbnails
+            .refresh_with_assets(document, assets, |document, scale| {
+                crate::editor_render::render_thumbnail_frame(
+                    document,
+                    assets,
+                    fonts
+                        .as_mut()
+                        .map(|fonts| (&mut fonts.renderer, &fonts.assets.families)),
+                    scale,
+                )
+            });
     }
 
     /// The cached row thumbnail for one layer.
     #[must_use]
     pub fn layer_thumbnail(&self, id: &str) -> Option<Arc<RgbaImage>> {
         self.thumbnails.get(id).map(|entry| entry.image.clone())
+    }
+
+    /// Whether an inline text edit is currently active.
+    #[must_use]
+    pub fn has_active_text_input(&self) -> bool {
+        self.text_input.is_some()
+    }
+
+    /// Drop decoded images no longer referenced by any undo/redo state,
+    /// persisted draft, clean baseline, active text edit, or clipboard entry.
+    /// Prevents orphaned 4K brush/wand/merge buffers from leaking RAM and
+    /// tripping `MAX_RENDER_PIXELS`.
+    fn prune_unreferenced_assets(&mut self) {
+        let mut referenced: BTreeSet<String> = BTreeSet::new();
+        for doc in self.history.iter_documents() {
+            for src in sources(doc) {
+                referenced.insert(src.to_owned());
+            }
+        }
+        for src in sources(&self.persisted) {
+            referenced.insert(src.to_owned());
+        }
+        if let Some(baseline) = &self.baseline {
+            for src in sources(baseline) {
+                referenced.insert(src.to_owned());
+            }
+        }
+        if let Some(text_input) = &self.text_input {
+            for src in sources(&text_input.document) {
+                referenced.insert(src.to_owned());
+            }
+        }
+        if let Some(clipboard) = &self.layer_clipboard {
+            for key in clipboard.assets.keys() {
+                referenced.insert(key.clone());
+            }
+        }
+        self.assets.retain(|key, _| referenced.contains(key));
     }
 
     fn visible_document(&self) -> &Document {
@@ -1168,8 +1223,10 @@ impl EditorSession {
             layer_thumbnails: self
                 .thumbnails
                 .iter()
-                .filter(|(_, entry)| !entry.data_url.is_empty())
-                .map(|(id, entry)| (id, entry.data_url.as_str()))
+                .filter_map(|(id, entry)| {
+                    let url = entry.data_url();
+                    (!url.is_empty()).then_some((id, url))
+                })
                 .collect(),
             layer_rows: self
                 .visible_document()
@@ -1341,6 +1398,7 @@ impl EditorSession {
         if point.is_some_and(|point| !point.x.is_finite() || !point.y.is_finite()) {
             return Err("Image drop coordinates must be finite.".into());
         }
+        self.prune_unreferenced_assets();
         let mut document = self.history.current().clone();
         let (mut target, placement, mut position) =
             import_placement(&document, selected_id.as_deref(), point);
@@ -1465,9 +1523,104 @@ impl EditorSession {
         size: f64,
         softness: f64,
         mode: BrushMode,
+        retained_brush: Option<BrushStroke>,
     ) -> Result<(), String> {
-        if let Some((index, edited)) = self.background_brush_edit(points, size, softness, mode)? {
-            self.publish_image_background_edit(index, edited)?;
+        let setup = self.brush_setup(points, size, softness, mode)?;
+        let current = self.history.current();
+        if let Some(mut stroke) = retained_brush.filter(|stroke| {
+            stroke.base == *current
+                && stroke.index == setup.index
+                && stroke.key == (size.to_bits(), softness.to_bits(), mode)
+                && setup.samples.starts_with(&stroke.samples)
+        }) {
+            let painted = stroke.samples.len();
+            let added = paint_stroke_from(
+                Arc::make_mut(&mut stroke.image),
+                setup.original.as_deref(),
+                &setup.samples,
+                painted,
+                setup.radius,
+                setup.hardness,
+                mode,
+            )?;
+            stroke.changed += added;
+            stroke.samples = setup.samples;
+            if stroke.changed == 0 {
+                return Ok(());
+            }
+            let mut assets = self.assets.clone();
+            assets.insert(stroke.source.clone(), stroke.image.clone());
+            let exact_region = is_exact_region_image(&stroke.document, stroke.index);
+            let frame = match (stroke.frame.take(), added, stroke.frame_exact) {
+                (Some(mut frame), 0, true) => {
+                    frame.damage = None;
+                    frame
+                }
+                (Some(frame), _, true) if exact_region => {
+                    let reach = setup.radius.max(0.5).ceil() as u32 + 1;
+                    let damage = stroke.samples[painted.saturating_sub(1)..].iter().fold(
+                        None::<(u32, u32, u32, u32)>,
+                        |bounds, &(x, y)| {
+                            let (x0, y0, x1, y1) = bounds.unwrap_or((x, y, x, y));
+                            Some((x0.min(x), y0.min(y), x1.max(x), y1.max(y)))
+                        },
+                    );
+                    if let Some((x0, y0, x1, y1)) = damage {
+                        let damage = (
+                            x0.saturating_sub(reach),
+                            y0.saturating_sub(reach),
+                            x1.saturating_add(reach + 1),
+                            y1.saturating_add(reach + 1),
+                        );
+                        let DrawingPreview {
+                            pixels,
+                            text_bounds,
+                            selection_outlines,
+                            guides,
+                            ..
+                        } = frame;
+                        match render_frame_region(
+                            &stroke.document,
+                            stroke.index,
+                            &assets,
+                            self.fonts.as_mut(),
+                            pixels,
+                            damage,
+                        )? {
+                            Some((pixels, _)) => DrawingPreview {
+                                pixels,
+                                text_bounds,
+                                selection_outlines,
+                                guides,
+                                damage: None,
+                            },
+                            None => prepare_frame(&stroke.document, &assets, self.fonts.as_mut())?,
+                        }
+                    } else {
+                        prepare_frame(&stroke.document, &assets, self.fonts.as_mut())?
+                    }
+                }
+                _ => prepare_frame(&stroke.document, &assets, self.fonts.as_mut())?,
+            };
+            let mut history = self.history.clone();
+            history.commit(stroke.document);
+            self.assets = assets;
+            self.history = history;
+            self.frame = frame;
+            self.prune_unreferenced_assets();
+            return Ok(());
+        }
+        let mut edited = (*setup.current).clone();
+        let changed = paint_stroke(
+            &mut edited,
+            setup.original.as_deref(),
+            &setup.samples,
+            setup.radius,
+            setup.hardness,
+            mode,
+        )?;
+        if changed > 0 {
+            self.publish_image_background_edit(setup.index, edited)?;
         }
         Ok(())
     }
@@ -1551,29 +1704,6 @@ impl EditorSession {
         })
     }
 
-    fn background_brush_edit(
-        &self,
-        points: Vec<Point>,
-        size: f64,
-        softness: f64,
-        mode: BrushMode,
-    ) -> Result<Option<(usize, RgbaImage)>, String> {
-        let setup = self.brush_setup(points, size, softness, mode)?;
-        let mut edited = (*setup.current).clone();
-        let changed = paint_stroke(
-            &mut edited,
-            setup.original.as_deref(),
-            &setup.samples,
-            setup.radius,
-            setup.hardness,
-            mode,
-        )?;
-        if changed == 0 {
-            return Ok(None);
-        }
-        Ok(Some((setup.index, edited)))
-    }
-
     /// The background-brush preview, extended as the host's stroke grows:
     /// only the new segments are stamped onto the retained edited image, and
     /// only the document area they can reach is rendered again. A stroke that
@@ -1625,6 +1755,7 @@ impl EditorSession {
                     document,
                     source,
                     frame: None,
+                    frame_exact: true,
                 }
             }
         };
@@ -1656,8 +1787,9 @@ impl EditorSession {
                 Some((x0.min(x), y0.min(y), x1.max(x), y1.max(y)))
             },
         );
-        let frame = match (stroke.frame.take(), damage) {
-            (Some(frame), _) if added == 0 => frame,
+        let exact_region = is_exact_region_image(&stroke.document, stroke.index);
+        let (frame, frame_exact) = match (stroke.frame.take(), damage) {
+            (Some(frame), _) if added == 0 => (frame, stroke.frame_exact),
             (Some(frame), Some((x0, y0, x1, y1))) => {
                 let damage = (
                     x0.saturating_sub(reach),
@@ -1681,20 +1813,30 @@ impl EditorSession {
                     pixels,
                     damage,
                 )? {
-                    Some((pixels, rect)) => DrawingPreview {
-                        pixels,
-                        text_bounds,
-                        selection_outlines,
-                        guides,
-                        damage: Some(PreviewDamage { since, rect }),
-                    },
-                    None => prepare_frame(&stroke.document, &assets, self.fonts.as_mut())?,
+                    Some((pixels, rect)) => (
+                        DrawingPreview {
+                            pixels,
+                            text_bounds,
+                            selection_outlines,
+                            guides,
+                            damage: Some(PreviewDamage { since, rect }),
+                        },
+                        stroke.frame_exact && exact_region,
+                    ),
+                    None => (
+                        prepare_frame(&stroke.document, &assets, self.fonts.as_mut())?,
+                        true,
+                    ),
                 }
             }
-            _ => prepare_frame(&stroke.document, &assets, self.fonts.as_mut())?,
+            _ => (
+                prepare_frame(&stroke.document, &assets, self.fonts.as_mut())?,
+                true,
+            ),
         };
         drop(assets);
         stroke.frame = Some(frame.clone());
+        stroke.frame_exact = frame_exact;
         self.brush = Some(stroke);
         Ok(frame)
     }
@@ -1730,6 +1872,7 @@ impl EditorSession {
         index: usize,
         edited: RgbaImage,
     ) -> Result<(), String> {
+        self.prune_unreferenced_assets();
         let (document, assets) = self.image_background_candidate(index, edited)?;
         let frame = prepare_frame(&document, &assets, self.fonts.as_mut())?;
         // Assets, rendered frame and history change together. Failed/no-op
@@ -1739,6 +1882,7 @@ impl EditorSession {
         self.assets = assets;
         self.history = history;
         self.frame = frame;
+        self.prune_unreferenced_assets();
         Ok(())
     }
 
@@ -1751,6 +1895,7 @@ impl EditorSession {
     }
 
     fn combine_layers(&mut self, request: Request) -> Result<(), String> {
+        self.prune_unreferenced_assets();
         let current = self.history.current();
         let (new_id, raster_document, insertion, name, flatten, merge_down) = match request {
             Request::MergeDown { id, new_id } => {
@@ -1785,7 +1930,7 @@ impl EditorSession {
                 let mut raster = current.clone();
                 raster.background = None;
                 raster.elements = layers;
-                (new_id, raster, index - 1, name, false, true)
+                (new_id, Some(raster), index - 1, name, false, true)
             }
             Request::MergeVisible { new_id } => {
                 let visible: Vec<_> = current
@@ -1805,7 +1950,14 @@ impl EditorSession {
                 let mut raster = current.clone();
                 raster.background = None;
                 raster.elements = visible;
-                (new_id, raster, insertion, "Merged".into(), false, false)
+                (
+                    new_id,
+                    Some(raster),
+                    insertion,
+                    "Merged".into(),
+                    false,
+                    false,
+                )
             }
             Request::Flatten { new_id } => {
                 if current.elements.len() < 2
@@ -1813,7 +1965,7 @@ impl EditorSession {
                 {
                     return Err("Flatten requires layers or a background to combine.".into());
                 }
-                (new_id, current.clone(), 0, "Flattened".into(), true, false)
+                (new_id, None, 0, "Flattened".into(), true, false)
             }
             _ => unreachable!(),
         };
@@ -1833,7 +1985,13 @@ impl EditorSession {
             self.frame.pixels.height(),
             retained_asset_pixels(&self.assets)?,
         )?;
-        let combined = render_frame(&raster_document, &self.assets, self.fonts.as_mut())?;
+        // Flatten combines the entire visible document, which is already
+        // rendered in `self.frame.pixels`. Reuse it directly instead of running
+        // two full-canvas renders for the same pixels.
+        let combined: Arc<RgbaImage> = match raster_document {
+            Some(raster) => Arc::new(render_frame(&raster, &self.assets, self.fonts.as_mut())?),
+            None => self.frame.pixels.clone(),
+        };
         let asset_id = fresh_id(|id| self.assets.contains_key(&format!("{ASSET_PREFIX}{id}")));
         let source = format!("{ASSET_PREFIX}{asset_id}");
         let image = Element::Image(ImageElement {
@@ -1870,13 +2028,18 @@ impl EditorSession {
             document.elements.insert(insertion, image);
         }
         let mut assets = self.assets.clone();
-        assets.insert(source, Arc::new(combined));
-        let frame = prepare_frame(&document, &assets, self.fonts.as_mut())?;
+        assets.insert(source, combined.clone());
+        let frame = if flatten {
+            prepare_geometry(&document, combined, self.fonts.as_mut())?
+        } else {
+            prepare_frame(&document, &assets, self.fonts.as_mut())?
+        };
         let mut history = self.history.clone();
         history.commit(document);
         self.assets = assets;
         self.history = history;
         self.frame = frame;
+        self.prune_unreferenced_assets();
         Ok(())
     }
 
@@ -2080,8 +2243,9 @@ impl EditorSession {
     }
 
     pub fn execute(&mut self, request: Request) -> Result<(), String> {
-        // Any request ends a brush preview; its retained pixels go with it.
-        self.brush = None;
+        // Any request ends a brush preview; PaintImageBackground can reuse its
+        // incrementally painted stroke and frame on mouse-up.
+        let retained_brush = self.brush.take();
         if self.text_input.is_some() {
             match request {
                 Request::Snapshot => return Ok(()),
@@ -2118,11 +2282,24 @@ impl EditorSession {
                     .iter()
                     .find(|element| element.base().id == id)
                     .ok_or("The selected layer no longer exists.")?;
+                let mut copied_assets = BTreeMap::new();
+                if let Element::Image(image) = element {
+                    if let Some(pixels) = self.assets.get(&image.src) {
+                        copied_assets.insert(image.src.clone(), pixels.clone());
+                    }
+                    if let OptionalNullable::Value(original) = &image.original_src
+                        && let Some(pixels) = self.assets.get(original)
+                    {
+                        copied_assets.insert(original.clone(), pixels.clone());
+                    }
+                }
                 self.layer_clipboard = Some(Arc::new(CopiedLayer {
                     scope: self.clipboard_scope.clone(),
                     element: element.clone(),
+                    assets: copied_assets,
                     paste_count: AtomicU32::new(0),
                 }));
+                self.prune_unreferenced_assets();
                 return Ok(());
             }
             Request::RemoveImageBackground {
@@ -2137,7 +2314,9 @@ impl EditorSession {
                 size,
                 softness,
                 mode,
-            } => return self.paint_image_background(points, size, softness, mode),
+            } => {
+                return self.paint_image_background(points, size, softness, mode, retained_brush);
+            }
             request @ (Request::MergeDown { .. }
             | Request::MergeVisible { .. }
             | Request::Flatten { .. }) => return self.combine_layers(request),
@@ -2331,10 +2510,26 @@ impl EditorSession {
             amended.amend(next.current().clone());
             next = amended;
         }
+        // If a retained clipboard entry refers to an asset pruned after its
+        // original layer fell out of undo/redo, restore it for this paste.
+        let mut restored_assets = None;
+        if let Some(clipboard) = &pasted_clipboard
+            && clipboard
+                .assets
+                .keys()
+                .any(|key| !self.assets.contains_key(key))
+        {
+            let mut assets = self.assets.clone();
+            for (key, pixels) in &clipboard.assets {
+                assets.entry(key.clone()).or_insert_with(|| pixels.clone());
+            }
+            restored_assets = Some(assets);
+        }
+        let active_assets = restored_assets.as_ref().unwrap_or(&self.assets);
         // Check even hidden/original image references: a later save or unhide
         // must not turn a successful edit into a missing-asset draft.
         for source in sources(next.current()) {
-            if !self.assets.contains_key(source) {
+            if !active_assets.contains_key(source) {
                 return Err(format!("The editor does not own image asset {source}."));
             }
         }
@@ -2343,16 +2538,20 @@ impl EditorSession {
         let frame = if metadata_only {
             self.frame.clone()
         } else {
-            prepare_frame(next.current(), &self.assets, self.fonts.as_mut())?
+            prepare_frame(next.current(), active_assets, self.fonts.as_mut())?
         };
         // Rendering/validation failure leaves both the undo stacks and frame
         // unchanged. Hosts never receive a half-applied edit.
+        if let Some(assets) = restored_assets {
+            self.assets = assets;
+        }
         self.history = next;
         self.frame = frame;
         self.live = live_key.map(|key| (key, self.history.current().clone()));
         if let Some(clipboard) = pasted_clipboard {
             clipboard.paste_count.fetch_add(1, Ordering::Relaxed);
         }
+        self.prune_unreferenced_assets();
         Ok(())
     }
 
@@ -2370,6 +2569,7 @@ impl EditorSession {
             self.persisted = document.clone();
             self.persisted_assets.clear();
             self.has_draft = false;
+            self.prune_unreferenced_assets();
             return Ok(());
         }
         self.save_draft(updated_at_ms)
@@ -2433,6 +2633,7 @@ impl EditorSession {
         self.persisted_assets = sources(document).into_iter().map(str::to_owned).collect();
         self.persisted = document.clone();
         self.has_draft = true;
+        self.prune_unreferenced_assets();
         Ok(())
     }
 
@@ -3190,5 +3391,61 @@ mod tests {
         let bytes = std::fs::read(&path).unwrap();
         assert_eq!(read_bounded(&path, bytes.len() as u64).unwrap(), bytes);
         assert!(read_bounded(&path, bytes.len() as u64 - 1).is_err());
+    }
+
+    #[test]
+    fn pruned_assets_do_not_leak_and_copied_layer_still_pastes() {
+        let dir = tempfile::tempdir().unwrap();
+        let history_root = dir.path().join("history");
+        let drafts_root = dir.path().join("drafts");
+        let image = RgbaImage::from_pixel(32, 32, image::Rgba([10, 20, 30, 255]));
+        let saved =
+            crate::persist_screenshot(&history_root, &image, captures_capture::CaptureMode::Region)
+                .unwrap();
+        let mut editor = EditorSession::open(OpenRequest {
+            history_root,
+            drafts_root,
+            artifact_id: saved.entry.id,
+            source_artifact_id: None,
+        })
+        .unwrap();
+        assert_eq!(editor.assets.len(), 1);
+        let mut retained_copy = None;
+        for step in 0..5_u32 {
+            let x = 4. + f64::from(step) * 4.;
+            editor
+                .execute(Request::PaintImageBackground {
+                    points: vec![Point { x, y: 8. }],
+                    size: 4.,
+                    softness: 0.,
+                    mode: BrushMode::Erase,
+                })
+                .unwrap();
+            // Original + current stroke (+ copied stroke 0 once copied); previous undone strokes are pruned.
+            assert_eq!(editor.assets.len(), if step == 0 { 2 } else { 3 });
+            if step == 0 {
+                let image_id = editor.visible_document().elements[0].base().id.clone();
+                editor.execute(Request::CopyLayer { id: image_id }).unwrap();
+                retained_copy = editor.copied_layer();
+            }
+            editor.execute(Request::Undo).unwrap();
+        }
+        // Replacing the session clipboard drops stroke 0 from session.assets once a new commit clears redo.
+        let image_id = editor.visible_document().elements[0].base().id.clone();
+        editor.execute(Request::CopyLayer { id: image_id }).unwrap();
+        editor
+            .execute(Request::SetBackground { color: None })
+            .unwrap();
+        assert_eq!(editor.assets.len(), 1);
+        // Pasting the earlier retained copy restores its pruned asset from CopiedLayer.
+        editor
+            .execute(Request::PasteRetainedLayer {
+                clipboard: retained_copy.unwrap(),
+                new_id: "pasted-after-prune".into(),
+                after_id: None,
+            })
+            .unwrap();
+        assert_eq!(editor.visible_document().elements.len(), 2);
+        assert_eq!(editor.assets.len(), 2);
     }
 }

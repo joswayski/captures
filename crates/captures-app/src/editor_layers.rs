@@ -159,8 +159,17 @@ pub const ANNOTATION_PREVIEW_SIZE: (u32, u32) = (46, 34);
 pub struct LayerThumbnail {
     element: Element,
     pub image: Arc<RgbaImage>,
-    /// `data:image/png;base64,…` for hosts that receive the snapshot as JSON.
-    pub data_url: String,
+    /// Lazily encoded `data:image/png;base64,…` for hosts that receive the
+    /// snapshot as JSON. Win32 and GTK read `image` directly and skip encoding.
+    data_url: std::sync::OnceLock<String>,
+}
+
+impl LayerThumbnail {
+    #[must_use]
+    pub fn data_url(&self) -> &str {
+        self.data_url
+            .get_or_init(|| png_data_url(&self.image).unwrap_or_default())
+    }
 }
 
 /// Row thumbnails by layer ID. [`ThumbnailCache::refresh`] re-renders only
@@ -187,6 +196,24 @@ impl ThumbnailCache {
     pub fn refresh(
         &mut self,
         document: &Document,
+        render: impl FnMut(&Document, f64) -> Result<RgbaImage, String>,
+    ) {
+        self.refresh_inner(document, None, render);
+    }
+
+    pub(crate) fn refresh_with_assets(
+        &mut self,
+        document: &Document,
+        assets: &BTreeMap<String, Arc<RgbaImage>>,
+        render: impl FnMut(&Document, f64) -> Result<RgbaImage, String>,
+    ) {
+        self.refresh_inner(document, Some(assets), render);
+    }
+
+    fn refresh_inner(
+        &mut self,
+        document: &Document,
+        assets: Option<&BTreeMap<String, Arc<RgbaImage>>>,
         mut render: impl FnMut(&Document, f64) -> Result<RgbaImage, String>,
     ) {
         self.entries.retain(|id, _| {
@@ -204,15 +231,14 @@ impl ThumbnailCache {
             {
                 continue;
             }
-            match render_thumbnail(element, &mut render) {
+            match render_thumbnail(element, assets, &mut render) {
                 Some(image) => {
-                    let data_url = png_data_url(&image).unwrap_or_default();
                     self.entries.insert(
                         id.clone(),
                         LayerThumbnail {
                             element: element.clone(),
                             image: Arc::new(image),
-                            data_url,
+                            data_url: std::sync::OnceLock::new(),
                         },
                     );
                 }
@@ -244,8 +270,40 @@ fn normalized(element: &Element) -> Element {
     element
 }
 
+fn direct_image_thumbnail(
+    image: &ImageElement,
+    assets: &BTreeMap<String, Arc<RgbaImage>>,
+) -> Option<RgbaImage> {
+    if image.base.rotation() != 0. {
+        return None;
+    }
+    let asset = assets.get(&image.src)?;
+    let oriented = crate::editor_render::oriented_asset(asset, image.resolved_orientation());
+    let (width, height) = oriented.dimensions();
+    if width == 0
+        || height == 0
+        || image.width != f64::from(width)
+        || image.height != f64::from(height)
+    {
+        return None;
+    }
+    let scale = (f64::from(THUMBNAIL_SIZE) / f64::from(width.max(height))).min(1.);
+    let target = |side: u32| ((f64::from(side) * scale).round() as u32).max(1);
+    Some(if scale < 1. {
+        image::imageops::resize(
+            oriented.as_ref(),
+            target(width),
+            target(height),
+            image::imageops::FilterType::Triangle,
+        )
+    } else {
+        (*oriented).clone()
+    })
+}
+
 fn render_thumbnail(
     element: &Element,
+    assets: Option<&BTreeMap<String, Arc<RgbaImage>>>,
     render: &mut impl FnMut(&Document, f64) -> Result<RgbaImage, String>,
 ) -> Option<RgbaImage> {
     let bounds = element.painted_bounds().ok()?;
@@ -254,6 +312,11 @@ fn render_thumbnail(
         || bounds.height <= 0.
     {
         return None;
+    }
+    if let (Element::Image(image), Some(assets)) = (element, assets)
+        && let Some(direct) = direct_image_thumbnail(image, assets)
+    {
+        return Some(direct);
     }
     let mut element = normalized(element);
     if !matches!(element, Element::Image(_)) {
@@ -483,7 +546,7 @@ mod tests {
         assert_eq!(*renders.borrow(), [(40., 20., 1), (40., 20., 1)]);
         let thumbnail = cache.get("a").unwrap();
         assert_eq!(thumbnail.image.dimensions(), (64, 32));
-        assert!(thumbnail.data_url.starts_with("data:image/png;base64,"));
+        assert!(thumbnail.data_url().starts_with("data:image/png;base64,"));
         // Visibility and opacity do not change the preview.
         doc.elements[0].base_mut().visible = false;
         doc.elements[0].base_mut().opacity = 10.;

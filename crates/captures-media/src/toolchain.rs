@@ -86,10 +86,13 @@ enum PlaybackTerminal {
     Error(String),
 }
 
+const MAX_PLAYBACK_SPARE: usize = 3;
+
 #[derive(Default)]
 struct PlaybackReaderState {
     frame: Option<BufferedPlaybackFrame>,
     end: Option<PlaybackReaderEnd>,
+    spare: Vec<Vec<u8>>,
 }
 
 #[derive(Default)]
@@ -148,6 +151,16 @@ impl MediaPlayback {
     #[must_use]
     pub const fn audio_enabled(&self) -> bool {
         self.audio.is_some()
+    }
+
+    /// Return a consumed RGBA frame buffer to the reader pool so steady-state
+    /// playback reuses already-faulted pages instead of allocating 3.7 MB/frame.
+    pub fn recycle_buffer(&self, buffer: Vec<u8>) {
+        if let Ok(mut state) = self.shared.state.lock()
+            && state.spare.len() < MAX_PLAYBACK_SPARE
+        {
+            state.spare.push(buffer);
+        }
     }
 
     /// Return the next clock-paced frame, or `None` after the exclusive trim
@@ -887,6 +900,75 @@ impl MediaToolchain {
             ));
         }
         let temporary = temporary_output_path(destination, "timeline");
+        let compression = PREVIEW_PNG_COMPRESSION_LEVEL.to_string();
+        let seekable_video = input
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| {
+                matches!(
+                    ext.to_ascii_lowercase().as_str(),
+                    "mp4" | "m4v" | "mov" | "webm" | "mkv"
+                )
+            });
+        // For multi-second seekable recordings, decoding every frame with `fps=`
+        // decodes thousands of 4K frames just to emit 12 tiny tiles. Fast input
+        // seeks decode one keyframe per tile instead, falling back on error.
+        if seekable_video
+            && spec.frame_count > 1
+            && spec.duration_ms / u64::from(spec.frame_count) >= 500
+        {
+            let mut command = media_command(&self.ffmpeg);
+            command.args(["-hide_banner", "-loglevel", "error", "-y"]);
+            let count = u64::from(spec.frame_count);
+            let mut graph = Vec::with_capacity(usize::from(spec.frame_count) + 1);
+            let mut inputs = String::new();
+            for index in 0..spec.frame_count {
+                let sample_ms =
+                    spec.duration_ms.saturating_mul(u64::from(index) * 2 + 1) / (count * 2);
+                command
+                    .args(["-noaccurate_seek", "-ss", &seconds(sample_ms), "-i"])
+                    .arg(input);
+                graph.push(format!(
+                    "[{index}:v]trim=end_frame=1,scale={}:{}:force_original_aspect_ratio=increase,crop={}:{},setsar=1[t{index}]",
+                    spec.frame_width, spec.frame_height, spec.frame_width, spec.frame_height,
+                ));
+                inputs.push_str(&format!("[t{index}]"));
+            }
+            graph.push(format!("{inputs}hstack=inputs={}[out]", spec.frame_count));
+            let filter_complex = graph.join(";");
+            command
+                .args([
+                    "-filter_complex",
+                    &filter_complex,
+                    "-map",
+                    "[out]",
+                    "-frames:v",
+                    "1",
+                    "-compression_level",
+                    &compression,
+                ])
+                .arg(&temporary);
+            match run_command(&mut command, cancel, "FFmpeg") {
+                Ok(())
+                    if temporary
+                        .metadata()
+                        .is_ok_and(|meta| meta.is_file() && meta.len() > 0) =>
+                {
+                    let committed = commit_temporary(&temporary, destination);
+                    if committed.is_err() {
+                        let _ = fs::remove_file(&temporary);
+                    }
+                    return committed;
+                }
+                Err(MediaToolError::Cancelled) => {
+                    let _ = fs::remove_file(&temporary);
+                    return Err(MediaToolError::Cancelled);
+                }
+                _ => {
+                    let _ = fs::remove_file(&temporary);
+                }
+            }
+        }
         let frames_per_second = f64::from(spec.frame_count) * 1_000.0 / spec.duration_ms as f64;
         let filter = format!(
             "fps={frames_per_second:.6},scale={}:{}:force_original_aspect_ratio=increase,crop={}:{},tile={}x1",
@@ -900,7 +982,14 @@ impl MediaToolchain {
         command
             .args(["-hide_banner", "-loglevel", "error", "-y", "-i"])
             .arg(input)
-            .args(["-frames:v", "1", "-vf", &filter])
+            .args([
+                "-frames:v",
+                "1",
+                "-vf",
+                &filter,
+                "-compression_level",
+                &compression,
+            ])
             .arg(&temporary);
         let result = run_command(&mut command, cancel, "FFmpeg")
             .and_then(|()| commit_temporary(&temporary, destination));
@@ -947,6 +1036,17 @@ impl MediaToolchain {
         destination: &Path,
         cancel: &CancelToken,
     ) -> Result<(), MediaToolError> {
+        self.extract_frame_with_compression(input, at_ms, destination, None, cancel)
+    }
+
+    fn extract_frame_with_compression(
+        &self,
+        input: &Path,
+        at_ms: u64,
+        destination: &Path,
+        compression_level: Option<u8>,
+        cancel: &CancelToken,
+    ) -> Result<(), MediaToolError> {
         let mut command = media_command(&self.ffmpeg);
         command
             .args([
@@ -959,8 +1059,11 @@ impl MediaToolchain {
                 "-i",
             ])
             .arg(input)
-            .args(["-frames:v", "1"])
-            .arg(destination);
+            .args(["-frames:v", "1"]);
+        if let Some(level) = compression_level {
+            command.args(["-compression_level", &level.to_string()]);
+        }
+        command.arg(destination);
         run_command(&mut command, cancel, "FFmpeg")
     }
 
@@ -1098,10 +1201,7 @@ impl MediaToolchain {
         compression_level: Option<u8>,
         cancel: &CancelToken,
     ) -> Result<(), MediaToolError> {
-        validate_edit_spec(probe, edit)?;
-        let attempts = export_attempts(probe, edit, spec)?;
-        let attempt = attempts.first().ok_or(MediaToolError::IncompleteMetadata)?;
-        let filter = preview_video_filter(probe, edit, spec, attempt)?;
+        let filter = preview_frame_filter(probe, edit, spec)?;
         self.extract_still(
             input,
             at_ms,
@@ -1184,56 +1284,78 @@ impl MediaToolchain {
             .prefix("captures-export-comparison-")
             .tempdir_in(scratch_root)?;
         let sample_path = scratch.path().join(format!("sample.{extension}"));
-        let outcome = self.export_with_probe(
-            input,
-            &sample_path,
-            probe,
-            &sample_edit,
-            &sample_export,
-            cancel,
-            |_| {},
-        )?;
-        if cancel.is_cancelled() {
-            return Err(MediaToolError::Cancelled);
-        }
         let after_path = scratch.path().join("after.png");
-        // FFmpeg may produce no image (with a successful status) when seeking
-        // beyond the final encoded PTS. Neither the requested FPS nor the
-        // retry plan predicts that PTS, especially for GIF centisecond timing.
-        // Retry a bounded number of earlier positions, reporting the seek
-        // actually used rather than pretending it was the selected time.
-        let requested_offset_ms = position_ms - sample_start_ms;
-        let mut after_seek_ms = None;
-        for backoff_ms in [0, 100, 250, 500, 1_000, 1_500] {
-            if cancel.is_cancelled() {
-                return Err(MediaToolError::Cancelled);
-            }
-            let seek_ms = requested_offset_ms.saturating_sub(backoff_ms);
-            self.extract_frame(&sample_path, seek_ms, &after_path, cancel)?;
-            if after_path.is_file() {
-                after_seek_ms = Some(seek_ms);
-                break;
-            }
-            if seek_ms == 0 {
-                break;
-            }
-        }
-        let after_seek_ms = after_seek_ms.ok_or_else(|| {
-            MediaToolError::Process("encoded comparison sample contains no decodable frame".into())
-        })?;
-        if cancel.is_cancelled() {
-            return Err(MediaToolError::Cancelled);
-        }
         let before_path = scratch.path().join("before.png");
-        self.extract_edited_frame_with_probe(
-            input,
-            probe,
-            edit,
-            export,
-            position_ms,
-            &before_path,
-            cancel,
-        )?;
+        let requested_offset_ms = position_ms - sample_start_ms;
+        // Extract the transient source-filtered `before.png` concurrently with
+        // sample encoding + `after.png`, using fast lossless PNG compression.
+        let (after_result, before_result) = thread::scope(|scope| {
+            let before_handle = scope.spawn(|| {
+                self.extract_preview_frame(
+                    input,
+                    probe,
+                    edit,
+                    export,
+                    position_ms,
+                    &before_path,
+                    cancel,
+                )
+            });
+            let after_result = (|| -> Result<_, MediaToolError> {
+                let outcome = self.export_with_probe(
+                    input,
+                    &sample_path,
+                    probe,
+                    &sample_edit,
+                    &sample_export,
+                    cancel,
+                    |_| {},
+                )?;
+                if cancel.is_cancelled() {
+                    return Err(MediaToolError::Cancelled);
+                }
+                // FFmpeg may produce no image (with a successful status) when seeking
+                // beyond the final encoded PTS. Neither the requested FPS nor the
+                // retry plan predicts that PTS, especially for GIF centisecond timing.
+                // Retry a bounded number of earlier positions, reporting the seek
+                // actually used rather than pretending it was the selected time.
+                let mut after_seek_ms = None;
+                for backoff_ms in [0, 100, 250, 500, 1_000, 1_500] {
+                    if cancel.is_cancelled() {
+                        return Err(MediaToolError::Cancelled);
+                    }
+                    let seek_ms = requested_offset_ms.saturating_sub(backoff_ms);
+                    self.extract_frame_with_compression(
+                        &sample_path,
+                        seek_ms,
+                        &after_path,
+                        Some(PREVIEW_PNG_COMPRESSION_LEVEL),
+                        cancel,
+                    )?;
+                    if after_path.is_file() {
+                        after_seek_ms = Some(seek_ms);
+                        break;
+                    }
+                    if seek_ms == 0 {
+                        break;
+                    }
+                }
+                let after_seek_ms = after_seek_ms.ok_or_else(|| {
+                    MediaToolError::Process(
+                        "encoded comparison sample contains no decodable frame".into(),
+                    )
+                })?;
+                Ok((outcome, after_seek_ms))
+            })();
+            let before_result = before_handle.join().unwrap_or_else(|_| {
+                Err(MediaToolError::Process(
+                    "comparison before-frame extraction panicked".into(),
+                ))
+            });
+            (after_result, before_result)
+        });
+        let (outcome, after_seek_ms) = after_result?;
+        before_result?;
         if cancel.is_cancelled() {
             return Err(MediaToolError::Cancelled);
         }
@@ -1891,10 +2013,13 @@ impl MediaToolchain {
                 &seconds(trim_end_ms.saturating_sub(edit.trim_start_ms)),
             ]);
         }
-        let video_filter = video_filter(edit, width, height, attempt.frames_per_second);
+        let video_filter = format!(
+            "{},scale=out_color_matrix=bt601:out_range=tv,format=yuv420p",
+            video_filter(edit, width, height, attempt.frames_per_second)
+        );
         command
             .args(["-vf", &video_filter, "-map", "0:v:0", "-an"])
-            .args(["-pix_fmt", "rgb24", "-f", "rawvideo", "pipe:1"])
+            .args(["-pix_fmt", "yuv420p", "-f", "rawvideo", "pipe:1"])
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -1927,6 +2052,7 @@ impl MediaToolchain {
                     .and_then(|height| width.checked_mul(height))
             })
             .and_then(|pixels| pixels.checked_mul(3))
+            .map(|size| size / 2)
             .ok_or(MediaToolError::IncompleteMetadata)?;
         let mut frame = vec![0_u8; frame_size];
         let mut frame_index = 0_u64;
@@ -1938,7 +2064,7 @@ impl MediaToolchain {
                 let timestamp_ms =
                     frame_index.saturating_mul(1_000) / u64::from(attempt.frames_per_second);
                 writer
-                    .encode_rgb(&frame, timestamp_ms)
+                    .encode_i420(&frame, timestamp_ms)
                     .map_err(|error| MediaToolError::Process(error.to_string()))?;
                 frame_index = frame_index.saturating_add(1);
             }
@@ -2331,6 +2457,20 @@ fn mp4_preserves_video_stream(probe: &ProbeResult, edit: &EditSpec, spec: &Expor
         && spec
             .max_size_bytes
             .is_none_or(|maximum| probe.metadata.size_bytes <= maximum)
+}
+
+/// Return the exact FFmpeg video filter string that `extract_preview_frame`
+/// applies for `(edit, spec)`. Callers can cache decoded preview frames by
+/// `(position_ms, filter)` to skip spawning FFmpeg on non-visual edits.
+pub fn preview_frame_filter(
+    probe: &ProbeResult,
+    edit: &EditSpec,
+    spec: &ExportSpec,
+) -> Result<String, MediaToolError> {
+    validate_edit_spec(probe, edit)?;
+    let attempts = export_attempts(probe, edit, spec)?;
+    let attempt = attempts.first().ok_or(MediaToolError::IncompleteMetadata)?;
+    preview_video_filter(probe, edit, spec, attempt)
 }
 
 fn preview_video_filter(
@@ -3028,6 +3168,25 @@ impl PlaybackVideoReader {
         }
     }
 
+    fn take_buffer(&self) -> Vec<u8> {
+        if let Ok(mut state) = self.shared.state.lock()
+            && let Some(buffer) = state.spare.pop()
+            && buffer.len() == self.frame_size
+        {
+            return buffer;
+        }
+        vec![0_u8; self.frame_size]
+    }
+
+    fn recycle_buffer(&self, buffer: Vec<u8>) {
+        if buffer.len() == self.frame_size
+            && let Ok(mut state) = self.shared.state.lock()
+            && state.spare.len() < MAX_PLAYBACK_SPARE
+        {
+            state.spare.push(buffer);
+        }
+    }
+
     fn read_lap(
         &self,
         stdout: &mut impl Read,
@@ -3039,15 +3198,23 @@ impl PlaybackVideoReader {
         let timeline_base_ms = self.timing.timeline_base_ms(lap);
         let mut frame_index = 0_u64;
         let mut presented_frames = false;
+        let mut reuse: Option<Vec<u8>> = None;
         loop {
             if self.stopped() {
+                if let Some(buffer) = reuse.take() {
+                    self.recycle_buffer(buffer);
+                }
                 return VideoLapEnd::Stopped;
             }
-            let mut pixels = vec![0_u8; self.frame_size];
+            let mut pixels = reuse.take().unwrap_or_else(|| self.take_buffer());
             match read_complete_frame(stdout, &mut pixels) {
                 Ok(true) => {}
-                Ok(false) => return VideoLapEnd::Eof { presented_frames },
+                Ok(false) => {
+                    self.recycle_buffer(pixels);
+                    return VideoLapEnd::Eof { presented_frames };
+                }
                 Err(error) => {
+                    self.recycle_buffer(pixels);
                     if self.stopped() {
                         return VideoLapEnd::Stopped;
                     }
@@ -3061,6 +3228,7 @@ impl PlaybackVideoReader {
             let timeline_ms = timeline_base_ms.saturating_add(elapsed_ms);
             frame_index = frame_index.saturating_add(1);
             if position_ms >= self.timing.end_ms {
+                reuse = Some(pixels);
                 continue;
             }
             if !presented_frames {
@@ -3123,7 +3291,12 @@ impl PlaybackVideoReader {
             };
             state = next;
         }
-        state.frame = Some(frame);
+        if let Some(replaced) = state.frame.replace(frame)
+            && replaced.frame.pixels.len() == self.frame_size
+            && state.spare.len() < MAX_PLAYBACK_SPARE
+        {
+            state.spare.push(replaced.frame.pixels);
+        }
         self.shared.changed.notify_all();
         true
     }

@@ -112,7 +112,9 @@ impl AudioPlaybackClock {
             }
             let first = published.saturating_sub(CLOCK_SEGMENT_CAPACITY as u64);
             let mut selected = None;
-            for index in first..published {
+            // Scan newest-to-oldest: during steady playback `now` matches the
+            // latest 1-2 segments instead of walking up to 256 older entries.
+            for index in (first..published).rev() {
                 let segment = &self.segments[index as usize % CLOCK_SEGMENT_CAPACITY];
                 let source_frame = segment.source_frame.load(Ordering::Relaxed);
                 let valid_frames = segment.valid_frames.load(Ordering::Relaxed);
@@ -121,10 +123,8 @@ impl AudioPlaybackClock {
                     .origin
                     .checked_add(Duration::from_nanos(playback_nanoseconds))
                     .unwrap_or(self.origin);
-                if selected.is_none() || playback_at <= now {
-                    selected = Some((source_frame, valid_frames, playback_at));
-                }
-                if playback_at > now {
+                selected = Some((source_frame, valid_frames, playback_at));
+                if playback_at <= now {
                     break;
                 }
             }
@@ -431,17 +431,17 @@ pub(crate) fn read_audio_samples(
     let fade_in_samples = shape.fade_in_frames.saturating_mul(channel_count);
     let hold_samples = shape.hold_frames.saturating_mul(channel_count);
     let mut lap_samples = 0_usize;
-    let mut bytes = [0_u8; 16 * 1024];
-    let mut carry = Vec::with_capacity(3);
+    let mut bytes = [0_u8; 3 + 16 * 1024];
+    let mut carry_len = 0_usize;
     held.clear();
     loop {
         if cancel.is_cancelled() || control.stopped() {
             return Ok(false);
         }
         on_chunk();
-        let count = reader.read(&mut bytes)?;
+        let count = reader.read(&mut bytes[carry_len..])?;
         if count == 0 {
-            if carry.is_empty() && held.len().is_multiple_of(channel_count) {
+            if carry_len == 0 && held.len().is_multiple_of(channel_count) {
                 return Ok(true);
             }
             return Err(io::Error::new(
@@ -449,18 +449,19 @@ pub(crate) fn read_audio_samples(
                 "FFmpeg returned a partial interleaved raw audio frame",
             ));
         }
-        let mut input = Vec::with_capacity(carry.len() + count);
-        input.append(&mut carry);
-        input.extend_from_slice(&bytes[..count]);
-        let complete = input.len() / 4 * 4;
-        carry.extend_from_slice(&input[complete..]);
-        for sample in input[..complete].chunks_exact(4) {
+        let total = carry_len + count;
+        let complete = total / 4 * 4;
+        for sample in bytes[..complete].chunks_exact(4) {
             let mut value = f32::from_le_bytes(sample.try_into().expect("four-byte sample"));
             if lap_samples < fade_in_samples {
                 value *= fade_in_gain(lap_samples / channel_count, shape.fade_in_frames);
             }
             lap_samples = lap_samples.saturating_add(1);
             held.push(value);
+        }
+        carry_len = total - complete;
+        if carry_len > 0 {
+            bytes.copy_within(complete..total, 0);
         }
         let complete_samples = held.len() / channel_count * channel_count;
         let ready = complete_samples.saturating_sub(hold_samples);
@@ -752,30 +753,41 @@ fn fill_audio_output_with_hook<T>(
 where
     T: Sample + FromSample<f32> + Copy,
 {
-    let mut popped = 0_usize;
     let channel_count = usize::from(channels);
-    let mut frames = output.chunks_exact_mut(channel_count);
-    let mut underrun = false;
-    for frame in &mut frames {
-        if !underrun && consumer.occupied_len() >= channel_count {
-            for sample in frame {
-                *sample = T::from_sample(
-                    consumer
-                        .try_pop()
-                        .expect("checked one complete audio frame"),
-                );
-                popped += 1;
-            }
-        } else {
-            if !underrun {
-                underrun = true;
-                on_first_underrun();
-            }
-            frame.fill(T::from_sample(0.0));
+    assert!(
+        channel_count > 0,
+        "audio output must have at least one channel"
+    );
+    let total_frames = output.len() / channel_count;
+    let available_frames = consumer.occupied_len() / channel_count;
+    let frames_to_pop = available_frames.min(total_frames);
+    let samples_to_pop = frames_to_pop * channel_count;
+    if samples_to_pop > 0 {
+        // Copy straight from the ring slices and advance once per callback
+        // instead of issuing ~96k atomic try_pop ops/sec on the RT thread.
+        let (left, right) = consumer.as_slices();
+        let from_left = samples_to_pop.min(left.len());
+        for (dst, &src) in output[..from_left].iter_mut().zip(&left[..from_left]) {
+            *dst = T::from_sample(src);
         }
+        let from_right = samples_to_pop - from_left;
+        if from_right > 0 {
+            for (dst, &src) in output[from_left..samples_to_pop]
+                .iter_mut()
+                .zip(&right[..from_right])
+            {
+                *dst = T::from_sample(src);
+            }
+        }
+        consumer.skip(samples_to_pop);
     }
-    frames.into_remainder().fill(T::from_sample(0.0));
-    popped
+    if frames_to_pop < total_frames {
+        on_first_underrun();
+    }
+    if samples_to_pop < output.len() {
+        output[samples_to_pop..].fill(T::from_sample(0.0));
+    }
+    samples_to_pop
 }
 
 fn next_underrun_frames(current: u64, missing: u64, producer_eof: bool) -> u64 {
@@ -991,5 +1003,41 @@ mod tests {
         );
         assert_eq!(next_underrun_frames(threshold, 0, false), 0);
         assert_eq!(next_underrun_frames(threshold, 4_800, true), 0);
+    }
+
+    #[test]
+    fn audio_clock_reverse_scan_handles_wraparound_and_boundaries() {
+        let clock = AudioPlaybackClock::new(48_000);
+        let base = Instant::now();
+        // Publish more than CLOCK_SEGMENT_CAPACITY (256) segments to exercise wraparound.
+        for i in 0..300_u64 {
+            clock.publish(i * 480, 480, base + Duration::from_millis(i * 10));
+        }
+        let oldest_start = 300 - CLOCK_SEGMENT_CAPACITY as u64;
+        // Before the oldest retained segment returns its start position.
+        assert_eq!(clock.position_at(0, base), Some(oldest_start * 10),);
+        // Middle of the newest segment interpolates accurately.
+        let latest_t = base + Duration::from_millis(299 * 10 + 5);
+        assert_eq!(clock.position_at(0, latest_t), Some(299 * 10 + 5));
+        // Past the newest segment clamps to its end.
+        let far_future = base + Duration::from_secs(60);
+        assert_eq!(clock.position_at(0, far_future), Some(300 * 10));
+    }
+
+    #[test]
+    fn batched_audio_output_handles_wrapped_ring_slices() {
+        let (mut producer, mut consumer) = HeapRb::<f32>::new(8).split();
+        // Advance head/tail so the next 6 samples wrap across the ring boundary.
+        assert_eq!(producer.push_slice(&[1.0, 2.0, 3.0, 4.0, 5.0, 6.0]), 6);
+        let mut discard = [0.0_f32; 6];
+        assert_eq!(consumer.pop_slice(&mut discard), 6);
+        assert_eq!(
+            producer.push_slice(&[10.0, 20.0, 30.0, 40.0, 50.0, 60.0]),
+            6
+        );
+        let mut output = [9.0_f32; 8];
+        let popped = fill_audio_output(&mut output, 2, &mut consumer);
+        assert_eq!(popped, 6);
+        assert_eq!(output, [10.0, 20.0, 30.0, 40.0, 50.0, 60.0, 0.0, 0.0]);
     }
 }

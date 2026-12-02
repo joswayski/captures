@@ -88,8 +88,36 @@ fn reduced(widget: &impl IsA<gtk::Widget>) -> bool {
     !widget.settings().is_gtk_enable_animations()
 }
 
-/// One style's looping demo. It redraws on the frame clock while mapped
-/// and animating; unmapped, its tick callback stops.
+/// Whether `area` is currently visible on screen inside its scrolled viewport
+/// and active toplevel.
+fn demo_visible(area: &SnapshotArea) -> bool {
+    if !area.is_mapped() || !area.is_sensitive() || reduced(area) {
+        return false;
+    }
+    if let Some(surface) = area.native().and_then(|n| n.surface())
+        && let Ok(toplevel) = surface.downcast::<gdk::Toplevel>()
+        && toplevel.state().contains(gdk::ToplevelState::MINIMIZED)
+    {
+        return false;
+    }
+    if let Some(scroller) = area.ancestor(gtk::ScrolledWindow::static_type())
+        && let Some(bounds) = area.compute_bounds(&scroller)
+    {
+        let sw = scroller.width() as f32;
+        let sh = scroller.height() as f32;
+        if sw <= 0. || sh <= 0. {
+            return false;
+        }
+        let visible_x = bounds.x() + bounds.width() > 0. && bounds.x() < sw;
+        let visible_y = bounds.y() + bounds.height() > 0. && bounds.y() < sh;
+        return visible_x && visible_y;
+    }
+    true
+}
+
+/// One style's looping demo. It redraws on the frame clock only while mapped,
+/// enabled, scrolled into view, and in a visible toplevel; otherwise its tick
+/// callback stops so Preferences stays at 0 Hz idle.
 fn demo_area(prefs: &Rc<Prefs>, style: MiniPreviewDragStyle) -> SnapshotArea {
     let elapsed = Rc::new(Cell::new(0.));
     let still = Rc::new(Cell::new(false));
@@ -105,25 +133,81 @@ fn demo_area(prefs: &Rc<Prefs>, style: MiniPreviewDragStyle) -> SnapshotArea {
     // The page restyles it with the look.
     prefs.swatches.borrow_mut().push(area.clone());
     let ticking = Rc::new(Cell::new(false));
+    let origin = Rc::new(Cell::new(None::<f64>));
+    let ensure_ticking: Rc<dyn Fn(&SnapshotArea)> = {
+        let (elapsed, still, ticking, origin) = (
+            elapsed.clone(),
+            still.clone(),
+            ticking.clone(),
+            origin.clone(),
+        );
+        Rc::new(move |area: &SnapshotArea| {
+            still.set(reduced(area));
+            if !demo_visible(area) {
+                return;
+            }
+            if ticking.replace(true) {
+                return;
+            }
+            let (elapsed, ticking, origin) = (elapsed.clone(), ticking.clone(), origin.clone());
+            area.add_tick_callback(move |area, clock| {
+                if !demo_visible(area) {
+                    ticking.set(false);
+                    return glib::ControlFlow::Break;
+                }
+                let now = clock.frame_time() as f64 / 1000.;
+                let start = origin.get().unwrap_or(now);
+                origin.set(Some(start));
+                elapsed.set(now - start);
+                area.queue_draw();
+                glib::ControlFlow::Continue
+            });
+        })
+    };
+    let wired = Rc::new(Cell::new(false));
+    let ensure_for_map = ensure_ticking.clone();
     area.connect_map(move |area| {
-        still.set(reduced(area));
         area.queue_draw();
-        if still.get() || ticking.replace(true) {
+        ensure_for_map(area);
+        if wired.replace(true) {
             return;
         }
-        let (origin, elapsed, ticking) = (Cell::new(None::<f64>), elapsed.clone(), ticking.clone());
-        area.add_tick_callback(move |area, clock| {
-            if !area.is_mapped() {
-                ticking.set(false);
-                return glib::ControlFlow::Break;
-            }
-            let now = clock.frame_time() as f64 / 1000.;
-            let start = origin.get().unwrap_or(now);
-            origin.set(Some(start));
-            elapsed.set(now - start);
-            area.queue_draw();
-            glib::ControlFlow::Continue
-        });
+        if let Some(scroller) = area
+            .ancestor(gtk::ScrolledWindow::static_type())
+            .and_then(|w| w.downcast::<gtk::ScrolledWindow>().ok())
+        {
+            let vadj = scroller.vadjustment();
+            let weak = area.downgrade();
+            let ensure = ensure_for_map.clone();
+            vadj.connect_value_changed(move |_| {
+                if let Some(area) = weak.upgrade() {
+                    ensure(&area);
+                }
+            });
+            let weak = area.downgrade();
+            let ensure = ensure_for_map.clone();
+            vadj.connect_changed(move |_| {
+                if let Some(area) = weak.upgrade() {
+                    ensure(&area);
+                }
+            });
+        }
+        if let Some(surface) = area.native().and_then(|n| n.surface())
+            && let Ok(toplevel) = surface.downcast::<gdk::Toplevel>()
+        {
+            let weak = area.downgrade();
+            let ensure = ensure_for_map.clone();
+            toplevel.connect_state_notify(move |_| {
+                if let Some(area) = weak.upgrade() {
+                    ensure(&area);
+                }
+            });
+        }
+    });
+    let ensure_for_sensitive = ensure_ticking;
+    area.connect_sensitive_notify(move |area| {
+        area.queue_draw();
+        ensure_for_sensitive(area);
     });
     area
 }

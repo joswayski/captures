@@ -554,7 +554,15 @@ impl Setup {
                     return Some(true);
                 }
             }
-            WM_SIZE if wp.0 != SIZE_MINIMIZED as usize => {
+            WM_SIZE if wp.0 == SIZE_MINIMIZED as usize => {
+                if self.pulse.take().is_some() {
+                    unsafe {
+                        let _ = KillTimer(Some(self.hwnd), PULSE_TIMER);
+                    }
+                }
+                return Some(false);
+            }
+            WM_SIZE => {
                 self.size = (
                     (lp.0 as u32 & 0xffff) as f32 / self.scale,
                     ((lp.0 as u32 >> 16) & 0xffff) as f32 / self.scale,

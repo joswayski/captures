@@ -1506,6 +1506,7 @@ final class CaptureControlsView: NSView {
         toggleRecordingOption(key)
     }
     func setCaptureEnabled(_ enabled: Bool) {
+        guard captureEnabled != enabled else { return }
         captureEnabled = enabled
         updatePrimary()
     }
@@ -1946,7 +1947,9 @@ final class UnifiedCaptureSelectionView: NSView {
         guard target == .window, point.x.isFinite, point.y.isFinite,
               let index = hitTest(CapturesSelectionPoint(x: point.x, y: point.y)),
               index == -1 || (index >= 0 && index < Int64(targets.count)) else { return false }
-        hoveredWindowIndex = index; hoveringDisplay = index < 0; update(); return true
+        let overDisplay = index < 0
+        if hoveredWindowIndex == index && hoveringDisplay == overDisplay { return true }
+        hoveredWindowIndex = index; hoveringDisplay = overDisplay; update(); return true
     }
 
     func selectWindow(_ point: NSPoint) {

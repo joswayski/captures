@@ -40,6 +40,8 @@ enum Pending {
     Confirm,
 }
 
+type TooltipPlacement = (Control, &'static str, i32, i32, i32, i32);
+
 pub struct Controls {
     pub window: gtk::ApplicationWindow,
     pub flow: RefCell<CaptureFlow>,
@@ -70,6 +72,12 @@ pub struct Controls {
     /// 50 ms poll only notifies screen readers when they change.
     announced_labels: RefCell<HashMap<Control, &'static str>>,
     announced_error_hidden: Cell<Option<bool>>,
+    last_status: Cell<&'static str>,
+    last_elapsed_seconds: Cell<Option<u64>>,
+    last_error_label: RefCell<String>,
+    last_tooltip_animated: Cell<Option<bool>>,
+    last_tooltip_state: RefCell<Option<TooltipPlacement>>,
+    announced_tooltip_hidden: Cell<Option<bool>>,
     tooltip_layer: gtk::Fixed,
     tooltip: gtk::Label,
     tooltip_hover: Cell<Option<Control>>,
@@ -417,6 +425,12 @@ impl Controls {
             buttons,
             announced_labels: RefCell::default(),
             announced_error_hidden: Cell::new(None),
+            last_status: Cell::new(""),
+            last_elapsed_seconds: Cell::new(None),
+            last_error_label: RefCell::default(),
+            last_tooltip_animated: Cell::new(None),
+            last_tooltip_state: RefCell::new(None),
+            announced_tooltip_hidden: Cell::new(None),
             tooltip_layer,
             tooltip,
             tooltip_hover: Cell::new(None),
@@ -538,7 +552,9 @@ impl Controls {
     fn refresh(&self) {
         let input = self.input();
         let view = hud::present(&input);
-        self.status.set_label(&view.status_label.to_uppercase());
+        if self.last_status.replace(view.status_label) != view.status_label {
+            self.status.set_label(&view.status_label.to_uppercase());
+        }
         let mut classes = vec![
             "recording-hud-dot",
             match view.dot {
@@ -563,20 +579,26 @@ impl Controls {
                 0
             };
         let seconds = elapsed / 1000;
-        self.elapsed.set_label(&if seconds >= 3600 {
-            format!(
-                "{}:{:02}:{:02}",
-                seconds / 3600,
-                seconds / 60 % 60,
-                seconds % 60
-            )
-        } else {
-            format!("{}:{:02}", seconds / 60, seconds % 60)
-        });
-        self.meter.set_visible(view.show_meter);
+        if self.last_elapsed_seconds.replace(Some(seconds)) != Some(seconds) {
+            self.elapsed.set_label(&if seconds >= 3600 {
+                format!(
+                    "{}:{:02}:{:02}",
+                    seconds / 3600,
+                    seconds / 60 % 60,
+                    seconds % 60
+                )
+            } else {
+                format!("{}:{:02}", seconds / 60, seconds % 60)
+            });
+        }
+        if self.meter.is_visible() != view.show_meter {
+            self.meter.set_visible(view.show_meter);
+        }
         for (control, button, icon) in &self.buttons {
             let state = view.control(*control);
-            button.set_sensitive(state.enabled);
+            if button.is_sensitive() != state.enabled {
+                button.set_sensitive(state.enabled);
+            }
             if self
                 .announced_labels
                 .borrow_mut()
@@ -586,8 +608,10 @@ impl Controls {
                 button.update_property(&[gtk::accessible::Property::Label(state.label)]);
             }
             if state.selected {
-                button.add_css_class("active");
-            } else {
+                if !button.has_css_class("active") {
+                    button.add_css_class("active");
+                }
+            } else if button.has_css_class("active") {
                 button.remove_css_class("active");
             }
             if let (Some(icon), Some(name)) = (icon, state.icon) {
@@ -599,10 +623,15 @@ impl Controls {
             .error_text
             .borrow()
             .line(snapshot.as_ref().and_then(|s| s.error.as_deref()));
-        self.error
-            .set_label(&error.as_deref().map(hud::error_message).unwrap_or_default());
-        self.error
-            .set_opacity(if error.is_some() { 1. } else { 0. });
+        let error_label = error.as_deref().map(hud::error_message).unwrap_or_default();
+        if *self.last_error_label.borrow() != error_label {
+            self.error.set_label(&error_label);
+            *self.last_error_label.borrow_mut() = error_label;
+        }
+        let error_opacity = if error.is_some() { 1. } else { 0. };
+        if (self.error.opacity() - error_opacity).abs() > f64::EPSILON {
+            self.error.set_opacity(error_opacity);
+        }
         if self.announced_error_hidden.replace(Some(error.is_none())) != Some(error.is_none()) {
             self.error
                 .update_state(&[gtk::accessible::State::Hidden(error.is_none())]);
@@ -625,10 +654,13 @@ impl Controls {
     fn refresh_tooltip(&self) {
         use captures_app::tray_notice::LogicalRect;
 
-        if self.tooltip.settings().is_gtk_enable_animations() {
-            self.tooltip.add_css_class("animated");
-        } else {
-            self.tooltip.remove_css_class("animated");
+        let animated = self.tooltip.settings().is_gtk_enable_animations();
+        if self.last_tooltip_animated.replace(Some(animated)) != Some(animated) {
+            if animated {
+                self.tooltip.add_css_class("animated");
+            } else {
+                self.tooltip.remove_css_class("animated");
+            }
         }
         // Read actual focus, including after sensitivity changes during a
         // recording command, rather than retaining a separate focus owner.
@@ -642,9 +674,14 @@ impl Controls {
             })
             .filter(|_| self.window.is_mapped());
         let Some(control) = owner else {
-            self.tooltip.remove_css_class("showing");
-            self.tooltip
-                .update_state(&[gtk::accessible::State::Hidden(true)]);
+            if self.tooltip.has_css_class("showing") {
+                self.tooltip.remove_css_class("showing");
+            }
+            *self.last_tooltip_state.borrow_mut() = None;
+            if self.announced_tooltip_hidden.replace(Some(true)) != Some(true) {
+                self.tooltip
+                    .update_state(&[gtk::accessible::State::Hidden(true)]);
+            }
             return;
         };
         let (_, button, _) = self.buttons.iter().find(|(c, _, _)| *c == control).unwrap();
@@ -652,7 +689,20 @@ impl Controls {
             return;
         };
         let view = hud::present(&self.input());
-        self.tooltip.set_label(view.control(control).tooltip);
+        let text = view.control(control).tooltip;
+        let state_key = (
+            control,
+            text,
+            anchor.x().round() as i32,
+            anchor.y().round() as i32,
+            self.window.width(),
+            self.window.height(),
+        );
+        if *self.last_tooltip_state.borrow() == Some(state_key) {
+            return;
+        }
+        *self.last_tooltip_state.borrow_mut() = Some(state_key);
+        self.tooltip.set_label(text);
         let (_, width, _, _) = self.tooltip.measure(gtk::Orientation::Horizontal, -1);
         let (_, height, _, _) = self.tooltip.measure(gtk::Orientation::Vertical, width);
         let frame = hud::tooltip_frame(
@@ -674,9 +724,13 @@ impl Controls {
             ),
         );
         self.tooltip_layer.move_(&self.tooltip, frame.x, frame.y);
-        self.tooltip
-            .update_state(&[gtk::accessible::State::Hidden(false)]);
-        self.tooltip.add_css_class("showing");
+        if self.announced_tooltip_hidden.replace(Some(false)) != Some(false) {
+            self.tooltip
+                .update_state(&[gtk::accessible::State::Hidden(false)]);
+        }
+        if !self.tooltip.has_css_class("showing") {
+            self.tooltip.add_css_class("showing");
+        }
     }
 
     fn drain(self: &Rc<Self>) {

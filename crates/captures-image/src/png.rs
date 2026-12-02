@@ -52,13 +52,21 @@ pub fn encode_png_export_dithered(
     dither: bool,
 ) -> Result<Vec<u8>, String> {
     if let Some(colors) = max_colors.filter(|count| *count > 0) {
-        let quantized =
-            encode_png_quantized(image, colors, dither, &mut MedianCutPalettes::new(&[]))?;
         // Quantization is not guaranteed to shrink already-efficient images
         // (flat UI screenshots often deflate better as full RGBA than as a
         // dithered palette). Never let Compress produce a bigger file than the
-        // Preserve encode of the same pixels.
-        let lossless = encode_png_with_filter(image, FilterType::Sub)?;
+        // Preserve encode of the same pixels. Run both encodes concurrently.
+        let (quantized, lossless) = std::thread::scope(|scope| {
+            let lossless_handle = scope.spawn(|| encode_png_with_filter(image, FilterType::Sub));
+            let quantized =
+                encode_png_quantized(image, colors, dither, &mut PngQuantizeCache::new(&[]));
+            let lossless = lossless_handle
+                .join()
+                .unwrap_or_else(|_| Err("lossless PNG comparison panicked".to_owned()));
+            (quantized, lossless)
+        });
+        let quantized = quantized?;
+        let lossless = lossless?;
         return Ok(if lossless.len() < quantized.len() {
             lossless
         } else {
@@ -88,11 +96,118 @@ pub fn png_palette_colors_for_quality(quality: u8) -> Option<u16> {
 /// Palette sizes tried when a hard maximum file size is requested for PNG.
 pub const PNG_MAXIMUM_COLOR_STEPS: [u16; 10] = [256, 192, 128, 96, 64, 48, 32, 24, 16, 8];
 
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum AlphaKind {
+    Opaque,
+    BinaryAlpha,
+    PartialAlpha,
+}
+
+fn classify_alpha(image: &RgbaImage) -> AlphaKind {
+    let (pixels, _) = image.as_raw().as_chunks::<4>();
+    let mut has_zero = false;
+    for pixel in pixels {
+        let alpha = pixel[3];
+        if alpha > 0 && alpha < 255 {
+            return AlphaKind::PartialAlpha;
+        }
+        if alpha == 0 {
+            has_zero = true;
+        }
+    }
+    if has_zero {
+        AlphaKind::BinaryAlpha
+    } else {
+        AlphaKind::Opaque
+    }
+}
+
+/// Shared quantization work across PNG max-size search steps: alpha
+/// classification, exact-palette failure bound, RGB conversion for quantette,
+/// and median-cut palettes computed once to the largest size.
+pub(crate) struct PngQuantizeCache<'a> {
+    sizes: &'a [u16],
+    alpha_kind: Option<AlphaKind>,
+    exact_failed_at: u16,
+    rgb_image: Option<ImageBuf<quantette::deps::palette::Srgb<u8>>>,
+    palettes: Option<Vec<Vec<[u8; 4]>>>,
+}
+
+impl<'a> PngQuantizeCache<'a> {
+    pub(crate) const fn new(sizes: &'a [u16]) -> Self {
+        Self {
+            sizes,
+            alpha_kind: None,
+            exact_failed_at: 0,
+            rgb_image: None,
+            palettes: None,
+        }
+    }
+
+    pub(crate) fn is_partial_alpha(&self) -> bool {
+        self.alpha_kind == Some(AlphaKind::PartialAlpha)
+    }
+
+    /// Precompute immutable search state once so max-size search batches can
+    /// evaluate `(colors, dither)` candidates concurrently via `&Self`.
+    pub(crate) fn prepare_for_search(&mut self, image: &RgbaImage) {
+        if image.width() == 0 || image.height() == 0 {
+            return;
+        }
+        let alpha_kind = *self.alpha_kind.get_or_insert_with(|| classify_alpha(image));
+        let max_target = self
+            .sizes
+            .iter()
+            .copied()
+            .max()
+            .unwrap_or(256)
+            .clamp(2, 256);
+        if self.exact_failed_at < max_target && !has_at_most_colors(image, max_target) {
+            self.exact_failed_at = max_target;
+            match alpha_kind {
+                AlphaKind::PartialAlpha => {
+                    self.palettes
+                        .get_or_insert_with(|| median_cut_palettes(image, self.sizes));
+                }
+                AlphaKind::Opaque | AlphaKind::BinaryAlpha => {
+                    if self.rgb_image.is_none()
+                        && let Ok(rgb) = prepare_quantette_rgb_image(image)
+                    {
+                        self.rgb_image = Some(rgb);
+                    }
+                }
+            }
+        }
+    }
+
+    fn alpha_kind(&mut self, image: &RgbaImage) -> AlphaKind {
+        *self.alpha_kind.get_or_insert_with(|| classify_alpha(image))
+    }
+
+    fn palette_mut(&mut self, image: &RgbaImage, max_colors: u16) -> Vec<[u8; 4]> {
+        let Some(position) = self.sizes.iter().position(|&size| size == max_colors) else {
+            return median_cut_palettes(image, &[max_colors]).remove(0);
+        };
+        self.palettes
+            .get_or_insert_with(|| median_cut_palettes(image, self.sizes))[position]
+            .clone()
+    }
+
+    fn palette_ref(&self, image: &RgbaImage, max_colors: u16) -> Vec<[u8; 4]> {
+        if let Some(palettes) = &self.palettes
+            && let Some(position) = self.sizes.iter().position(|&size| size == max_colors)
+        {
+            return palettes[position].clone();
+        }
+        median_cut_palettes(image, &[max_colors]).remove(0)
+    }
+}
+
 pub(crate) fn encode_png_quantized(
     image: &RgbaImage,
     max_colors: u16,
     dither: bool,
-    median_cut: &mut MedianCutPalettes<'_>,
+    cache: &mut PngQuantizeCache<'_>,
 ) -> Result<Vec<u8>, String> {
     let width = image.width();
     let height = image.height();
@@ -101,7 +216,33 @@ pub(crate) fn encode_png_quantized(
     }
 
     let colors = max_colors.clamp(2, 256);
-    let (palette, indices) = match index_image(image, colors, dither, median_cut) {
+    let (palette, indices) = match index_image(image, colors, dither, cache) {
+        Ok(indexed) => indexed,
+        Err(_) => {
+            return encode_png_with_quality(image, CompressionType::Best, FilterType::Adaptive);
+        }
+    };
+    if palette.is_empty() || indices.len() != (width as usize) * (height as usize) {
+        return encode_png_with_quality(image, CompressionType::Best, FilterType::Adaptive);
+    }
+    encode_indexed_png(width, height, &palette, &indices)
+}
+
+/// Concurrent-safe variant using a pre-populated [`PngQuantizeCache`].
+pub(crate) fn encode_png_quantized_shared(
+    image: &RgbaImage,
+    max_colors: u16,
+    dither: bool,
+    cache: &PngQuantizeCache<'_>,
+) -> Result<Vec<u8>, String> {
+    let width = image.width();
+    let height = image.height();
+    if width == 0 || height == 0 {
+        return encode_png_with_quality(image, CompressionType::Best, FilterType::Adaptive);
+    }
+
+    let colors = max_colors.clamp(2, 256);
+    let (palette, indices) = match index_image_shared(image, colors, dither, cache) {
         Ok(indexed) => indexed,
         Err(_) => {
             return encode_png_with_quality(image, CompressionType::Best, FilterType::Adaptive);
@@ -117,40 +258,113 @@ fn index_image(
     image: &RgbaImage,
     max_colors: u16,
     dither: bool,
-    median_cut: &mut MedianCutPalettes<'_>,
+    cache: &mut PngQuantizeCache<'_>,
 ) -> Result<(Vec<[u8; 4]>, Vec<u8>), String> {
-    if let Some(exact) = exact_indexed_rgba(image, max_colors) {
+    if max_colors > cache.exact_failed_at {
+        if let Some(exact) = exact_indexed_rgba(image, max_colors) {
+            return Ok(exact);
+        }
+        cache.exact_failed_at = cache.exact_failed_at.max(max_colors);
+    }
+
+    match cache.alpha_kind(image) {
+        AlphaKind::Opaque => {
+            if cache.rgb_image.is_none() {
+                cache.rgb_image = Some(prepare_quantette_rgb_image(image)?);
+            }
+            let rgb = cache.rgb_image.as_ref().expect("rgb image prepared");
+            quantette_rgb_indexed_from(rgb, max_colors, dither)
+        }
+        AlphaKind::PartialAlpha => {
+            let palette = cache.palette_mut(image, max_colors);
+            Ok(remap_rgba(image, palette, dither))
+        }
+        AlphaKind::BinaryAlpha => {
+            if cache.rgb_image.is_none() {
+                cache.rgb_image = Some(prepare_quantette_rgb_image(image)?);
+            }
+            let rgb = cache.rgb_image.as_ref().expect("rgb image prepared");
+            quantette_rgb_binary_alpha_from(image, rgb, max_colors, dither)
+        }
+    }
+}
+
+fn index_image_shared(
+    image: &RgbaImage,
+    max_colors: u16,
+    dither: bool,
+    cache: &PngQuantizeCache<'_>,
+) -> Result<(Vec<[u8; 4]>, Vec<u8>), String> {
+    if max_colors > cache.exact_failed_at
+        && let Some(exact) = exact_indexed_rgba(image, max_colors)
+    {
         return Ok(exact);
     }
 
-    let has_transparency = image.pixels().any(|pixel| pixel[3] < 255);
-    if !has_transparency {
-        return quantette_rgb_indexed(image, max_colors, dither);
+    let alpha_kind = cache.alpha_kind.unwrap_or_else(|| classify_alpha(image));
+    match alpha_kind {
+        AlphaKind::Opaque => match &cache.rgb_image {
+            Some(rgb) => quantette_rgb_indexed_from(rgb, max_colors, dither),
+            None => {
+                let rgb = prepare_quantette_rgb_image(image)?;
+                quantette_rgb_indexed_from(&rgb, max_colors, dither)
+            }
+        },
+        AlphaKind::PartialAlpha => {
+            let palette = cache.palette_ref(image, max_colors);
+            Ok(remap_rgba(image, palette, dither))
+        }
+        AlphaKind::BinaryAlpha => match &cache.rgb_image {
+            Some(rgb) => quantette_rgb_binary_alpha_from(image, rgb, max_colors, dither),
+            None => {
+                let rgb = prepare_quantette_rgb_image(image)?;
+                quantette_rgb_binary_alpha_from(image, &rgb, max_colors, dither)
+            }
+        },
     }
-    let has_partial_alpha = image.pixels().any(|pixel| pixel[3] > 0 && pixel[3] < 255);
-    if has_partial_alpha {
-        let palette = median_cut.palette(image, max_colors);
-        Ok(remap_rgba(image, palette, dither))
-    } else {
-        quantette_rgb_binary_alpha(image, max_colors, dither)
+}
+
+/// Fast check without allocating the full-frame indices vector when an image
+/// exceeds `max_colors` (the common case for photographic/anti-aliased captures).
+fn has_at_most_colors(image: &RgbaImage, max_colors: u16) -> bool {
+    let limit = usize::from(max_colors);
+    let (pixels, _) = image.as_raw().as_chunks::<4>();
+    let mut seen = HashMap::with_capacity(limit.min(256));
+    let mut last: Option<[u8; 4]> = None;
+    for &pixel in pixels {
+        if last == Some(pixel) {
+            continue;
+        }
+        last = Some(pixel);
+        if !seen.contains_key(&pixel) {
+            if seen.len() >= limit {
+                return false;
+            }
+            seen.insert(pixel, ());
+        }
     }
+    true
 }
 
 fn exact_indexed_rgba(image: &RgbaImage, max_colors: u16) -> Option<(Vec<[u8; 4]>, Vec<u8>)> {
     let limit = usize::from(max_colors);
-    let mut map = HashMap::new();
-    let mut palette = Vec::new();
-    let mut indices = Vec::with_capacity(rgba_pixel_count(image));
-    for pixel in image.pixels() {
+    if !has_at_most_colors(image, max_colors) {
+        return None;
+    }
+    let mut map = HashMap::with_capacity(limit.min(256));
+    let mut palette = Vec::with_capacity(limit.min(256));
+    let (pixels, _) = image.as_raw().as_chunks::<4>();
+    let mut indices = Vec::with_capacity(pixels.len());
+    for &pixel in pixels {
         // Flat screenshot regions repeat colors: reuse the previous index
         // without hashing, while retaining first-seen palette order.
         if let Some(&index) = indices.last()
-            && palette[usize::from(index)] == pixel.0
+            && palette[usize::from(index)] == pixel
         {
             indices.push(index);
             continue;
         }
-        if let Some(&index) = map.get(&pixel.0) {
+        if let Some(&index) = map.get(&pixel) {
             indices.push(index);
             continue;
         }
@@ -158,19 +372,19 @@ fn exact_indexed_rgba(image: &RgbaImage, max_colors: u16) -> Option<(Vec<[u8; 4]
             return None;
         }
         let index = u8::try_from(palette.len()).ok()?;
-        map.insert(pixel.0, index);
-        palette.push(pixel.0);
+        map.insert(pixel, index);
+        palette.push(pixel);
         indices.push(index);
     }
     Some((palette, indices))
 }
 
-fn quantette_rgb_indexed(
-    image: &RgbaImage,
+fn quantette_rgb_indexed_from(
+    quant_image: &ImageBuf<quantette::deps::palette::Srgb<u8>>,
     max_colors: u16,
     dither: bool,
 ) -> Result<(Vec<[u8; 4]>, Vec<u8>), String> {
-    let indexed = quantette_rgb(image, max_colors, dither)?;
+    let indexed = quantette_rgb_from(quant_image, max_colors, dither)?;
     let palette = indexed
         .palette()
         .iter()
@@ -179,13 +393,14 @@ fn quantette_rgb_indexed(
     Ok((palette, indexed.indices().to_vec()))
 }
 
-fn quantette_rgb_binary_alpha(
+fn quantette_rgb_binary_alpha_from(
     image: &RgbaImage,
+    quant_image: &ImageBuf<quantette::deps::palette::Srgb<u8>>,
     max_colors: u16,
     dither: bool,
 ) -> Result<(Vec<[u8; 4]>, Vec<u8>), String> {
     let budget = max_colors.saturating_sub(1).clamp(2, 255);
-    let indexed = quantette_rgb(image, budget, dither)?;
+    let indexed = quantette_rgb_from(quant_image, budget, dither)?;
     let mut palette = Vec::with_capacity(indexed.palette().len() + 1);
     palette.push([0, 0, 0, 0]);
     palette.extend(
@@ -194,30 +409,36 @@ fn quantette_rgb_binary_alpha(
             .iter()
             .map(|color| [color.red, color.green, color.blue, 255]),
     );
-    let mut indices = Vec::with_capacity(rgba_pixel_count(image));
-    for (offset, pixel) in image.pixels().enumerate() {
+    let (pixels, _) = image.as_raw().as_chunks::<4>();
+    let mut indices = Vec::with_capacity(pixels.len());
+    for (pixel, &index) in pixels.iter().zip(indexed.indices()) {
         if pixel[3] == 0 {
             indices.push(0);
         } else {
-            indices.push(indexed.indices()[offset].saturating_add(1));
+            indices.push(index.saturating_add(1));
         }
     }
     Ok((palette, indices))
 }
 
-fn quantette_rgb(
+fn prepare_quantette_rgb_image(
     image: &RgbaImage,
-    max_colors: u16,
-    dither: bool,
-) -> Result<quantette::IndexedImage<quantette::deps::palette::Srgb<u8>>, String> {
+) -> Result<ImageBuf<quantette::deps::palette::Srgb<u8>>, String> {
     let mut raw = Vec::with_capacity(image.as_raw().len() / 4 * 3);
     for pixel in image.as_raw().chunks_exact(4) {
         raw.extend_from_slice(&pixel[..3]);
     }
     let rgb = RgbImage::from_raw(image.width(), image.height(), raw)
         .ok_or("could not prepare image for PNG compression")?;
-    let quant_image = ImageBuf::try_from(rgb)
-        .map_err(|error| format!("could not prepare image for PNG compression: {error}"))?;
+    ImageBuf::try_from(rgb)
+        .map_err(|error| format!("could not prepare image for PNG compression: {error}"))
+}
+
+fn quantette_rgb_from(
+    quant_image: &ImageBuf<quantette::deps::palette::Srgb<u8>>,
+    max_colors: u16,
+    dither: bool,
+) -> Result<quantette::IndexedImage<quantette::deps::palette::Srgb<u8>>, String> {
     let pipeline = Pipeline::new()
         .palette_size(PaletteSize::from_u16_clamped(max_colors.clamp(2, 256)))
         .parallel(true);
@@ -239,42 +460,15 @@ fn quantette_rgb(
     Ok(indexed)
 }
 
+#[cfg(test)]
 fn rgba_pixel_count(image: &RgbaImage) -> usize {
     usize::try_from(u64::from(image.width()).saturating_mul(u64::from(image.height())))
         .unwrap_or(usize::MAX)
 }
 
-/// Median-cut palettes for the given palette sizes, computed together on
-/// first use. Splitting never looks at the target, so the boxes after k
-/// splits are the same for every target: one run to the largest size yields
-/// every smaller palette. The maximum-size PNG search tries up to 20
-/// palettes; recomputing each took about 6 s on a 4K window capture.
-pub(crate) struct MedianCutPalettes<'a> {
-    sizes: &'a [u16],
-    palettes: Option<Vec<Vec<[u8; 4]>>>,
-}
-
-impl<'a> MedianCutPalettes<'a> {
-    pub(crate) const fn new(sizes: &'a [u16]) -> Self {
-        Self {
-            sizes,
-            palettes: None,
-        }
-    }
-
-    fn palette(&mut self, image: &RgbaImage, max_colors: u16) -> Vec<[u8; 4]> {
-        let Some(position) = self.sizes.iter().position(|&size| size == max_colors) else {
-            return median_cut_palettes(image, &[max_colors]).remove(0);
-        };
-        self.palettes
-            .get_or_insert_with(|| median_cut_palettes(image, self.sizes))[position]
-            .clone()
-    }
-}
-
 #[cfg(test)]
 fn median_cut_rgba(image: &RgbaImage, max_colors: u16, dither: bool) -> (Vec<[u8; 4]>, Vec<u8>) {
-    let palette = MedianCutPalettes::new(&[]).palette(image, max_colors);
+    let palette = PngQuantizeCache::new(&[]).palette_mut(image, max_colors);
     remap_rgba(image, palette, dither)
 }
 
@@ -289,7 +483,8 @@ fn remap_rgba(image: &RgbaImage, palette: Vec<[u8; 4]>, dither: bool) -> (Vec<[u
 
 /// One median-cut palette per entry of `sizes`, in the same order.
 fn median_cut_palettes(image: &RgbaImage, sizes: &[u16]) -> Vec<Vec<[u8; 4]>> {
-    let pixel_count = rgba_pixel_count(image);
+    let (pixels, _) = image.as_raw().as_chunks::<4>();
+    let pixel_count = pixels.len();
     let targets: Vec<usize> = sizes
         .iter()
         .map(|&size| usize::from(size).clamp(2, 256).min(pixel_count.max(1)))
@@ -297,13 +492,18 @@ fn median_cut_palettes(image: &RgbaImage, sizes: &[u16]) -> Vec<Vec<[u8; 4]>> {
     let target = targets.iter().copied().max().unwrap_or(1);
     let mut palettes: Vec<Option<Vec<[u8; 4]>>> = vec![None; sizes.len()];
     let mut boxes = vec![ColorBox {
-        members: (0..u32::try_from(pixel_count).unwrap_or(u32::MAX)).collect(),
+        members: pixels.to_vec(),
         bounds: None,
+        representative: None,
     }];
-    let snapshot = |boxes: &[ColorBox]| {
+    let snapshot = |boxes: &mut [ColorBox]| {
         let mut palette: Vec<_> = boxes
-            .iter()
-            .map(|color_box| box_representative(image, &color_box.members))
+            .iter_mut()
+            .map(|color_box| {
+                *color_box
+                    .representative
+                    .get_or_insert_with(|| box_representative(&color_box.members))
+            })
             .collect();
         if palette.is_empty() {
             palette.push([0, 0, 0, 255]);
@@ -314,17 +514,17 @@ fn median_cut_palettes(image: &RgbaImage, sizes: &[u16]) -> Vec<Vec<[u8; 4]>> {
     loop {
         for (palette, &size) in palettes.iter_mut().zip(&targets) {
             if palette.is_none() && boxes.len() >= size {
-                *palette = Some(snapshot(&boxes));
+                *palette = Some(snapshot(&mut boxes));
             }
         }
         if boxes.len() >= target {
             break;
         }
-        let Some((split_at, channel)) = next_split(&mut boxes, image) else {
+        let Some((split_at, channel)) = next_split(&mut boxes) else {
             break;
         };
         let mut members = std::mem::take(&mut boxes[split_at].members);
-        members.sort_unstable_by_key(|&index| rgba_at(image, index)[channel]);
+        members.sort_unstable_by_key(|pixel| pixel[channel]);
         let mid = members.len() / 2;
         if mid == 0 || mid == members.len() {
             boxes[split_at].members = members;
@@ -333,26 +533,31 @@ fn median_cut_palettes(image: &RgbaImage, sizes: &[u16]) -> Vec<Vec<[u8; 4]>> {
         let right = members.split_off(mid);
         boxes[split_at].members = members;
         boxes[split_at].bounds = None;
+        boxes[split_at].representative = None;
         boxes.push(ColorBox {
             members: right,
             bounds: None,
+            representative: None,
         });
     }
     // Sizes the boxes never reached (no box left to split) get the final cut.
     palettes
         .into_iter()
-        .map(|palette| palette.unwrap_or_else(|| snapshot(&boxes)))
+        .map(|palette| palette.unwrap_or_else(|| snapshot(&mut boxes)))
         .collect()
 }
 
 struct ColorBox {
-    members: Vec<u32>,
-    // Only a split changes these bounds. Compute lazily so the final split
-    // (including a two-color palette) does not scan children it never selects.
+    /// Packed RGBA pixels stored directly so sorts and scans run sequentially
+    /// in cache instead of chasing random indices into a 33 MB source buffer.
+    members: Vec<[u8; 4]>,
+    // Only a split changes these bounds/representative. Compute lazily so the
+    // final split and unchanged boxes across checkpoints avoid redundant scans.
     bounds: Option<([u8; 4], [u8; 4])>,
+    representative: Option<[u8; 4]>,
 }
 
-fn next_split(boxes: &mut [ColorBox], image: &RgbaImage) -> Option<(usize, usize)> {
+fn next_split(boxes: &mut [ColorBox]) -> Option<(usize, usize)> {
     let mut best: Option<(usize, usize, u8)> = None;
     for (box_index, color_box) in boxes.iter_mut().enumerate() {
         if color_box.members.len() < 2 {
@@ -360,7 +565,7 @@ fn next_split(boxes: &mut [ColorBox], image: &RgbaImage) -> Option<(usize, usize
         }
         let (min, max) = *color_box
             .bounds
-            .get_or_insert_with(|| box_bounds(image, &color_box.members));
+            .get_or_insert_with(|| box_bounds(&color_box.members));
         let channel = (0..4)
             .max_by_key(|&channel| max[channel].saturating_sub(min[channel]))
             .unwrap_or(0);
@@ -375,29 +580,32 @@ fn next_split(boxes: &mut [ColorBox], image: &RgbaImage) -> Option<(usize, usize
     best.map(|(box_index, channel, _)| (box_index, channel))
 }
 
-fn box_bounds(image: &RgbaImage, members: &[u32]) -> ([u8; 4], [u8; 4]) {
+fn box_bounds(members: &[[u8; 4]]) -> ([u8; 4], [u8; 4]) {
     let mut min = [255_u8; 4];
     let mut max = [0_u8; 4];
-    for &index in members {
-        let pixel = rgba_at(image, index);
-        for channel in 0..4 {
-            min[channel] = min[channel].min(pixel[channel]);
-            max[channel] = max[channel].max(pixel[channel]);
-        }
+    for &pixel in members {
+        min[0] = min[0].min(pixel[0]);
+        min[1] = min[1].min(pixel[1]);
+        min[2] = min[2].min(pixel[2]);
+        min[3] = min[3].min(pixel[3]);
+        max[0] = max[0].max(pixel[0]);
+        max[1] = max[1].max(pixel[1]);
+        max[2] = max[2].max(pixel[2]);
+        max[3] = max[3].max(pixel[3]);
     }
     (min, max)
 }
 
-fn box_centroid(image: &RgbaImage, members: &[u32]) -> [u8; 4] {
+fn box_centroid(members: &[[u8; 4]]) -> [u8; 4] {
     if members.is_empty() {
         return [0, 0, 0, 255];
     }
     let mut sum = [0_u64; 4];
-    for &index in members {
-        let pixel = rgba_at(image, index);
-        for channel in 0..4 {
-            sum[channel] += u64::from(pixel[channel]);
-        }
+    for &pixel in members {
+        sum[0] += u64::from(pixel[0]);
+        sum[1] += u64::from(pixel[1]);
+        sum[2] += u64::from(pixel[2]);
+        sum[3] += u64::from(pixel[3]);
     }
     let count = u64::try_from(members.len()).unwrap_or(1);
     [
@@ -410,28 +618,33 @@ fn box_centroid(image: &RgbaImage, members: &[u32]) -> [u8; 4] {
 
 /// Prefer a real pixel from the box over the RGB mean. Averages of saturated
 /// colors drift toward gray; a medoid keeps the original hue.
-fn box_representative(image: &RgbaImage, members: &[u32]) -> [u8; 4] {
+fn box_representative(members: &[[u8; 4]]) -> [u8; 4] {
     if members.is_empty() {
         return [0, 0, 0, 255];
     }
-    let centroid = box_centroid(image, members);
+    let centroid = box_centroid(members);
     let mut best = members[0];
     let mut best_dist = u32::MAX;
     for &member in members {
-        let dist = rgba_dist2(rgba_at(image, member), centroid);
+        let dist = rgba_dist2(member, centroid);
         if dist < best_dist {
             best_dist = dist;
             best = member;
+            if dist == 0 {
+                break;
+            }
         }
     }
-    rgba_at(image, best)
+    best
 }
 
+#[inline]
 fn rgba_dist2(left: [u8; 4], right: [u8; 4]) -> u32 {
-    (0..4).fold(0_u32, |sum, channel| {
-        let delta = i32::from(left[channel]) - i32::from(right[channel]);
-        sum.saturating_add(u32::try_from(delta.saturating_mul(delta)).unwrap_or(u32::MAX))
-    })
+    let dr = i32::from(left[0]) - i32::from(right[0]);
+    let dg = i32::from(left[1]) - i32::from(right[1]);
+    let db = i32::from(left[2]) - i32::from(right[2]);
+    let da = i32::from(left[3]) - i32::from(right[3]);
+    (dr * dr + dg * dg + db * db + da * da) as u32
 }
 
 /// Nearest palette lookup. Linear scan is enough for tiny palettes; a 4D k-d
@@ -442,6 +655,7 @@ struct PaletteIndex<'a> {
 }
 
 struct KdNode {
+    color: [u8; 4],
     color_index: u8,
     axis: u8,
     left: Option<u16>,
@@ -460,6 +674,7 @@ impl<'a> PaletteIndex<'a> {
         Self { colors, nodes }
     }
 
+    #[inline]
     fn nearest(&self, query: [u8; 4]) -> u8 {
         if self.colors.is_empty() {
             return 0;
@@ -467,21 +682,56 @@ impl<'a> PaletteIndex<'a> {
         if self.colors.len() <= 16 || self.nodes.is_empty() {
             return nearest_linear(self.colors, query);
         }
-        let mut best_index = self.nodes[0].color_index;
-        let mut best_dist = rgba_dist2(query, self.colors[usize::from(best_index)]);
-        search_kd(self, 0, query, &mut best_index, &mut best_dist);
+        let root = &self.nodes[0];
+        let mut best_index = root.color_index;
+        let mut best_dist = rgba_dist2(query, root.color);
+        if best_dist > 0 {
+            search_kd(&self.nodes, 0, query, &mut best_index, &mut best_dist);
+        }
         best_index
+    }
+}
+
+/// Direct-mapped 4096-entry L1 cache over [`PaletteIndex::nearest`]. Repeated
+/// UI/gradient RGBA colors resolve in one lookup with identical results.
+struct NearestCache {
+    entries: Vec<u64>,
+}
+
+impl NearestCache {
+    const SLOTS: usize = 4096;
+
+    fn new() -> Self {
+        Self {
+            entries: vec![u64::MAX; Self::SLOTS],
+        }
+    }
+
+    #[inline]
+    fn nearest(&mut self, index: &PaletteIndex<'_>, query: [u8; 4]) -> u8 {
+        let key = u32::from_ne_bytes(query);
+        let slot = ((key.wrapping_mul(0x9e37_79b1)) >> 20) as usize;
+        let entry = self.entries[slot];
+        if (entry >> 8) == u64::from(key) {
+            return entry as u8;
+        }
+        let best = index.nearest(query);
+        self.entries[slot] = (u64::from(key) << 8) | u64::from(best);
+        best
     }
 }
 
 fn nearest_linear(colors: &[[u8; 4]], query: [u8; 4]) -> u8 {
     let mut best_index = 0_u8;
     let mut best_dist = u32::MAX;
-    for (palette_index, candidate) in colors.iter().enumerate() {
-        let dist = rgba_dist2(query, *candidate);
+    for (palette_index, &candidate) in colors.iter().enumerate() {
+        let dist = rgba_dist2(query, candidate);
         if dist < best_dist {
             best_dist = dist;
-            best_index = u8::try_from(palette_index).unwrap_or(255);
+            best_index = palette_index as u8;
+            if dist == 0 {
+                break;
+            }
         }
     }
     best_index
@@ -500,8 +750,10 @@ fn build_kd_node(
     order.sort_unstable_by_key(|&index| colors[usize::from(index)][usize::from(axis)]);
     let mid = order.len() / 2;
     let node_id = u16::try_from(nodes.len()).ok()?;
+    let color_index = order[mid];
     nodes.push(KdNode {
-        color_index: order[mid],
+        color: colors[usize::from(color_index)],
+        color_index,
         axis,
         left: None,
         right: None,
@@ -521,20 +773,21 @@ fn build_kd_node(
 }
 
 fn search_kd(
-    index: &PaletteIndex<'_>,
+    nodes: &[KdNode],
     node_id: usize,
     query: [u8; 4],
     best_index: &mut u8,
     best_dist: &mut u32,
 ) {
-    let Some(node) = index.nodes.get(node_id) else {
-        return;
-    };
-    let color = index.colors[usize::from(node.color_index)];
+    let node = &nodes[node_id];
+    let color = node.color;
     let dist = rgba_dist2(query, color);
     if dist < *best_dist {
         *best_dist = dist;
         *best_index = node.color_index;
+        if dist == 0 {
+            return;
+        }
     }
     let axis = usize::from(node.axis);
     let delta = i32::from(query[axis]) - i32::from(color[axis]);
@@ -544,22 +797,51 @@ fn search_kd(
         (node.right, node.left)
     };
     if let Some(child) = near {
-        search_kd(index, usize::from(child), query, best_index, best_dist);
+        search_kd(nodes, usize::from(child), query, best_index, best_dist);
+        if *best_dist == 0 {
+            return;
+        }
     }
-    let plane = u32::try_from(delta.saturating_mul(delta)).unwrap_or(u32::MAX);
+    let plane = (delta * delta) as u32;
     if let Some(child) = far
         && plane < *best_dist
     {
-        search_kd(index, usize::from(child), query, best_index, best_dist);
+        search_kd(nodes, usize::from(child), query, best_index, best_dist);
     }
 }
 
 fn nearest_rgba_indices(image: &RgbaImage, palette: &[[u8; 4]]) -> Vec<u8> {
     let lookup = PaletteIndex::new(palette);
-    image
-        .pixels()
-        .map(|pixel| lookup.nearest(pixel.0))
-        .collect()
+    let (pixels, _) = image.as_raw().as_chunks::<4>();
+    let mut indices = vec![0_u8; pixels.len()];
+    let workers = if pixels.len() >= 65_536 {
+        std::thread::available_parallelism().map_or(1, |threads| threads.get().min(8))
+    } else {
+        1
+    };
+    if workers <= 1 {
+        let mut cache = NearestCache::new();
+        for (out, &pixel) in indices.iter_mut().zip(pixels) {
+            *out = cache.nearest(&lookup, pixel);
+        }
+        return indices;
+    }
+    let chunk_size = pixels.len().div_ceil(workers);
+    let lookup_ref = &lookup;
+    std::thread::scope(|scope| {
+        for (out_chunk, in_chunk) in indices
+            .chunks_mut(chunk_size)
+            .zip(pixels.chunks(chunk_size))
+        {
+            scope.spawn(move || {
+                let mut cache = NearestCache::new();
+                for (out, &pixel) in out_chunk.iter_mut().zip(in_chunk) {
+                    *out = cache.nearest(lookup_ref, pixel);
+                }
+            });
+        }
+    });
+    indices
 }
 
 /// Floyd–Steinberg remap so partial-alpha screenshots get speckle instead of a
@@ -575,36 +857,43 @@ fn dither_rgba_indices(image: &RgbaImage, palette: &[[u8; 4]]) -> Vec<u8> {
         return indices;
     }
     let lookup = PaletteIndex::new(palette);
+    let mut cache = NearestCache::new();
+    let (pixels, _) = image.as_raw().as_chunks::<4>();
     let mut current_error = vec![[0_i16; 4]; width];
     let mut next_error = vec![[0_i16; 4]; width];
-    for y in 0..height {
+    for (y, (row_pixels, row_indices)) in pixels
+        .chunks_exact(width)
+        .zip(indices.chunks_exact_mut(width))
+        .enumerate()
+    {
+        let _ = y;
         for x in 0..width {
-            let offset = y * width + x;
-            let pixel = image.get_pixel(x as u32, y as u32).0;
-            let mut color = [0_i16; 4];
-            for channel in 0..4 {
-                color[channel] =
-                    (i16::from(pixel[channel]) + current_error[x][channel]).clamp(0, 255);
-            }
-            let query = [
-                color[0] as u8,
-                color[1] as u8,
-                color[2] as u8,
-                color[3] as u8,
-            ];
-            let best_index = lookup.nearest(query);
-            indices[offset] = best_index;
+            let pixel = row_pixels[x];
+            let err = current_error[x];
+            let c0 = (i16::from(pixel[0]) + err[0]).clamp(0, 255);
+            let c1 = (i16::from(pixel[1]) + err[1]).clamp(0, 255);
+            let c2 = (i16::from(pixel[2]) + err[2]).clamp(0, 255);
+            let c3 = (i16::from(pixel[3]) + err[3]).clamp(0, 255);
+            let query = [c0 as u8, c1 as u8, c2 as u8, c3 as u8];
+            let best_index = cache.nearest(&lookup, query);
+            row_indices[x] = best_index;
             let chosen = palette[usize::from(best_index)];
-            let mut quant_error = [0_i16; 4];
-            for channel in 0..4 {
-                quant_error[channel] = color[channel] - i16::from(chosen[channel]);
+            let q0 = c0 - i16::from(chosen[0]);
+            let q1 = c1 - i16::from(chosen[1]);
+            let q2 = c2 - i16::from(chosen[2]);
+            let q3 = c3 - i16::from(chosen[3]);
+            if (q0 | q1 | q2 | q3) == 0 {
+                continue;
             }
-            add_row_error(&mut current_error, x.saturating_add(1), quant_error, 7);
+            let quant_error = [q0, q1, q2, q3];
+            if x + 1 < width {
+                add_row_error_slot(&mut current_error[x + 1], quant_error, 7);
+                add_row_error_slot(&mut next_error[x + 1], quant_error, 1);
+            }
             if x > 0 {
-                add_row_error(&mut next_error, x - 1, quant_error, 3);
+                add_row_error_slot(&mut next_error[x - 1], quant_error, 3);
             }
-            add_row_error(&mut next_error, x, quant_error, 5);
-            add_row_error(&mut next_error, x.saturating_add(1), quant_error, 1);
+            add_row_error_slot(&mut next_error[x], quant_error, 5);
         }
         std::mem::swap(&mut current_error, &mut next_error);
         next_error.fill([0; 4]);
@@ -612,15 +901,15 @@ fn dither_rgba_indices(image: &RgbaImage, palette: &[[u8; 4]]) -> Vec<u8> {
     indices
 }
 
-fn add_row_error(row: &mut [[i16; 4]], x: usize, quant_error: [i16; 4], numerator: i16) {
-    let Some(slot) = row.get_mut(x) else {
-        return;
-    };
-    for channel in 0..4 {
-        slot[channel] = slot[channel].saturating_add((quant_error[channel] * numerator) / 16);
-    }
+#[inline]
+fn add_row_error_slot(slot: &mut [i16; 4], quant_error: [i16; 4], numerator: i16) {
+    slot[0] = slot[0].saturating_add((quant_error[0] * numerator) / 16);
+    slot[1] = slot[1].saturating_add((quant_error[1] * numerator) / 16);
+    slot[2] = slot[2].saturating_add((quant_error[2] * numerator) / 16);
+    slot[3] = slot[3].saturating_add((quant_error[3] * numerator) / 16);
 }
 
+#[cfg(test)]
 fn rgba_at(image: &RgbaImage, index: u32) -> [u8; 4] {
     // Quantizer members are already row-major indices into packed RGBA8 pixels.
     let (pixels, _) = image.as_raw().as_chunks::<4>();
@@ -844,13 +1133,17 @@ mod tests {
         let count = rgba_pixel_count(image);
         let target = usize::from(colors).clamp(2, 256).min(count.max(1));
         let mut boxes: Vec<Vec<u32>> = vec![(0..count as u32).collect()];
+        let to_pixels = |members: &[u32]| -> Vec<[u8; 4]> {
+            members.iter().map(|&index| rgba_at(image, index)).collect()
+        };
         while boxes.len() < target {
             let mut best: Option<(usize, usize, u8)> = None;
             for (index, members) in boxes.iter().enumerate() {
                 if members.len() < 2 {
                     continue;
                 }
-                let (min, max) = box_bounds(image, members);
+                let pixels = to_pixels(members);
+                let (min, max) = box_bounds(&pixels);
                 let channel = (0..4)
                     .max_by_key(|&channel| max[channel] - min[channel])
                     .unwrap();
@@ -869,7 +1162,7 @@ mod tests {
         }
         let palette: Vec<_> = boxes
             .iter()
-            .map(|members| box_representative(image, members))
+            .map(|members| box_representative(&to_pixels(members)))
             .collect();
         let indices = if dither {
             dither_rgba_indices(image, &palette)

@@ -1451,7 +1451,7 @@ final class LiveCaptureController: NSObject {
                 guard let image else { self.thumbnailFailures[id] = key; return }
                 self.thumbnails[id] = image; self.thumbnailKeys[id] = key
                 self.evictThumbnails(keeping: id)
-                self.updateActions()
+                self.grid?.setThumbnail(image, for: id)
             }
         }
     }

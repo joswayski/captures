@@ -1357,7 +1357,7 @@ fn spawn_worker(
                         let original = original_bytes;
                         std::thread::spawn(move || {
                             let (estimate, after) =
-                                compare::estimate(&pixels, options, original, comparing);
+                                compare::estimate_arc(&pixels, options, original, comparing);
                             if results.send(Outcome::Estimated(estimate, after)).is_ok() {
                                 post(hwnd, WM_APP_OUTCOME);
                             }
@@ -7374,7 +7374,7 @@ pub fn render_offscreen(
     }
     editor.export.estimating = false;
     editor.export.estimate_dirty = false;
-    let (estimate, after) = compare::estimate(
+    let (estimate, after) = compare::estimate_arc(
         &session.pixels(),
         editor.options,
         editor_export::original_size_bytes(&root, &editor.artifact_id),

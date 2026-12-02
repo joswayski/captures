@@ -287,6 +287,40 @@ pub struct ExportEstimate {
     pub baseline_bytes: Option<u64>,
 }
 
+type LosslessPngEntry = (std::sync::Weak<RgbaImage>, u64);
+
+static LOSSLESS_PNG_CACHE: std::sync::LazyLock<std::sync::Mutex<Vec<LosslessPngEntry>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(Vec::with_capacity(8)));
+
+pub(crate) fn cached_lossless_png_bytes(image: &std::sync::Arc<RgbaImage>) -> Option<u64> {
+    let cache = LOSSLESS_PNG_CACHE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    cache.iter().find_map(|(weak, bytes)| {
+        weak.upgrade()
+            .is_some_and(|strong| std::sync::Arc::ptr_eq(&strong, image))
+            .then_some(*bytes)
+    })
+}
+
+pub(crate) fn store_lossless_png_bytes(image: &std::sync::Arc<RgbaImage>, bytes: u64) {
+    let mut cache = LOSSLESS_PNG_CACHE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    cache.retain(|(weak, _)| weak.strong_count() > 0);
+    if let Some((_, existing)) = cache.iter_mut().find(|(weak, _)| {
+        weak.upgrade()
+            .is_some_and(|strong| std::sync::Arc::ptr_eq(&strong, image))
+    }) {
+        *existing = bytes;
+        return;
+    }
+    if cache.len() >= 8 {
+        cache.remove(0);
+    }
+    cache.push((std::sync::Arc::downgrade(image), bytes));
+}
+
 /// Encode exactly as Save would, without I/O. Preserve compares with the
 /// original file; compression modes compare with the lossless flattened image.
 pub fn estimate_export(
@@ -294,11 +328,47 @@ pub fn estimate_export(
     options: ExportOptions,
     original_bytes: Option<u64>,
 ) -> Result<ExportEstimate, String> {
+    estimate_export_with_baseline(image, options, original_bytes, None)
+}
+
+/// Like [`estimate_export`], reusing the lossless PNG baseline across repeated
+/// option changes for the same immutable rendered frame.
+pub fn estimate_export_arc(
+    image: &std::sync::Arc<RgbaImage>,
+    options: ExportOptions,
+    original_bytes: Option<u64>,
+) -> Result<ExportEstimate, String> {
+    let cached = (options.quality != ExportQuality::Preserve)
+        .then(|| cached_lossless_png_bytes(image))
+        .flatten();
+    let estimate = estimate_export_with_baseline(image, options, original_bytes, cached)?;
+    if options.quality != ExportQuality::Preserve
+        && cached.is_none()
+        && let Some(baseline) = estimate.baseline_bytes
+    {
+        store_lossless_png_bytes(image, baseline);
+    }
+    Ok(estimate)
+}
+
+fn estimate_export_with_baseline(
+    image: &RgbaImage,
+    options: ExportOptions,
+    original_bytes: Option<u64>,
+    known_baseline: Option<u64>,
+) -> Result<ExportEstimate, String> {
     validate_options(options, image.width(), image.height())?;
     if options.quality == ExportQuality::Preserve {
         return Ok(ExportEstimate {
             bytes: captures_image::encode_export(image, options)?.len() as u64,
             baseline_bytes: original_bytes.filter(|bytes| *bytes > 0),
+        });
+    }
+    if let Some(baseline_bytes) = known_baseline {
+        let bytes = captures_image::encode_export(image, options)?.len() as u64;
+        return Ok(ExportEstimate {
+            bytes,
+            baseline_bytes: Some(baseline_bytes),
         });
     }
     // Hosts re-estimate on every options change; encode the lossless

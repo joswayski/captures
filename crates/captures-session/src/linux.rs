@@ -1,4 +1,4 @@
-use std::time::Duration;
+use std::{sync::Mutex, time::Duration};
 
 use dbus::{Path, blocking::Connection, blocking::stdintf::org_freedesktop_dbus::Properties};
 
@@ -38,12 +38,32 @@ const SCREEN_SAVER_SERVICES: [(&str, &str, &str); 5] = [
     ),
 ];
 
-pub(super) fn capture_session_available() -> bool {
-    session_allows_capture(login1_session_state(), screen_saver_locked())
+#[derive(Default)]
+struct CachedDbus {
+    system: Option<Connection>,
+    login1_session_path: Option<Path<'static>>,
+    session: Option<Connection>,
+    screen_saver_index: Option<usize>,
 }
 
-fn login1_session_state() -> Option<(bool, bool)> {
-    let connection = Connection::new_system().ok()?;
+static CACHED_DBUS: Mutex<CachedDbus> = Mutex::new(CachedDbus {
+    system: None,
+    login1_session_path: None,
+    session: None,
+    screen_saver_index: None,
+});
+
+pub(super) fn capture_session_available() -> bool {
+    let mut cache = CACHED_DBUS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    session_allows_capture(
+        login1_session_state(&mut cache),
+        screen_saver_locked(&mut cache),
+    )
+}
+
+fn resolve_login1_session_path(connection: &Connection) -> Option<Path<'static>> {
     let manager = connection.with_proxy(LOGIN1_DESTINATION, LOGIN1_MANAGER_PATH, QUERY_TIMEOUT);
     let session_by_id: Option<(Path<'static>,)> =
         std::env::var("XDG_SESSION_ID").ok().and_then(|session_id| {
@@ -60,18 +80,64 @@ fn login1_session_state() -> Option<(bool, bool)> {
             )
             .ok()
     })?;
-    let session = connection.with_proxy(LOGIN1_DESTINATION, session_path, QUERY_TIMEOUT);
+    Some(session_path)
+}
+
+fn query_login1_session(
+    connection: &Connection,
+    session_path: &Path<'static>,
+) -> Option<(bool, bool)> {
+    let session = connection.with_proxy(LOGIN1_DESTINATION, session_path.clone(), QUERY_TIMEOUT);
     let active = session.get(LOGIN1_SESSION_INTERFACE, "Active").ok()?;
     let locked = session.get(LOGIN1_SESSION_INTERFACE, "LockedHint").ok()?;
     Some((active, locked))
 }
 
-fn screen_saver_locked() -> Option<bool> {
-    let connection = Connection::new_session().ok()?;
+fn login1_session_state(cache: &mut CachedDbus) -> Option<(bool, bool)> {
+    for _ in 0..2 {
+        let had_cached = cache.system.is_some() && cache.login1_session_path.is_some();
+        let connection = match cache.system.as_ref() {
+            Some(connection) => connection,
+            None => cache.system.insert(Connection::new_system().ok()?),
+        };
+        let session_path = match cache.login1_session_path.as_ref() {
+            Some(path) => path,
+            None => {
+                let Some(path) = resolve_login1_session_path(connection) else {
+                    cache.system = None;
+                    if had_cached {
+                        continue;
+                    }
+                    return None;
+                };
+                cache.login1_session_path.insert(path)
+            }
+        };
+        if let Some(state) = query_login1_session(connection, session_path) {
+            return Some(state);
+        }
+        cache.login1_session_path = None;
+        cache.system = None;
+        if !had_cached {
+            return None;
+        }
+    }
+    None
+}
+
+fn query_screen_saver(connection: &Connection, index: usize) -> Option<bool> {
+    let (name, path, interface) = SCREEN_SAVER_SERVICES[index];
+    let proxy = connection.with_proxy(name, path, QUERY_TIMEOUT);
+    let (active,): (bool,) = proxy.method_call(interface, "GetActive", ()).ok()?;
+    Some(active)
+}
+
+fn probe_screen_saver(connection: &Connection) -> Option<(usize, bool)> {
+    let bus = connection.with_proxy(DBUS_DESTINATION, DBUS_PATH, QUERY_TIMEOUT);
     SCREEN_SAVER_SERVICES
         .iter()
-        .find_map(|(name, path, interface)| {
-            let bus = connection.with_proxy(DBUS_DESTINATION, DBUS_PATH, QUERY_TIMEOUT);
+        .enumerate()
+        .find_map(|(index, (name, path, interface))| {
             let (has_owner,): (bool,) = bus
                 .method_call(DBUS_INTERFACE, "NameHasOwner", (*name,))
                 .ok()?;
@@ -80,8 +146,34 @@ fn screen_saver_locked() -> Option<bool> {
             }
             let proxy = connection.with_proxy(*name, *path, QUERY_TIMEOUT);
             let (active,): (bool,) = proxy.method_call(*interface, "GetActive", ()).ok()?;
-            Some(active)
+            Some((index, active))
         })
+}
+
+fn screen_saver_locked(cache: &mut CachedDbus) -> Option<bool> {
+    for _ in 0..2 {
+        let had_connection = cache.session.is_some();
+        let connection = match cache.session.as_ref() {
+            Some(connection) => connection,
+            None => cache.session.insert(Connection::new_session().ok()?),
+        };
+        if let Some(index) = cache.screen_saver_index {
+            if let Some(active) = query_screen_saver(connection, index) {
+                return Some(active);
+            }
+            cache.screen_saver_index = None;
+        }
+        if let Some((index, active)) = probe_screen_saver(connection) {
+            cache.screen_saver_index = Some(index);
+            return Some(active);
+        }
+        if !had_connection {
+            return None;
+        }
+        // Reconnect once in case the cached session bus closed.
+        cache.session = None;
+    }
+    None
 }
 
 fn session_allows_capture(

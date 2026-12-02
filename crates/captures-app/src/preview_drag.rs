@@ -77,7 +77,12 @@ fn copy_export(root: &Path, source: &Path, name: &str) -> Result<PathBuf, Error>
     let destination = root.join(EXPORTS).join(uuid::Uuid::new_v4().to_string());
     fs::create_dir_all(&destination)?;
     let path = destination.join(name);
-    fs::copy(source, &path)?;
+    // History entries and editor drafts replace files atomically via new inodes,
+    // so a same-filesystem hard link stays immutable even if the source is later
+    // replaced or deleted, avoiding duplicating large recordings on drag start.
+    if fs::hard_link(source, &path).is_err() {
+        fs::copy(source, &path)?;
+    }
     Ok(fs::canonicalize(path)?)
 }
 

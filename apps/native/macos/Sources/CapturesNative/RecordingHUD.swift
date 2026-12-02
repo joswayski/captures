@@ -174,6 +174,11 @@ final class RecordingHUDView: NSView {
     private var timer: Timer?
     private var errorState: [String: Any] = [:]
     private var sessionError: String?
+    private var lastControlsKey: (state: String, busy: Bool, hasMicrophone: Bool, microphoneMuted: Bool)?
+    private var microphoneConfigured = false
+    private var lastWarning: String??
+    private var lastMeterText: String?
+    private var lastMeterValue: String?
     /// "recording", "paused", "finalizing" or "failed" (shared RecordingState names).
     private(set) var state = "recording"
     private(set) var paused = false
@@ -360,6 +365,7 @@ final class RecordingHUDView: NSView {
     /// The engine could not start the take: Retry recording and Delete remain.
     func setFailed(error: String, sessionError: String?, elapsedMilliseconds: UInt64) {
         self.sessionError = sessionError
+        lastWarning = nil
         setState("failed", elapsedMilliseconds: elapsedMilliseconds)
         applyError(["event": "action_failed", "message": error])
     }
@@ -377,17 +383,29 @@ final class RecordingHUDView: NSView {
         resumedAt = running ? Date() : nil
         pauseButton.icon = .shipping(paused ? "resume" : "pause")
         updateTimer()
-        timer?.invalidate()
-        guard running else { timer = nil; applyError(nil); return }
-        let timer = Timer(timeInterval: 0.25, repeats: true) { [weak self] _ in self?.updateTimer() }
-        self.timer = timer; RunLoop.main.add(timer, forMode: .common)
-        applyError(nil)
+        if running {
+            if timer == nil {
+                let timer = Timer(timeInterval: 0.25, repeats: true) { [weak self] _ in self?.updateTimer() }
+                self.timer = timer; RunLoop.main.add(timer, forMode: .common)
+            }
+        } else {
+            timer?.invalidate(); timer = nil
+        }
+        if changed || state == "failed" { applyError(nil) }
     }
 
     /// Re-evaluate every control from the shared shipping policy.
     private func refreshControls() {
+        let key = (state: state, busy: !lifecycleActionsEnabled,
+                   hasMicrophone: microphoneAvailable, microphoneMuted: microphoneMuted)
+        if let last = lastControlsKey,
+           last.state == key.state, last.busy == key.busy,
+           last.hasMicrophone == key.hasMicrophone, last.microphoneMuted == key.microphoneMuted {
+            return
+        }
         guard let view = RecordingHUDPolicy.present(state: state, busy: !lifecycleActionsEnabled,
             hasMicrophone: microphoneAvailable, microphoneMuted: microphoneMuted) else { return }
+        lastControlsKey = key
         policy = view
         // Shipping CSS uppercases the status label; assistive tech reads its copy.
         statusLabel.stringValue = view.statusLabel.uppercased()
@@ -440,20 +458,30 @@ final class RecordingHUDView: NSView {
     /// Engine warnings (microphone or desktop audio) appear on the inline error
     /// line once per change, like shipping's `recording-warning` event.
     func setWarning(_ warning: String?) {
+        guard lastWarning != .some(warning) else { return }
+        lastWarning = .some(warning)
         let value: Any = warning.map { $0 as Any } ?? NSNull()
         applyError(["event": "warning", "warning": value])
     }
 
     /// A HUD action failed; shipping shows it on the inline error line.
     func showActionError(_ message: String) {
+        lastWarning = nil
         applyError(["event": "action_failed", "message": message])
     }
 
     /// Shipping clears the error line whenever a HUD action starts.
-    func actionStarted() { applyError(["event": "action_started"]) }
+    func actionStarted() {
+        lastWarning = nil
+        applyError(["event": "action_started"])
+    }
 
     /// A new take starts with no error line.
-    func resetErrors() { sessionError = nil; applyError(["event": "session_changed"]) }
+    func resetErrors() {
+        sessionError = nil
+        lastWarning = nil
+        applyError(["event": "session_changed"])
+    }
 
     private func applyError(_ event: [String: Any]?) {
         if let event {
@@ -529,6 +557,8 @@ final class RecordingHUDView: NSView {
     }
 
     func setMicrophone(muted: Bool, available: Bool) {
+        if microphoneConfigured, microphoneMuted == muted, microphoneAvailable == available { return }
+        microphoneConfigured = true
         if microphoneMuted != muted || microphoneAvailable != available { setMicrophoneLevel(0) }
         microphoneMuted = muted
         microphoneAvailable = available
@@ -552,13 +582,21 @@ final class RecordingHUDView: NSView {
         let state = !microphoneAvailable ? "off" : paused ? "paused"
             : microphoneMuted ? "muted"
             : !lifecycleActionsEnabled || self.state != "recording" ? "busy" : "recording"
-        meterLabel.stringValue = state == "recording" ? "\(Int((meterLevel * 100).rounded()))%" : state.uppercased()
+        let text = state == "recording" ? "\(Int((meterLevel * 100).rounded()))%" : state.uppercased()
+        if lastMeterText != text {
+            lastMeterText = text
+            meterLabel.stringValue = text
+        }
         let value = "\(Int((meterLevel * 100).rounded()))%, \(state)"
-        meterTrack.setAccessibilityValue(value)
-        meterTrack.toolTip = "Microphone level: \(value)"
+        if lastMeterValue != value {
+            lastMeterValue = value
+            meterTrack.setAccessibilityValue(value)
+            meterTrack.toolTip = "Microphone level: \(value)"
+        }
     }
 
     func setLifecycleActionsEnabled(_ enabled: Bool) {
+        if policy != nil, lifecycleActionsEnabled == enabled { return }
         lifecycleActionsEnabled = enabled
         if !enabled { setMicrophoneLevel(0) }
         refreshControls()

@@ -145,9 +145,38 @@ final class RecordingProgressBar: NSView {
     }
 }
 
+/// The timeline's 2pt playhead bar and 10×8 cap, moved as its own layer-backed
+/// view so playback advances it without redrawing the 12-frame filmstrip.
+private final class RecordingTimelinePlayheadView: NSView {
+    override var isFlipped: Bool { true }
+    var tokens: Tokens { didSet { needsDisplay = true } }
+
+    init(tokens: Tokens) {
+        self.tokens = tokens
+        super.init(frame: .zero)
+        wantsLayer = true
+        setAccessibilityElement(false)
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+    override func draw(_ dirtyRect: NSRect) {
+        tokens.color("text").setFill()
+        NSRect(x: 4, y: 0, width: 2, height: bounds.height).fill()
+        NSBezierPath(roundedRect: NSRect(x: 0, y: 0, width: 10, height: 8),
+                     xRadius: 3, yRadius: 3).fill()
+    }
+}
+
 final class RecordingTrimTimeline: NSView {
     fileprivate var tokens: Tokens {
-        didSet { needsDisplay = true; startHandle.needsDisplay = true; endHandle.needsDisplay = true }
+        didSet {
+            needsDisplay = true
+            playheadView.tokens = tokens
+            startHandle.needsDisplay = true
+            endHandle.needsDisplay = true
+        }
     }
     fileprivate(set) var durationMilliseconds: UInt64 = 1
     fileprivate(set) var startMilliseconds: UInt64 = 0
@@ -170,15 +199,19 @@ final class RecordingTrimTimeline: NSView {
     private var playbackPositionMilliseconds: UInt64?
     private var acceptedPositionMilliseconds: UInt64?
     private(set) var thumbnailStateDescription = "Source thumbnails not loaded"
+    private let playheadView: RecordingTimelinePlayheadView
     private lazy var startHandle = RecordingTrimHandle(edge: .start, timeline: self)
     private lazy var endHandle = RecordingTrimHandle(edge: .end, timeline: self)
 
     init(tokens: Tokens) {
         self.tokens = tokens
+        playheadView = RecordingTimelinePlayheadView(tokens: tokens)
         super.init(frame: .zero)
         setAccessibilityElement(true)
         setAccessibilityRole(.group)
         setAccessibilityLabel("Recording trim range")
+        playheadView.isHidden = true
+        addSubview(playheadView)
         addSubview(startHandle); addSubview(endHandle)
     }
 
@@ -231,7 +264,7 @@ final class RecordingTrimTimeline: NSView {
     func setValues(start: UInt64, end: UInt64, duration: UInt64) {
         guard duration > 0, start < end, end <= duration else { return }
         durationMilliseconds = duration; startMilliseconds = start; endMilliseconds = end
-        updateHandles(); needsDisplay = true
+        updateHandles(); updatePlayhead(); needsDisplay = true
     }
 
     func setEditingEnabled(_ enabled: Bool) {
@@ -242,17 +275,32 @@ final class RecordingTrimTimeline: NSView {
 
     func setPlaybackPosition(_ milliseconds: UInt64?) {
         playbackPositionMilliseconds = milliseconds
-        needsDisplay = true; onPlayheadChange?()
+        updatePlayhead(); onPlayheadChange?()
     }
 
     /// The accepted still's position, drawn as the playhead while not playing.
     func setAcceptedPosition(_ milliseconds: UInt64?) {
         acceptedPositionMilliseconds = milliseconds
-        needsDisplay = true; onPlayheadChange?()
+        updatePlayhead(); onPlayheadChange?()
     }
 
     /// Where the playhead is drawn: the playing frame, else the accepted still.
     var playheadMilliseconds: UInt64? { playbackPositionMilliseconds ?? acceptedPositionMilliseconds }
+
+    private func updatePlayhead() {
+        guard let position = playheadMilliseconds,
+              let ratio = NativeRecordingTimeline.ratio(
+                  milliseconds: Double(min(position, durationMilliseconds)),
+                  durationMilliseconds: Double(durationMilliseconds)) else {
+            playheadView.isHidden = true
+            return
+        }
+        let track = trackRect
+        let x = track.minX + track.width * CGFloat(ratio)
+        let frame = NSRect(x: x - 5, y: 0, width: 10, height: bounds.height)
+        if playheadView.frame != frame { playheadView.frame = frame }
+        if playheadView.isHidden { playheadView.isHidden = false }
+    }
 
     func showThumbnailLoading() {
         thumbnailImage = nil
@@ -362,7 +410,7 @@ final class RecordingTrimTimeline: NSView {
 
     override func setFrameSize(_ newSize: NSSize) {
         if newSize != frame.size { endDrag() }
-        super.setFrameSize(newSize); updateHandles()
+        super.setFrameSize(newSize); updateHandles(); updatePlayhead()
     }
 
     override func viewWillMove(toWindow newWindow: NSWindow?) {
@@ -465,17 +513,6 @@ final class RecordingTrimTimeline: NSView {
                          yRadius: tokens.number("r-md")).fill()
         }
         tokens.color("border").setStroke(); background.lineWidth = 1; background.stroke()
-        // `.timeline-playhead`: a 2pt line with a cap over the filmstrip.
-        if let position = playheadMilliseconds,
-           let ratio = NativeRecordingTimeline.ratio(
-               milliseconds: Double(min(position, durationMilliseconds)),
-               durationMilliseconds: Double(durationMilliseconds)) {
-            let x = track.minX + track.width * CGFloat(ratio)
-            tokens.color("text").setFill()
-            NSRect(x: x - 1, y: 0, width: 2, height: bounds.height).fill()
-            NSBezierPath(roundedRect: NSRect(x: x - 5, y: 0, width: 10, height: 8),
-                         xRadius: 3, yRadius: 3).fill()
-        }
         // Shipping's handle time label, shown while a grip is focused or dragged.
         var active = dragEdge
         if active == nil, let responder = window?.firstResponder {
@@ -2293,9 +2330,14 @@ final class RecordingEditorController: NSObject, NSWindowDelegate, NSTextFieldDe
     }
 
     private func setPreviewImage(_ image: NSImage?) {
+        let previousSize = previewSource?.size
         previewSource = image
         preview.image = image
         previewDisplayPixels = .zero
+        if playbackState == .playing, let image, let previousSize, image.size == previousSize,
+           !preview.bounds.isEmpty {
+            return
+        }
         refreshPreviewLayout(resetScroll: false)
     }
 

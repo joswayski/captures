@@ -795,6 +795,8 @@ final class OnboardingView: NSView {
         pulseTimer?.invalidate(); pulseTimer = nil; pulseStarted = nil
     }
 
+    deinit { pulseTimer?.invalidate() }
+
     override func draw(_ dirtyRect: NSRect) {
         super.draw(dirtyRect)
         guard ctaPulsing else { stopPulse(); return }
@@ -814,6 +816,8 @@ final class OnboardingView: NSView {
         if pulseTimer == nil {
             let timer = Timer(timeInterval: 1.0 / 60, repeats: true) { [weak self] _ in
                 guard let self, self.ctaPulsing else { self?.stopPulse(); return }
+                guard self.window?.occlusionState.contains(.visible) == true,
+                      !self.isHiddenOrHasHiddenAncestor else { return }
                 self.setNeedsDisplay(self.primaryButton.frame.insetBy(dx: -Self.ctaSpread - 1,
                                                                       dy: -Self.ctaSpread - 1))
             }

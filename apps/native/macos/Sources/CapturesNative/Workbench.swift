@@ -30,7 +30,7 @@ final class Surface: NSView {
     }
 }
 
-enum CaptureButtonIcon {
+enum CaptureButtonIcon: Equatable {
     case capture
     case record
     case window
@@ -145,15 +145,20 @@ final class CaptureButton: NSButton, TokenRestyling {
     private var hovered = false
     private var pressed = false
     private var appliedHandCursor = false
-    var icon: CaptureButtonIcon? { didSet { updateTrackingAreas(); refreshElevation(); needsDisplay = true } }
+    var icon: CaptureButtonIcon? {
+        didSet {
+            guard icon != oldValue else { return }
+            updateTrackingAreas(); refreshElevation(); needsDisplay = true
+        }
+    }
     /// Draw only the icon; the title stays the accessible name.
-    var iconOnly = false { didSet { needsDisplay = true } }
+    var iconOnly = false { didSet { if iconOnly != oldValue { needsDisplay = true } } }
     /// A fully rounded (circular) shape, e.g. the recording preview's play control.
-    var circular = false { didSet { refreshElevation(); needsDisplay = true } }
+    var circular = false { didSet { if circular != oldValue { refreshElevation(); needsDisplay = true } } }
     /// Shipping `.capture-record-dot` on Start recording: a signal dot ringed
     /// in accent ink whose `::after` copy plays `recording-ready-ping` while
     /// the button is enabled (resting invisible under reduced motion).
-    var readyPing = false { didSet { if !readyPing { stopReadyPing() }; needsDisplay = true } }
+    var readyPing = false { didSet { if !readyPing { stopReadyPing() }; if readyPing != oldValue { needsDisplay = true } } }
     private var readyPingStarted: CFTimeInterval?
     private var readyPingTimer: Timer?
     var actionBlock: (() -> Void)?
@@ -164,6 +169,7 @@ final class CaptureButton: NSButton, TokenRestyling {
 
     override var isEnabled: Bool {
         didSet {
+            guard isEnabled != oldValue else { return }
             if !isEnabled && appliedHandCursor {
                 appliedHandCursor = false
                 NSCursor.arrow.set()
@@ -198,6 +204,7 @@ final class CaptureButton: NSButton, TokenRestyling {
         setAccessibilityLabel(title)
     }
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+    deinit { stopReadyPing() }
     @objc private func activate() { actionBlock?() }
 
     private var isRaisedControl: Bool {
@@ -219,9 +226,12 @@ final class CaptureButton: NSButton, TokenRestyling {
 
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
-        if window == nil && appliedHandCursor {
-            appliedHandCursor = false
-            NSCursor.arrow.set()
+        if window == nil {
+            stopReadyPing()
+            if appliedHandCursor {
+                appliedHandCursor = false
+                NSCursor.arrow.set()
+            }
         }
         refreshElevation()
     }
@@ -477,9 +487,10 @@ final class CaptureButton: NSButton, TokenRestyling {
                                                     tokens: tokens, reduced: reduced) else { return nil }
         if !reduced && readyPingTimer == nil && window != nil {
             let timer = Timer(timeInterval: 1.0 / 60, repeats: true) { [weak self] _ in
-                guard let self, self.readyPing, self.isEnabled, self.window != nil else {
+                guard let self, self.readyPing, self.isEnabled, let window = self.window else {
                     self?.stopReadyPing(); return
                 }
+                guard window.occlusionState.contains(.visible), !self.isHiddenOrHasHiddenAncestor else { return }
                 self.needsDisplay = true
             }
             RunLoop.main.add(timer, forMode: .common)

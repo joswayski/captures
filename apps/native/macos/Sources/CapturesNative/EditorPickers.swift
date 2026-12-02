@@ -228,6 +228,8 @@ class PickerColorWell: NSColorWell {
         if newWindow == nil { deactivate() }
         super.viewWillMove(toWindow: newWindow)
     }
+
+    deinit { monitors.forEach(NSEvent.removeMonitor) }
 }
 
 /// The picker card's content (`editor_chrome::colors::picker`): a hue and

@@ -2,9 +2,7 @@
 
 use super::region::{response, text};
 use captures_app::{
-    editor_export::{
-        self, EstimateState, ExportSource, ExportTarget, SavePlan, estimate_export, present,
-    },
+    editor_export::{self, EstimateState, ExportSource, ExportTarget, SavePlan, present},
     editor_session::{EditorSession, ExportOptions},
 };
 use image::RgbaImage;
@@ -126,7 +124,7 @@ pub unsafe extern "C" fn captures_editor_save_v1(
         let request = serde_json::from_str::<SaveRequest>(unsafe { text(request_json) }?)
             .map_err(|error| error.to_string())?;
         let session = unsafe { session.as_ref() }.ok_or("editor handle is null")?;
-        if session.snapshot().active_text_input.is_some() {
+        if session.has_active_text_input() {
             return Err("Finish or cancel text input before saving.".to_owned());
         }
         let saved = editor_export::publish(
@@ -164,7 +162,7 @@ pub unsafe extern "C" fn captures_editor_estimate_v1(
         let request = serde_json::from_str::<EstimateRequest>(unsafe { text(request_json) }?)
             .map_err(|error| error.to_string())?;
         let frame = unsafe { frame.as_ref() }.ok_or("editor frame is null")?;
-        estimate_export(frame, request.options, request.original_bytes)
+        editor_export::estimate_export_arc(frame, request.options, request.original_bytes)
     }))
     .unwrap_or_else(|_| Err("internal panic".into()));
     response(match result {

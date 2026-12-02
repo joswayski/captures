@@ -49,6 +49,43 @@ const CALL_TIMEOUT: Duration = Duration::from_secs(5);
 const CONSENT_TIMEOUT: Duration = Duration::from_secs(120);
 const POLL: Duration = Duration::from_millis(50);
 const MAX_FRAME_BYTES: usize = 128 * 1024 * 1024;
+const MAX_SPARE: usize = 3;
+
+/// Frame buffers the encoder is done with, while a PipeWire stream runs (`None`
+/// otherwise). Reusing them avoids faulting in 33 MB of fresh pages per 4K
+/// frame (~2 GB/s churn at 4K/60).
+static SPARE: Mutex<Option<Vec<Vec<u8>>>> = Mutex::new(None);
+
+/// Takes back a frame's pixels for the next PipeWire frame while recording.
+pub(crate) fn recycle(buffer: Vec<u8>) {
+    if let Some(spare) = SPARE.lock().as_mut()
+        && spare.len() < MAX_SPARE
+    {
+        spare.push(buffer);
+    }
+}
+
+fn frame_buffer(len: usize) -> Vec<u8> {
+    let reused = SPARE.lock().as_mut().and_then(Vec::pop);
+    reused
+        .filter(|buffer| buffer.len() == len)
+        .unwrap_or_else(|| vec![0; len])
+}
+
+struct SpareGuard;
+
+impl SpareGuard {
+    fn activate() -> Self {
+        *SPARE.lock() = Some(Vec::with_capacity(MAX_SPARE));
+        Self
+    }
+}
+
+impl Drop for SpareGuard {
+    fn drop(&mut self) {
+        *SPARE.lock() = None;
+    }
+}
 
 type Response = (String, Result<(u32, PropMap), String>);
 
@@ -736,9 +773,8 @@ fn video_loop(
                 let bytes = plane
                     .data()
                     .ok_or_else(|| error("video buffer has no CPU mapping"))?;
-                let frame = decode_frame(bytes, format, width, height, offset, size, stride)?;
-                // VideoCrop uses raw buffer coordinates, before VideoTransform.
-                let frame = crop_frame(frame, crop)?;
+                let frame =
+                    decode_frame_cropped(bytes, format, width, height, offset, size, stride, crop)?;
                 orient_frame(frame, transform).map(Some)
             })();
             match decoded {
@@ -748,10 +784,14 @@ fn video_loop(
                     raw: frame.into_raw(),
                 }) {
                     Ok(()) => {}
-                    Err(TrySendError::Full(_)) => {
+                    Err(TrySendError::Full(dropped)) => {
+                        recycle(dropped.raw);
                         data.dropped.fetch_add(1, Ordering::Relaxed);
                     }
-                    Err(TrySendError::Disconnected(_)) => process_quit.quit(),
+                    Err(TrySendError::Disconnected(dropped)) => {
+                        recycle(dropped.raw);
+                        process_quit.quit();
+                    }
                 },
                 Ok(None) => {}
                 Err(problem) => {
@@ -884,6 +924,7 @@ fn video_loop(
             &mut params,
         )
         .map_err(error)?;
+    let _spare = SpareGuard::activate();
     main_loop.run();
     // A local stop deliberately transitions to Unconnected. Remove callbacks
     // first so cleanup cannot replace a healthy stream's outcome with failure.
@@ -910,6 +951,7 @@ fn validate_format(format: VideoFormat, width: u32, height: u32) -> Result<usize
     Ok(size)
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn decode_frame(
     bytes: &[u8],
@@ -920,7 +962,21 @@ fn decode_frame(
     size: usize,
     stride: i32,
 ) -> Result<RgbaImage, String> {
-    let length = validate_format(format, width, height)?;
+    decode_frame_cropped(bytes, format, width, height, offset, size, stride, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn decode_frame_cropped(
+    bytes: &[u8],
+    format: VideoFormat,
+    width: u32,
+    height: u32,
+    offset: usize,
+    size: usize,
+    stride: i32,
+    crop: Option<(i32, i32, u32, u32)>,
+) -> Result<RgbaImage, String> {
+    let _full_length = validate_format(format, width, height)?;
     let stride =
         usize::try_from(stride).map_err(|_| error("negative video stride is unsupported"))?;
     let row_bytes = width as usize * 4;
@@ -935,46 +991,55 @@ fn decode_frame(
     if stride < row_bytes || required > size {
         return Err(error("truncated video rows"));
     }
-    // Runs for every PipeWire buffer, so the format checks stay out of the
-    // pixel loop and each pixel is one little-endian `u32` swizzle.
-    let swap = matches!(format, VideoFormat::BGRA | VideoFormat::BGRx);
-    let opaque = if matches!(format, VideoFormat::RGBx | VideoFormat::BGRx) {
-        0xFF00_0000
+    // VideoCrop uses raw buffer coordinates, before VideoTransform. Applying it
+    // here avoids allocating and swizzling pixels that would be discarded.
+    let (crop_x, crop_y, out_width, out_height) = if let Some((x, y, cw, ch)) = crop {
+        let x = u32::try_from(x).map_err(|_| error("negative video crop position"))?;
+        let y = u32::try_from(y).map_err(|_| error("negative video crop position"))?;
+        if x.checked_add(cw).is_none_or(|end| end > width)
+            || y.checked_add(ch).is_none_or(|end| end > height)
+        {
+            return Err(error("video crop escapes its frame"));
+        }
+        (x as usize, y as usize, cw, ch)
     } else {
-        0
+        (0, 0, width, height)
     };
-    let mut output = vec![0; length];
+    let out_row_bytes = out_width as usize * 4;
+    let out_length = out_row_bytes * out_height as usize;
+    let mut output = frame_buffer(out_length);
     let source = &bytes[offset..end];
-    for (row, output) in output.chunks_exact_mut(row_bytes).enumerate() {
-        let input = &source[row * stride..row * stride + row_bytes];
-        for (output, pixel) in output.chunks_exact_mut(4).zip(input.chunks_exact(4)) {
-            let pixel = u32::from_le_bytes([pixel[0], pixel[1], pixel[2], pixel[3]]);
-            let pixel = if swap {
-                (pixel & 0xFF00_FF00) | ((pixel >> 16) & 0xFF) | ((pixel & 0xFF) << 16)
-            } else {
-                pixel
-            };
-            output.copy_from_slice(&(pixel | opaque).to_le_bytes());
+    let x_offset = crop_x * 4;
+    if format == VideoFormat::RGBA {
+        for (row, output_row) in output.chunks_exact_mut(out_row_bytes).enumerate() {
+            let start = (crop_y + row) * stride + x_offset;
+            output_row.copy_from_slice(&source[start..start + out_row_bytes]);
+        }
+    } else {
+        // Runs for every PipeWire buffer, so the format checks stay out of the
+        // pixel loop and each pixel is one little-endian `u32` swizzle.
+        let swap = matches!(format, VideoFormat::BGRA | VideoFormat::BGRx);
+        let opaque = if matches!(format, VideoFormat::RGBx | VideoFormat::BGRx) {
+            0xFF00_0000
+        } else {
+            0
+        };
+        for (row, output_row) in output.chunks_exact_mut(out_row_bytes).enumerate() {
+            let start = (crop_y + row) * stride + x_offset;
+            let input = &source[start..start + out_row_bytes];
+            for (output, pixel) in output_row.chunks_exact_mut(4).zip(input.chunks_exact(4)) {
+                let pixel = u32::from_le_bytes([pixel[0], pixel[1], pixel[2], pixel[3]]);
+                let pixel = if swap {
+                    (pixel & 0xFF00_FF00) | ((pixel >> 16) & 0xFF) | ((pixel & 0xFF) << 16)
+                } else {
+                    pixel
+                };
+                output.copy_from_slice(&(pixel | opaque).to_le_bytes());
+            }
         }
     }
-    RgbaImage::from_raw(width, height, output).ok_or_else(|| error("invalid decoded video frame"))
-}
-
-fn crop_frame(frame: RgbaImage, crop: Option<(i32, i32, u32, u32)>) -> Result<RgbaImage, String> {
-    let Some((x, y, width, height)) = crop else {
-        return Ok(frame);
-    };
-    let x = u32::try_from(x).map_err(|_| error("negative video crop position"))?;
-    let y = u32::try_from(y).map_err(|_| error("negative video crop position"))?;
-    if x.checked_add(width).is_none_or(|end| end > frame.width())
-        || y.checked_add(height).is_none_or(|end| end > frame.height())
-    {
-        return Err(error("video crop escapes its frame"));
-    }
-    if (x, y, width, height) == (0, 0, frame.width(), frame.height()) {
-        return Ok(frame);
-    }
-    Ok(image::imageops::crop_imm(&frame, x, y, width, height).to_image())
+    RgbaImage::from_raw(out_width, out_height, output)
+        .ok_or_else(|| error("invalid decoded video frame"))
 }
 
 fn orient_frame(mut frame: RgbaImage, transform: u32) -> Result<RgbaImage, String> {
@@ -1096,6 +1161,37 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    #[test]
+    fn decode_frame_cropped_matches_full_decode_and_crop() {
+        let (width, height, stride, offset) = (4_u32, 3_u32, 20_i32, 4_usize);
+        let mut raw = vec![0xAA_u8; offset + (stride as usize) * (height as usize)];
+        for y in 0..height as usize {
+            for x in 0..width as usize {
+                let p = offset + y * stride as usize + x * 4;
+                raw[p] = (y * 40 + x * 7 + 1) as u8;
+                raw[p + 1] = (y * 30 + x * 11 + 2) as u8;
+                raw[p + 2] = (y * 20 + x * 13 + 3) as u8;
+                raw[p + 3] = (100 + y * 15 + x * 5) as u8;
+            }
+        }
+        let size = (stride as usize) * (height as usize);
+        let crop = Some((1_i32, 1_i32, 2_u32, 2_u32));
+        for format in [
+            VideoFormat::BGRA,
+            VideoFormat::BGRx,
+            VideoFormat::RGBA,
+            VideoFormat::RGBx,
+        ] {
+            let full = decode_frame(&raw, format, width, height, offset, size, stride).unwrap();
+            let expected = image::imageops::crop_imm(&full, 1, 1, 2, 2).to_image();
+            let direct =
+                decode_frame_cropped(&raw, format, width, height, offset, size, stride, crop)
+                    .unwrap();
+            assert_eq!(direct.dimensions(), (2, 2));
+            assert_eq!(direct.into_raw(), expected.into_raw(), "format {format:?}");
         }
     }
 }

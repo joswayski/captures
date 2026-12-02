@@ -1780,20 +1780,15 @@ impl Overlay {
         }
         // Follow the surface's size: overlay points to widget pixels.
         let weak = Rc::downgrade(self);
-        let placed = Cell::new((0, 0));
-        layer.add_tick_callback(move |_, _| {
+        self.area.set_resize(move |width, height| {
             let Some(overlay) = weak.upgrade() else {
-                return glib::ControlFlow::Break;
+                return;
             };
-            let size = (overlay.area.width(), overlay.area.height());
-            if size.0 > 0 && placed.replace(size) != size {
-                let (bounds_w, bounds_h) = overlay.bounds.get();
-                overlay.place_window_targets(
-                    f64::from(size.0) / bounds_w.max(1.),
-                    f64::from(size.1) / bounds_h.max(1.),
-                );
-            }
-            glib::ControlFlow::Continue
+            let (bounds_w, bounds_h) = overlay.bounds.get();
+            overlay.place_window_targets(
+                f64::from(width) / bounds_w.max(1.),
+                f64::from(height) / bounds_h.max(1.),
+            );
         });
     }
 

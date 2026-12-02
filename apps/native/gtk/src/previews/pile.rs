@@ -178,7 +178,7 @@ pub fn draw_imprint(
         let scale = drag_style::GLYPH_SIZE / 24.;
         cr.scale(scale, scale);
         cr.translate(-12., -12.);
-        for line in captures_app::icons::flatten(drag_style::GLYPH_PATH) {
+        for line in captures_app::icons::flatten_cached(drag_style::GLYPH_PATH).iter() {
             let mut points = line.iter();
             if let Some(first) = points.next() {
                 cr.move_to(first[0].into(), first[1].into());

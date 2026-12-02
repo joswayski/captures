@@ -1034,9 +1034,30 @@ fn parse_color(value: &str, description: &str) -> Result<Rgba<u8>, String> {
     ]))
 }
 
-fn oriented_asset(asset: &Arc<RgbaImage>, orientation: ImageOrientation) -> Arc<RgbaImage> {
+pub(crate) fn oriented_asset(
+    asset: &Arc<RgbaImage>,
+    orientation: ImageOrientation,
+) -> Arc<RgbaImage> {
     if orientation == ImageOrientation::Normal {
         return asset.clone();
+    }
+    use std::sync::{LazyLock, Mutex, Weak};
+    type OrientedEntry = (Weak<RgbaImage>, ImageOrientation, Arc<RgbaImage>);
+    static CACHE: LazyLock<Mutex<Vec<OrientedEntry>>> =
+        LazyLock::new(|| Mutex::new(Vec::with_capacity(8)));
+    {
+        let cache = CACHE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for (weak, cached_orientation, oriented) in cache.iter() {
+            if *cached_orientation == orientation
+                && weak
+                    .upgrade()
+                    .is_some_and(|strong| Arc::ptr_eq(&strong, asset))
+            {
+                return oriented.clone();
+            }
+        }
     }
     let (width, height) = asset.dimensions();
     let swaps_axes = matches!(
@@ -1051,7 +1072,7 @@ fn oriented_asset(asset: &Arc<RgbaImage>, orientation: ImageOrientation) -> Arc<
     } else {
         (width, height)
     };
-    Arc::new(RgbaImage::from_fn(output_width, output_height, |x, y| {
+    let oriented = Arc::new(RgbaImage::from_fn(output_width, output_height, |x, y| {
         let (source_x, source_y) = match orientation {
             ImageOrientation::Normal => unreachable!(),
             ImageOrientation::Rotate90 => (y, height - 1 - x),
@@ -1063,7 +1084,16 @@ fn oriented_asset(asset: &Arc<RgbaImage>, orientation: ImageOrientation) -> Arc<
             ImageOrientation::Transverse => (width - 1 - y, height - 1 - x),
         };
         *asset.get_pixel(source_x, source_y)
-    }))
+    }));
+    let mut cache = CACHE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    cache.retain(|(weak, _, _)| weak.strong_count() > 0);
+    if cache.len() >= 8 {
+        cache.remove(0);
+    }
+    cache.push((Arc::downgrade(asset), orientation, oriented.clone()));
+    oriented
 }
 
 #[cfg(test)]

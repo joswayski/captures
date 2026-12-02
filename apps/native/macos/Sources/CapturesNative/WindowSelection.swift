@@ -268,6 +268,7 @@ final class WindowSelectionView: NSView {
               let index = hitTest(CapturesSelectionPoint(x: point.x, y: point.y)),
               index == -1 || (index >= 0 && index < Int64(targets.count))
         else { return false }
+        if hasHoverTarget && hoveredIndex == index { return true }
         hoveredIndex = index; hasHoverTarget = true; update()
         return true
     }

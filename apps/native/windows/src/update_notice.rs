@@ -282,21 +282,26 @@ pub fn sync(live: Live) {
     });
     let blocked = STATE.with(|s| s.borrow_mut().blocked.take());
     if visible {
-        let before = panel_uia::watch(panel_uia::Window::Update);
-        with_notice(|n| {
-            let changed = n.status != live.status;
-            if changed {
-                n.view.action_error = None;
-                n.view.follow(Some(&n.status), &live.status);
-            }
-            if blocked.is_some() {
-                n.view.action_error = blocked;
-            }
-            n.status = live.status;
-            n.step = live.step;
-            n.refresh(changed);
-        });
-        panel_uia::raise(panel_uia::Window::Update, before);
+        let needs_update =
+            with_notice(|n| n.status != live.status || n.step != live.step || blocked.is_some())
+                .unwrap_or(false);
+        if needs_update {
+            let before = panel_uia::watch(panel_uia::Window::Update);
+            with_notice(|n| {
+                let changed = n.status != live.status;
+                if changed {
+                    n.view.action_error = None;
+                    n.view.follow(Some(&n.status), &live.status);
+                }
+                if blocked.is_some() {
+                    n.view.action_error = blocked;
+                }
+                n.status = live.status;
+                n.step = live.step;
+                n.refresh(changed);
+            });
+            panel_uia::raise(panel_uia::Window::Update, before);
+        }
     } else if show
         // Hide update pop-ups: only the tray and Preferences offer the update.
         && !captures_settings::load(&live.settings_file).is_ok_and(|s| s.hide_update_notices)

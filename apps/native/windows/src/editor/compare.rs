@@ -704,6 +704,37 @@ impl Editor {
 /// The estimate, and with the comparison shown the decoded encode as its
 /// After side; one encode serves both, as on GTK. Compression modes compare
 /// with the lossless flattened image either way.
+pub(super) fn estimate_arc(
+    pixels: &std::sync::Arc<RgbaImage>,
+    options: ExportOptions,
+    original: Option<u64>,
+    comparing: bool,
+) -> (std::result::Result<ExportEstimate, String>, Option<Image>) {
+    if !comparing {
+        return (
+            editor_export::estimate_export_arc(pixels, options, original),
+            None,
+        );
+    }
+    match compare::encode_after_and_estimate(pixels, options) {
+        Ok((after, estimate)) => {
+            let (width, height) = after.dimensions();
+            let bgra = convert(&after, (0, 0, width, height));
+            (
+                Ok(estimate),
+                Some(Image {
+                    width,
+                    height,
+                    bgra,
+                }),
+            )
+        }
+        Err(error) => (Err(error), None),
+    }
+}
+
+/// Borrowed-image variant of [`estimate_arc`] used by offscreen tests.
+#[cfg(test)]
 pub(super) fn estimate(
     pixels: &RgbaImage,
     options: ExportOptions,
@@ -716,11 +747,18 @@ pub(super) fn estimate(
             None,
         );
     }
-    let encoded = compare::encode_after(pixels, options).and_then(|(after, bytes)| {
-        let baseline = captures_history::encode_png(pixels)
-            .map_err(|error| error.to_string())?
-            .len() as u64;
-        Ok((
+    let encoded = std::thread::scope(|scope| {
+        let baseline = scope.spawn(|| {
+            captures_history::encode_png(pixels)
+                .map(|png| png.len() as u64)
+                .map_err(|error| error.to_string())
+        });
+        let after = compare::encode_after(pixels, options);
+        let (after, bytes) = after?;
+        let baseline = baseline
+            .join()
+            .unwrap_or_else(|_| Err("Baseline PNG estimate panicked.".into()))?;
+        Ok::<_, String>((
             ExportEstimate {
                 bytes,
                 baseline_bytes: Some(baseline),

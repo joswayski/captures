@@ -3263,6 +3263,12 @@ impl DocumentHistory {
         self.redo.len()
     }
 
+    pub fn iter_documents(&self) -> impl Iterator<Item = &Document> {
+        std::iter::once(&self.current)
+            .chain(self.undo.iter().map(Arc::as_ref))
+            .chain(self.redo.iter().map(Arc::as_ref))
+    }
+
     /// Replace the current document without adding an undo step: a live
     /// inspector burst (see `Request::Live`) folds into the step it started.
     /// Clears redo like [`DocumentHistory::commit`].

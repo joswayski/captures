@@ -1059,11 +1059,13 @@ fn window_rect(
     })
 }
 
-/// Hands pixels the encoder no longer needs back to the Windows reader.
+/// Hands pixels the encoder no longer needs back to the frame reader.
 fn recycle(image: RgbaImage) {
     #[cfg(target_os = "windows")]
     crate::windows_wgc::recycle(image.into_raw());
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(target_os = "linux")]
+    crate::portal::recycle(image.into_raw());
+    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
     drop(image);
 }
 

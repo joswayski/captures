@@ -14,7 +14,7 @@ use captures_history::{ArtifactKind, HistoryEntry};
 use captures_media::{
     CancelToken, EditSpec, ExportEstimate, ExportFormat, ExportProgress, ExportSpec, MediaKind,
     MediaMetadata, MediaPlayback, MediaToolError, MediaToolchain, ProbeResult, QualityPreset,
-    TimelineSpriteSpec, validate_edit_spec, validate_export_spec,
+    TimelineSpriteSpec, preview_frame_filter, validate_edit_spec, validate_export_spec,
 };
 use image::{ImageFormat, ImageReader, RgbaImage};
 use serde::{Deserialize, Serialize};
@@ -303,6 +303,10 @@ pub struct RecordingEditorSession {
     has_system_audio: bool,
     has_microphone_audio: bool,
     frame: Arc<RgbaImage>,
+    /// `(position_ms, filter)` that produced `frame`; lets non-visual edits
+    /// (audio, trim without moving the playhead, save export options, same-time
+    /// seek) reuse `frame` without spawning FFmpeg.
+    frame_key: (u64, String),
     scratch: tempfile::TempDir,
     invalidated: bool,
 }
@@ -339,6 +343,8 @@ impl RecordingEditorSession {
         let preview_export = default_preview_export();
         let save_export = preview_export.clone();
         let scratch = tempfile::tempdir().map_err(|error| error.to_string())?;
+        let frame_filter =
+            preview_frame_filter(&probe, &edit, &preview_export).map_err(|e| e.to_string())?;
         let frame = extract_preview(
             &tools,
             &source_path,
@@ -376,6 +382,7 @@ impl RecordingEditorSession {
             has_system_audio,
             has_microphone_audio,
             frame: Arc::new(frame),
+            frame_key: (0, frame_filter),
             scratch,
             invalidated: false,
         })
@@ -738,6 +745,31 @@ impl RecordingEditorSession {
         self.execute_request(request)
     }
 
+    fn extract_or_reuse_frame(
+        &self,
+        edit: &EditSpec,
+        preview_export: &ExportSpec,
+        position_ms: u64,
+    ) -> Result<(Arc<RgbaImage>, (u64, String)), String> {
+        validate_position(&self.probe, position_ms)?;
+        let filter = preview_frame_filter(&self.probe, edit, preview_export)
+            .map_err(|error| error.to_string())?;
+        let key = (position_ms, filter);
+        if self.frame_key == key {
+            return Ok((self.frame.clone(), key));
+        }
+        let frame = extract_preview(
+            &self.tools,
+            &self.source_path,
+            &self.probe,
+            edit,
+            preview_export,
+            position_ms,
+            self.scratch.path(),
+        )?;
+        Ok((Arc::new(frame), key))
+    }
+
     fn execute_request(&mut self, request: SessionRequest) -> Result<(), String> {
         match request {
             SessionRequest::Snapshot => Ok(()),
@@ -746,17 +778,11 @@ impl RecordingEditorSession {
                 validate_session_edit(&self.probe, &edit)?;
                 validate_export_spec(&self.probe, &edit, &self.save_export)
                     .map_err(|error| error.to_string())?;
-                let frame = extract_preview(
-                    &self.tools,
-                    &self.source_path,
-                    &self.probe,
-                    &edit,
-                    &self.preview_export,
-                    self.position_ms,
-                    self.scratch.path(),
-                )?;
+                let (frame, frame_key) =
+                    self.extract_or_reuse_frame(&edit, &self.preview_export, self.position_ms)?;
                 self.edit = edit;
-                self.frame = Arc::new(frame);
+                self.frame = frame;
+                self.frame_key = frame_key;
                 self.revision = self.revision.saturating_add(1);
                 Ok(())
             }
@@ -771,36 +797,23 @@ impl RecordingEditorSession {
                 validate_export_spec(&self.probe, &edit, &save_export)
                     .map_err(|error| error.to_string())?;
                 let position_ms = position_ms.unwrap_or(self.position_ms);
-                let frame = extract_preview(
-                    &self.tools,
-                    &self.source_path,
-                    &self.probe,
-                    &edit,
-                    &preview_export,
-                    position_ms,
-                    self.scratch.path(),
-                )?;
+                let (frame, frame_key) =
+                    self.extract_or_reuse_frame(&edit, &preview_export, position_ms)?;
                 self.edit = edit;
                 self.preview_export = preview_export;
                 self.save_export = save_export;
                 self.position_ms = position_ms;
-                self.frame = Arc::new(frame);
+                self.frame = frame;
+                self.frame_key = frame_key;
                 self.revision = self.revision.saturating_add(1);
                 Ok(())
             }
             SessionRequest::Seek { position_ms } => {
-                validate_position(&self.probe, position_ms)?;
-                let frame = extract_preview(
-                    &self.tools,
-                    &self.source_path,
-                    &self.probe,
-                    &self.edit,
-                    &self.preview_export,
-                    position_ms,
-                    self.scratch.path(),
-                )?;
+                let (frame, frame_key) =
+                    self.extract_or_reuse_frame(&self.edit, &self.preview_export, position_ms)?;
                 self.position_ms = position_ms;
-                self.frame = Arc::new(frame);
+                self.frame = frame;
+                self.frame_key = frame_key;
                 self.revision = self.revision.saturating_add(1);
                 Ok(())
             }
@@ -1240,6 +1253,8 @@ impl RecordingEditorSession {
         self.source_identity = published_identity;
         self.metadata_identity = published_metadata;
         self.permanent_identity = Some(published_permanent);
+        let new_frame_filter = preview_frame_filter(&new_probe, &new_edit, &new_export)
+            .map_err(|error| ReplaceOriginalError::indeterminate(error.to_string()))?;
         self.probe = new_probe;
         self.has_system_audio = new_system;
         self.has_microphone_audio = new_microphone;
@@ -1248,6 +1263,7 @@ impl RecordingEditorSession {
         self.save_export = new_export;
         self.position_ms = 0;
         self.frame = Arc::new(new_frame);
+        self.frame_key = (0, new_frame_filter);
         self.revision = self.revision.saturating_add(1);
         self.invalidated = false;
         let preview_path = directory.join(captures_history::HISTORY_PREVIEW_FILE);

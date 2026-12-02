@@ -406,7 +406,7 @@ enum HistoryGlyph {
 struct HistoryGridItem {
     let id: String
     let card: HistoryCard?
-    let image: NSImage?
+    var image: NSImage?
     let confirmingDelete: Bool
     let busy: HistoryCardAction?
     /// An action showing its shipping success label ("✓ Restored").
@@ -420,8 +420,8 @@ struct HistoryGridItem {
 final class HistoryThumbnailView: NSView, NSDraggingSource {
     override var isFlipped: Bool { true }
     var tokens: Tokens
-    var image: NSImage? { didSet { needsDisplay = true } }
-    var missing = false { didSet { needsDisplay = true } }
+    var image: NSImage? { didSet { if image !== oldValue { needsDisplay = true } } }
+    var missing = false { didSet { if missing != oldValue { needsDisplay = true } } }
     /// How far the card inset this view inside its border; the top corners
     /// follow the card's inner radius.
     var borderInset: CGFloat = 0 { didSet { if borderInset != oldValue { needsDisplay = true } } }
@@ -622,7 +622,7 @@ final class HistoryCardView: NSView {
     private(set) var actionButtons: [HistoryButton] = []
     private var actionIconOnly: [Bool] = []
     private(set) var deleteButton: HistoryButton!
-    var selected = false { didSet { needsDisplay = true; needsLayout = true } }
+    var selected = false { didSet { if selected != oldValue { needsDisplay = true; needsLayout = true } } }
     var enabled = true
     var onSelect: () -> Void = {}
     var onOpen: () -> Void = {}
@@ -1034,6 +1034,14 @@ final class HistoryGridView: NSView {
         self.items = items
         if selectedRow >= items.count { selectedRow = -1 }
         tile(force: true)
+    }
+
+    /// Update one card's decoded thumbnail in place without rebuilding the grid.
+    func setThumbnail(_ image: NSImage, for id: String) {
+        if let row = row(for: id) {
+            items[row].image = image
+        }
+        cards[id]?.thumbnail.image = image
     }
 
     func scrollRowToVisible(_ row: Int) {

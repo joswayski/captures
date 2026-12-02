@@ -247,7 +247,7 @@ final class MiniPreviewDragDemoView: NSView {
                 // Skip covered windows and tiles scrolled out of view; the
                 // shared epoch puts the next visible frame at the right pose.
                 guard let self, self.window?.occlusionState.contains(.visible) == true,
-                      !self.visibleRect.isEmpty else { return }
+                      !self.isHiddenOrHasHiddenAncestor, !self.visibleRect.isEmpty else { return }
                 self.render()
             }
             RunLoop.main.add(timer, forMode: .common)

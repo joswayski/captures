@@ -1581,12 +1581,17 @@ impl State {
     }
 
     fn set_viewport(&self, viewport: Viewport) {
-        self.viewport.set(viewport);
-        self.sync_zoom();
+        let prev = self.viewport.replace(viewport);
+        let zoom_changed = prev.zoom_percent != viewport.zoom_percent;
+        if zoom_changed {
+            self.sync_zoom();
+        }
         // Only the canvas node changes; the texture is reused as is.
         self.canvas.queue_draw();
         self.text_overlay.queue_allocate();
-        self.style_text_field();
+        if zoom_changed {
+            self.style_text_field();
+        }
     }
 
     /// Shipping's zoom readouts: Fit's active state, the slider at the
@@ -3067,23 +3072,16 @@ impl State {
                 glib::spawn_future_local(async move {
                     let result = gtk::gio::spawn_blocking(move || {
                         if !comparing {
-                            return editor_export::estimate_export(&pixels, options, original)
+                            return editor_export::estimate_export_arc(&pixels, options, original)
                                 .map(|estimate| (estimate, None));
                         }
                         // One encode serves the comparison's After side and the
-                        // estimate; compression modes compare with lossless PNG.
-                        let (after, bytes) =
-                            captures_app::compression_compare::encode_after(&pixels, options)?;
-                        let baseline = captures_history::encode_png(&pixels)
-                            .map_err(|error| error.to_string())?
-                            .len() as u64;
-                        Ok((
-                            editor_export::ExportEstimate {
-                                bytes,
-                                baseline_bytes: Some(baseline),
-                            },
-                            Some(after),
-                        ))
+                        // estimate; reuses the cached lossless PNG baseline or
+                        // encodes it in parallel on a cache miss.
+                        captures_app::compression_compare::encode_after_and_estimate(
+                            &pixels, options,
+                        )
+                        .map(|(after, estimate)| (estimate, Some(after)))
                     })
                     .await;
                     let Some(state) = me.upgrade() else { return };
@@ -4431,40 +4429,48 @@ impl State {
             return;
         }
         let point = self.to_document(x, y).filter(|_| self.transform_tool());
-        let found = point.and_then(|point| {
-            let id = self.selected.borrow().clone()?;
-            let element = self
-                .presented
-                .borrow()
-                .as_ref()?
-                .document
-                .elements
-                .iter()
-                .find(|element| element.base().id == id && !element.base().locked)?
-                .clone();
-            let hit = self.grip_at(point).map(|(_, _, hit)| hit);
-            Some((element, hit, point))
-        });
-        let hint = found.as_ref().and_then(|(element, hit, point)| {
-            canvas_chrome::hint(element, *hit, *point, self.display_scale())
-        });
+        let (hint, cursor) = {
+            let selected = self.selected.borrow();
+            let presented = self.presented.borrow();
+            let found = point.and_then(|point| {
+                let id = selected.as_deref()?;
+                let element = presented
+                    .as_ref()?
+                    .document
+                    .elements
+                    .iter()
+                    .find(|element| element.base().id == id && !element.base().locked)?;
+                let hit = self.grip_at(point).map(|(_, _, hit)| hit);
+                Some((element, hit, point))
+            });
+            let hint = found.as_ref().and_then(|(element, hit, point)| {
+                canvas_chrome::hint(element, *hit, *point, self.display_scale())
+            });
+            let cursor = found.and_then(|(element, hit, _)| {
+                hit.map(|hit| canvas_chrome::cursor(hit, element.base().rotation()))
+            });
+            (hint, cursor)
+        };
         if self.canvas.tooltip_text().as_deref() != hint.as_deref() {
             self.canvas.set_tooltip_text(hint.as_deref());
         }
+        if let Some(name) = cursor {
+            self.canvas.set_cursor_from_name(Some(name));
+            return;
+        }
         let tool = self.tool.borrow().clone();
-        match found {
-            Some((element, Some(hit), _)) => self
-                .canvas
-                .set_cursor_from_name(Some(canvas_chrome::cursor(hit, element.base().rotation()))),
-            Some((_, None, point)) if self.shape_body_hit(&tool, point).is_some() => {
+        if let Some(point) = point {
+            if self.selected.borrow().is_some() && self.shape_body_hit(&tool, point).is_some() {
                 self.canvas.set_cursor_from_name(Some("move"));
+                return;
             }
             // Shipping: Select shows `move` over any layer it can drag.
-            _ if tool == "v" && point.is_some_and(|point| self.select_hit(point).is_some()) => {
+            if tool == "v" && self.select_hit(point).is_some() {
                 self.canvas.set_cursor_from_name(Some("move"));
+                return;
             }
-            _ => self.sync_cursor(),
         }
+        self.sync_cursor();
     }
 
     /// The unlocked layer a Select press at `point` grabs.
