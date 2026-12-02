@@ -2971,6 +2971,12 @@ final class MiniPreviewView: NSView {
         return (from, to)
     }
 
+    /// Whether `screenPoint` is nearest a slot other than `id`'s own.
+    func aimsElsewhere(_ id: String, at screenPoint: NSPoint) -> Bool {
+        guard let from = artifactIDs.firstIndex(of: id), let to = slot(for: id, at: screenPoint) else { return false }
+        return to != from
+    }
+
     /// The chronological slot nearest `screenPoint` for `id`'s card.
     private func slot(for id: String, at screenPoint: NSPoint) -> Int? {
         guard let window, let card = cards[id] else { return nil }
@@ -3977,7 +3983,8 @@ final class MiniPreviewController {
     /// it (nil): the card shows again in the slot it would land in.
     private func hoverDragOut(at point: NSPoint?) {
         guard let drag = dragOut else { return }
-        let hovering = drag.hover(point != nil)
+        let elsewhere = point.map { panel?.previewView.aimsElsewhere(drag.artifactID, at: $0) == true } ?? false
+        let hovering = drag.hover(point != nil, aimedElsewhere: elsewhere)
         panel?.previewView.hoverDragOut(drag.artifactID, at: hovering ? point : nil)
     }
 

@@ -58,9 +58,12 @@ final class MiniPreviewDragOut {
     /// The file is back over its own stack (`over`) or left it: the card
     /// eases back into view, or back into the style. Returns whether the
     /// card is now hovering back over its stack.
+    /// `aimedElsewhere`: the pointer is over a slot other than the card's own,
+    /// so a drag that began over the stack is coming back, not still leaving.
     @discardableResult
-    func hover(_ over: Bool) -> Bool {
+    func hover(_ over: Bool, aimedElsewhere: Bool = false) -> Bool {
         guard let handle, !ended else { return false }
+        if aimedElsewhere { captures_preview_drag_out_set_departing_v1(handle, false) }
         let hovering = captures_preview_drag_out_hover_v1(handle, over, Self.now)
         tick()
         return hovering

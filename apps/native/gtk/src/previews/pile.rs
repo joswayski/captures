@@ -988,9 +988,29 @@ impl Pile {
     pub fn drag_out_hover(&self, y: Option<f64>) {
         let imp = self.imp();
         let now = self.drag_now();
+        let top = imp.top_anchor.get();
+        // The chronological slot under `y` for `id`'s card, and its own.
+        let aim = |id: &str| {
+            let count = imp.cards.borrow().len();
+            let from = imp.cards.borrow().iter().position(|card| card.id == id)?;
+            let home_top = f64::from(imp.origins.borrow().get(id)?.1);
+            let content = home_top - Reorder::slot_top(count, from, top);
+            Some((
+                from,
+                y.map(|y| drag_style::drop_index(count, y - content, top)),
+            ))
+        };
         let Some((id, style, was_hovering, hovering)) =
             imp.drags.borrow_mut().iter_mut().find_map(|drag| {
                 drag.model.ended().is_none().then(|| {
+                    // Aiming at another slot is the file coming back, not
+                    // still leaving its own: open that slot now instead of
+                    // after leaving the window.
+                    if let Some((from, Some(to))) = aim(&drag.id)
+                        && to != from
+                    {
+                        drag.model.set_departing(false);
+                    }
                     let was_hovering = drag.model.is_hovering();
                     let hovering = drag.model.hover(y.is_some(), now);
                     (drag.id.clone(), drag.model.style(), was_hovering, hovering)

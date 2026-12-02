@@ -635,7 +635,7 @@ impl Stack {
 
     /// Mark whether `id`'s file drag started with the pointer still over the
     /// stack so initial drop-target enter/over events keep playing the style
-    /// until the pointer leaves and returns.
+    /// until the pointer leaves, or aims at another slot.
     pub fn set_drag_out_departing(&mut self, id: &str, departing: bool) {
         if let Some(imprint) = self.imprints.iter_mut().find(|imprint| imprint.id == id) {
             imprint.drag.set_departing(departing);
@@ -659,6 +659,10 @@ impl Stack {
     /// back into its imprint and the stack closes up again. True when the
     /// look changes.
     pub fn hover_drag_out(&mut self, id: &str, y: Option<f32>, now: f64) -> bool {
+        let count = self.cards.len();
+        let from = self.cards.iter().position(|c| c.entry.id == id);
+        let (offset, top) = (self.offset(), self.top);
+        let aimed = y.map(|y| drag_style::drop_index(count, f64::from(y - offset), top));
         let Some(imprint) = self
             .imprints
             .iter_mut()
@@ -666,19 +670,20 @@ impl Stack {
         else {
             return false;
         };
+        // Aiming at another slot is the file coming back, not still leaving
+        // its own: open that slot now instead of after leaving the window.
+        if aimed.is_some() && aimed != from {
+            imprint.drag.set_departing(false);
+        }
         let was_hovering = imprint.drag.is_hovering();
         let hovering = imprint.drag.hover(y.is_some(), now);
         if !hovering && !was_hovering {
             return false;
         }
-        let y = hovering.then_some(y).flatten();
-        let count = self.cards.len();
-        let Some(from) = self.cards.iter().position(|c| c.entry.id == id) else {
+        let Some(from) = from else {
             return true;
         };
-        let to = y.map_or(from, |y| {
-            drag_style::drop_index(count, f64::from(y - self.offset()), self.top)
-        });
+        let to = aimed.filter(|_| hovering).unwrap_or(from);
         let settled = !self.collapsed() && self.exits.is_empty() && count == self.stack.ids().len();
         if self.carried.is_none() && settled && to != from {
             let reorder = Reorder::hovering(count, from, self.top, now, self.reduced);
@@ -6640,11 +6645,12 @@ mod tests {
         let now = now_ms();
         s.begin_drag_out("a1", DragStyle::Well, now);
         s.set_drag_out_departing("a1", true);
-        let first = s.card_rect(0).unwrap();
+        let (first, own) = (s.card_rect(0).unwrap(), s.card_rect(1).unwrap());
         let y = (first.top + first.bottom) / 2.;
-        // Initial OLE DragEnter/DragOver while still crossing the stack
-        // must neither reverse the imprint nor open a reorder slot.
-        assert!(!s.hover_drag_out("a1", Some(y), now + 16.));
+        let own_y = (own.top + own.bottom) / 2.;
+        // Initial OLE DragEnter/DragOver while still over the card's own
+        // slot must neither reverse the imprint nor open a reorder slot.
+        assert!(!s.hover_drag_out("a1", Some(own_y), now + 16.));
         assert!(s.carried.is_none());
         assert!(s.drag_pose(1, now + 80.).unwrap().well > 0.5);
         // DragLeave clears departure without restarting the style.
@@ -6654,5 +6660,19 @@ mod tests {
         assert!(s.hover_drag_out("a1", Some(y), now + 300.));
         assert!(s.carried.is_some());
         assert!(s.hover_drag_out("a1", None, now + 600.));
+    }
+
+    #[test]
+    fn a_departing_drag_opens_another_slot_without_leaving_the_stack() {
+        use captures_settings::MiniPreviewPlacement as P;
+        let mut s = stack(P::BottomLeft, &[false, false]);
+        let now = now_ms();
+        s.begin_drag_out("a1", DragStyle::Well, now);
+        s.set_drag_out_departing("a1", true);
+        let first = s.card_rect(0).unwrap();
+        // Dragged straight up over the other card, never leaving the window:
+        // its slot opens there at once.
+        assert!(s.hover_drag_out("a1", Some(first.top + 4.), now + 16.));
+        assert!(s.carried.as_ref().is_some_and(|c| c.reorder.to() == 0));
     }
 }

@@ -233,7 +233,9 @@ impl DragOut {
     /// stack. While `true`, [`Self::hover`]`(true, _)` is ignored so the
     /// style animation plays immediately instead of snapping back to rest;
     /// the first [`Self::hover`]`(false, _)` clears it without restarting the
-    /// animation.
+    /// animation. Hosts also clear it (`set_departing(false)`) as soon as
+    /// the pointer over the stack aims at a slot other than the card's own:
+    /// the file is coming back there, so that slot opens at once.
     pub fn set_departing(&mut self, departing: bool) {
         self.departing = departing;
     }
