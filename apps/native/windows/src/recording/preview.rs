@@ -5,7 +5,6 @@ use std::sync::{Arc, atomic::Ordering};
 
 use image::RgbaImage;
 use windows::Win32::Graphics::Direct2D::Common::*;
-use windows::Win32::Graphics::Direct2D::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM;
 use windows::core::Result;
 use windows_numerics::Matrix3x2;
@@ -588,6 +587,7 @@ impl Recording {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 
     fn frame(width: u32, height: u32) -> Arc<Frame> {
         Arc::new(Frame::new(&RgbaImage::from_fn(width, height, |x, y| {

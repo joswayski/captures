@@ -358,7 +358,6 @@ struct Gpu {
     ring: Vec<(ID3D11Texture2D, ID3D11VideoProcessorOutputView)>,
     canvas: Option<Canvas>,
     staging: Option<(ID3D11Texture2D, u32, u32)>,
-    output: (u32, u32),
 }
 
 struct Canvas {
@@ -466,7 +465,6 @@ impl Gpu {
             ring,
             canvas,
             staging: None,
-            output,
         })
     }
 
