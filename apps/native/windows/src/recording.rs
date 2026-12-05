@@ -513,7 +513,7 @@ impl Recording {
             return self.output_shown(target);
         }
         match target {
-            Target::CompareSplit => self.compare_visible() && self.compare.encoded.is_some(),
+            Target::CompareSplit => self.compare_visible() && self.compare.encoded_bytes.is_some(),
             Target::CompareHide => self.compare_visible(),
             Target::CompareShow => self.compresses() && self.compare.dismissed,
             Target::CropHandle(_) => self.crop_shown(),
@@ -1901,7 +1901,11 @@ impl Recording {
                     self.dirty[slot(Target::Play)] = true;
                 }
                 if self.hover != hit {
-                    self.dirty[TIMELINE] = true;
+                    let is_trim =
+                        |t: Option<Target>| matches!(t, Some(Target::TrimStart | Target::TrimEnd));
+                    if is_trim(self.hover) || is_trim(hit) {
+                        self.dirty[TIMELINE] = true;
+                    }
                     if let Some(t) = self.hover {
                         self.dirty[slot(t)] = true;
                     }

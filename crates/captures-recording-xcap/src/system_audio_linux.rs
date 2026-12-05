@@ -2,7 +2,11 @@ use std::{
     fs::File,
     io::{BufWriter, Cursor},
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, mpsc},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -21,26 +25,30 @@ use pw::{
     },
     stream::{StreamFlags, StreamState},
 };
+use ringbuf::{
+    HeapCons, HeapProd, HeapRb,
+    traits::{Consumer, Producer, Split},
+};
 
 use crate::{
     XcapRecordingError, XcapRecordingResult,
     audio::{
-        AudioSegmentInfo, WriterHandle, audio_error, elapsed_milliseconds, finalize_writer,
-        prepare_audio_path, remove_audio_file, set_failure, usable_audio_path,
+        AUDIO_DRAIN_INTERVAL, AUDIO_WRITER_BUFFER_BYTES, AudioSegmentInfo, audio_error,
+        elapsed_milliseconds, prepare_audio_path, remove_audio_file, set_failure,
+        usable_audio_path,
     },
 };
 
 const AUDIO_READY_TIMEOUT: Duration = Duration::from_secs(5);
 const SAMPLE_RATE: u32 = 48_000;
 const CHANNELS: u16 = 2;
+const RING_CAPACITY_SAMPLES: usize = (SAMPLE_RATE as usize) * (CHANNELS as usize) * 2;
 
 type ReadySender = mpsc::SyncSender<Result<(), String>>;
 type ReadySignal = Arc<Mutex<Option<ReadySender>>>;
 
 struct PipeWireUserData {
-    writer: WriterHandle,
-    failure: Arc<Mutex<Option<String>>>,
-    last_checkpoint: Instant,
+    producer: HeapProd<f32>,
 }
 
 pub struct PipeWireSystemAudioSegment {
@@ -160,23 +168,52 @@ fn run_pipewire_loop(
     let main_loop = pw::main_loop::MainLoopRc::new(None).map_err(audio_error)?;
     let context = pw::context::ContextRc::new(&main_loop, None).map_err(audio_error)?;
     let core = context.connect_rc(None).map_err(audio_error)?;
-    let writer = Arc::new(Mutex::new(Some(
-        hound::WavWriter::new(
-            BufWriter::new(File::create(path)?),
-            hound::WavSpec {
-                channels: CHANNELS,
-                sample_rate: SAMPLE_RATE,
-                bits_per_sample: 32,
-                sample_format: hound::SampleFormat::Float,
-            },
-        )
-        .map_err(audio_error)?,
-    )));
-    let user_data = PipeWireUserData {
-        writer: writer.clone(),
-        failure: failure.clone(),
-        last_checkpoint: Instant::now(),
+    let writer = hound::WavWriter::new(
+        BufWriter::with_capacity(AUDIO_WRITER_BUFFER_BYTES, File::create(path)?),
+        hound::WavSpec {
+            channels: CHANNELS,
+            sample_rate: SAMPLE_RATE,
+            bits_per_sample: 32,
+            sample_format: hound::SampleFormat::Float,
+        },
+    )
+    .map_err(audio_error)?;
+    let (producer, consumer) = HeapRb::<f32>::new(RING_CAPACITY_SAMPLES).split();
+    let stop_writer = Arc::new(AtomicBool::new(false));
+    let writer_stop = stop_writer.clone();
+    let writer_failure = failure.clone();
+    let writer_thread = thread::Builder::new()
+        .name("captures-pipewire-wav-writer".to_owned())
+        .spawn(move || run_wav_writer(consumer, writer, &writer_stop, &writer_failure))
+        .map_err(audio_error)?;
+    struct WriterGuard {
+        stop: Arc<AtomicBool>,
+        thread: Option<thread::JoinHandle<XcapRecordingResult<()>>>,
+    }
+    impl WriterGuard {
+        fn finish(mut self) -> XcapRecordingResult<()> {
+            self.stop.store(true, Ordering::Release);
+            match self.thread.take() {
+                Some(thread) => thread.join().map_err(|_| {
+                    XcapRecordingError::Audio("desktop audio writer thread panicked".to_owned())
+                })?,
+                None => Ok(()),
+            }
+        }
+    }
+    impl Drop for WriterGuard {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::Release);
+            if let Some(thread) = self.thread.take() {
+                let _ = thread.join();
+            }
+        }
+    }
+    let writer_guard = WriterGuard {
+        stop: stop_writer,
+        thread: Some(writer_thread),
     };
+    let user_data = PipeWireUserData { producer };
     let stream = pw::stream::StreamRc::new(
         core,
         "Captures desktop audio",
@@ -190,7 +227,7 @@ fn run_pipewire_loop(
     .map_err(audio_error)?;
     let state_ready = ready.clone();
     let state_failure = failure.clone();
-    let _listener = stream
+    let listener = stream
         .add_local_listener_with_user_data(user_data)
         .state_changed(move |_, _, _, state| match state {
             StreamState::Paused | StreamState::Streaming => {
@@ -221,33 +258,18 @@ fn run_pipewire_loop(
             if offset >= end {
                 return;
             }
-            let checkpoint = user_data.last_checkpoint.elapsed() >= Duration::from_secs(1);
-            if let Ok(mut writer) = user_data.writer.try_lock()
-                && let Some(writer) = writer.as_mut()
-            {
-                for sample in bytes[offset..end].chunks_exact(size_of::<f32>()) {
-                    let sample = f32::from_le_bytes([sample[0], sample[1], sample[2], sample[3]]);
-                    if let Err(error) = writer.write_sample(sample) {
-                        set_failure(
-                            &user_data.failure,
-                            format!(
-                                "Desktop audio could not be written. Video and microphone audio are still recording ({error})."
-                            ),
-                        );
-                        break;
-                    }
-                }
-                if checkpoint && let Err(error) = writer.flush() {
-                    set_failure(
-                        &user_data.failure,
-                        format!(
-                            "Desktop audio recovery data could not be checkpointed. Video and microphone audio are still recording ({error})."
-                        ),
-                    );
+            let mut batch = [0.0_f32; 512];
+            let mut count = 0;
+            for sample in bytes[offset..end].chunks_exact(size_of::<f32>()) {
+                batch[count] = f32::from_le_bytes([sample[0], sample[1], sample[2], sample[3]]);
+                count += 1;
+                if count == batch.len() {
+                    let _ = user_data.producer.push_slice(&batch);
+                    count = 0;
                 }
             }
-            if checkpoint {
-                user_data.last_checkpoint = Instant::now();
+            if count > 0 {
+                let _ = user_data.producer.push_slice(&batch[..count]);
             }
         })
         .register()
@@ -267,8 +289,9 @@ fn run_pipewire_loop(
             .map_err(audio_error)?
             .0
             .into_inner();
-    let mut params = [Pod::from_bytes(&values)
-        .ok_or_else(|| XcapRecordingError::Audio("invalid PipeWire audio format".to_owned()))?];
+    let pod = Pod::from_bytes(&values)
+        .ok_or_else(|| XcapRecordingError::Audio("invalid PipeWire audio format".to_owned()))?;
+    let mut params = [pod];
     stream
         .connect(
             Direction::Input,
@@ -281,9 +304,80 @@ fn run_pipewire_loop(
     let loop_for_control = main_loop.clone();
     let _control = control.attach(main_loop.loop_(), move |()| loop_for_control.quit());
     main_loop.run();
-    drop(_listener);
+    drop(listener);
     drop(stream);
-    finalize_writer(&writer)
+    writer_guard.finish()
+}
+
+fn run_wav_writer(
+    mut consumer: HeapCons<f32>,
+    mut writer: hound::WavWriter<BufWriter<File>>,
+    stop: &AtomicBool,
+    failure: &Arc<Mutex<Option<String>>>,
+) -> XcapRecordingResult<()> {
+    let mut batch = [0.0_f32; 4096];
+    let mut write_failed = false;
+    let mut last_checkpoint = Instant::now();
+    while !stop.load(Ordering::Acquire) {
+        drain_pipewire_samples(
+            &mut consumer,
+            &mut writer,
+            &mut batch,
+            &mut write_failed,
+            failure,
+        );
+        if !write_failed && last_checkpoint.elapsed() >= Duration::from_secs(1) {
+            if let Err(error) = writer.flush() {
+                set_failure(
+                    failure,
+                    format!(
+                        "Desktop audio recovery data could not be checkpointed. Video and microphone audio are still recording ({error})."
+                    ),
+                );
+                write_failed = true;
+            }
+            last_checkpoint = Instant::now();
+        }
+        thread::sleep(AUDIO_DRAIN_INTERVAL);
+    }
+    drain_pipewire_samples(
+        &mut consumer,
+        &mut writer,
+        &mut batch,
+        &mut write_failed,
+        failure,
+    );
+    writer.finalize().map_err(audio_error)
+}
+
+fn drain_pipewire_samples(
+    consumer: &mut HeapCons<f32>,
+    writer: &mut hound::WavWriter<BufWriter<File>>,
+    batch: &mut [f32],
+    write_failed: &mut bool,
+    failure: &Arc<Mutex<Option<String>>>,
+) {
+    loop {
+        let count = consumer.pop_slice(batch);
+        if count == 0 {
+            break;
+        }
+        if *write_failed {
+            continue;
+        }
+        for &sample in &batch[..count] {
+            if let Err(error) = writer.write_sample(sample) {
+                set_failure(
+                    failure,
+                    format!(
+                        "Desktop audio could not be written. Video and microphone audio are still recording ({error})."
+                    ),
+                );
+                *write_failed = true;
+                break;
+            }
+        }
+    }
 }
 
 fn signal_ready(ready: &ReadySignal, result: Result<(), String>) {

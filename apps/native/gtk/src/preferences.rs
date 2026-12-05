@@ -1265,7 +1265,7 @@ fn theme_swatch(prefs: &Rc<Prefs>, id: &'static str) -> SnapshotArea {
             let _ = cr.set_source(&gradient);
             let _ = cr.paint();
         } else {
-            let tokens = Tokens::variant(&prefs.appearance.borrow(), id);
+            let tokens = Tokens::shared(&prefs.appearance.borrow(), id);
             let fill = |name: &str| {
                 let c = tokens.rgba(name);
                 cr.set_source_rgba(

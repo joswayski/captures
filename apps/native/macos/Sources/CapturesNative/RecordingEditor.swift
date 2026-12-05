@@ -198,6 +198,7 @@ final class RecordingTrimTimeline: NSView {
     private var thumbnailImage: NSImage?
     private var playbackPositionMilliseconds: UInt64?
     private var acceptedPositionMilliseconds: UInt64?
+    private var cachedHandleTime: (value: UInt64, duration: UInt64, text: NSString)?
     private(set) var thumbnailStateDescription = "Source thumbnails not loaded"
     private let playheadView: RecordingTimelinePlayheadView
     private lazy var startHandle = RecordingTrimHandle(edge: .start, timeline: self)
@@ -521,7 +522,16 @@ final class RecordingTrimTimeline: NSView {
         if editingEnabled, let active {
             let handle = active == .start ? startHandle : endHandle
             let value = active == .start ? startMilliseconds : endMilliseconds
-            let label = RecordingEditorCopy.time(value, duration: durationMilliseconds) as NSString
+            let label: NSString
+            if let cached = cachedHandleTime,
+               cached.value == value,
+               cached.duration == durationMilliseconds {
+                label = cached.text
+            } else {
+                let formatted = RecordingEditorCopy.time(value, duration: durationMilliseconds) as NSString
+                cachedHandleTime = (value, durationMilliseconds, formatted)
+                label = formatted
+            }
             let attributes: [NSAttributedString.Key: Any] = [
                 .font: NSFont.capturesMonoDigits(ofSize: tokens.number("text-2xs"),
                                                          weight: .semibold),
@@ -1207,6 +1217,8 @@ final class RecordingEditorController: NSObject, NSWindowDelegate, NSTextFieldDe
     private var replacing = false
     private var layoutSignature = ""
     private var lastPreviewImageRect = NSRect.zero
+    private var cachedCaptionKey: (UInt64, UInt64)?
+    private var cachedCompareBadgesKey: (UInt64?, UInt64?, Bool)?
     private var showInFolderButton: CaptureButton!
     /// The last new copy this editor saved, for shipping's Show in Folder.
     private var lastSavedPath: String?
@@ -1247,6 +1259,10 @@ final class RecordingEditorController: NSObject, NSWindowDelegate, NSTextFieldDe
         window.contentView = root
         buildUI()
         layout()
+    }
+
+    deinit {
+        NotificationCenter.default.removeObserver(self)
     }
 
     func present(artifact: CaptureArtifact, historyRoot: String, outputDirectory: String,
@@ -3291,9 +3307,13 @@ final class RecordingEditorController: NSObject, NSWindowDelegate, NSTextFieldDe
         compareView.failureMessage = comparisonFailure
         guard applies, let snapshot = presentation?.snapshot else { return }
         let source = (snapshot.source["size_bytes"] as? NSNumber)?.uint64Value
+        let before = source.flatMap { $0 > 0 ? $0 : nil }
         let after = (snapshot.saveExport["max_size_bytes"] as? NSNumber)?.uint64Value ?? estimate?.sizeBytes
-        compareView.badges = CompressionCompareCopy.badges(
-            before: source.flatMap { $0 > 0 ? $0 : nil }, after: after, processing: processing)
+        if cachedCompareBadgesKey.map({ $0.0 == before && $0.1 == after && $0.2 == processing }) != true {
+            cachedCompareBadgesKey = (before, after, processing)
+            compareView.badges = CompressionCompareCopy.badges(
+                before: before, after: after, processing: processing)
+        }
     }
 
     private func encodeComparison() {
@@ -4315,7 +4335,11 @@ final class RecordingEditorController: NSObject, NSWindowDelegate, NSTextFieldDe
     /// The playhead over the duration. It follows the drawn playhead, so a
     /// scrub shows its target before the frame decodes.
     private func refreshCaption() {
-        guard let snapshot = presentation?.snapshot else { timeLabel.stringValue = ""; return }
+        guard let snapshot = presentation?.snapshot else {
+            cachedCaptionKey = nil
+            timeLabel.stringValue = ""
+            return
+        }
         let position: UInt64
         if cropAdjustmentActive {
             position = sourceFrameCache?.positionMilliseconds ?? snapshot.positionMilliseconds
@@ -4324,11 +4348,15 @@ final class RecordingEditorController: NSObject, NSWindowDelegate, NSTextFieldDe
         } else {
             position = trimTimeline.playheadMilliseconds ?? snapshot.positionMilliseconds
         }
-        timeLabel.stringValue = "\(time(position)) / \(time(snapshot.durationMilliseconds))"
+        let duration = snapshot.durationMilliseconds
+        if let cached = cachedCaptionKey, cached.0 == position, cached.1 == duration { return }
+        cachedCaptionKey = (position, duration)
+        timeLabel.stringValue = "\(time(position)) / \(time(duration))"
     }
 
     private func closeSession() {
         comparisonDismissed = false; comparisonAttempt = nil; saveAsNew = false
+        cachedCaptionKey = nil; cachedCompareBadgesKey = nil
         invalidateComparison()
         generation += 1; artifactID = nil; presentation = nil; activeCancel = nil
         originalPath = nil; requiresReopen = false

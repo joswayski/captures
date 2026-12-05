@@ -50,7 +50,7 @@ pub(crate) use win32::pointer_cursor;
 
 #[cfg(target_os = "windows")]
 mod win32 {
-    use std::{mem::size_of, ptr::null_mut};
+    use std::{mem::size_of, ptr::null_mut, sync::Mutex};
 
     use windows_sys::Win32::{
         Graphics::Gdi::{
@@ -64,6 +64,8 @@ mod win32 {
     };
 
     use crate::PointerCursor;
+
+    static LAST_CURSOR: Mutex<Option<(usize, crate::CursorImage)>> = Mutex::new(None);
 
     struct OwnedIcon(HICON);
     impl Drop for OwnedIcon {
@@ -104,10 +106,22 @@ mod win32 {
     }
 
     fn cursor_image(handle: HICON) -> Option<crate::CursorImage> {
+        if handle.is_null() {
+            return None;
+        }
+        let key = handle as usize;
+        if let Some((cached_key, cached)) = LAST_CURSOR
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            && *cached_key == key
+        {
+            return Some(cached.clone());
+        }
         // SAFETY: handle is a live cursor. CopyIcon gives us a snapshot
         // independent of future cursor changes; owned wrappers release it and
         // GetIconInfo's bitmaps. Its out parameter is initialized and writable.
-        unsafe {
+        let image = unsafe {
             let icon = OwnedIcon(CopyIcon(handle));
             if icon.0.is_null() {
                 return None;
@@ -124,7 +138,11 @@ mod win32 {
                 Some(read_bitmap(bitmaps.0.hbmColor)?)
             };
             super::from_bitmaps(color, mask, (bitmaps.0.xHotspot, bitmaps.0.yHotspot))
-        }
+        }?;
+        *LAST_CURSOR
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((key, image.clone()));
+        Some(image)
     }
 
     fn read_bitmap(bitmap: HBITMAP) -> Option<image::RgbaImage> {

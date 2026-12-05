@@ -364,10 +364,14 @@ where
     f32: FromSample<T>,
 {
     let mut peak = 0.0_f32;
-    for &sample in samples {
-        let sample = f32::from_sample(sample);
-        peak = peak.max(sample.abs().min(1.0));
-        let _ = producer.try_push(sample);
+    let mut batch = [0.0_f32; 512];
+    for chunk in samples.chunks(batch.len()) {
+        for (slot, &sample) in batch.iter_mut().zip(chunk) {
+            let sample = f32::from_sample(sample);
+            peak = peak.max(sample.abs().min(1.0));
+            *slot = sample;
+        }
+        let _ = producer.push_slice(&batch[..chunk.len()]);
     }
     level_bits.store(peak.to_bits(), Ordering::Release);
 }

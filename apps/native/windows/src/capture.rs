@@ -2947,30 +2947,42 @@ fn with_pose(
         return Ok(());
     }
     let (s, (ox, oy)) = (pose.scale as f32, origin);
+    let (tx, ty) = (pose.translate_x as f32, pose.translate_y as f32);
+    let transformed = (s - 1.).abs() > 1e-5 || tx.abs() > 1e-4 || ty.abs() > 1e-4;
+    let layered = opacity < 1.;
+    if !transformed && !layered {
+        return f();
+    }
     let mut base = Matrix3x2::default();
-    unsafe { dc.GetTransform(&mut base) };
-    let local = Matrix3x2 {
-        M11: s,
-        M12: 0.,
-        M21: 0.,
-        M22: s,
-        M31: ox - ox * s + pose.translate_x as f32,
-        M32: oy - oy * s + pose.translate_y as f32,
-    };
-    let layer = D2D1_LAYER_PARAMETERS1 {
-        contentBounds: rect(-1e6, -1e6, 1e6, 1e6),
-        maskTransform: Matrix3x2::identity(),
-        opacity,
-        ..Default::default()
-    };
-    unsafe {
-        dc.SetTransform(&(local * base));
-        dc.PushLayer(&layer, None::<&ID2D1Layer>);
+    if transformed {
+        unsafe { dc.GetTransform(&mut base) };
+        let local = Matrix3x2 {
+            M11: s,
+            M12: 0.,
+            M21: 0.,
+            M22: s,
+            M31: ox - ox * s + tx,
+            M32: oy - oy * s + ty,
+        };
+        unsafe { dc.SetTransform(&(local * base)) };
+    }
+    if layered {
+        let layer = D2D1_LAYER_PARAMETERS1 {
+            contentBounds: rect(-1e6, -1e6, 1e6, 1e6),
+            maskTransform: Matrix3x2::identity(),
+            opacity,
+            ..Default::default()
+        };
+        unsafe { dc.PushLayer(&layer, None::<&ID2D1Layer>) };
     }
     let result = f();
     unsafe {
-        dc.PopLayer();
-        dc.SetTransform(&base);
+        if layered {
+            dc.PopLayer();
+        }
+        if transformed {
+            dc.SetTransform(&base);
+        }
     }
     result
 }

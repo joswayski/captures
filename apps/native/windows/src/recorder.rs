@@ -49,7 +49,7 @@ const FRAME_TIMER: usize = 1;
 /// The controls' painted state, apart from the pulse phase and tooltip fade.
 type Drawn = (
     hud::Input,
-    String,
+    u64,
     Option<String>,
     u32,
     Option<Control>,
@@ -61,7 +61,7 @@ type Drawn = (
 fn drawn(hud: &Hud) -> Drawn {
     (
         hud.input,
-        controls::clock(hud.elapsed_ms),
+        hud.elapsed_ms / 1_000,
         hud.error.clone(),
         hud.level.to_bits(),
         hud.hover,
@@ -145,6 +145,7 @@ struct Recorder {
     /// What screen readers last heard, and the events to raise outside the
     /// borrow.
     announced: Vec<(crate::hud::Part, String)>,
+    announced_state: Option<Drawn>,
     /// "Recording controls hidden" after the user's Hide.
     notice: Option<HiddenNotice>,
     /// A Region take's guide, until the take ends or fails.
@@ -387,6 +388,7 @@ impl Recorder {
             link_pressed: false,
             notices: Vec::new(),
             announced: Vec::new(),
+            announced_state: None,
             notice: None,
             guide,
             ui_events: Vec::new(),
@@ -449,11 +451,13 @@ impl Recorder {
         self.hud.error = self
             .errors
             .line(self.snapshot.as_ref().and_then(|s| s.error.as_deref()));
-        if self.announced.is_empty() || self.drawn.as_ref() != Some(&drawn(&self.hud)) {
+        let state = drawn(&self.hud);
+        if self.announced.is_empty() || self.announced_state.as_ref() != Some(&state) {
             let announced = crate::hud_uia::announced(&self.hud);
             self.ui_events
                 .extend(crate::hud_uia::diff(&self.announced, &announced));
             self.announced = announced;
+            self.announced_state = Some(state);
         }
     }
 
@@ -548,6 +552,7 @@ impl Recorder {
             // Hidden controls have no clock to repaint; don't wake the host
             // 20 times a second for the rest of the take.
             let _ = KillTimer(Some(self.hwnd), FRAME_TIMER);
+            let _ = KillTimer(Some(self.hwnd), TOOLTIP_TIMER);
             // NVIDIA Instant Replay treats an excluded HWND as protected
             // content even while hidden, as the shipping host notes.
             let _ = SetWindowDisplayAffinity(self.hwnd, WDA_NONE);
@@ -596,7 +601,10 @@ impl Recorder {
                 generation: self.generation(),
             });
         }
-        self.refresh();
+        self.update();
+        if self.shown && self.drawn.as_ref() != Some(&drawn(&self.hud)) {
+            let _ = self.render();
+        }
         false
     }
 
@@ -1022,6 +1030,12 @@ impl Recorder {
             WM_TIMER if wp.0 == START_TIMER => self.begin(),
             WM_TIMER if wp.0 == NOTICE_TIMER => self.close_notice(),
             WM_TIMER if wp.0 == TOOLTIP_TIMER => {
+                if !self.shown {
+                    unsafe {
+                        let _ = KillTimer(Some(self.hwnd), TOOLTIP_TIMER);
+                    }
+                    return Some(LRESULT(0));
+                }
                 let _ = self.render();
                 if !self
                     .hud

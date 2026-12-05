@@ -1292,9 +1292,9 @@ impl Controls {
                 if let Some(surface) = window.surface().and_downcast::<gdk4_x11::X11Surface>() {
                     surface.set_skip_taskbar_hint(true);
                     surface.set_skip_pager_hint(true);
-                    let (pin, weak) = (placer.clone(), surface.downgrade());
+                    let weak = surface.downgrade();
                     let window = window.downgrade();
-                    placer.watch_managed(&surface, move || {
+                    placer.watch_managed(&surface, move |pin| {
                         if let (Some(surface), Some(window)) = (weak.upgrade(), window.upgrade()) {
                             pin.pin(&surface);
                             // The surface can still be 0×0 when the window
@@ -1487,18 +1487,15 @@ fn region_guide(
         placer.refuse_focus(&surface);
         // The display's origin is in X device pixels.
         let scale = f64::from(surface.scale_factor());
-        let place = {
-            let placer = placer.clone();
-            move |surface: &gdk4_x11::X11Surface| {
-                placer.move_to(surface, f64::from(x) / scale, f64::from(y) / scale);
-            }
+        let place = move |placer: &crate::previews::x11::Placer, surface: &gdk4_x11::X11Surface| {
+            placer.move_to(surface, f64::from(x) / scale, f64::from(y) / scale);
         };
-        place(&surface);
-        let (pinned, weak) = (surface.downgrade(), Rc::downgrade(&placer));
-        placer.watch_managed(&surface, move || {
-            if let (Some(surface), Some(placer)) = (pinned.upgrade(), weak.upgrade()) {
+        place(&placer, &surface);
+        let pinned = surface.downgrade();
+        placer.watch_managed(&surface, move |placer| {
+            if let Some(surface) = pinned.upgrade() {
                 placer.pin(&surface);
-                place(&surface);
+                place(placer, &surface);
             }
         });
     });

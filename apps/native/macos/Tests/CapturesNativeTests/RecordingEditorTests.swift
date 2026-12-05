@@ -4235,9 +4235,9 @@ final class RecordingEditorTests: XCTestCase {
         defer { controller.window.orderOut(nil) }
         var results: [Bool] = []
         let original = recordingArtifact()
-        controller.present(artifact: original, historyRoot: "/History", outputDirectory: "/Exports") {
+        controller.present(artifact: original, historyRoot: "/History", outputDirectory: "/Exports", completion: {
             results.append($0)
-        }
+        })
         XCTAssertTrue(results.isEmpty)
         worker.completeOpen(.success(try presentation()))
         XCTAssertTrue(results.isEmpty, "next queued file cannot overtake thumbnail generation")
@@ -4247,13 +4247,13 @@ final class RecordingEditorTests: XCTestCase {
         let start = try field("Trim start milliseconds", in: controller.root)
         start.stringValue = "100"
         controller.controlTextDidChange(Notification(name: NSText.didChangeNotification, object: start))
-        controller.present(artifact: original, historyRoot: "/History", outputDirectory: "/Elsewhere") {
+        controller.present(artifact: original, historyRoot: "/History", outputDirectory: "/Elsewhere", completion: {
             results.append($0)
-        }
+        })
         controller.present(artifact: recordingArtifact(id: "different"),
-                           historyRoot: "/History", outputDirectory: "/Elsewhere") {
+                           historyRoot: "/History", outputDirectory: "/Elsewhere", completion: {
             results.append($0)
-        }
+        })
         XCTAssertEqual(results, [true, true, false])
         XCTAssertEqual(worker.openCount, 1)
         XCTAssertEqual(start.stringValue, "100", "refused switch must preserve staged recording input")

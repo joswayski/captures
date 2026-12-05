@@ -343,10 +343,12 @@ final class NativeEdgeEffectClock {
         guard running else { started = nil; stop(); return }
         if started == nil { started = CACurrentMediaTime() }
         guard timer == nil, view?.window != nil, !reducedMotion() else { return }
-        let timer = Timer(timeInterval: 1.0 / 60, repeats: true) { [weak self] _ in
-            guard let self, let view = self.view, view.window != nil, !self.reducedMotion() else {
+        let timer = Timer(timeInterval: 1.0 / 60, repeats: true) { [weak self] timer in
+            guard let self, let view = self.view, let window = view.window, !self.reducedMotion() else {
+                timer.invalidate()
                 self?.stop(); return
             }
+            guard window.occlusionState.contains(.visible), !view.isHiddenOrHasHiddenAncestor else { return }
             view.needsDisplay = true
         }
         RunLoop.main.add(timer, forMode: .common)
@@ -364,6 +366,13 @@ final class NativeEdgeEffectClock {
 /// loops have no fill mode, so reduced motion rests on each element's own
 /// style and shows no particles.
 enum NativeEdgeEffects {
+    private static let srgbSpace = CGColorSpace(name: CGColorSpace.sRGB)
+    private static let bloomMask: CGGradient? = srgbSpace.flatMap { space in
+        CGGradient(colorsSpace: space,
+                   colors: [0.0, 1, 1, 0].map { NSColor(white: 0, alpha: $0).cgColor } as CFArray,
+                   locations: [0, 0.12, 0.88, 1])
+    }
+
     /// `drop-snap-bloom-breathe` (opacity, scale) `elapsed` seconds in.
     static func bloomPose(at elapsed: Double, tokens: Tokens?, reduced: Bool) -> (opacity: CGFloat, scale: CGFloat) {
         guard !reduced, let tokens,
@@ -445,13 +454,10 @@ enum NativeEdgeEffects {
             alongStart = CGPoint(x: 0, y: band.minY); alongEnd = CGPoint(x: 0, y: band.maxY)
         }
         guard band.width > 0, band.height > 0, !stops.isEmpty,
-              let space = CGColorSpace(name: CGColorSpace.sRGB) else { return }
+              let space = Self.srgbSpace, let mask = Self.bloomMask else { return }
         guard let across = CGGradient(colorsSpace: space,
                                       colors: stops.map { color($0.1 * strength).cgColor } as CFArray,
-                                      locations: stops.map { $0.0 }),
-              let mask = CGGradient(colorsSpace: space,
-                                    colors: [0.0, 1, 1, 0].map { NSColor(white: 0, alpha: $0).cgColor } as CFArray,
-                                    locations: [0, 0.12, 0.88, 1]) else { return }
+                                      locations: stops.map { $0.0 }) else { return }
         context.saveGState()
         context.clip(to: band)
         context.beginTransparencyLayer(auxiliaryInfo: nil)
@@ -581,10 +587,12 @@ final class EditorTrimPreviewView: NSView {
 
     private func startAnimatingIfNeeded() {
         guard trimPreview != nil, trimTimer == nil, window != nil, !reducedMotion() else { return }
-        let timer = Timer(timeInterval: 1.0 / 60, repeats: true) { [weak self] _ in
-            guard let self, self.trimPreview != nil, self.window != nil, !self.reducedMotion() else {
+        let timer = Timer(timeInterval: 1.0 / 60, repeats: true) { [weak self] timer in
+            guard let self, self.trimPreview != nil, let window = self.window, !self.reducedMotion() else {
+                timer.invalidate()
                 self?.stopAnimating(); return
             }
+            guard window.occlusionState.contains(.visible), !self.isHiddenOrHasHiddenAncestor else { return }
             self.needsDisplay = true
         }
         RunLoop.main.add(timer, forMode: .common)

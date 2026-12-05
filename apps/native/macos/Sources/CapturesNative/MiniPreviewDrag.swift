@@ -279,7 +279,12 @@ final class MiniPreviewDragDemoView: NSView {
         media.opacity = Float(p.media_opacity)
         media.transform = CATransform3DMakeScale(CGFloat(p.media_scale), CGFloat(p.media_scale), 1)
         if p.media_blur != lastBlur {
-            if p.media_blur > 0, !hasBlurFilter, let blur = CIFilter(name: "CIGaussianBlur") {
+            if p.media_blur <= 0 {
+                if hasBlurFilter {
+                    media.filters = nil
+                    hasBlurFilter = false
+                }
+            } else if !hasBlurFilter, let blur = CIFilter(name: "CIGaussianBlur") {
                 blur.setDefaults(); blur.setValue(p.media_blur, forKey: kCIInputRadiusKey); blur.name = "blur"
                 media.filters = [blur]
                 hasBlurFilter = true

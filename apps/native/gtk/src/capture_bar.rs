@@ -177,16 +177,20 @@ fn segmented_indicator(buttons: &[&gtk::ToggleButton], tokens: &Rc<Tokens>) -> S
         snapshot.append_border(&thumb, &[1.; 4], &[tokens.rgba("glass-border"); 4]);
     });
     for button in &buttons {
-        let (slide, area) = (slide.clone(), area.clone());
+        let (slide, area) = (slide.clone(), area.downgrade());
         button.connect_toggled(move |button| {
             if !button.is_active() {
                 return;
             }
+            let Some(area) = area.upgrade() else { return };
             slide.from.set(slide.shown.get());
             let since = glib::monotonic_time().max(slide.since_us.get() + 1);
             slide.since_us.set(since);
             area.queue_draw();
             let Some(tween) = tween else { return };
+            if !area.settings().is_gtk_enable_animations() {
+                return;
+            }
             let (slide, end) = (slide.clone(), tween.duration_ms);
             area.add_tick_callback(move |area, _| {
                 if slide.since_us.get() != since {

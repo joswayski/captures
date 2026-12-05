@@ -183,12 +183,45 @@ pub fn draw_frozen_capture_cursor(
 /// Snapshot before changing the host's cursor or opening a selector so the
 /// result keeps whatever cursor the pointer showed, such as a resize or text
 /// cursor. Without native pixels (Wayland), the synthetic arrow is drawn.
-#[cfg(not(target_os = "windows"))]
+#[cfg(target_os = "macos")]
 pub fn pointer_cursor() -> Option<PointerCursor> {
     Some(PointerCursor {
         position: pointer_position()?,
         image: native_cursor_image(),
     })
+}
+
+#[cfg(target_os = "linux")]
+pub fn pointer_cursor() -> Option<PointerCursor> {
+    use x11rb::{
+        connection::Connection,
+        protocol::{xfixes::ConnectionExt as XfixesExt, xproto::ConnectionExt as XprotoExt},
+    };
+    // A Wayland-only or disconnected X11 session must not enter mouse_position's
+    // unchecked XOpenDisplay path. Coordinates are physical X11 root pixels.
+    std::env::var_os("DISPLAY")?;
+    let (connection, screen) = x11rb::connect(None).ok()?;
+    let root = connection.setup().roots.get(screen)?.root;
+    let pointer = connection.query_pointer(root).ok()?.reply().ok()?;
+    if !pointer.same_screen {
+        return None;
+    }
+    let position = (i32::from(pointer.root_x), i32::from(pointer.root_y));
+    let image = connection
+        .xfixes_query_version(4, 0)
+        .ok()
+        .and_then(|cookie| cookie.reply().ok())
+        .and_then(|_| connection.xfixes_get_cursor_image().ok())
+        .and_then(|cookie| cookie.reply().ok())
+        .and_then(|reply| {
+            cursor_from_premultiplied_argb(
+                u32::from(reply.width),
+                u32::from(reply.height),
+                &reply.cursor_image,
+                (reply.xhot, reply.yhot),
+            )
+        });
+    Some(PointerCursor { position, image })
 }
 
 #[cfg(target_os = "windows")]
@@ -240,23 +273,6 @@ fn native_cursor_image() -> Option<CursorImage> {
         hot_spot_x: hot_spot.x,
         hot_spot_y: hot_spot.y,
     })
-}
-
-/// XFixes reports the displayed cursor in physical root pixels, the same space
-/// as `pointer_position`, as premultiplied ARGB.
-#[cfg(target_os = "linux")]
-fn native_cursor_image() -> Option<CursorImage> {
-    use x11rb::protocol::xfixes::ConnectionExt;
-    std::env::var_os("DISPLAY")?;
-    let (connection, _) = x11rb::connect(None).ok()?;
-    connection.xfixes_query_version(4, 0).ok()?.reply().ok()?;
-    let reply = connection.xfixes_get_cursor_image().ok()?.reply().ok()?;
-    cursor_from_premultiplied_argb(
-        u32::from(reply.width),
-        u32::from(reply.height),
-        &reply.cursor_image,
-        (reply.xhot, reply.yhot),
-    )
 }
 
 #[cfg(any(target_os = "linux", test))]

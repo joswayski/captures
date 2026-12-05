@@ -300,40 +300,42 @@ fn place_on_x11(window: &gtk::ApplicationWindow, unmanaged: bool) {
             placer.unmanaged_notification(&surface);
         }
         let corner = {
-            let (placer, window) = (placer.clone(), window.downgrade());
-            Rc::new(move |surface: &X11Surface| {
-                let (Some(window), Some((monitor, work))) =
-                    (window.upgrade(), placer.areas(surface))
-                else {
-                    return;
-                };
-                // The window sizes to its content; the card is that
-                // minus the frame pad, which the restart dust widens
-                // around a card that stays put.
-                let (_, natural) = window.preferred_size();
-                let pad = frame_pad(&window);
-                let extra = pad - TRAY_NOTICE_FRAME_PAD;
-                let placement = tray_notice::fallback_tray_notice(
-                    monitor,
-                    work,
-                    tray_notice::FallbackEdge::WorkAreaInsets.resolve(monitor, work),
-                    f64::from(natural.width()) - pad * 2.,
-                    f64::from(natural.height()) - pad * 2.,
-                );
-                placer.move_to(surface, placement.x - extra, placement.y - extra);
-            })
+            let window = window.downgrade();
+            Rc::new(
+                move |placer: &crate::previews::x11::Placer, surface: &X11Surface| {
+                    let (Some(window), Some((monitor, work))) =
+                        (window.upgrade(), placer.areas(surface))
+                    else {
+                        return;
+                    };
+                    // The window sizes to its content; the card is that
+                    // minus the frame pad, which the restart dust widens
+                    // around a card that stays put.
+                    let (_, natural) = window.preferred_size();
+                    let pad = frame_pad(&window);
+                    let extra = pad - TRAY_NOTICE_FRAME_PAD;
+                    let placement = tray_notice::fallback_tray_notice(
+                        monitor,
+                        work,
+                        tray_notice::FallbackEdge::WorkAreaInsets.resolve(monitor, work),
+                        f64::from(natural.width()) - pad * 2.,
+                        f64::from(natural.height()) - pad * 2.,
+                    );
+                    placer.move_to(surface, placement.x - extra, placement.y - extra);
+                },
+            )
         };
-        corner(&surface);
+        corner(&placer, &surface);
         // A bottom panel keeps the card's bottom edge as it grows.
-        let resized = corner.clone();
-        surface.connect_height_notify(move |surface| resized(surface));
+        let (resized, placer_for_height) = (corner.clone(), placer.clone());
+        surface.connect_height_notify(move |surface| resized(&placer_for_height, surface));
         if !unmanaged {
-            let (pinned, placer_ref) = (surface.downgrade(), Rc::downgrade(&placer));
-            placer.watch_managed(&surface, move || {
-                if let (Some(surface), Some(placer)) = (pinned.upgrade(), placer_ref.upgrade()) {
+            let pinned = surface.downgrade();
+            placer.watch_managed(&surface, move |placer| {
+                if let Some(surface) = pinned.upgrade() {
                     placer.pin(&surface);
                     // The window manager may have placed it itself.
-                    corner(&surface);
+                    corner(placer, &surface);
                 }
             });
         }
@@ -673,8 +675,8 @@ fn place_top_right(window: &gtk::ApplicationWindow) {
             surface.set_skip_taskbar_hint(true);
             surface.set_skip_pager_hint(true);
             let corner = {
-                let (placer, window) = (placer.clone(), window.downgrade());
-                Rc::new(move |surface: &X11Surface| {
+                let window = window.downgrade();
+                move |placer: &crate::previews::x11::Placer, surface: &X11Surface| {
                     let (Some(window), Some((monitor, _))) =
                         (window.upgrade(), placer.areas(surface))
                     else {
@@ -686,14 +688,14 @@ fn place_top_right(window: &gtk::ApplicationWindow) {
                         monitor.x + monitor.width - f64::from(natural.width()) - 18.,
                         monitor.y + 30.,
                     );
-                })
+                }
             };
-            corner(&surface);
-            let (pinned, placer_ref) = (surface.downgrade(), Rc::downgrade(&placer));
-            placer.watch_managed(&surface, move || {
-                if let (Some(surface), Some(placer)) = (pinned.upgrade(), placer_ref.upgrade()) {
+            corner(&placer, &surface);
+            let pinned = surface.downgrade();
+            placer.watch_managed(&surface, move |placer| {
+                if let Some(surface) = pinned.upgrade() {
                     placer.pin(&surface);
-                    corner(&surface);
+                    corner(placer, &surface);
                 }
             });
         });
@@ -712,10 +714,18 @@ struct Live {
     detail: Option<gtk::Label>,
     percent: Option<gtk::Label>,
     bar: Option<gtk::ProgressBar>,
-    pulse: Option<gtk::TickCallbackId>,
+    pulse: Option<glib::SourceId>,
     restart: Option<gtk::Label>,
     /// The restart bar, where the dust starts as it drains.
     restart_bar: Option<gtk::ProgressBar>,
+}
+
+impl Drop for Live {
+    fn drop(&mut self) {
+        if let Some(id) = self.pulse.take() {
+            id.remove();
+        }
+    }
 }
 
 /// The card crumbling into the mini previews' Delete dust as the restart
@@ -1007,6 +1017,15 @@ impl UpdateNotice {
 
     /// The app is quitting to install the update.
     pub fn close_for_install(&self) {
+        if let Some(source) = self.tick.borrow_mut().take() {
+            source.remove();
+        }
+        if let Some(source) = self.dust_timer.borrow_mut().take() {
+            source.remove();
+        }
+        if let Some(source) = self.live.borrow_mut().pulse.take() {
+            source.remove();
+        }
         crate::emit("update-notice-closed", serde_json::json!({"by": "install"}));
         self.window.close();
     }
@@ -1038,18 +1057,19 @@ impl UpdateNotice {
                             id.remove();
                         }
                     } else if live.pulse.is_none() {
-                        let last_us = Cell::new(0_i64);
-                        live.pulse = Some(bar.add_tick_callback(move |bar, _| {
-                            if !bar.is_mapped() || !bar.settings().is_gtk_enable_animations() {
-                                return glib::ControlFlow::Continue;
-                            }
-                            let now = glib::monotonic_time();
-                            if now - last_us.get() >= 50_000 {
-                                last_us.set(now);
-                                bar.pulse();
-                            }
-                            glib::ControlFlow::Continue
-                        }));
+                        let bar = bar.downgrade();
+                        live.pulse = Some(glib::timeout_add_local(
+                            std::time::Duration::from_millis(50),
+                            move || {
+                                let Some(bar) = bar.upgrade() else {
+                                    return glib::ControlFlow::Break;
+                                };
+                                if bar.is_mapped() && bar.settings().is_gtk_enable_animations() {
+                                    bar.pulse();
+                                }
+                                glib::ControlFlow::Continue
+                            },
+                        ));
                     }
                 }
                 // The countdown follows the clock, not the status: a live
@@ -1069,7 +1089,12 @@ impl UpdateNotice {
         }
         let mut live = Live {
             shape,
-            ..Live::default()
+            detail: None,
+            percent: None,
+            bar: None,
+            pulse: None,
+            restart: None,
+            restart_bar: None,
         };
         self.build(&p, &mut live);
         // Title, version line and notes select and copy, as macOS and Windows.
@@ -1265,18 +1290,19 @@ impl UpdateNotice {
             bar.update_property(&[gtk::accessible::Property::Label("Downloading update")]);
             set_progress(&bar, download);
             if download.percent.is_none() && bar.settings().is_gtk_enable_animations() {
-                let last_us = Cell::new(0_i64);
-                live.pulse = Some(bar.add_tick_callback(move |bar, _| {
-                    if !bar.is_mapped() || !bar.settings().is_gtk_enable_animations() {
-                        return glib::ControlFlow::Continue;
-                    }
-                    let now = glib::monotonic_time();
-                    if now - last_us.get() >= 50_000 {
-                        last_us.set(now);
-                        bar.pulse();
-                    }
-                    glib::ControlFlow::Continue
-                }));
+                let bar = bar.downgrade();
+                live.pulse = Some(glib::timeout_add_local(
+                    std::time::Duration::from_millis(50),
+                    move || {
+                        let Some(bar) = bar.upgrade() else {
+                            return glib::ControlFlow::Break;
+                        };
+                        if bar.is_mapped() && bar.settings().is_gtk_enable_animations() {
+                            bar.pulse();
+                        }
+                        glib::ControlFlow::Continue
+                    },
+                ));
             }
             section.append(&bar);
             lower.append(&section);
@@ -1492,7 +1518,7 @@ impl UpdateNotice {
             texture,
             drawn: graphene::Rect::new(0., 0., w, h),
             particles: notice::restart_dust_particles(f64::from(w), f64::from(h), origin),
-            radius: crate::tokens::Tokens::variant("light", "mustard").number("r-xl"),
+            radius: crate::tokens::Tokens::shared("light", "mustard").number("r-xl"),
             started,
         });
         set_frame_pad(&self.window, preview_motion::DUST_LAYER_PAD);
@@ -1558,7 +1584,7 @@ impl UpdateNotice {
         let snapshot = gtk::Snapshot::new();
         snapshot.scale(scale, scale);
         // Only the card's rounded rect: its shadow would square the corners.
-        let radius = crate::tokens::Tokens::variant("light", "mustard").number("r-xl");
+        let radius = crate::tokens::Tokens::shared("light", "mustard").number("r-xl");
         snapshot.push_rounded_clip(&gtk::gsk::RoundedRect::from_rect(
             graphene::Rect::new(0., 0., w, h),
             radius,

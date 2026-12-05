@@ -1268,6 +1268,18 @@ pub fn render_with_shadows(
     shadows: &BTreeMap<u64, DropShadow>,
 ) -> Result<RgbaImage, String> {
     validate_render(document, shadows)?;
+    if document.layers.is_empty()
+        && let Some(crop) = document.crop
+    {
+        return Ok(image::imageops::crop_imm(
+            document.source.as_ref(),
+            crop.x,
+            crop.y,
+            crop.width,
+            crop.height,
+        )
+        .to_image());
+    }
     render_validated(
         (*document.source).clone(),
         document.crop,
@@ -1284,6 +1296,18 @@ pub fn render_with_shadows_owned(
     shadows: &BTreeMap<u64, DropShadow>,
 ) -> Result<RgbaImage, String> {
     validate_render(&document, shadows)?;
+    if document.layers.is_empty()
+        && let Some(crop) = document.crop
+    {
+        return Ok(image::imageops::crop_imm(
+            document.source.as_ref(),
+            crop.x,
+            crop.y,
+            crop.width,
+            crop.height,
+        )
+        .to_image());
+    }
     render_validated(
         Arc::unwrap_or_clone(document.source),
         document.crop,

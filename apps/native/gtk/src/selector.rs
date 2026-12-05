@@ -458,17 +458,21 @@ impl Host {
                 if !recordable && mode == MenuMode::Recording {
                     return Err(crate::capture::SCREENCAST_UNAVAILABLE.to_owned());
                 }
-                prepare(kind, display, generation, portal, freeze, include_cursor)
-                    .map(|source| source.map(|source| (source, recordable)))
+                prepare(kind, display, generation, portal, freeze, include_cursor).map(|source| {
+                    source.map(|source| {
+                        let still = source_preview_bgra(&source);
+                        (source, still, recordable)
+                    })
+                })
             })
             .await
             .unwrap_or_else(|_| Err("the capture worker stopped".into()));
             let Some(host) = host.upgrade() else { return };
             match source {
-                Ok(Some((source, recordable))) if capture_flow::is_current(generation) => {
+                Ok(Some((source, still, recordable))) if capture_flow::is_current(generation) => {
                     overlay(
-                        &host, kind, source, portal, hidden, settings, started, generation, target,
-                        mode, recordable,
+                        &host, kind, source, still, portal, hidden, settings, started, generation,
+                        target, mode, recordable,
                     );
                 }
                 result => {
@@ -554,11 +558,18 @@ fn prepare(
     }
 }
 
+/// Premultiplied BGRA pixels prepared off the main thread for `gdk::MemoryTexture`.
+struct PremultipliedBgra {
+    width: i32,
+    height: i32,
+    pixels: Vec<u8>,
+}
+
 /// The still in Cairo's native premultiplied BGRA. GSK's Cairo renderer
 /// downloads a texture into that format on every frame it draws, so a
 /// straight RGBA still cost a 33 MB conversion per drag frame at 4K; this
-/// converts once. GTK's own rounding, so pixels are unchanged.
-fn texture(image: &image::RgbaImage) -> gdk::Texture {
+/// converts once off the GTK main thread. GTK's own rounding, so pixels are unchanged.
+fn premultiplied_bgra(image: &image::RgbaImage) -> PremultipliedBgra {
     let mut pixels = image.as_raw().clone();
     for pixel in pixels.chunks_exact_mut(4) {
         let alpha = u32::from(pixel[3]);
@@ -570,12 +581,30 @@ fn texture(image: &image::RgbaImage) -> gdk::Texture {
             }
         }
     }
+    PremultipliedBgra {
+        width: image.width() as i32,
+        height: image.height() as i32,
+        pixels,
+    }
+}
+
+fn source_preview_bgra(source: &Source) -> Option<PremultipliedBgra> {
+    match source {
+        Source::Region(session) => session.frozen_preview().map(premultiplied_bgra),
+        Source::Window(session) => session.frozen_preview().map(premultiplied_bgra),
+        Source::Menu { region, .. } => region.frozen_preview().map(premultiplied_bgra),
+        Source::Portal(still) => Some(premultiplied_bgra(still)),
+    }
+}
+
+fn texture(still: PremultipliedBgra) -> gdk::Texture {
+    let stride = still.width as usize * 4;
     gdk::MemoryTexture::new(
-        image.width() as i32,
-        image.height() as i32,
+        still.width,
+        still.height,
         gdk::MemoryFormat::B8g8r8a8Premultiplied,
-        &glib::Bytes::from_owned(pixels),
-        image.width() as usize * 4,
+        &glib::Bytes::from_owned(still.pixels),
+        stride,
     )
     .upcast()
 }
@@ -585,6 +614,7 @@ fn overlay(
     host: &Rc<Host>,
     kind: Kind,
     source: Source,
+    still: Option<PremultipliedBgra>,
     portal: bool,
     hidden: Vec<gtk::Window>,
     settings: captures_settings::AppSettings,
@@ -594,20 +624,12 @@ fn overlay(
     mode: MenuMode,
     recordable: bool,
 ) {
-    let (texture, display) = match &source {
-        Source::Region(session) => (
-            session.frozen_preview().map(texture),
-            Some(session.display().clone()),
-        ),
-        Source::Window(session) => (
-            session.frozen_preview().map(texture),
-            Some(session.display().clone()),
-        ),
-        Source::Menu { region, .. } => (
-            region.frozen_preview().map(texture),
-            Some(region.display().clone()),
-        ),
-        Source::Portal(still) => (Some(texture(still)), None),
+    let texture = still.map(texture);
+    let display = match &source {
+        Source::Region(session) => Some(session.display().clone()),
+        Source::Window(session) => Some(session.display().clone()),
+        Source::Menu { region, .. } => Some(region.display().clone()),
+        Source::Portal(_) => None,
     };
     let window = gtk::ApplicationWindow::builder()
         .application(&host.app)
@@ -1487,7 +1509,12 @@ impl Overlay {
             let portal = old.portal;
             let include_cursor = old.settings.recording.show_cursor;
             let result = gio::spawn_blocking(move || {
-                prepare(kind, display, generation, portal, true, include_cursor)
+                prepare(kind, display, generation, portal, true, include_cursor).map(|source| {
+                    source.map(|source| {
+                        let still = source_preview_bgra(&source);
+                        (source, still)
+                    })
+                })
             })
             .await
             .unwrap_or_else(|_| Err("the capture worker stopped".into()));
@@ -1495,7 +1522,7 @@ impl Overlay {
                 return;
             }
             match result {
-                Ok(Some(source)) => {
+                Ok(Some((source, still))) => {
                     old.close();
                     let mut settings = old.settings.clone();
                     // A countdown must not replace the explicit controls snapshot
@@ -1505,6 +1532,7 @@ impl Overlay {
                         &host,
                         kind,
                         source,
+                        still,
                         portal,
                         old.hidden.clone(),
                         settings,
@@ -1924,7 +1952,6 @@ impl Overlay {
             }
             MenuTarget::Window => {
                 let accent = t.rgba("theme-accent");
-                let windows = self.windows();
                 // New Capture keeps the clicked target when the pointer leaves.
                 let target = if menu {
                     state.hovered.or(state.selected)
@@ -1933,15 +1960,23 @@ impl Overlay {
                 };
                 match target {
                     Some(Some(index)) => {
-                        let Some(window) = windows.get(index) else {
-                            return;
-                        };
-                        let display = match self.source.borrow().as_ref() {
-                            Some(Source::Window(session)) => session.display().clone(),
+                        let source = self.source.borrow();
+                        let (window, display) = match source.as_ref() {
+                            Some(Source::Window(session)) => {
+                                let Some(window) = session.windows().get(index) else {
+                                    return;
+                                };
+                                (window, session.display())
+                            }
                             Some(Source::Menu {
-                                window: Some(window),
+                                window: Some(session),
                                 ..
-                            }) => window.display().clone(),
+                            }) => {
+                                let Some(window) = session.windows().get(index) else {
+                                    return;
+                                };
+                                (window, session.display())
+                            }
                             _ => return,
                         };
                         let rect = to_widget(Rect {

@@ -41,7 +41,15 @@ pub struct Updates {
     widgets: Widgets,
     step: Cell<Option<Step>>,
     /// The pulse while the progress is indeterminate.
-    pulse: RefCell<Option<gtk::TickCallbackId>>,
+    pulse: RefCell<Option<glib::SourceId>>,
+}
+
+impl Drop for Updates {
+    fn drop(&mut self) {
+        if let Some(id) = self.pulse.get_mut().take() {
+            id.remove();
+        }
+    }
 }
 
 /// Keep the card's widgets in step with the resident app's update state.
@@ -153,18 +161,19 @@ impl Updates {
             }
             Some(None) if self.pulse.borrow().is_none() => {
                 bar.update_property(&[gtk::accessible::Property::ValueText("Installing")]);
-                let last_us = Cell::new(0_i64);
-                *self.pulse.borrow_mut() = Some(bar.add_tick_callback(move |bar, _| {
-                    if !bar.is_mapped() || !bar.settings().is_gtk_enable_animations() {
-                        return glib::ControlFlow::Continue;
-                    }
-                    let now = glib::monotonic_time();
-                    if now - last_us.get() >= 50_000 {
-                        last_us.set(now);
-                        bar.pulse();
-                    }
-                    glib::ControlFlow::Continue
-                }));
+                let bar = bar.downgrade();
+                *self.pulse.borrow_mut() = Some(glib::timeout_add_local(
+                    std::time::Duration::from_millis(50),
+                    move || {
+                        let Some(bar) = bar.upgrade() else {
+                            return glib::ControlFlow::Break;
+                        };
+                        if bar.is_mapped() && bar.settings().is_gtk_enable_animations() {
+                            bar.pulse();
+                        }
+                        glib::ControlFlow::Continue
+                    },
+                ));
             }
             _ => {}
         }

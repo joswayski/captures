@@ -804,7 +804,9 @@ struct EditorOutputPresentation {
         }
         let encoded = Data(bytes: pointer, count: bytes.length)
         guard let source = CGImageSourceCreateWithData(encoded as CFData, nil),
-              let image = CGImageSourceCreateImageAtIndex(source, 0, nil) else {
+              let image = CGImageSourceCreateImageAtIndex(source, 0, [
+                  kCGImageSourceShouldCacheImmediately: true,
+              ] as CFDictionary) else {
             throw AppBridgeError.invalidResponse
         }
         return EditorOutputPresentation(data: encoded, image: image)

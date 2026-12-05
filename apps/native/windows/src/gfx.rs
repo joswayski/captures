@@ -1472,6 +1472,7 @@ pub fn glow(
 ) -> Result<()> {
     let sigma = (blur / 2.).max(0.5);
     let band = 2.;
+    let b = brush(dc, color)?;
     let mut d = 0.;
     while d < blur {
         // 0.5·erfc(z) at the band's middle, with Winitzki's erf.
@@ -1481,14 +1482,12 @@ pub fn glow(
         let erf = (1. - (-z2 * (4. / std::f32::consts::PI + a * z2) / (1. + a * z2)).exp()).sqrt();
         let erfc = 1. - erf;
         let alpha = color.a * 0.5 * erfc;
-        ring(
-            dc,
-            r,
-            radius,
-            d,
-            d + band,
-            D2D1_COLOR_F { a: alpha, ..color },
-        )?;
+        let mid = d + band / 2.;
+        let outline = rect(r.left - mid, r.top - mid, r.right + mid, r.bottom + mid);
+        unsafe {
+            b.SetColor(&D2D1_COLOR_F { a: alpha, ..color });
+            dc.DrawRoundedRectangle(&rounded(outline, (radius + mid).max(0.)), &b, band, None);
+        }
         d += band;
     }
     Ok(())
@@ -1661,10 +1660,8 @@ pub fn text_blur_shadow(
                 D2D1_PROPERTY_TYPE_FLOAT,
                 &(blur / 2.).to_le_bytes(),
             )?;
-            let color: Vec<u8> = [0f32, 0., 0., alpha]
-                .iter()
-                .flat_map(|v| v.to_le_bytes())
-                .collect();
+            let mut color = [0u8; 16];
+            color[12..16].copy_from_slice(&alpha.to_le_bytes());
             effect.SetValue(
                 D2D1_SHADOW_PROP_COLOR.0 as u32,
                 D2D1_PROPERTY_TYPE_VECTOR4,

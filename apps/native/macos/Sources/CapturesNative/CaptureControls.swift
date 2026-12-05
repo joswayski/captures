@@ -339,11 +339,14 @@ final class CaptureGuidanceChip: NSView {
     var hintFrame: NSRect { hintLabel.frame }
     /// Mounted, not suppressed by a drag and not ducked from the pointer.
     var isShowing: Bool { !isHidden && !isSuppressed && !isDucked }
+    private var lastContainer = NSRect.zero
     private var chipLayout: CaptureMenuPolicy.ChipLayout { CaptureMenuPolicy.copy.chip }
 
     /// Set both rows and re-centre the chip in `container` (the overlay bounds,
     /// in the flipped superview's coordinates).
     func setCopy(title: String, hint: String, in container: NSRect) {
+        guard title != titleLabel.stringValue || hint != hintLabel.stringValue
+            || container != lastContainer else { return }
         titleLabel.stringValue = title
         hintLabel.stringValue = hint
         setAccessibilityLabel([title, hint].filter { !$0.isEmpty }.joined(separator: ". "))
@@ -352,6 +355,7 @@ final class CaptureGuidanceChip: NSView {
 
     /// Resting frame: centred, its top edge 16% down `container`.
     func place(in container: NSRect) {
+        lastContainer = container
         titleLabel.sizeToFit()
         hintLabel.sizeToFit()
         let padX = tokens.number("s-6"), padY = tokens.number("s-4")
@@ -1739,6 +1743,8 @@ final class UnifiedCaptureSelectionView: NSView {
     private let displayIdentity: CaptureDisplayIdentity?
     private let currentDisplayTitle: String
     private var regionGestureActive = false
+    private var lastCanvasCursor: NSCursor?
+    private var lastKeyViewTarget: UnifiedCaptureTarget?
     /// The bar's target opacity (`CaptureMenuPolicy.menuOpacity`).
     private(set) var controlsOpacity: CGFloat = 1
     /// Window mode pointer is over the desktop or shell chrome.
@@ -2031,7 +2037,12 @@ final class UnifiedCaptureSelectionView: NSView {
         duckGuidance(at: point)
         // Cursor rects alone miss the move off the menu after a panel drag,
         // which left the grab cursor stuck over the screen.
-        if !controls.frame.contains(point) { canvasCursor(at: point).set() }
+        if !controls.frame.contains(point) {
+            let cursor = canvasCursor(at: point)
+            if lastCanvasCursor !== cursor { lastCanvasCursor = cursor; cursor.set() }
+        } else {
+            lastCanvasCursor = nil
+        }
     }
 
     /// The cursor `UnifiedCaptureCanvas.resetCursorRects` gives this point
@@ -2090,8 +2101,11 @@ final class UnifiedCaptureSelectionView: NSView {
 
     private func update() {
         controls.setCaptureEnabled(choice != nil)
-        for view in windowTargetViews { view.isHidden = target != .window }
-        relinkKeyViews()
+        if lastKeyViewTarget != target {
+            lastKeyViewTarget = target
+            for view in windowTargetViews { view.isHidden = target != .window }
+            relinkKeyViews()
+        }
         let label: String
         let rect: NSRect?
         var guidanceCopy: CaptureMenuPolicy.Guidance?
@@ -2125,7 +2139,10 @@ final class UnifiedCaptureSelectionView: NSView {
         guidance.setSuppressed(target == .region && region.mode != nil)
         yieldControls()
         updateDisplayIdentity()
-        selectionLabel.stringValue = label
+        if selectionLabel.stringValue != label {
+            selectionLabel.stringValue = label
+            selectionLabel.setAccessibilityLabel(label)
+        }
         selectionLabel.isHidden = label.isEmpty
         if let rect {
             let width = min(max(80, selectionLabel.intrinsicContentSize.width + tokens.number("s-6")),
@@ -2137,9 +2154,9 @@ final class UnifiedCaptureSelectionView: NSView {
                     ? rect.minY - height - tokens.number("s-3") : rect.minY + tokens.number("s-3"),
                 width: width, height: height)
         }
-        selectionLabel.setAccessibilityLabel(label)
         updateSelectionLayers(); shade.update()
         if !(target == .region && region.mode != nil) {
+            lastCanvasCursor = nil
             canvas.discardCursorRects(); canvas.resetCursorRects()
         }
     }

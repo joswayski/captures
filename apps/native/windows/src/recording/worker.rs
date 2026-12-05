@@ -43,6 +43,17 @@ pub(super) struct Presented {
 
 impl Presented {
     fn of(session: &RecordingEditorSession, directory: &Path, output: &Values) -> Self {
+        let frame = Arc::new(Frame::new(&session.frame()));
+        Self::with_frame(session, directory, output, frame, false)
+    }
+
+    fn with_frame(
+        session: &RecordingEditorSession,
+        directory: &Path,
+        output: &Values,
+        frame: Arc<Frame>,
+        full_source: bool,
+    ) -> Self {
         let snapshot = session.snapshot_v2();
         Self {
             mime_type: snapshot.editor.source.mime_type.clone(),
@@ -50,14 +61,14 @@ impl Presented {
             export: snapshot.save_export.clone(),
             original: session.original_save_path().map(Path::to_owned),
             defaults: session.save_defaults(directory),
-            frame: Arc::new(Frame::new(&session.frame())),
+            frame,
             duration_ms: snapshot.editor.source.duration_ms.unwrap_or(0),
             edit: snapshot.editor.edit.clone(),
             position_ms: snapshot.editor.position_ms,
             width: snapshot.editor.source.width,
             height: snapshot.editor.source.height,
             output: output.clone(),
-            full_source: false,
+            full_source,
             revision: snapshot.editor.revision,
             size_bytes: snapshot.editor.source.size_bytes,
         }
@@ -70,15 +81,13 @@ impl Presented {
         cache: &mut Option<(u64, Arc<Frame>)>,
         cancel: &CancelToken,
     ) -> Result<Self, String> {
-        let mut presented = Self::of(session, directory, output);
-        let position = presented.position_ms;
+        let position = session.snapshot_v2().editor.position_ms;
         if cache.as_ref().is_none_or(|(at, _)| *at != position) {
             let frame = session.source_frame(cancel)?;
             *cache = Some((position, Arc::new(Frame::new(&frame))));
         }
-        presented.frame = cache.as_ref().expect("source frame").1.clone();
-        presented.full_source = true;
-        Ok(presented)
+        let frame = cache.as_ref().expect("source frame").1.clone();
+        Ok(Self::with_frame(session, directory, output, frame, true))
     }
 }
 

@@ -1664,7 +1664,7 @@ impl Stack {
         if !self.stack.insert(entry.id.clone()) {
             return;
         }
-        let image = image.and_then(|image| crate::capture::bitmap(g, image).ok());
+        let image = image.and_then(|image| card_bitmap(g, image).ok());
         if self.card_motion.is_some() && !self.reduced {
             self.arrivals.insert(entry.id.clone(), now_ms());
             // Shipping highlights a card once its image is ready.
@@ -4535,6 +4535,23 @@ pub fn set_suppressed(suppressed: bool) {
     });
 }
 
+/// Upload a mini preview card's bitmap, downsampling images larger than 960 px
+/// so 4K captures do not pin 33 MB VRAM each or blur at 4K on hover/drag.
+fn card_bitmap(g: &Gfx, image: &image::RgbaImage) -> Result<ID2D1Bitmap1> {
+    const MAX_CARD_EDGE: u32 = 960;
+    let (w, h) = image.dimensions();
+    let max_side = w.max(h);
+    if max_side > MAX_CARD_EDGE {
+        let scale = f64::from(MAX_CARD_EDGE) / f64::from(max_side);
+        let tw = (f64::from(w) * scale).round().max(1.0) as u32;
+        let th = (f64::from(h) * scale).round().max(1.0) as u32;
+        let scaled = captures_history::thumbnail(image, tw, th);
+        crate::capture::bitmap(g, &scaled)
+    } else {
+        crate::capture::bitmap(g, image)
+    }
+}
+
 /// An open screenshot editor's canvas for this capture: its card shows the
 /// edit as it happens.
 pub fn show_edited(id: &str, image: &image::RgbaImage) {
@@ -4543,13 +4560,13 @@ pub fn show_edited(id: &str, image: &image::RgbaImage) {
             return;
         };
         let Some(previews) = p.as_mut() else { return };
-        let Ok(bitmap) = crate::capture::bitmap(&previews.g, image) else {
+        let Some(index) = previews.stack.cards.iter().position(|c| c.entry.id == id) else {
             return;
         };
-        let Some(card) = previews.stack.cards.iter_mut().find(|c| c.entry.id == id) else {
+        let Ok(bitmap) = card_bitmap(&previews.g, image) else {
             return;
         };
-        card.image = Some(bitmap);
+        previews.stack.cards[index].image = Some(bitmap);
         if let Err(error) = previews.render() {
             eprintln!("Could not redraw the mini previews: {error}");
         }

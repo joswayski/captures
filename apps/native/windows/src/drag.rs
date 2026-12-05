@@ -71,11 +71,17 @@ pub fn prepared_artifact(path: &Path) -> Option<String> {
         .map(|(_, id)| id.clone())
 }
 
+const MAX_PREPARED_DRAGS: usize = 128;
+
 fn record_prepared(path: &Path, id: &str) {
     let (Ok(path), Ok(mut prepared)) = (std::fs::canonicalize(path), PREPARED.lock()) else {
         return;
     };
     prepared.retain(|(p, _)| *p != path);
+    if prepared.len() >= MAX_PREPARED_DRAGS {
+        let excess = prepared.len() - MAX_PREPARED_DRAGS + 1;
+        prepared.drain(..excess);
+    }
     prepared.push((path, id.to_owned()));
 }
 
@@ -302,7 +308,14 @@ fn set_image(data: &IDataObject, icon: &Icon) {
         let Ok(bitmap) = CreateDIBSection(None, &info, DIB_RGB_COLORS, &mut bits, None, 0) else {
             return;
         };
-        std::ptr::copy_nonoverlapping(icon.bgra.as_ptr(), bits.cast::<u8>(), icon.bgra.len());
+        let expected_len = (icon.width as usize)
+            .saturating_mul(icon.height as usize)
+            .saturating_mul(4);
+        if bits.is_null() || icon.bgra.len() != expected_len {
+            let _ = DeleteObject(bitmap.into());
+            return;
+        }
+        std::ptr::copy_nonoverlapping(icon.bgra.as_ptr(), bits.cast::<u8>(), expected_len);
         let image = SHDRAGIMAGE {
             sizeDragImage: SIZE {
                 cx: icon.width as i32,

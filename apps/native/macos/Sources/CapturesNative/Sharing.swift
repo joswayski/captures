@@ -1,8 +1,10 @@
 import AppKit
+import ImageIO
 
 /// A regular appearance-aware window. Closing it retains its form and worker;
 /// capture hides it regardless of mini-preview inclusion preferences.
 final class SharingController: NSObject, NSWindowDelegate, NSTextFieldDelegate {
+    private static let previewQueue = DispatchQueue(label: "captures.sharing.preview", qos: .userInitiated)
     let window: NSWindow
     let root = Surface()
     let model: SharingModel
@@ -145,6 +147,7 @@ final class SharingController: NSObject, NSWindowDelegate, NSTextFieldDelegate {
 
     func dismiss() {
         window.orderOut(nil)
+        image.image = nil; previewID = nil
         model.code = ""; code.stringValue = ""
     }
     func windowShouldClose(_ sender: NSWindow) -> Bool { dismiss(); return false }
@@ -202,7 +205,27 @@ final class SharingController: NSObject, NSWindowDelegate, NSTextFieldDelegate {
         if let artifact = model.artifact {
             name.stringValue = artifact.sharingSelection?.string("name") ?? "Capture"
             if previewID != artifact.id {
-                previewID = artifact.id; image.image = NSImage(contentsOfFile: artifact.previewPath)
+                let id = artifact.id
+                let path = artifact.previewPath
+                previewID = id
+                image.image = nil
+                Self.previewQueue.async {
+                    var loaded: NSImage?
+                    if let source = CGImageSourceCreateWithURL(URL(fileURLWithPath: path) as CFURL, nil),
+                       let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, [
+                           kCGImageSourceCreateThumbnailFromImageAlways: true,
+                           kCGImageSourceCreateThumbnailWithTransform: true,
+                           kCGImageSourceShouldCacheImmediately: true,
+                           kCGImageSourceThumbnailMaxPixelSize: 640,
+                       ] as CFDictionary) {
+                        loaded = NSImage(cgImage: cgImage,
+                                         size: NSSize(width: CGFloat(cgImage.width), height: CGFloat(cgImage.height)))
+                    }
+                    DispatchQueue.main.async { [weak self] in
+                        guard let self, self.previewID == id else { return }
+                        self.image.image = loaded
+                    }
+                }
             }
         }
         for button in buttons.values {

@@ -23,6 +23,8 @@ use x11rb::protocol::xproto::{
 use x11rb::rust_connection::RustConnection;
 use x11rb::wrapper::ConnectionExt as _;
 
+type ManagedCallback = Box<dyn Fn(&Placer)>;
+
 pub struct Placer {
     connection: RustConnection,
     root: u32,
@@ -31,7 +33,16 @@ pub struct Placer {
     above: Atom,
     sticky: Atom,
     desktop: Atom,
-    managed: RefCell<Option<Box<dyn Fn()>>>,
+    managed: RefCell<Option<ManagedCallback>>,
+    watch: RefCell<Option<glib::SourceId>>,
+}
+
+impl Drop for Placer {
+    fn drop(&mut self) {
+        if let Some(id) = self.watch.get_mut().take() {
+            id.remove();
+        }
+    }
 }
 
 impl Placer {
@@ -50,28 +61,37 @@ impl Placer {
             connection,
             root,
             managed: RefCell::default(),
+            watch: RefCell::default(),
         })
     }
 
     /// Report the window manager taking `surface` on: ICCCM's `WM_STATE`
     /// appears each time it manages the window. GTK marks a surface mapped
     /// before that, when an EWMH request would still be dropped.
-    pub fn watch_managed(self: &Rc<Self>, surface: &X11Surface, managed: impl Fn() + 'static) {
+    pub fn watch_managed(
+        self: &Rc<Self>,
+        surface: &X11Surface,
+        managed: impl Fn(&Placer) + 'static,
+    ) {
         *self.managed.borrow_mut() = Some(Box::new(managed));
         let events = ChangeWindowAttributesAux::new().event_mask(EventMask::PROPERTY_CHANGE);
         let _ = self
             .connection
             .change_window_attributes(xid(surface), &events);
         let _ = self.connection.flush();
+        if let Some(previous) = self.watch.borrow_mut().take() {
+            previous.remove();
+        }
         let fd = self.connection.stream().as_raw_fd();
         let placer = Rc::downgrade(self);
-        glib::source::unix_fd_add_local(fd, glib::IOCondition::IN, move |_, _| {
+        let id = glib::source::unix_fd_add_local(fd, glib::IOCondition::IN, move |_, _| {
             let Some(placer) = placer.upgrade() else {
                 return glib::ControlFlow::Break;
             };
             placer.drain();
             glib::ControlFlow::Continue
         });
+        *self.watch.borrow_mut() = Some(id);
     }
 
     /// Handle queued events, including ones read while awaiting a reply.
@@ -82,7 +102,7 @@ impl Placer {
                 && event.state == Property::NEW_VALUE
                 && let Some(managed) = self.managed.borrow().as_ref()
             {
-                managed();
+                managed(self);
             }
         }
     }

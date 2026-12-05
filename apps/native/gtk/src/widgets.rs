@@ -340,8 +340,9 @@ mod thumbnail_imp {
         pub streak_textures: std::cell::RefCell<Vec<(usize, gtk::gdk::Texture)>>,
         /// A control over the image with `backdrop-filter: blur(12px)`.
         pub frost: std::cell::RefCell<Option<glib::WeakRef<gtk::Widget>>>,
-        /// The blurred backdrop under it: (where it was baked, texture).
-        pub frost_texture: std::cell::RefCell<Option<(graphene::Rect, gtk::gdk::Texture)>>,
+        /// The blurred backdrop under it: (drawn image rect, baked region, texture).
+        pub frost_texture:
+            std::cell::RefCell<Option<(graphene::Rect, graphene::Rect, gtk::gdk::Texture)>>,
         /// A dragged mini preview's media (`preview_drag_style::CardPose`).
         pub media: std::cell::Cell<Option<super::MediaPose>>,
         /// The image at the drag styles' full frost, baked once per texture.
@@ -451,8 +452,8 @@ impl Thumbnail {
             .frost_texture
             .borrow()
             .as_ref()
-            .filter(|(at, _)| at == &region)
-            .map(|(_, baked)| baked.clone());
+            .filter(|(on, at, _)| on == drawn && at == &region)
+            .map(|(_, _, baked)| baked.clone());
         let baked = match cached {
             Some(baked) => baked,
             None => {
@@ -460,7 +461,7 @@ impl Thumbnail {
                 else {
                     return;
                 };
-                *imp.frost_texture.borrow_mut() = Some((region, baked.clone()));
+                *imp.frost_texture.borrow_mut() = Some((*drawn, region, baked.clone()));
                 baked
             }
         };
@@ -529,7 +530,8 @@ mod thumbnail_draw {
         /// The hover look's baked image (shared with [`Self::drawn_with`]'s
         /// cache, which holds it while the pile is expanded).
         pub fn hover_texture(&self, texture: &gtk::gdk::Texture, scale: f32) -> gtk::gdk::Texture {
-            let sigma = preview_chrome::HOVER_MEDIA_BLUR as f32 / scale;
+            let sigma = preview_chrome::HOVER_MEDIA_BLUR as f32
+                / (scale * preview_chrome::HOVER_MEDIA_SCALE as f32);
             let brightness = preview_chrome::HOVER_MEDIA_BRIGHTNESS as f32;
             let mut cached = self.dimmed_texture.borrow_mut();
             if let Some((radius, light, baked)) = cached.as_ref()
@@ -905,17 +907,26 @@ fn box_pass(
         (height, width, width * 4, 4)
     };
     let span = (2 * radius + 1) as u32;
+    let half = span / 2;
     let last = len as isize - 1;
+    let r = radius as isize;
     for line in 0..lines {
         let base = line * line_step;
-        for channel in 0..4 {
-            let at = |i: isize| u32::from(src[base + i.clamp(0, last) as usize * step + channel]);
-            let r = radius as isize;
-            let mut sum: u32 = (-r..=r).map(at).sum();
-            for i in 0..len as isize {
-                dst[base + i as usize * step + channel] = ((sum + span / 2) / span) as u8;
-                sum += at(i + r + 1);
-                sum -= at(i - r);
+        let mut sum = [0u32; 4];
+        for i in -r..=r {
+            let offset = base + i.clamp(0, last) as usize * step;
+            for c in 0..4 {
+                sum[c] += u32::from(src[offset + c]);
+            }
+        }
+        for i in 0..len as isize {
+            let dst_offset = base + i as usize * step;
+            let add_offset = base + (i + r + 1).clamp(0, last) as usize * step;
+            let sub_offset = base + (i - r).clamp(0, last) as usize * step;
+            for c in 0..4 {
+                dst[dst_offset + c] = ((sum[c] + half) / span) as u8;
+                sum[c] += u32::from(src[add_offset + c]);
+                sum[c] -= u32::from(src[sub_offset + c]);
             }
         }
     }
@@ -975,6 +986,7 @@ mod watch_imp {
 
     impl ObjectImpl for WidthWatch {
         fn dispose(&self) {
+            self.changed.borrow_mut().take();
             while let Some(child) = self.obj().first_child() {
                 child.unparent();
             }
@@ -1051,7 +1063,12 @@ mod area_imp {
         }
     }
 
-    impl ObjectImpl for SnapshotArea {}
+    impl ObjectImpl for SnapshotArea {
+        fn dispose(&self) {
+            self.draw.borrow_mut().take();
+            self.resize.borrow_mut().take();
+        }
+    }
 
     impl WidgetImpl for SnapshotArea {
         fn measure(&self, _orientation: gtk::Orientation, _for_size: i32) -> (i32, i32, i32, i32) {

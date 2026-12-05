@@ -71,6 +71,7 @@ pub struct H264Mp4Writer {
     encoder: Encoder,
     /// I420 planes, reused for every frame.
     yuv: [Vec<u8>; 3],
+    has_yuv: bool,
     /// Buffered: at stop, mp4 writes the sample tables one integer at a
     /// time, about three syscalls per frame on an unbuffered file.
     writer: Option<Mp4Writer<BufWriter<File>>>,
@@ -140,6 +141,7 @@ impl H264Mp4Writer {
             frame_rate,
             encoder,
             yuv,
+            has_yuv: false,
             writer: None,
             pending: None,
             encoded_frames: 0,
@@ -164,6 +166,25 @@ impl H264Mp4Writer {
         let (width, height) = (self.width as usize, self.height as usize);
         let [y, u, v] = &mut self.yuv;
         rgb_to_i420(rgb, width, y, u, v);
+        self.has_yuv = true;
+        let yuv = YUVSlices::new((y, u, v), (width, height), (width, width / 2, width / 2));
+        let bitstream = self
+            .encoder
+            .encode_at(&yuv, Timestamp::from_millis(timestamp_ms))
+            .map_err(|error| H264Mp4Error::Encoder(error.to_string()))?;
+        let frame_type = bitstream.frame_type();
+        let encoded = collect_sample_bytes(&bitstream)?;
+        self.record_encoded_frame(frame_type, encoded, timestamp_ms)
+    }
+
+    /// Re-encode the most recently converted I420 frame without repeating
+    /// `rgb_to_i420` when neither the captured image nor pointer overlay changed.
+    pub fn encode_last_yuv(&mut self, timestamp_ms: u64) -> Result<bool, H264Mp4Error> {
+        if !self.has_yuv {
+            return Err(H264Mp4Error::InvalidFrame);
+        }
+        let (width, height) = (self.width as usize, self.height as usize);
+        let [y, u, v] = &self.yuv;
         let yuv = YUVSlices::new((y, u, v), (width, height), (width, width / 2, width / 2));
         let bitstream = self
             .encoder
@@ -403,6 +424,10 @@ fn worker_threads() -> usize {
 }
 
 fn i420_bands(rgb: &[u8], width: usize, bands: usize, y: &mut [u8], u: &mut [u8], v: &mut [u8]) {
+    if bands <= 1 {
+        i420_rows(rgb, width, y, u, v);
+        return;
+    }
     let pairs = y.len() / width.max(1) / 2;
     let per_band = pairs.div_ceil(bands).max(1);
     let half = width / 2;

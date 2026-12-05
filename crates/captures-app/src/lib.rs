@@ -506,7 +506,7 @@ fn open_media(
         ffprobe.unwrap_or_else(|| "ffprobe".into()),
     );
     tools
-        .verify()
+        .verify_once()
         .map_err(|error| Error::Media(error.to_string()))?;
     let probe = tools
         .probe(&source)

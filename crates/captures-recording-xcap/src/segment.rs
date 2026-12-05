@@ -170,6 +170,14 @@ impl VideoWriter {
         }
     }
 
+    fn repeat_last_frame(&mut self, timestamp_ms: u64) -> Result<bool, H264Mp4Error> {
+        match self {
+            Self::Software(writer) => writer.encode_last_yuv(timestamp_ms),
+            #[cfg(target_os = "linux")]
+            Self::Hardware(writer) => writer.repeat_frame(timestamp_ms),
+        }
+    }
+
     fn finish(self, end_timestamp_ms: u64) -> Result<H264Mp4Info, H264Mp4Error> {
         match self {
             Self::Software(writer) => writer.finish(end_timestamp_ms),
@@ -776,11 +784,10 @@ impl XcapRecordingSegment {
     }
 
     fn join_capture_worker(&mut self) -> XcapRecordingResult<()> {
-        self.capture_worker
-            .take()
-            .ok_or_else(|| {
-                XcapRecordingError::Worker("frame receiver worker was missing".to_owned())
-            })?
+        let Some(worker) = self.capture_worker.take() else {
+            return Ok(());
+        };
+        worker
             .join()
             .map_err(|_| XcapRecordingError::Worker("frame receiver worker panicked".to_owned()))
     }
@@ -866,13 +873,14 @@ fn record_frames(
     recycle(first_image);
     let mut skipped_frames = 0_u64;
     let pointer_source = pointer_overlay.as_ref().map(|_| PointerSource::new());
-    encode_frame(
+    let mut last_overlay = encode_frame(
         &mut writer,
         &mut last_rgb,
         0,
         &mut pointer_overlay,
         pointer_source.as_ref(),
         Instant::now(),
+        None,
     )?;
     let mut next_frame_at = started_at + frame_interval;
 
@@ -886,18 +894,20 @@ fn record_frames(
         // Take the frame and release the lock before converting it, so the
         // receiver can store the next frame meanwhile.
         let image = latest_frame.lock().take();
+        let has_new_image = image.is_some();
         if let Some(image) = image {
             transform.rgb_into(&image, &mut last_rgb);
             recycle(image);
         }
         let elapsed_ms = u64::try_from(started_at.elapsed().as_millis()).unwrap_or(u64::MAX);
-        encode_frame(
+        last_overlay = encode_frame(
             &mut writer,
             &mut last_rgb,
             elapsed_ms,
             &mut pointer_overlay,
             pointer_source.as_ref(),
             Instant::now(),
+            (!has_new_image).then_some(&last_overlay),
         )?;
 
         next_frame_at += frame_interval;
@@ -924,6 +934,20 @@ fn record_frames(
     })
 }
 
+/// Snapshot of the overlay drawn into the most recently encoded frame, used to
+/// detect unchanged ticks and skip re-running `rgb_to_i420`.
+#[derive(PartialEq)]
+enum StaticOverlayState {
+    None,
+    Static {
+        position: Option<(i32, i32)>,
+        cursor_dims: Option<(u32, u32)>,
+        cursor_raw: Option<Vec<u8>>,
+        cursor_mask: Option<Vec<u8>>,
+    },
+    Animated,
+}
+
 fn encode_frame(
     writer: &mut VideoWriter,
     rgb: &mut [u8],
@@ -931,25 +955,45 @@ fn encode_frame(
     overlay: &mut Option<PointerOverlay>,
     pointer: Option<&PointerSource>,
     now: Instant,
-) -> XcapRecordingResult<()> {
-    let patch = overlay.as_mut().map(|overlay| {
-        let cursor = overlay
-            .shows_cursor()
-            .then(|| pointer.and_then(PointerSource::cursor_image))
-            .flatten();
-        overlay.draw(
-            rgb,
-            pointer.and_then(PointerSource::sample),
-            cursor.as_ref(),
-            now,
-        )
-    });
-    let encoded = writer.encode_rgb(rgb, elapsed_ms);
-    if let Some(patch) = patch {
-        patch.restore(rgb);
+    previous_static: Option<&StaticOverlayState>,
+) -> XcapRecordingResult<StaticOverlayState> {
+    let Some(overlay) = overlay.as_mut() else {
+        if previous_static == Some(&StaticOverlayState::None) {
+            let _ = writer.repeat_last_frame(elapsed_ms)?;
+        } else {
+            let _ = writer.encode_rgb(rgb, elapsed_ms)?;
+        }
+        return Ok(StaticOverlayState::None);
+    };
+    let sample = pointer.and_then(PointerSource::sample);
+    let cursor = overlay
+        .shows_cursor()
+        .then(|| pointer.and_then(PointerSource::cursor_image))
+        .flatten();
+    let current_state = if overlay.has_active_clicks(sample, now) {
+        StaticOverlayState::Animated
+    } else if overlay.shows_cursor() {
+        let position = overlay.map_sample(sample);
+        StaticOverlayState::Static {
+            position,
+            cursor_dims: cursor.as_ref().map(|c| c.pixels.dimensions()),
+            cursor_raw: cursor.as_ref().map(|c| c.pixels.as_raw().clone()),
+            cursor_mask: cursor
+                .as_ref()
+                .and_then(|c| c.and_mask.as_ref().map(|m| m.as_raw().clone())),
+        }
+    } else {
+        StaticOverlayState::None
+    };
+    if current_state != StaticOverlayState::Animated && previous_static == Some(&current_state) {
+        let _ = writer.repeat_last_frame(elapsed_ms)?;
+        return Ok(current_state);
     }
+    let patch = overlay.draw(rgb, sample, cursor.as_ref(), now);
+    let encoded = writer.encode_rgb(rgb, elapsed_ms);
+    patch.restore(rgb);
     let _ = encoded?;
-    Ok(())
+    Ok(current_state)
 }
 
 /// Runs the blocking Region selection while a worker keeps receiving frames, so

@@ -318,10 +318,7 @@ impl RecordingRecovery {
             .assemble_recording(&segments, &assembled, scratch.path(), kind, cancel)
             .map_err(string)?;
         check_cancel(cancel)?;
-        let probe = self
-            .tools
-            .probe_with_cancel(&assembled, cancel)
-            .map_err(string)?;
+        let probe = outcome.probe;
         if probe.metadata.mime_type
             != if extension == "gif" {
                 "image/gif"

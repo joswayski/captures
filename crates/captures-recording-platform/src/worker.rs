@@ -207,7 +207,7 @@ impl Worker {
                         let verified = if cfg!(target_os = "linux")
                             && options.target.is_portal()
                         {
-                            tools.verify().map_err(|error| format!("Native recording requires FFmpeg and ffprobe: {error}"))
+                            tools.verify_once().map_err(|error| format!("Native recording requires FFmpeg and ffprobe: {error}"))
                         } else {
                             Ok(())
                         };

@@ -55,6 +55,7 @@ pub struct FfmpegH264Writer {
     /// Bytes in one contiguous I420 frame.
     frame_len: usize,
     frames: u64,
+    completed: bool,
 }
 
 impl FfmpegH264Writer {
@@ -224,6 +225,7 @@ impl FfmpegH264Writer {
             frame_rate,
             frame_len: pixels + pixels / 2,
             frames: 0,
+            completed: false,
         })
     }
 
@@ -248,6 +250,21 @@ impl FfmpegH264Writer {
         Ok(true)
     }
 
+    /// Repeat the last encoded I420 frame up to `timestamp_ms` without
+    /// re-running `rgb_to_i420` or re-allocating a frame buffer.
+    pub fn repeat_frame(&mut self, timestamp_ms: u64) -> Result<bool, H264Mp4Error> {
+        if self.frames == 0 {
+            return Err(H264Mp4Error::InvalidFrame);
+        }
+        let slot = self.slot(timestamp_ms);
+        if slot < self.frames {
+            return Ok(false);
+        }
+        self.send(PipeWrite::Repeat(slot + 1 - self.frames))?;
+        self.frames = slot + 1;
+        Ok(true)
+    }
+
     pub fn finish(mut self, end_timestamp_ms: u64) -> Result<H264Mp4Info, H264Mp4Error> {
         if self.frames == 0 {
             return Err(H264Mp4Error::EmptyRecording);
@@ -258,6 +275,7 @@ impl FfmpegH264Writer {
             self.frames = end;
         }
         self.close()?;
+        self.completed = true;
         Ok(H264Mp4Info {
             duration_ms: end_timestamp_ms.max(1),
             encoded_frames: self.frames,
@@ -292,12 +310,13 @@ impl FfmpegH264Writer {
     fn close(&mut self) -> Result<(), H264Mp4Error> {
         drop(self.frames_tx.take());
         let written = self.writer.take().map(thread::JoinHandle::join);
-        let status = self.child.wait()?;
+        let status = self.child.wait();
         let stderr = self
             .stderr
             .take()
             .and_then(|reader| reader.join().ok())
             .unwrap_or_default();
+        let status = status?;
         match written {
             Some(Ok(Err(error))) => Err(H264Mp4Error::Encoder(format!(
                 "FFmpeg stopped reading frames ({error}): {}",
@@ -317,14 +336,16 @@ impl Drop for FfmpegH264Writer {
     fn drop(&mut self) {
         if let Some(writer) = self.writer.take() {
             // Abandoned before `finish`: kill FFmpeg first so a blocked
-            // write fails, then discard the partial file.
+            // write fails, then reap child and reader threads.
             drop(self.frames_tx.take());
             let _ = self.child.kill();
             let _ = writer.join();
             let _ = self.child.wait();
-            if let Some(stderr) = self.stderr.take() {
-                let _ = stderr.join();
-            }
+        }
+        if let Some(stderr) = self.stderr.take() {
+            let _ = stderr.join();
+        }
+        if !self.completed {
             let _ = fs::remove_file(&self.output_path);
         }
     }

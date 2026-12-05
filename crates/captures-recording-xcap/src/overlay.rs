@@ -129,6 +129,14 @@ struct ClickAnimation {
     started_at: Instant,
 }
 
+struct CachedScaledCursor {
+    source_dims: (u32, u32),
+    source_raw: Vec<u8>,
+    source_mask: Option<Vec<u8>>,
+    target_dims: (u32, u32),
+    scaled: captures_capture::CursorImage,
+}
+
 pub struct PointerOverlay {
     layout: PointerLayout,
     show_cursor: bool,
@@ -136,6 +144,7 @@ pub struct PointerOverlay {
     primary_down: bool,
     secondary_down: bool,
     clicks: Vec<ClickAnimation>,
+    cached_cursor: Option<CachedScaledCursor>,
 }
 
 impl PointerOverlay {
@@ -147,6 +156,7 @@ impl PointerOverlay {
             primary_down: false,
             secondary_down: false,
             clicks: Vec::new(),
+            cached_cursor: None,
         }
     }
 
@@ -157,14 +167,34 @@ impl PointerOverlay {
         self.show_cursor
     }
 
-    pub fn draw(
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
+    pub fn map_sample(&self, sample: Option<PointerSample>) -> Option<(i32, i32)> {
+        sample.and_then(|sample| self.layout.map(sample))
+    }
+
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
+    pub fn has_active_clicks(&self, sample: Option<PointerSample>, now: Instant) -> bool {
+        if !self.highlight_clicks {
+            return false;
+        }
+        let new_click = sample.is_some_and(|sample| {
+            self.layout.map(sample).is_some()
+                && ((sample.primary_down && !self.primary_down)
+                    || (sample.secondary_down && !self.secondary_down))
+        });
+        new_click
+            || self
+                .clicks
+                .iter()
+                .any(|click| now.saturating_duration_since(click.started_at) < CLICK_DURATION)
+    }
+
+    fn advance_clicks(
         &mut self,
-        rgb: &mut [u8],
         sample: Option<PointerSample>,
-        cursor: Option<&captures_capture::CursorImage>,
+        mapped: Option<(i32, i32)>,
         now: Instant,
-    ) -> OverlayPatch {
-        let mapped = sample.and_then(|sample| self.layout.map(sample));
+    ) {
         if self.highlight_clicks
             && let (Some(sample), Some(position)) = (sample, mapped)
             && ((sample.primary_down && !self.primary_down)
@@ -184,6 +214,213 @@ impl PointerOverlay {
         }
         self.clicks
             .retain(|click| now.saturating_duration_since(click.started_at) < CLICK_DURATION);
+    }
+
+    fn cursor_scale(&self) -> (f64, f64) {
+        let scale_x = f64::from(self.layout.output_width)
+            / f64::from(self.layout.source.width)
+            / self.layout.pointer_scale;
+        let scale_y = f64::from(self.layout.output_height)
+            / f64::from(self.layout.source.height)
+            / self.layout.pointer_scale;
+        (scale_x, scale_y)
+    }
+
+    fn cached_scaled_cursor<'a>(
+        &'a mut self,
+        cursor: &'a captures_capture::CursorImage,
+        scale_x: f64,
+        scale_y: f64,
+    ) -> &'a captures_capture::CursorImage {
+        let width = (cursor.logical_width * scale_x).round().max(1.0) as u32;
+        let height = (cursor.logical_height * scale_y).round().max(1.0) as u32;
+        if cursor.pixels.dimensions() == (width, height)
+            && cursor
+                .and_mask
+                .as_ref()
+                .is_none_or(|mask| mask.dimensions() == (width, height))
+        {
+            return cursor;
+        }
+        let hit = self.cached_cursor.as_ref().is_some_and(|cached| {
+            cached.source_dims == cursor.pixels.dimensions()
+                && cached.target_dims == (width, height)
+                && cached.source_raw.as_slice() == cursor.pixels.as_raw().as_slice()
+                && cached.source_mask.as_deref()
+                    == cursor.and_mask.as_ref().map(|m| m.as_raw().as_slice())
+        });
+        if !hit {
+            let pixels = image::imageops::resize(
+                &cursor.pixels,
+                width,
+                height,
+                if cursor.and_mask.is_some() {
+                    image::imageops::FilterType::Nearest
+                } else {
+                    image::imageops::FilterType::Lanczos3
+                },
+            );
+            let and_mask = cursor.and_mask.as_ref().map(|mask| {
+                if mask.dimensions() == (width, height) {
+                    mask.clone()
+                } else {
+                    image::imageops::resize(
+                        mask,
+                        width,
+                        height,
+                        image::imageops::FilterType::Nearest,
+                    )
+                }
+            });
+            self.cached_cursor = Some(CachedScaledCursor {
+                source_dims: cursor.pixels.dimensions(),
+                source_raw: cursor.pixels.as_raw().clone(),
+                source_mask: cursor.and_mask.as_ref().map(|m| m.as_raw().clone()),
+                target_dims: (width, height),
+                scaled: captures_capture::CursorImage {
+                    pixels,
+                    and_mask,
+                    logical_width: cursor.logical_width,
+                    logical_height: cursor.logical_height,
+                    hot_spot_x: cursor.hot_spot_x,
+                    hot_spot_y: cursor.hot_spot_y,
+                },
+            });
+        }
+        &self.cached_cursor.as_ref().expect("just populated").scaled
+    }
+
+    /// Advances click animations and computes the clamped output rectangle
+    /// `(left, top, right, bottom)` enclosing every pixel the overlay will
+    /// touch for `(sample, cursor, now)`, without needing a full-frame RGB
+    /// buffer. Pair with [`Self::draw_region`].
+    #[cfg(any(target_os = "windows", test))]
+    pub fn prepare_bounds(
+        &mut self,
+        sample: Option<PointerSample>,
+        cursor: Option<&captures_capture::CursorImage>,
+        now: Instant,
+    ) -> Option<(u32, u32, u32, u32)> {
+        let mapped = sample.and_then(|sample| self.layout.map(sample));
+        self.advance_clicks(sample, mapped, now);
+
+        let out_w = self.layout.output_width as i32;
+        let out_h = self.layout.output_height as i32;
+        let mut left = i32::MAX;
+        let mut top = i32::MAX;
+        let mut right = i32::MIN;
+        let mut bottom = i32::MIN;
+        let mut include = |x0: i32, y0: i32, x1: i32, y1: i32| {
+            let x0 = x0.clamp(0, out_w);
+            let y0 = y0.clamp(0, out_h);
+            let x1 = x1.clamp(0, out_w);
+            let y1 = y1.clamp(0, out_h);
+            if x0 < x1 && y0 < y1 {
+                left = left.min(x0);
+                top = top.min(y0);
+                right = right.max(x1);
+                bottom = bottom.max(y1);
+            }
+        };
+
+        for click in &self.clicks {
+            let elapsed = now.saturating_duration_since(click.started_at);
+            let progress = (elapsed.as_secs_f64() / CLICK_DURATION.as_secs_f64()).clamp(0.0, 1.0);
+            let radius = 7.0 + progress * 23.0;
+            let boundary = radius.ceil() as i32 + 1;
+            include(
+                click.position.0 - boundary,
+                click.position.1 - boundary,
+                click.position.0 + boundary + 1,
+                click.position.1 + boundary + 1,
+            );
+        }
+
+        if self.show_cursor
+            && let Some(position) = mapped
+        {
+            if let Some(cursor) = cursor {
+                let (scale_x, scale_y) = self.cursor_scale();
+                let c_left = position.0 - (cursor.hot_spot_x * scale_x).round() as i32;
+                let c_top = position.1 - (cursor.hot_spot_y * scale_y).round() as i32;
+                let c_right = c_left + (cursor.logical_width * scale_x).round().max(1.) as i32;
+                let c_bottom = c_top + (cursor.logical_height * scale_y).round().max(1.) as i32;
+                include(c_left, c_top, c_right, c_bottom);
+            } else if !cfg!(target_os = "windows") {
+                let scale = (f64::from(self.layout.output_height) / 1_080.0)
+                    .round()
+                    .clamp(1.0, 2.0) as i32;
+                include(
+                    position.0,
+                    position.1,
+                    position.0 + 21 * scale + 1,
+                    position.1 + 27 * scale + 1,
+                );
+            }
+        }
+
+        (left < right && top < bottom).then_some((
+            left as u32,
+            top as u32,
+            right as u32,
+            bottom as u32,
+        ))
+    }
+
+    /// Composites the already-prepared clicks and cursor onto a tight RGB
+    /// sub-buffer covering `(left, top, right, bottom)`.
+    #[cfg(any(target_os = "windows", test))]
+    pub fn draw_region(
+        &mut self,
+        rgb: &mut [u8],
+        bounds: (u32, u32, u32, u32),
+        sample: Option<PointerSample>,
+        cursor: Option<&captures_capture::CursorImage>,
+        now: Instant,
+    ) {
+        let (left, top, right, bottom) = bounds;
+        let width = right - left;
+        let height = bottom - top;
+        let origin = (left as i32, top as i32);
+        let mapped = sample.and_then(|sample| self.layout.map(sample));
+
+        for click in &self.clicks {
+            let shifted = ClickAnimation {
+                position: (click.position.0 - origin.0, click.position.1 - origin.1),
+                started_at: click.started_at,
+            };
+            draw_click(rgb, width, height, &shifted, now, None);
+        }
+        if self.show_cursor
+            && let Some(position) = mapped
+        {
+            let shifted = (position.0 - origin.0, position.1 - origin.1);
+            if let Some(cursor) = cursor {
+                let (scale_x, scale_y) = self.cursor_scale();
+                let scaled = self.cached_scaled_cursor(cursor, scale_x, scale_y);
+                if let Some(mut image) =
+                    image::ImageBuffer::<image::Rgb<u8>, _>::from_raw(width, height, rgb)
+                {
+                    scaled.overlay(&mut image, shifted, scale_x, scale_y);
+                }
+            } else if !cfg!(target_os = "windows") {
+                let scale = (f64::from(self.layout.output_height) / 1_080.0)
+                    .round()
+                    .clamp(1.0, 2.0) as i32;
+                draw_cursor_with_scale(rgb, width, height, shifted, scale, None);
+            }
+        }
+    }
+
+    pub fn draw(
+        &mut self,
+        rgb: &mut [u8],
+        sample: Option<PointerSample>,
+        cursor: Option<&captures_capture::CursorImage>,
+        now: Instant,
+    ) -> OverlayPatch {
+        let mapped = sample.and_then(|sample| self.layout.map(sample));
+        self.advance_clicks(sample, mapped, now);
 
         let mut patch = OverlayPatch::default();
         for click in &self.clicks {
@@ -193,7 +430,7 @@ impl PointerOverlay {
                 self.layout.output_height,
                 click,
                 now,
-                &mut patch,
+                Some(&mut patch),
             );
         }
         if self.show_cursor
@@ -207,7 +444,7 @@ impl PointerOverlay {
                     self.layout.output_width,
                     self.layout.output_height,
                     position,
-                    &mut patch,
+                    Some(&mut patch),
                 );
             }
         }
@@ -215,7 +452,7 @@ impl PointerOverlay {
     }
 
     fn draw_native_cursor(
-        &self,
+        &mut self,
         rgb: &mut [u8],
         position: (i32, i32),
         cursor: &captures_capture::CursorImage,
@@ -223,10 +460,7 @@ impl PointerOverlay {
     ) {
         let width = self.layout.output_width;
         let height = self.layout.output_height;
-        let scale_x =
-            f64::from(width) / f64::from(self.layout.source.width) / self.layout.pointer_scale;
-        let scale_y =
-            f64::from(height) / f64::from(self.layout.source.height) / self.layout.pointer_scale;
+        let (scale_x, scale_y) = self.cursor_scale();
         let left = position.0 - (cursor.hot_spot_x * scale_x).round() as i32;
         let top = position.1 - (cursor.hot_spot_y * scale_y).round() as i32;
         let right = left + (cursor.logical_width * scale_x).round().max(1.) as i32;
@@ -242,10 +476,11 @@ impl PointerOverlay {
                     .push((index, [rgb[index], rgb[index + 1], rgb[index + 2]]));
             }
         }
+        let scaled = self.cached_scaled_cursor(cursor, scale_x, scale_y);
         if let Some(mut image) =
             image::ImageBuffer::<image::Rgb<u8>, _>::from_raw(width, height, rgb)
         {
-            cursor.overlay(&mut image, position, scale_x, scale_y);
+            scaled.overlay(&mut image, position, scale_x, scale_y);
         }
     }
 }
@@ -260,25 +495,6 @@ pub struct OverlayPatch {
 }
 
 impl OverlayPatch {
-    /// The rectangle of pixels this frame's overlay covered, as
-    /// `(left, top, right, bottom)` with exclusive right and bottom, in a
-    /// frame `width` pixels wide.
-    #[cfg(target_os = "windows")]
-    pub fn bounds(&self, width: u32) -> Option<(u32, u32, u32, u32)> {
-        let width = width.max(1) as usize;
-        let mut pixels = self.pixels.iter().map(|(index, _)| index / 3);
-        let first = pixels.next()?;
-        let (mut left, mut right) = (first % width, first % width);
-        let (mut top, mut bottom) = (first / width, first / width);
-        for pixel in pixels {
-            left = left.min(pixel % width);
-            right = right.max(pixel % width);
-            top = top.min(pixel / width);
-            bottom = bottom.max(pixel / width);
-        }
-        Some((left as u32, top as u32, right as u32 + 1, bottom as u32 + 1))
-    }
-
     pub fn restore(self, rgb: &mut [u8]) {
         for (index, pixel) in self.pixels.into_iter().rev() {
             if let Some(destination) = rgb.get_mut(index..index.saturating_add(3)) {
@@ -294,7 +510,7 @@ fn draw_click(
     height: u32,
     click: &ClickAnimation,
     now: Instant,
-    patch: &mut OverlayPatch,
+    mut patch: Option<&mut OverlayPatch>,
 ) {
     let elapsed = now.saturating_duration_since(click.started_at);
     let progress = (elapsed.as_secs_f64() / CLICK_DURATION.as_secs_f64()).clamp(0.0, 1.0);
@@ -314,7 +530,7 @@ fn draw_click(
                     click.position.1 + y,
                     CLICK_COLOR,
                     alpha,
-                    patch,
+                    patch.as_deref_mut(),
                 );
             }
         }
@@ -326,9 +542,20 @@ fn draw_cursor(
     width: u32,
     height: u32,
     position: (i32, i32),
-    patch: &mut OverlayPatch,
+    patch: Option<&mut OverlayPatch>,
 ) {
     let scale = (f64::from(height) / 1_080.0).round().clamp(1.0, 2.0) as i32;
+    draw_cursor_with_scale(rgb, width, height, position, scale, patch);
+}
+
+fn draw_cursor_with_scale(
+    rgb: &mut [u8],
+    width: u32,
+    height: u32,
+    position: (i32, i32),
+    scale: i32,
+    mut patch: Option<&mut OverlayPatch>,
+) {
     draw_polygon(
         rgb,
         width,
@@ -337,7 +564,7 @@ fn draw_cursor(
         &CURSOR_OUTLINE,
         scale,
         [24, 24, 24],
-        patch,
+        patch.as_deref_mut(),
     );
     draw_polygon(
         rgb,
@@ -357,15 +584,12 @@ fn draw_polygon(
     width: u32,
     height: u32,
     origin: (i32, i32),
-    polygon: &[(i32, i32)],
+    polygon: &[(i32, i32); 7],
     scale: i32,
     color: [u8; 3],
-    patch: &mut OverlayPatch,
+    mut patch: Option<&mut OverlayPatch>,
 ) {
-    let scaled = polygon
-        .iter()
-        .map(|(x, y)| (x * scale, y * scale))
-        .collect::<Vec<_>>();
+    let scaled = polygon.map(|(x, y)| (x * scale, y * scale));
     let max_x = scaled.iter().map(|(x, _)| *x).max().unwrap_or_default();
     let max_y = scaled.iter().map(|(_, y)| *y).max().unwrap_or_default();
     for y in 0..=max_y {
@@ -379,7 +603,7 @@ fn draw_polygon(
                     origin.1 + y,
                     color,
                     1.0,
-                    patch,
+                    patch.as_deref_mut(),
                 );
             }
         }
@@ -412,7 +636,7 @@ fn blend_pixel(
     y: i32,
     color: [u8; 3],
     alpha: f64,
-    patch: &mut OverlayPatch,
+    patch: Option<&mut OverlayPatch>,
 ) {
     let (Ok(x), Ok(y)) = (u32::try_from(x), u32::try_from(y)) else {
         return;
@@ -428,9 +652,11 @@ fn blend_pixel(
     let Some(destination) = rgb.get_mut(index..index.saturating_add(3)) else {
         return;
     };
-    patch
-        .pixels
-        .push((index, [destination[0], destination[1], destination[2]]));
+    if let Some(patch) = patch {
+        patch
+            .pixels
+            .push((index, [destination[0], destination[1], destination[2]]));
+    }
     for channel in 0..3 {
         destination[channel] = (f64::from(destination[channel]) * (1.0 - alpha)
             + f64::from(color[channel]) * alpha)
@@ -644,5 +870,55 @@ mod tests {
             patch.restore(&mut rgb);
             assert_eq!(rgb, original);
         }
+    }
+
+    #[test]
+    fn draw_region_matches_full_frame_draw() {
+        let now = Instant::now();
+        let cursor = captures_capture::CursorImage {
+            pixels: image::RgbaImage::from_pixel(5, 4, image::Rgba([180, 23, 61, 180])),
+            and_mask: None,
+            logical_width: 5.,
+            logical_height: 4.,
+            hot_spot_x: 2.,
+            hot_spot_y: 1.,
+        };
+        let original: Vec<u8> = (0..1_600 * 900 * 3)
+            .map(|index| ((index * 17) % 251) as u8)
+            .collect();
+        let sample = Some(PointerSample {
+            x: 800,
+            y: 500,
+            primary_down: true,
+            secondary_down: false,
+        });
+        let at = now + Duration::from_millis(80);
+
+        let mut full_overlay = PointerOverlay::new(layout(), true, true);
+        let mut full_rgb = original.clone();
+        let _ = full_overlay.draw(&mut full_rgb, sample, Some(&cursor), at);
+
+        let mut region_overlay = PointerOverlay::new(layout(), true, true);
+        let bounds = region_overlay
+            .prepare_bounds(sample, Some(&cursor), at)
+            .expect("bounds for cursor and click");
+        let (left, top, right, bottom) = bounds;
+        let sub_w = (right - left) as usize;
+        let sub_h = (bottom - top) as usize;
+        let mut sub_rgb = vec![0u8; sub_w * sub_h * 3];
+        for row in 0..sub_h {
+            let src = ((top as usize + row) * 1_600 + left as usize) * 3;
+            let dst = row * sub_w * 3;
+            sub_rgb[dst..dst + sub_w * 3].copy_from_slice(&original[src..src + sub_w * 3]);
+        }
+        region_overlay.draw_region(&mut sub_rgb, bounds, sample, Some(&cursor), at);
+
+        let mut patched = original.clone();
+        for row in 0..sub_h {
+            let src = row * sub_w * 3;
+            let dst = ((top as usize + row) * 1_600 + left as usize) * 3;
+            patched[dst..dst + sub_w * 3].copy_from_slice(&sub_rgb[src..src + sub_w * 3]);
+        }
+        assert_eq!(patched, full_rgb);
     }
 }

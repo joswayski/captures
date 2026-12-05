@@ -355,6 +355,7 @@ struct State {
     /// `busy === "saving"`); edits in flight leave the bar as it is.
     saving: Cell<bool>,
     canvas: SnapshotArea,
+    canvas_cursor: Cell<Option<&'static str>>,
     /// The Text tool's inline field over the canvas.
     text_overlay: gtk::Overlay,
     text_field: text::TextField,
@@ -691,8 +692,12 @@ pub fn build(
     banner.append(&dismiss);
     banner.set_visible(false);
     {
-        let banner = banner.clone();
-        dismiss.connect_clicked(move |_| banner.set_visible(false));
+        let banner = banner.downgrade();
+        dismiss.connect_clicked(move |_| {
+            if let Some(banner) = banner.upgrade() {
+                banner.set_visible(false);
+            }
+        });
     }
     let main = gtk::Box::new(gtk::Orientation::Horizontal, 12);
     main.add_css_class("editor-header-main");
@@ -1176,6 +1181,7 @@ pub fn build(
         busy: Cell::new(true),
         saving: Cell::default(),
         canvas: canvas.clone(),
+        canvas_cursor: Cell::default(),
         text_overlay,
         text_field,
         inline: RefCell::default(),
@@ -1258,18 +1264,22 @@ pub fn build(
     // Flush the draft on close, as shipping's autosave does.
     let weak = Rc::downgrade(&state);
     window.connect_close_request(move |_| {
-        if let Some(state) = weak.upgrade()
-            && let Ok(mut session) = state.session.lock()
-            && let Some(session) = session.as_mut()
-        {
-            if let Some(timer) = state.autosave_timer.take() {
+        if let Some(state) = weak.upgrade() {
+            if let Some(timer) = state.estimate_timer.borrow_mut().take() {
                 timer.remove();
             }
-            state.autosave.borrow_mut().cancel();
-            state.commit_text_for_close(session);
-            let _ = session.execute(Request::AutosaveDraft {
-                updated_at_ms: now_ms(),
-            });
+            if let Ok(mut session) = state.session.lock()
+                && let Some(session) = session.as_mut()
+            {
+                if let Some(timer) = state.autosave_timer.take() {
+                    timer.remove();
+                }
+                state.autosave.borrow_mut().cancel();
+                state.commit_text_for_close(session);
+                let _ = session.execute(Request::AutosaveDraft {
+                    updated_at_ms: now_ms(),
+                });
+            }
         }
         glib::Propagation::Proceed
     });
@@ -2069,24 +2079,30 @@ impl State {
         false
     }
 
+    fn set_canvas_cursor(&self, name: &'static str) {
+        if self.canvas_cursor.replace(Some(name)) != Some(name) {
+            self.canvas.set_cursor_from_name(Some(name));
+        }
+    }
+
     fn sync_cursor(&self) {
         if matches!(*self.gesture.borrow(), Some(Gesture::Pan { .. })) {
-            self.canvas.set_cursor_from_name(Some("grabbing"));
+            self.set_canvas_cursor("grabbing");
             return;
         }
         if self.pan_ready.get() {
-            self.canvas.set_cursor_from_name(Some("grab"));
+            self.set_canvas_cursor("grab");
             return;
         }
         let key = self.tool.borrow().clone();
         let ring = self.brush_mode().is_some() && self.brush_hover() == brush_cursor::Hover::Ring;
-        self.canvas.set_cursor_from_name(Some(match key.as_str() {
+        self.set_canvas_cursor(match key.as_str() {
             _ if ring => "none",
             "b" if self.brush_mode().is_some() => "not-allowed",
             "v" => "default",
             "t" => "text",
             _ => "crosshair",
-        }));
+        });
     }
 
     fn brush_hover(&self) -> brush_cursor::Hover {
@@ -3071,9 +3087,9 @@ impl State {
         let (pixels, original, me) = (pixels.clone(), self.original_bytes, self.me.clone());
         let timer =
             glib::timeout_add_local_once(std::time::Duration::from_millis(250), move || {
-                if let Some(state) = me.upgrade() {
-                    state.estimate_timer.borrow_mut().take();
-                }
+                let Some(state) = me.upgrade() else { return };
+                state.estimate_timer.borrow_mut().take();
+                drop(state);
                 glib::spawn_future_local(async move {
                     let result = gtk::gio::spawn_blocking(move || {
                         if !comparing {
@@ -3093,16 +3109,20 @@ impl State {
                     if state.estimate_generation.get() != generation {
                         return;
                     }
-                    state.estimate.set(match &result {
-                        Ok(Ok((estimate, _))) => EstimateState {
-                            bytes: Some(estimate.bytes),
-                            baseline_bytes: estimate.baseline_bytes,
-                            pending: false,
-                        },
-                        _ => EstimateState::default(),
-                    });
-                    if let Ok(Ok((_, Some(after)))) = &result {
-                        *state.compare.texture.borrow_mut() = Some(texture_of(after.clone()));
+                    let (estimate_state, after) = match result {
+                        Ok(Ok((estimate, after))) => (
+                            EstimateState {
+                                bytes: Some(estimate.bytes),
+                                baseline_bytes: estimate.baseline_bytes,
+                                pending: false,
+                            },
+                            after,
+                        ),
+                        _ => (EstimateState::default(), None),
+                    };
+                    state.estimate.set(estimate_state);
+                    if let Some(after) = after {
+                        *state.compare.texture.borrow_mut() = Some(texture_of(after));
                         state.canvas.queue_draw();
                     }
                     state.update_export();
@@ -3986,7 +4006,7 @@ impl State {
                     canvas_chrome::Hit::Curve(handle) => LayerDrag::Curve(handle),
                 };
                 if !matches!(drag, LayerDrag::Resize(_)) {
-                    self.canvas.set_cursor_from_name(Some("grabbing"));
+                    self.set_canvas_cursor("grabbing");
                 }
                 self.canvas.set_tooltip_text(None);
                 *self.gesture.borrow_mut() = Some(Gesture::Layer {
@@ -4053,7 +4073,7 @@ impl State {
             },
         };
         if matches!(gesture, Gesture::Move { .. }) {
-            self.canvas.set_cursor_from_name(Some("move"));
+            self.set_canvas_cursor("move");
             self.canvas.set_tooltip_text(None);
         }
         *self.gesture.borrow_mut() = Some(gesture);
@@ -4425,10 +4445,18 @@ impl State {
         self.canvas.queue_draw();
     }
 
-    /// Upload a frame for the canvas and hand it to the mini preview.
+    /// Upload a frame for the canvas and hand a card-sized preview to the mini
+    /// preview when its card is visible.
     fn show_frame(&self, pixels: &Arc<RgbaImage>) {
         let texture = texture_of(Arc::clone(pixels));
-        (self.canvas_changed.borrow())(&texture);
+        if (self.card_shown.borrow())() {
+            let card_texture = if pixels.width().max(pixels.height()) > 640 {
+                texture_of(captures_history::live_thumbnail(pixels))
+            } else {
+                texture.clone()
+            };
+            (self.canvas_changed.borrow())(&card_texture);
+        }
         *self.texture.borrow_mut() = Some(texture);
     }
 
@@ -4464,18 +4492,18 @@ impl State {
             self.canvas.set_tooltip_text(hint.as_deref());
         }
         if let Some(name) = cursor {
-            self.canvas.set_cursor_from_name(Some(name));
+            self.set_canvas_cursor(name);
             return;
         }
         let tool = self.tool.borrow().clone();
         if let Some(point) = point {
             if self.selected.borrow().is_some() && self.shape_body_hit(&tool, point).is_some() {
-                self.canvas.set_cursor_from_name(Some("move"));
+                self.set_canvas_cursor("move");
                 return;
             }
             // Shipping: Select shows `move` over any layer it can drag.
             if tool == "v" && self.select_hit(point).is_some() {
-                self.canvas.set_cursor_from_name(Some("move"));
+                self.set_canvas_cursor("move");
                 return;
             }
         }

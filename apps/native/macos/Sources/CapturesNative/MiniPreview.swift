@@ -2217,6 +2217,7 @@ final class MiniPreviewView: NSView {
     }
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
     deinit {
+        NotificationCenter.default.removeObserver(self)
         carryTimer?.invalidate()
         stopReorder()
     }

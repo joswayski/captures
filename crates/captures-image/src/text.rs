@@ -478,6 +478,8 @@ impl TextRenderer {
             return Err("Text ink exceeds the raster bounds limit.".into());
         }
         let mut pixels = RgbaImage::new(width as u32, height as u32);
+        let out_stride = width as usize * 4;
+        let out_raw = pixels.as_mut();
         for (key, x, y) in placements {
             let image = if outline_width.is_some() {
                 &outlines[&key]
@@ -486,51 +488,64 @@ impl TextRenderer {
             }
             .as_ref()
             .expect("rasterized above");
-            for row in 0..image.placement.height {
-                for column in 0..image.placement.width {
-                    let index = (row * image.placement.width + column) as usize;
-                    let mut rgba = match image.content {
-                        SwashContent::Mask => {
-                            let coverage = image.data[index];
+            let glyph_w = image.placement.width as usize;
+            let glyph_h = image.placement.height as usize;
+            let base_x = (x - left) as usize;
+            let base_y = (y - top) as usize;
+            let is_color_outline = matches!(image.source, swash::scale::Source::ColorOutline(_));
+            for row in 0..glyph_h {
+                let dst_row = &mut out_raw[(base_y + row) * out_stride + base_x * 4..];
+                match image.content {
+                    SwashContent::Mask => {
+                        let mask_row = &image.data[row * glyph_w..(row + 1) * glyph_w];
+                        for (column, &coverage) in mask_row.iter().enumerate() {
                             if coverage == 0 {
                                 continue;
                             }
-                            [style.color[0], style.color[1], style.color[2], coverage]
-                        }
-                        SwashContent::Color => {
-                            let color: [u8; 4] = image.data[index * 4..index * 4 + 4]
-                                .try_into()
-                                .expect("RGBA glyph");
-                            if color[3] == 0 {
-                                continue;
-                            }
-                            color
-                        }
-                        SwashContent::SubpixelMask => unreachable!("rejected above"),
-                    };
-                    // Swash COLR layers are flattened into premultiplied color;
-                    // its embedded PNG glyphs are straight RGBA. Normalize only
-                    // outlines before applying external opacity. Unpremultiplying
-                    // cannot recover the alpha precision lost by COLR's /256 blitter.
-                    if matches!(image.source, swash::scale::Source::ColorOutline(_)) {
-                        let alpha = u32::from(rgba[3]);
-                        for channel in &mut rgba[..3] {
-                            *channel = if alpha == 0 {
-                                0
-                            } else {
-                                ((u32::from(*channel) * 255 + alpha / 2) / alpha).min(255) as u8
-                            };
+                            let dst =
+                                Rgba::from_slice_mut(&mut dst_row[column * 4..column * 4 + 4]);
+                            dst.blend(&Rgba([
+                                style.color[0],
+                                style.color[1],
+                                style.color[2],
+                                coverage,
+                            ]));
                         }
                     }
-                    pixels
-                        .get_pixel_mut((x - left) as u32 + column, (y - top) as u32 + row)
-                        .blend(&Rgba(rgba));
+                    SwashContent::Color => {
+                        let color_row = &image.data[row * glyph_w * 4..(row + 1) * glyph_w * 4];
+                        for (column, color) in color_row.chunks_exact(4).enumerate() {
+                            let alpha = color[3];
+                            if alpha == 0 {
+                                continue;
+                            }
+                            let mut rgba = [color[0], color[1], color[2], alpha];
+                            // Swash COLR layers are flattened into premultiplied color;
+                            // its embedded PNG glyphs are straight RGBA. Normalize only
+                            // outlines before applying external opacity. Unpremultiplying
+                            // cannot recover the alpha precision lost by COLR's /256 blitter.
+                            if is_color_outline && alpha < 255 {
+                                let a = u32::from(alpha);
+                                for channel in &mut rgba[..3] {
+                                    *channel =
+                                        ((u32::from(*channel) * 255 + a / 2) / a).min(255) as u8;
+                                }
+                            }
+                            let dst =
+                                Rgba::from_slice_mut(&mut dst_row[column * 4..column * 4 + 4]);
+                            dst.blend(&Rgba(rgba));
+                        }
+                    }
+                    SwashContent::SubpixelMask => unreachable!("rejected above"),
                 }
             }
         }
         // Opacity belongs to the line, not to individual overlapping glyphs.
-        for pixel in pixels.pixels_mut() {
-            pixel[3] = ((u16::from(pixel[3]) * u16::from(style.color[3]) + 127) / 255) as u8;
+        if style.color[3] < 255 {
+            let opacity = u16::from(style.color[3]);
+            for pixel in pixels.as_mut().chunks_exact_mut(4) {
+                pixel[3] = ((u16::from(pixel[3]) * opacity + 127) / 255) as u8;
+            }
         }
         Ok(TextLine {
             advance: run.line_w,

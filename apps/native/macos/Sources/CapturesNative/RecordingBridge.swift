@@ -333,11 +333,13 @@ final class NativeRecordingSession {
 
     func start(generation: UInt64, excludeCapturesApp: Bool,
                gate: RecordingGenerationGate) throws -> NativeRecordingSnapshot {
-        try snapshot(request([
-            "operation": "start", "generation": generation,
-            "exclude_captures_app": excludeCapturesApp,
-        ], callback: recordingIsCurrent,
-           context: Unmanaged.passUnretained(gate).toOpaque()))
+        try withExtendedLifetime(gate) {
+            try snapshot(request([
+                "operation": "start", "generation": generation,
+                "exclude_captures_app": excludeCapturesApp,
+            ], callback: recordingIsCurrent,
+               context: Unmanaged.passUnretained(gate).toOpaque()))
+        }
     }
 
     func pause() throws -> NativeRecordingSnapshot {
@@ -347,11 +349,13 @@ final class NativeRecordingSession {
     func setMicrophoneMuted(_ muted: Bool, generation: UInt64,
                             excludeCapturesApp: Bool,
                             gate: RecordingGenerationGate) throws -> NativeRecordingSnapshot {
-        try snapshot(request([
-            "operation": "set_microphone_muted", "muted": muted,
-            "generation": generation, "exclude_captures_app": excludeCapturesApp,
-        ], callback: recordingIsCurrent,
-           context: Unmanaged.passUnretained(gate).toOpaque()))
+        try withExtendedLifetime(gate) {
+            try snapshot(request([
+                "operation": "set_microphone_muted", "muted": muted,
+                "generation": generation, "exclude_captures_app": excludeCapturesApp,
+            ], callback: recordingIsCurrent,
+               context: Unmanaged.passUnretained(gate).toOpaque()))
+        }
     }
 
     func restart() throws -> NativeRecordingSnapshot {

@@ -940,9 +940,15 @@ fn convert(src: &RgbaImage, (x, y, w, h): (u32, u32, u32, u32)) -> Vec<u8> {
                 .chunks_exact_mut(4)
                 .zip(raw[start..start + row_bytes].chunks_exact(4))
             {
-                let a = u32::from(s[3]);
-                let pm = |c: u8| ((u32::from(c) * a + 127) / 255) as u8;
-                d.copy_from_slice(&[pm(s[2]), pm(s[1]), pm(s[0]), s[3]]);
+                match s[3] {
+                    255 => d.copy_from_slice(&[s[2], s[1], s[0], 255]),
+                    0 => d.copy_from_slice(&[0, 0, 0, 0]),
+                    alpha => {
+                        let a = u32::from(alpha);
+                        let pm = |c: u8| ((u32::from(c) * a + 127) / 255) as u8;
+                        d.copy_from_slice(&[pm(s[2]), pm(s[1]), pm(s[0]), alpha]);
+                    }
+                }
             }
         }
     };

@@ -329,6 +329,10 @@ enum EditorLayerThumbnails {
         cache[dataURL] = image
         return image
     }
+
+    static func clear() {
+        cache.removeAll()
+    }
 }
 
 class EditorViewportGestureView: NSView {
@@ -1114,7 +1118,7 @@ final class EditorSelectionOverlay: EditorViewportGestureView {
     }
     private func applyCursor(at point: CGPoint?) {
         if let cursor = cursor(at: point) {
-            appliedCursor = cursor; cursor.set()
+            if appliedCursor !== cursor { appliedCursor = cursor; cursor.set() }
         } else if appliedCursor != nil {
             appliedCursor = nil
             // Hand back to the tool's own cursor: crosshair for shape tools.
@@ -2142,6 +2146,7 @@ final class ScreenshotEditorController: NSObject, NSWindowDelegate, NSTableViewD
     private var comparisonWork: DispatchWorkItem?
     private var comparisonFailure: String?
     private(set) var comparisonDismissed = false
+    private var cachedCompareBadgesKey: (UInt64?, UInt64?, Bool)?
     private(set) var compareView: CompressionCompareView!
     private var historyRoot = ""
     private var captureMode = "region"
@@ -2491,6 +2496,7 @@ final class ScreenshotEditorController: NSObject, NSWindowDelegate, NSTableViewD
             backgroundSwatches?.deactivate(); queuedBackground = nil
             copyInFlight = false; pendingSaveAfterCopy = false; saveInFlight = false
             state.close(); editedImage = nil; invalidateOutput(); preview.image = nil
+            EditorLayerThumbnails.clear()
             estimateWork?.cancel(); estimateWork = nil; estimateGeneration += 1
             comparisonWork?.cancel(); comparisonWork = nil; comparisonGeneration += 1
             window.orderOut(nil); publishPresence(); return true
@@ -5488,6 +5494,7 @@ final class ScreenshotEditorController: NSObject, NSWindowDelegate, NSTableViewD
         comparisonDismissed = true
         comparisonWork?.cancel(); comparisonWork = nil
         comparisonGeneration += 1; comparisonPending = false
+        comparisonOutput = nil
         updateExportLayout()
         publishComparison()
     }
@@ -5498,14 +5505,21 @@ final class ScreenshotEditorController: NSObject, NSWindowDelegate, NSTableViewD
         guard let compareView else { return }
         let suppressed = inlineTextInput != nil || drawingPreviewInFlight || drawingPreviewPending != nil
         compareView.isHidden = !comparisonVisible || suppressed || editedImage == nil
-        guard !compareView.isHidden else { return }
+        if compareView.isHidden {
+            compareView.afterImage = nil
+            return
+        }
         compareView.mediaRect = compareView.convert(presentedImageRect, from: viewportInput)
         compareView.afterImage = comparisonOutput?.image
         compareView.processing = comparisonPending
         compareView.failureMessage = comparisonFailure
-        compareView.badges = CompressionCompareCopy.badges(
-            before: estimate?.baselineBytes, after: comparisonOutput.map { UInt64($0.length) },
-            processing: comparisonPending)
+        let before = estimate?.baselineBytes
+        let after = comparisonOutput.map { UInt64($0.length) }
+        if cachedCompareBadgesKey.map({ $0.0 == before && $0.1 == after && $0.2 == comparisonPending }) != true {
+            cachedCompareBadgesKey = (before, after, comparisonPending)
+            compareView.badges = CompressionCompareCopy.badges(
+                before: before, after: after, processing: comparisonPending)
+        }
         let drawing = sectionControl?.selectedSegment == Section.draw
         compareView.stripEnabled = !drawing && !cropActive
         compareView.afterHint = drawing ? CompressionCompareCopy.copy.afterHint : nil

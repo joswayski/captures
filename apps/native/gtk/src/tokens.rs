@@ -27,14 +27,20 @@ pub struct Tokens {
 }
 
 impl Tokens {
-    /// The `{appearance}-{theme}` variant, such as `light-mustard`.
-    pub fn variant(appearance: &str, theme: &str) -> Tokens {
+    /// The `{appearance}-{theme}` variant as a shared handle, avoiding
+    /// deep-cloning the token maps on every paint.
+    pub fn shared(appearance: &str, theme: &str) -> std::rc::Rc<Tokens> {
         thread_local! {
             // Parsed once: Preferences' theme swatches ask for a variant in
             // their draw functions.
-            static ALL: BTreeMap<String, Tokens> =
-                serde_json::from_str(include_str!("../resources/tokens.json"))
-                    .expect("build-generated tokens");
+            static ALL: BTreeMap<String, std::rc::Rc<Tokens>> =
+                serde_json::from_str::<BTreeMap<String, Tokens>>(include_str!(
+                    "../resources/tokens.json"
+                ))
+                .expect("build-generated tokens")
+                .into_iter()
+                .map(|(k, v)| (k, std::rc::Rc::new(v)))
+                .collect();
         }
         ALL.with(|all| {
             all.get(&format!("{appearance}-{theme}"))
@@ -42,6 +48,11 @@ impl Tokens {
                 .expect("mustard tokens")
                 .clone()
         })
+    }
+
+    /// The `{appearance}-{theme}` variant, such as `light-mustard`.
+    pub fn variant(appearance: &str, theme: &str) -> Tokens {
+        (*Self::shared(appearance, theme)).clone()
     }
 
     /// The look `settings` asks for: `appearance` (`light` or `dark`, with

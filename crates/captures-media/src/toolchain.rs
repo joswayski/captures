@@ -567,10 +567,17 @@ impl MediaToolchain {
                 let _ = err.join();
                 return Err(MediaToolError::Cancelled);
             }
-            if let Some(status) = child.try_wait()? {
-                break status;
+            match child.try_wait() {
+                Ok(Some(status)) => break status,
+                Ok(None) => exit_poll.wait(),
+                Err(error) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = out.join();
+                    let _ = err.join();
+                    return Err(error.into());
+                }
             }
-            exit_poll.wait();
         };
         let stdout = out
             .join()
@@ -762,14 +769,22 @@ impl MediaToolchain {
         let has_external_system_audio = segments
             .iter()
             .any(|segment| segment.system_audio_path.is_some());
-        let has_missing_system_audio = if audio.system_audio && !has_external_system_audio {
-            segments.iter().try_fold(false, |missing, segment| {
-                self.probe_with_cancel(&segment.video_path, cancel)
-                    .map(|probe| missing || !probe.has_audio)
-            })?
+        let probed_has_audio = if audio.system_audio && !has_external_system_audio {
+            Some(
+                segments
+                    .iter()
+                    .map(|segment| {
+                        self.probe_with_cancel(&segment.video_path, cancel)
+                            .map(|probe| probe.has_audio)
+                    })
+                    .collect::<Result<Vec<_>, _>>()?,
+            )
         } else {
-            false
+            None
         };
+        let has_missing_system_audio = probed_has_audio
+            .as_ref()
+            .is_some_and(|flags| flags.iter().any(|&has_audio| !has_audio));
         if !audio.microphone_audio && !has_external_system_audio && !has_missing_system_audio {
             let paths = segments
                 .iter()
@@ -784,7 +799,8 @@ impl MediaToolchain {
         let result = (|| {
             for (index, segment) in segments.iter().enumerate() {
                 let path = temporary_output_path(destination, &format!("normalized-{index}"));
-                self.normalize_recording_segment(segment, &path, audio, cancel)?;
+                let cached_has_audio = probed_has_audio.as_ref().map(|flags| flags[index]);
+                self.normalize_recording_segment(segment, &path, audio, cached_has_audio, cancel)?;
                 normalized.push(path);
             }
             // A single normalized segment is already the finished recording:
@@ -806,12 +822,20 @@ impl MediaToolchain {
         segment: &RecordingSegmentInput,
         destination: &Path,
         audio: RecordingAudioLayout,
+        cached_has_audio: Option<bool>,
         cancel: &CancelToken,
     ) -> Result<(), MediaToolError> {
-        let embedded_system_audio = audio.system_audio
-            && self
-                .probe_with_cancel(&segment.video_path, cancel)?
-                .has_audio;
+        let embedded_system_audio = if audio.system_audio {
+            match cached_has_audio {
+                Some(has_audio) => has_audio,
+                None => {
+                    self.probe_with_cancel(&segment.video_path, cancel)?
+                        .has_audio
+                }
+            }
+        } else {
+            false
+        };
         let mut command = media_command(&self.ffmpeg);
         command.args(["-hide_banner", "-loglevel", "error", "-y", "-i"]);
         command.arg(&segment.video_path);
@@ -1661,30 +1685,83 @@ impl MediaToolchain {
         let scratch = tempfile::Builder::new()
             .prefix("captures-export-estimate-")
             .tempdir()?;
-        let mut sampled_bytes = 0_u64;
-        let mut sampled_ms = 0_u64;
-        for (index, (start_ms, window_ms)) in windows.into_iter().enumerate() {
-            if cancel.is_cancelled() {
-                return Err(MediaToolError::Cancelled);
+        let (sampled_bytes, sampled_ms) = if windows.len() <= 1 {
+            let mut sampled_bytes = 0_u64;
+            let mut sampled_ms = 0_u64;
+            for (index, (start_ms, window_ms)) in windows.into_iter().enumerate() {
+                if cancel.is_cancelled() {
+                    return Err(MediaToolError::Cancelled);
+                }
+                let mut sample_edit = edit.clone();
+                sample_edit.trim_start_ms = start_ms;
+                sample_edit.trim_end_ms = Some(start_ms + window_ms);
+                let sample_spec = sampled_export_spec(spec, window_ms, trimmed_ms);
+                let destination = scratch.path().join(format!("sample-{index}.{extension}"));
+                // Reuse the probe from above instead of running ffprobe per sample.
+                let outcome = self.export_with_probe(
+                    input,
+                    &destination,
+                    &probe,
+                    &sample_edit,
+                    &sample_spec,
+                    cancel,
+                    |_| {},
+                )?;
+                sampled_bytes = sampled_bytes.saturating_add(outcome.size_bytes);
+                sampled_ms = sampled_ms.saturating_add(window_ms);
             }
-            let mut sample_edit = edit.clone();
-            sample_edit.trim_start_ms = start_ms;
-            sample_edit.trim_end_ms = Some(start_ms + window_ms);
-            let sample_spec = sampled_export_spec(spec, window_ms, trimmed_ms);
-            let destination = scratch.path().join(format!("sample-{index}.{extension}"));
-            // Reuse the probe from above instead of running ffprobe per sample.
-            let outcome = self.export_with_probe(
-                input,
-                &destination,
-                &probe,
-                &sample_edit,
-                &sample_spec,
-                cancel,
-                |_| {},
-            )?;
-            sampled_bytes = sampled_bytes.saturating_add(outcome.size_bytes);
-            sampled_ms = sampled_ms.saturating_add(window_ms);
-        }
+            (sampled_bytes, sampled_ms)
+        } else {
+            let probe_ref = &probe;
+            let scratch_path = scratch.path();
+            let results: Vec<Result<(u64, u64), MediaToolError>> = thread::scope(|scope| {
+                let handles: Vec<_> = windows
+                    .into_iter()
+                    .enumerate()
+                    .map(|(index, (start_ms, window_ms))| {
+                        scope.spawn(move || {
+                            if cancel.is_cancelled() {
+                                return Err(MediaToolError::Cancelled);
+                            }
+                            let mut sample_edit = edit.clone();
+                            sample_edit.trim_start_ms = start_ms;
+                            sample_edit.trim_end_ms = Some(start_ms + window_ms);
+                            let sample_spec = sampled_export_spec(spec, window_ms, trimmed_ms);
+                            let destination =
+                                scratch_path.join(format!("sample-{index}.{extension}"));
+                            let outcome = self.export_with_probe(
+                                input,
+                                &destination,
+                                probe_ref,
+                                &sample_edit,
+                                &sample_spec,
+                                cancel,
+                                |_| {},
+                            )?;
+                            Ok((outcome.size_bytes, window_ms))
+                        })
+                    })
+                    .collect();
+                handles
+                    .into_iter()
+                    .map(|handle| {
+                        handle.join().unwrap_or_else(|_| {
+                            Err(MediaToolError::Process(
+                                "export estimate worker panicked".to_owned(),
+                            ))
+                        })
+                    })
+                    .collect()
+            });
+            let mut sampled_bytes = 0_u64;
+            let mut sampled_ms = 0_u64;
+            for result in results {
+                let (bytes, ms) = result?;
+                sampled_bytes = sampled_bytes.saturating_add(bytes);
+                sampled_ms = sampled_ms.saturating_add(ms);
+            }
+            (sampled_bytes, sampled_ms)
+        };
         Ok(ExportEstimate {
             size_bytes: extrapolate_sampled_size(sampled_bytes, sampled_ms, trimmed_ms),
             exact,
@@ -2041,8 +2118,7 @@ impl MediaToolchain {
             ));
         };
         let mut stderr_reader = Some(thread::spawn(move || {
-            let mut bytes = Vec::new();
-            stderr.read_to_end(&mut bytes).map(|_| bytes)
+            read_bounded_diagnostics(&mut stderr, PLAYBACK_MAX_DIAGNOSTIC_BYTES)
         }));
         let frame_size = usize::try_from(width)
             .ok()
@@ -2054,19 +2130,56 @@ impl MediaToolchain {
             .and_then(|pixels| pixels.checked_mul(3))
             .map(|size| size / 2)
             .ok_or(MediaToolError::IncompleteMetadata)?;
-        let mut frame = vec![0_u8; frame_size];
+        let (frame_tx, frame_rx) =
+            std::sync::mpsc::sync_channel::<Result<Vec<u8>, MediaToolError>>(2);
+        let (recycle_tx, recycle_rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(2);
+        let _ = recycle_tx.send(vec![0_u8; frame_size]);
+        let _ = recycle_tx.send(vec![0_u8; frame_size]);
+        let reader_cancel = cancel.clone();
+        let mut frame_reader = Some(thread::spawn(move || {
+            while let Ok(mut buf) = recycle_rx.recv() {
+                if reader_cancel.is_cancelled() {
+                    break;
+                }
+                match read_complete_frame(&mut stdout, &mut buf) {
+                    Ok(true) => {
+                        if frame_tx.send(Ok(buf)).is_err() {
+                            break;
+                        }
+                    }
+                    Ok(false) => break,
+                    Err(error) => {
+                        let _ = frame_tx.send(Err(error.into()));
+                        break;
+                    }
+                }
+            }
+        }));
         let mut frame_index = 0_u64;
         let result = (|| -> Result<(), MediaToolError> {
-            while read_complete_frame(&mut stdout, &mut frame)? {
+            loop {
                 if cancel.is_cancelled() {
                     return Err(MediaToolError::Cancelled);
                 }
-                let timestamp_ms =
-                    frame_index.saturating_mul(1_000) / u64::from(attempt.frames_per_second);
-                writer
-                    .encode_i420(&frame, timestamp_ms)
-                    .map_err(|error| MediaToolError::Process(error.to_string()))?;
-                frame_index = frame_index.saturating_add(1);
+                match frame_rx.recv_timeout(Duration::from_millis(50)) {
+                    Ok(Ok(frame)) => {
+                        let timestamp_ms = frame_index.saturating_mul(1_000)
+                            / u64::from(attempt.frames_per_second);
+                        let encode_result = writer
+                            .encode_i420(&frame, timestamp_ms)
+                            .map_err(|error| MediaToolError::Process(error.to_string()));
+                        let _ = recycle_tx.try_send(frame);
+                        encode_result?;
+                        frame_index = frame_index.saturating_add(1);
+                    }
+                    Ok(Err(error)) => return Err(error),
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                }
+            }
+            drop(recycle_tx);
+            if let Some(reader) = frame_reader.take() {
+                let _ = reader.join();
             }
             let status = child.wait()?;
             let stderr = stderr_reader
@@ -2087,8 +2200,12 @@ impl MediaToolchain {
             Ok(())
         })();
         if result.is_err() {
+            drop(frame_rx);
             let _ = child.kill();
             let _ = child.wait();
+            if let Some(reader) = frame_reader.take() {
+                let _ = reader.join();
+            }
             if let Some(stderr_reader) = stderr_reader.take() {
                 let _ = stderr_reader.join();
             }
@@ -2963,13 +3080,21 @@ fn run_command(
             let _ = stderr_reader.join();
             return Err(MediaToolError::Cancelled);
         }
-        if let Some(status) = child.try_wait()? {
-            let stderr = stderr_reader.join().map_err(|_| {
-                MediaToolError::Process("media tool error reader panicked".to_owned())
-            })??;
-            return complete_child(status, &stderr);
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                let stderr = stderr_reader.join().map_err(|_| {
+                    MediaToolError::Process("media tool error reader panicked".to_owned())
+                })??;
+                return complete_child(status, &stderr);
+            }
+            Ok(None) => exit_poll.wait(),
+            Err(error) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = stderr_reader.join();
+                return Err(error.into());
+            }
         }
-        exit_poll.wait();
     }
 }
 

@@ -1881,7 +1881,7 @@ impl Pile {
         snapshot.push_rounded_clip(&gsk::RoundedRect::from_rect(bounds, 12.));
         // The media palette's fixed fill, so the card's edge stays opaque.
         snapshot.append_color(
-            &Tokens::variant("dark", "mustard").rgba("glass-strong-solid"),
+            &Tokens::shared("dark", "mustard").rgba("glass-strong-solid"),
             &bounds,
         );
         gtk::WidgetPaintable::new(Some(root)).snapshot(

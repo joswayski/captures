@@ -352,10 +352,8 @@ fn place_on_x11(state: &Rc<State>) {
         });
         let (weak, pinned) = (Rc::downgrade(&state), surface.downgrade());
         if let Some(placer) = state.placer.as_ref() {
-            placer.watch_managed(&surface, move || {
-                if let (Some(state), Some(surface)) = (weak.upgrade(), pinned.upgrade())
-                    && let Some(placer) = state.placer.as_ref()
-                {
+            placer.watch_managed(&surface, move |placer| {
+                if let (Some(state), Some(surface)) = (weak.upgrade(), pinned.upgrade()) {
                     placer.pin(&surface);
                     // The window manager may have placed it on its own.
                     state.place(&surface, false);
@@ -1394,11 +1392,11 @@ impl State {
         glib::spawn_future_local(async move {
             let pixbuf = gio::spawn_blocking(move || {
                 ["preview.png", "capture.png"].iter().find_map(|name| {
-                    let width = (pile::CARD_WIDTH * 2.) as i32;
+                    let max_side = (pile::CARD_WIDTH * 2.) as i32;
                     gdk::gdk_pixbuf::Pixbuf::from_file_at_scale(
                         directory.join(name),
-                        width,
-                        -1,
+                        max_side,
+                        max_side,
                         true,
                     )
                     .ok()
@@ -1583,6 +1581,14 @@ struct EditControl {
     wake: RefCell<Option<glib::SourceId>>,
 }
 
+impl Drop for EditControl {
+    fn drop(&mut self) {
+        if let Some(source) = self.wake.get_mut().take() {
+            source.remove();
+        }
+    }
+}
+
 impl EditControl {
     fn new(active: bool) -> Self {
         let button = gtk::Button::new();
@@ -1626,24 +1632,36 @@ impl EditControl {
         };
         // Hover and keyboard focus show the action on a present pill.
         let motion = gtk::EventControllerMotion::new();
-        let stack = control.label.clone();
-        motion.connect_enter(move |_, _, _| stack.set_visible_child_name("hover"));
-        let (stack, button) = (control.label.clone(), control.button.clone());
+        let stack = control.label.downgrade();
+        motion.connect_enter(move |_, _, _| {
+            if let Some(stack) = stack.upgrade() {
+                stack.set_visible_child_name("hover");
+            }
+        });
+        let (stack, button) = (control.label.downgrade(), control.button.downgrade());
         motion.connect_leave(move |_| {
-            if !button.has_visible_focus() {
+            if let (Some(stack), Some(button)) = (stack.upgrade(), button.upgrade())
+                && !button.has_visible_focus()
+            {
                 stack.set_visible_child_name("rest");
             }
         });
         control.button.add_controller(motion);
         let focus = gtk::EventControllerFocus::new();
-        let (stack, button) = (control.label.clone(), control.button.clone());
+        let (stack, button) = (control.label.downgrade(), control.button.downgrade());
         focus.connect_enter(move |_| {
-            if button.has_visible_focus() {
+            if let (Some(stack), Some(button)) = (stack.upgrade(), button.upgrade())
+                && button.has_visible_focus()
+            {
                 stack.set_visible_child_name("hover");
             }
         });
-        let stack = control.label.clone();
-        focus.connect_leave(move |_| stack.set_visible_child_name("rest"));
+        let stack = control.label.downgrade();
+        focus.connect_leave(move |_| {
+            if let Some(stack) = stack.upgrade() {
+                stack.set_visible_child_name("rest");
+            }
+        });
         control.button.add_controller(focus);
         control
     }

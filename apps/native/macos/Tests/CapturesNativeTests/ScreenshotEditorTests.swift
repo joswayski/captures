@@ -7727,9 +7727,9 @@ final class ScreenshotEditorTests: XCTestCase {
         controller.textDidChange(Notification(name: NSText.didChangeNotification, object: staged))
         XCTAssertEqual(worker.requests.last?["operation"] as? String, "edit_text", "text applies live")
         var accepted: Bool?
-        controller.present(artifact: artifact(id: "other"), historyRoot: "/native/History") {
+        controller.present(artifact: artifact(id: "other"), historyRoot: "/native/History", completion: {
             accepted = $0
-        }
+        })
         XCTAssertEqual(accepted, false, "an in-flight text edit refuses another capture")
         XCTAssertEqual(worker.openArtifactIDs, ["shot"])
         XCTAssertEqual(controller.state.artifactID, "shot")
@@ -7737,9 +7737,9 @@ final class ScreenshotEditorTests: XCTestCase {
         worker.completePending(with: snapshot(id: "shot", unsaved: true,
             layers: [textLayer(id: "copy", text: "pending, not in the document")]))
         worker.deferRequests = false
-        controller.present(artifact: artifact(id: "shot"), historyRoot: "/native/History") {
+        controller.present(artifact: artifact(id: "shot"), historyRoot: "/native/History", completion: {
             accepted = $0
-        }
+        })
         XCTAssertEqual(accepted, true, "same-ID focus keeps the edited text")
         XCTAssertEqual(staged.string, "pending, not in the document")
         XCTAssertEqual(worker.openArtifactIDs, ["shot"], "same-ID focus does not reload")
@@ -7748,9 +7748,9 @@ final class ScreenshotEditorTests: XCTestCase {
         // The fake opens whatever `snapshot` holds, so it must be the new capture.
         worker.snapshot = snapshot(id: "other")
         accepted = nil
-        controller.present(artifact: artifact(id: "other"), historyRoot: "/native/History") {
+        controller.present(artifact: artifact(id: "other"), historyRoot: "/native/History", completion: {
             accepted = $0
-        }
+        })
         XCTAssertEqual(accepted, true, "an accepted, unsaved edit no longer blocks another capture")
         XCTAssertEqual(worker.autosaves, 1, "the replaced capture's edit is written to its draft first")
         XCTAssertEqual(worker.openArtifactIDs, ["shot", "other"])
@@ -7772,9 +7772,9 @@ final class ScreenshotEditorTests: XCTestCase {
         inline.drawOverlay.begin(at: point); inline.drawOverlay.end(at: point)
         let input = try textView("Edit text on canvas", in: inline.root)
         input.string = "in-progress input"
-        inline.present(artifact: artifact(id: "other"), historyRoot: "/native/History") {
+        inline.present(artifact: artifact(id: "other"), historyRoot: "/native/History", completion: {
             accepted = $0
-        }
+        })
         XCTAssertEqual(accepted, false)
         XCTAssertEqual(inlineWorker.openArtifactIDs, ["shot"])
         XCTAssertEqual(inline.state.artifactID, "shot")
@@ -10651,7 +10651,7 @@ extension ScreenshotEditorTests {
         // Its card's "Show in editor" reveals this editor; reopening on the
         // dragged capture alone would take the other card out of the editor.
         var revealed: Bool?
-        controller.present(artifact: artifact(id: "other"), historyRoot: fixture.history.path) { revealed = $0 }
+        controller.present(artifact: artifact(id: "other"), historyRoot: fixture.history.path, completion: { revealed = $0 })
         XCTAssertEqual(revealed, true)
         XCTAssertEqual(controller.state.artifactID, fixture.id)
         XCTAssertEqual(controller.state.snapshot?.layers.count, 3)

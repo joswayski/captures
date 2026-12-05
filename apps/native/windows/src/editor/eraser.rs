@@ -181,70 +181,73 @@ impl Editor {
                     radiusX: radius,
                     radiusY: radius,
                 })?;
-            dc.PushLayer(
-                &D2D1_LAYER_PARAMETERS1 {
-                    contentBounds: frame,
-                    geometricMask: std::mem::ManuallyDrop::new(Some(shape.cast()?)),
-                    maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
-                    maskTransform: windows_numerics::Matrix3x2::identity(),
-                    opacity: 1.,
-                    ..Default::default()
-                },
-                None,
-            );
-            // `background-size: 16px` of 45° wedges: 8 px squares.
-            gfx::fill(dc, frame, t.color("canvas-checker-b"))?;
-            let a = gfx::brush(dc, t.color("canvas-checker-a"))?;
-            let cell = draw_preview::CHECKER as f32;
-            let (columns, rows) = ((r.w / cell).ceil() as i32, (r.h / cell).ceil() as i32);
-            for row in 0..rows {
-                for column in (row % 2..columns).step_by(2) {
-                    let (x, y) = (r.x + column as f32 * cell, r.y + row as f32 * cell);
-                    dc.FillRectangle(&rect(x, y, x + cell, y + cell), &a);
+            let mut layer = D2D1_LAYER_PARAMETERS1 {
+                contentBounds: frame,
+                geometricMask: std::mem::ManuallyDrop::new(Some(shape.cast()?)),
+                maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                maskTransform: windows_numerics::Matrix3x2::identity(),
+                opacity: 1.,
+                ..Default::default()
+            };
+            dc.PushLayer(&layer, None);
+            let drawn = (|| -> Result<()> {
+                // `background-size: 16px` of 45° wedges: 8 px squares.
+                gfx::fill(dc, frame, t.color("canvas-checker-b"))?;
+                let a = gfx::brush(dc, t.color("canvas-checker-a"))?;
+                let cell = draw_preview::CHECKER as f32;
+                let (columns, rows) = ((r.w / cell).ceil() as i32, (r.h / cell).ceil() as i32);
+                for row in 0..rows {
+                    for column in (row % 2..columns).step_by(2) {
+                        let (x, y) = (r.x + column as f32 * cell, r.y + row as f32 * cell);
+                        dc.FillRectangle(&rect(x, y, x + cell, y + cell), &a);
+                    }
                 }
-            }
-            if let Some(dab) = preview.brush {
-                let (w, h) = (f64::from(r.w) - 2., f64::from(r.h) - 2.);
-                let (scale, left, top) = draw_preview::fit(w, h);
-                let x = r.x + 1. + (left + dab.center.x * scale) as f32;
-                let y = r.y + 1. + (top + dab.center.y * scale) as f32;
-                let radius = (dab.radius * scale) as f32;
-                let solid = t.color("solid");
-                let stop = |position: f32, a: f32| D2D1_GRADIENT_STOP {
-                    position,
-                    color: D2D1_COLOR_F {
-                        a: solid.a * a,
-                        ..solid
-                    },
-                };
-                let stops = [stop(0., 1.), stop(dab.hard_stop as f32, 1.), stop(1., 0.)];
-                let target: &ID2D1RenderTarget = dc;
-                let collection = target.CreateGradientStopCollection(
-                    &stops,
-                    D2D1_GAMMA_2_2,
-                    D2D1_EXTEND_MODE_CLAMP,
-                )?;
-                let centre = Vector2 { X: x, Y: y };
-                let fill = target.CreateRadialGradientBrush(
-                    &D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES {
-                        center: centre,
-                        gradientOriginOffset: Vector2::default(),
-                        radiusX: radius,
-                        radiusY: radius,
-                    },
-                    None,
-                    &collection,
-                )?;
-                dc.FillEllipse(
-                    &D2D1_ELLIPSE {
-                        point: centre,
-                        radiusX: radius,
-                        radiusY: radius,
-                    },
-                    &fill,
-                );
-            }
+                if let Some(dab) = preview.brush {
+                    let (w, h) = (f64::from(r.w) - 2., f64::from(r.h) - 2.);
+                    let (scale, left, top) = draw_preview::fit(w, h);
+                    let x = r.x + 1. + (left + dab.center.x * scale) as f32;
+                    let y = r.y + 1. + (top + dab.center.y * scale) as f32;
+                    let radius = (dab.radius * scale) as f32;
+                    let solid = t.color("solid");
+                    let stop = |position: f32, a: f32| D2D1_GRADIENT_STOP {
+                        position,
+                        color: D2D1_COLOR_F {
+                            a: solid.a * a,
+                            ..solid
+                        },
+                    };
+                    let stops = [stop(0., 1.), stop(dab.hard_stop as f32, 1.), stop(1., 0.)];
+                    let target: &ID2D1RenderTarget = dc;
+                    let collection = target.CreateGradientStopCollection(
+                        &stops,
+                        D2D1_GAMMA_2_2,
+                        D2D1_EXTEND_MODE_CLAMP,
+                    )?;
+                    let centre = Vector2 { X: x, Y: y };
+                    let fill = target.CreateRadialGradientBrush(
+                        &D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES {
+                            center: centre,
+                            gradientOriginOffset: Vector2::default(),
+                            radiusX: radius,
+                            radiusY: radius,
+                        },
+                        None,
+                        &collection,
+                    )?;
+                    dc.FillEllipse(
+                        &D2D1_ELLIPSE {
+                            point: centre,
+                            radiusX: radius,
+                            radiusY: radius,
+                        },
+                        &fill,
+                    );
+                }
+                Ok(())
+            })();
             dc.PopLayer();
+            std::mem::ManuallyDrop::drop(&mut layer.geometricMask);
+            drawn?;
         }
         gfx::border(dc, frame, radius, 1., t.color("border-subtle"))
     }

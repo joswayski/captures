@@ -112,36 +112,47 @@ pub fn resize_for_export(
             image::imageops::FilterType::Lanczos3,
         )));
     }
-    let premultiplied = image::Rgba32FImage::from_fn(image.width(), image.height(), |x, y| {
-        let pixel = image.get_pixel(x, y);
-        let alpha = f32::from(pixel[3]) / 255.;
-        image::Rgba([
-            f32::from(pixel[0]) / 255. * alpha,
-            f32::from(pixel[1]) / 255. * alpha,
-            f32::from(pixel[2]) / 255. * alpha,
-            alpha,
-        ])
-    });
+    let src = image.as_raw();
+    let mut premultiplied_raw = vec![0.0_f32; src.len()];
+    const INV_255: f32 = 1.0 / 255.0;
+    for (pixel, out) in src
+        .chunks_exact(4)
+        .zip(premultiplied_raw.chunks_exact_mut(4))
+    {
+        let alpha = f32::from(pixel[3]) * INV_255;
+        let factor = INV_255 * alpha;
+        out[0] = f32::from(pixel[0]) * factor;
+        out[1] = f32::from(pixel[1]) * factor;
+        out[2] = f32::from(pixel[2]) * factor;
+        out[3] = alpha;
+    }
+    let premultiplied =
+        image::Rgba32FImage::from_raw(image.width(), image.height(), premultiplied_raw)
+            .expect("premultiplied buffer matches source dimensions");
     let resized = image::imageops::resize(
         &premultiplied,
         width,
         height,
         image::imageops::FilterType::Lanczos3,
     );
-    Ok(Cow::Owned(RgbaImage::from_fn(width, height, |x, y| {
-        let pixel = resized.get_pixel(x, y);
+    let resized_raw = resized.as_raw();
+    let mut out_raw = vec![0_u8; resized_raw.len()];
+    for (pixel, out) in resized_raw.chunks_exact(4).zip(out_raw.chunks_exact_mut(4)) {
         let alpha = pixel[3].clamp(0., 1.);
         let alpha_byte = (alpha * 255.).round() as u8;
         if alpha_byte == 0 {
-            return image::Rgba([0, 0, 0, 0]);
+            continue;
         }
-        image::Rgba([
-            (pixel[0].clamp(0., alpha) / alpha * 255.).round() as u8,
-            (pixel[1].clamp(0., alpha) / alpha * 255.).round() as u8,
-            (pixel[2].clamp(0., alpha) / alpha * 255.).round() as u8,
-            alpha_byte,
-        ])
-    })))
+        let inv_alpha = 255. / alpha;
+        out[0] = (pixel[0].clamp(0., alpha) * inv_alpha).round() as u8;
+        out[1] = (pixel[1].clamp(0., alpha) * inv_alpha).round() as u8;
+        out[2] = (pixel[2].clamp(0., alpha) * inv_alpha).round() as u8;
+        out[3] = alpha_byte;
+    }
+    Ok(Cow::Owned(
+        RgbaImage::from_raw(width, height, out_raw)
+            .expect("resized buffer matches output dimensions"),
+    ))
 }
 
 pub fn encode_export(image: &RgbaImage, options: ExportOptions) -> Result<Vec<u8>, String> {

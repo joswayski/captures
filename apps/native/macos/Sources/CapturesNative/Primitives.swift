@@ -314,7 +314,10 @@ final class ClosurePopUpButton: NSPopUpButton {
 
     deinit {
         if let listboxMonitor { NSEvent.removeMonitor(listboxMonitor) }
-        listboxWindow?.orderOut(nil)
+        if let panel = listboxWindow {
+            panel.parent?.removeChildWindow(panel)
+            panel.orderOut(nil)
+        }
     }
 
     override func viewDidMoveToWindow() {
@@ -463,10 +466,6 @@ final class ClosurePopUpButton: NSPopUpButton {
             }
             return event
         }
-    }
-
-    deinit {
-        if let listboxMonitor { NSEvent.removeMonitor(listboxMonitor) }
     }
 
     func closeListbox() {

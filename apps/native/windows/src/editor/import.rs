@@ -662,18 +662,17 @@ pub(super) fn hint_bloom(
             point(cx + across.0 * reach, cy + across.1 * reach),
         )?;
         let mask: ID2D1Brush = mask.cast()?;
-        dc.PushLayer(
-            &D2D1_LAYER_PARAMETERS1 {
-                contentBounds: r,
-                opacity: 1.,
-                opacityBrush: std::mem::ManuallyDrop::new(Some(mask)),
-                maskTransform: windows_numerics::Matrix3x2::identity(),
-                ..Default::default()
-            },
-            None,
-        );
+        let mut layer = D2D1_LAYER_PARAMETERS1 {
+            contentBounds: r,
+            opacity: 1.,
+            opacityBrush: std::mem::ManuallyDrop::new(Some(mask)),
+            maskTransform: windows_numerics::Matrix3x2::identity(),
+            ..Default::default()
+        };
+        dc.PushLayer(&layer, None);
         dc.FillRectangle(&r, &brush);
         dc.PopLayer();
+        std::mem::ManuallyDrop::drop(&mut layer.opacityBrush);
     }
     Ok(())
 }

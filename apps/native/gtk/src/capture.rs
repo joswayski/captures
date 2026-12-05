@@ -289,13 +289,15 @@ pub(crate) async fn copy_image(path: std::path::PathBuf) -> Result<Option<u64>, 
                 let image = image::open(&path).map_err(|e| e.to_string())?.into_rgba8();
                 let mut clipboard = arboard::Clipboard::new().map_err(|e| e.to_string())?;
                 let _ = send.send(Step::Holding);
+                let width = image.width() as usize;
+                let height = image.height() as usize;
                 clipboard
                     .set()
                     .wait()
                     .image(arboard::ImageData {
-                        width: image.width() as usize,
-                        height: image.height() as usize,
-                        bytes: std::borrow::Cow::Borrowed(image.as_raw()),
+                        width,
+                        height,
+                        bytes: std::borrow::Cow::Owned(image.into_raw()),
                     })
                     .map_err(|e| format!("Could not copy image: {e}"))
             })();

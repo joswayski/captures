@@ -183,7 +183,7 @@ impl HardwareEncoder {
             gpu,
             mft,
             mux: Mux::new(output_path, output, frame_rate),
-            overlay: overlay.then(|| OverlayCanvas::new(output)),
+            overlay: overlay.then(OverlayCanvas::new),
             frame_rate,
             inputs: 0,
             outputs: 0,
@@ -511,14 +511,12 @@ impl Gpu {
             .then(|| pointer.cursor_image())
             .flatten();
         let now = Instant::now();
-        // The first draw finds the pixels the overlay covers this frame; the
-        // second, identical for the same sample and time, draws over the
-        // real frame read back from the GPU.
-        let footprint = overlay.draw(&mut canvas.rgb, sample, cursor.as_ref(), now);
-        if let Some(bounds) = footprint.bounds(self.output.0) {
+        if let Some(bounds) = overlay.prepare_bounds(sample, cursor.as_ref(), now) {
             let texture = target.texture.clone();
+            let region_len = (bounds.2 - bounds.0) as usize * (bounds.3 - bounds.1) as usize * 3;
+            canvas.rgb.resize(region_len, 0);
             self.read_region(&texture, bounds, &mut canvas.rgb)?;
-            let _ = overlay.draw(&mut canvas.rgb, sample, cursor.as_ref(), now);
+            overlay.draw_region(&mut canvas.rgb, bounds, sample, cursor.as_ref(), now);
             self.write_region(&texture, bounds, &canvas.rgb, &mut canvas.upload);
         }
         let (_, convert) = self.convert.as_ref().ok_or_else(Error::empty)?;
@@ -531,7 +529,7 @@ impl Gpu {
         )
     }
 
-    /// Copies `bounds` of the BGRA canvas texture into the RGB canvas.
+    /// Copies `bounds` of the BGRA canvas texture into a tight RGB sub-buffer.
     fn read_region(
         &mut self,
         texture: &ID3D11Texture2D,
@@ -573,7 +571,7 @@ impl Gpu {
             bottom,
             back: 1,
         };
-        let stride = self.output.0 as usize * 3;
+        let row_bytes = width as usize * 3;
         unsafe {
             self.context
                 .CopySubresourceRegion(staging, 0, 0, 0, 0, texture, 0, Some(&region));
@@ -586,8 +584,7 @@ impl Gpu {
                     base.add(row * mapped.RowPitch as usize),
                     width as usize * 4,
                 );
-                let start = (top as usize + row) * stride + left as usize * 3;
-                let out = &mut rgb[start..start + width as usize * 3];
+                let out = &mut rgb[row * row_bytes..(row + 1) * row_bytes];
                 for (pixel, out) in bgra.chunks_exact(4).zip(out.chunks_exact_mut(3)) {
                     out.copy_from_slice(&[pixel[2], pixel[1], pixel[0]]);
                 }
@@ -597,7 +594,7 @@ impl Gpu {
         Ok(())
     }
 
-    /// Uploads `bounds` of the RGB canvas into the BGRA canvas texture.
+    /// Uploads a tight RGB sub-buffer back into `bounds` of the BGRA canvas texture.
     fn write_region(
         &self,
         texture: &ID3D11Texture2D,
@@ -606,13 +603,10 @@ impl Gpu {
         upload: &mut Vec<u8>,
     ) {
         let (width, height) = ((right - left) as usize, (bottom - top) as usize);
-        let stride = self.output.0 as usize * 3;
         upload.clear();
-        for row in 0..height {
-            let start = (top as usize + row) * stride + left as usize * 3;
-            for pixel in rgb[start..start + width * 3].chunks_exact(3) {
-                upload.extend_from_slice(&[pixel[2], pixel[1], pixel[0], 255]);
-            }
+        upload.reserve(width * height * 4);
+        for pixel in rgb[..width * height * 3].chunks_exact(3) {
+            upload.extend_from_slice(&[pixel[2], pixel[1], pixel[0], 255]);
         }
         let region = D3D11_BOX {
             left,
@@ -635,18 +629,17 @@ impl Gpu {
     }
 }
 
-/// The CPU side of the pointer overlay: an output-sized RGB frame that only
-/// ever holds the pixels around the pointer (the rest stays untouched,
-/// uncommitted zero pages).
+/// Reusable scratch buffers for compositing the pointer/click sub-region on CPU
+/// without allocating a full-frame RGB buffer.
 struct OverlayCanvas {
     rgb: Vec<u8>,
     upload: Vec<u8>,
 }
 
 impl OverlayCanvas {
-    fn new((width, height): (u32, u32)) -> Self {
+    fn new() -> Self {
         Self {
-            rgb: vec![0; width as usize * height as usize * 3],
+            rgb: Vec::new(),
             upload: Vec::new(),
         }
     }

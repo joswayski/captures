@@ -1449,6 +1449,7 @@ final class LiveCaptureController: NSObject {
                let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, [
                    kCGImageSourceCreateThumbnailFromImageAlways: true,
                    kCGImageSourceCreateThumbnailWithTransform: true,
+                   kCGImageSourceShouldCacheImmediately: true,
                    kCGImageSourceThumbnailMaxPixelSize: 640,
                ] as CFDictionary) {
                 image = NSImage(cgImage: cgImage, size: NSSize(width: CGFloat(cgImage.width),
@@ -3389,7 +3390,7 @@ final class LiveCaptureController: NSObject {
                 let finalStatus = finalized.warning
                     ?? "Recording saved to \(finalized.path)"
                 let noticeGeneration = self.recordingSavedNotice.model.generation
-                self.loadHistory(select: finalized.id) { [weak self] in
+                self.loadHistory(select: finalized.id, completion: { [weak self] in
                     guard let self,
                           self.recordingSavedNotice.model.generation == noticeGeneration,
                           !self.capturing,
@@ -3405,7 +3406,7 @@ final class LiveCaptureController: NSObject {
                         self.lastRecordingNoticeScreen = noticeScreen
                     }
                     self.presentEditor(artifact, requiresCurrentSelection: false)
-                }
+                })
             case .failure(let error):
                 self.preserveFailedRecording(session, warning: error.localizedDescription)
             }
@@ -3888,10 +3889,10 @@ final class LiveCaptureController: NSObject {
                             opened = true
                             self.window.makeKeyAndOrderFront(nil)
                             NSApp.activate(ignoringOtherApps: true)
-                            self.presentEditor(artifact, outputDirectory: outputDirectory) { [weak self] in
+                            self.presentEditor(artifact, outputDirectory: outputDirectory, completion: { [weak self] in
                                 guard let self else { return }
                                 self.externalOpenPending = false; self.updateActions(); self.processNextOpenImage()
-                            }
+                            })
                         }
                     }
                 }

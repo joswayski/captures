@@ -278,8 +278,20 @@ fn direct_image_thumbnail(
         return None;
     }
     let asset = assets.get(&image.src)?;
-    let oriented = crate::editor_render::oriented_asset(asset, image.resolved_orientation());
-    let (width, height) = oriented.dimensions();
+    let orientation = image.resolved_orientation();
+    let (raw_w, raw_h) = asset.dimensions();
+    let swaps_axes = matches!(
+        orientation,
+        crate::editor::ImageOrientation::Rotate90
+            | crate::editor::ImageOrientation::Rotate270
+            | crate::editor::ImageOrientation::Transpose
+            | crate::editor::ImageOrientation::Transverse
+    );
+    let (width, height) = if swaps_axes {
+        (raw_h, raw_w)
+    } else {
+        (raw_w, raw_h)
+    };
     if width == 0
         || height == 0
         || image.width != f64::from(width)
@@ -289,11 +301,22 @@ fn direct_image_thumbnail(
     }
     let scale = (f64::from(THUMBNAIL_SIZE) / f64::from(width.max(height))).min(1.);
     let target = |side: u32| ((f64::from(side) * scale).round() as u32).max(1);
-    Some(if scale < 1. {
-        image::imageops::thumbnail(oriented.as_ref(), target(width), target(height))
+    if scale < 1. {
+        // Downscale the raw asset first so rotated/flipped 4K layers never
+        // allocate a full 33 MB oriented copy just to produce a 64 px thumb.
+        let small = captures_history::thumbnail(asset.as_ref(), target(raw_w), target(raw_h));
+        if orientation == crate::editor::ImageOrientation::Normal {
+            Some(small)
+        } else {
+            Some(Arc::unwrap_or_clone(crate::editor_render::oriented_asset(
+                &Arc::new(small),
+                orientation,
+            )))
+        }
     } else {
-        (*oriented).clone()
-    })
+        let oriented = crate::editor_render::oriented_asset(asset, orientation);
+        Some((*oriented).clone())
+    }
 }
 
 fn render_thumbnail(
@@ -359,7 +382,7 @@ fn render_thumbnail(
     let scale = (f64::from(THUMBNAIL_SIZE) / f64::from(width.max(height))).min(1.);
     let target = |side: u32| ((f64::from(side) * scale).round() as u32).max(1);
     Some(if scale < 1. {
-        image::imageops::thumbnail(&frame, target(width), target(height))
+        captures_history::thumbnail(&frame, target(width), target(height))
     } else {
         frame
     })

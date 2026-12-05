@@ -921,10 +921,31 @@ pub fn build(app: &gtk::Application, tokens: Rc<Tokens>, options: Options) -> Re
     window.connect_destroy(move |_| wake.remove());
     let weak = Rc::downgrade(&state);
     window.connect_close_request(move |_| {
-        if let Some(state) = weak.upgrade()
-            && let Some(cancel) = state.playing.borrow_mut().take()
-        {
-            cancel.cancel();
+        if let Some(state) = weak.upgrade() {
+            if let Some(cancel) = state.playing.borrow_mut().take() {
+                cancel.cancel();
+            }
+            if let Some(cancel) = state.estimate_cancel.borrow_mut().take() {
+                cancel.cancel();
+            }
+            if let Some(cancel) = state.compare_cancel.borrow_mut().take() {
+                cancel.cancel();
+            }
+            if let Some(cancel) = state.export_cancel.borrow_mut().take() {
+                cancel.cancel();
+            }
+            if let Some(id) = state.pending_apply.borrow_mut().take() {
+                id.remove();
+            }
+            if let Some(id) = state.estimate_timer.borrow_mut().take() {
+                id.remove();
+            }
+            if let Some(id) = state.compare_timer.borrow_mut().take() {
+                id.remove();
+            }
+            if let Some(id) = state.toast_timer.borrow_mut().take() {
+                id.remove();
+            }
         }
         glib::Propagation::Proceed
     });
@@ -1185,6 +1206,7 @@ impl State {
         w.preview.add_controller(crop_drag);
         let motion = gtk::EventControllerMotion::new();
         let weak = Rc::downgrade(self);
+        let last_cursor: Cell<Option<&'static str>> = Cell::new(None);
         motion.connect_motion(move |_, x, y| {
             let Some(state) = weak.upgrade() else { return };
             use CropDragHandle::*;
@@ -1195,7 +1217,9 @@ impl State {
                 NorthEast | SouthWest => "nesw-resize",
                 NorthWest | SouthEast => "nwse-resize",
             });
-            state.w.preview.set_cursor_from_name(cursor);
+            if last_cursor.replace(cursor) != cursor {
+                state.w.preview.set_cursor_from_name(cursor);
+            }
         });
         w.preview.add_controller(motion);
 
@@ -1631,10 +1655,13 @@ impl State {
                 self.w.save_as_new.activate_toggle();
             }
         }
-        if change == Change::CropShown
-            && let Some(revision) = self.presented.borrow().as_ref().map(|p| p.revision)
-        {
-            self.request_source_frame(revision);
+        if change == Change::CropShown {
+            if let Some(revision) = self.presented.borrow().as_ref().map(|p| p.revision) {
+                self.request_source_frame(revision);
+            }
+            if self.output.crop_shown().is_none() {
+                self.source_frame.borrow_mut().take();
+            }
         }
         self.output.sync(self.estimate.get());
         let mode = self.output.mode();
@@ -1709,6 +1736,11 @@ impl State {
     /// Show or hide the comparison widgets and the Show before / after field.
     fn refresh_compare(&self) {
         let visible = self.compare_visible();
+        if !visible {
+            self.compare.texture.borrow_mut().take();
+            self.compare_before.borrow_mut().take();
+            self.compare_revision.set(None);
+        }
         let current = self.presented.borrow().as_ref().map(|p| p.revision);
         let fresh = current.is_some() && self.compare_revision.get() == current;
         let before = self.output.source().map(|source| source.size_bytes);

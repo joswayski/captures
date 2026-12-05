@@ -29,12 +29,10 @@ use crate::system_audio_linux::PipeWireSystemAudioSegment;
 
 const DEVICE_ID_PREFIX: &str = "microphone:";
 const AUDIO_READY_TIMEOUT: Duration = Duration::from_secs(5);
-const AUDIO_DRAIN_INTERVAL: Duration = Duration::from_millis(20);
-const AUDIO_WRITER_BUFFER_BYTES: usize = 64 * 1024;
+pub(crate) const AUDIO_DRAIN_INTERVAL: Duration = Duration::from_millis(20);
+pub(crate) const AUDIO_WRITER_BUFFER_BYTES: usize = 64 * 1024;
 
 type Writer = hound::WavWriter<BufWriter<File>>;
-#[cfg(target_os = "linux")]
-pub(crate) type WriterHandle = Arc<Mutex<Option<Writer>>>;
 
 pub struct AudioSegmentInfo {
     pub path: Option<PathBuf>,
@@ -572,10 +570,14 @@ where
     f32: FromSample<T>,
 {
     let mut peak = 0.0_f32;
-    for &sample in samples {
-        let sample = f32::from_sample(sample);
-        peak = peak.max(sample.abs().min(1.0));
-        let _ = producer.try_push(sample);
+    let mut batch = [0.0_f32; 512];
+    for chunk in samples.chunks(batch.len()) {
+        for (slot, &sample) in batch.iter_mut().zip(chunk) {
+            let sample = f32::from_sample(sample);
+            peak = peak.max(sample.abs().min(1.0));
+            *slot = sample;
+        }
+        let _ = producer.push_slice(&batch[..chunk.len()]);
     }
     level_bits.store(peak.to_bits(), Ordering::Release);
 }
@@ -668,18 +670,6 @@ pub(crate) fn set_failure(failure: &Arc<Mutex<Option<String>>>, message: String)
     if current.is_none() {
         *current = Some(message);
     }
-}
-
-#[cfg(target_os = "linux")]
-pub(crate) fn finalize_writer(writer: &WriterHandle) -> XcapRecordingResult<()> {
-    let writer = writer
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .take();
-    if let Some(writer) = writer {
-        writer.finalize().map_err(audio_error)?;
-    }
-    Ok(())
 }
 
 pub(crate) fn audio_error(error: impl std::fmt::Display) -> XcapRecordingError {

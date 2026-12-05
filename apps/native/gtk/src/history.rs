@@ -526,12 +526,11 @@ impl State {
         // `compute_bounds` against the list is in viewport coordinates.
         let page = adjustment.page_size() as f32;
         let (low, high) = (-page, 2. * page);
-        let slots: Vec<Rc<Slot>> = self
-            .slots
-            .borrow()
-            .iter()
-            .filter_map(Weak::upgrade)
-            .collect();
+        let slots: Vec<Rc<Slot>> = {
+            let mut entries = self.slots.borrow_mut();
+            entries.retain(|slot| slot.strong_count() > 0);
+            entries.iter().filter_map(Weak::upgrade).collect()
+        };
         let mut unlaid = false;
         let (near, far): (Vec<_>, Vec<_>) = slots
             .into_iter()
@@ -1778,6 +1777,11 @@ pub fn drag_path(root: &Path, entry: &HistoryEntry) -> PathBuf {
     if let (Ok(canonical), Ok(mut prepared)) = (std::fs::canonicalize(&path), PREPARED.lock()) {
         prepared.retain(|(known, _)| *known != canonical);
         prepared.push((canonical, entry.id.clone()));
+        const MAX_PREPARED: usize = 64;
+        if prepared.len() > MAX_PREPARED {
+            let overflow = prepared.len() - MAX_PREPARED;
+            prepared.drain(..overflow);
+        }
     }
     path
 }
@@ -2004,6 +2008,9 @@ impl Thumbnails {
             let callbacks = thumbnails.waiting.borrow_mut().remove(&id);
             let Some(texture) = decoded else { return };
             let mut cache = thumbnails.cache.borrow_mut();
+            if let Some(pos) = cache.iter().position(|(key, _)| *key == id) {
+                cache.remove(pos);
+            }
             cache.push_front((id, texture.clone()));
             cache.truncate(THUMBNAIL_CACHE);
             drop(cache);

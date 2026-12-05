@@ -561,14 +561,16 @@ final class UpdateNoticeLinkText: NSTextView, NSTextViewDelegate {
     private func setHover(at point: NSPoint?) {
         guard let storage = textStorage, let manager = layoutManager, let container = textContainer else { return }
         var range: NSRange?
-        if let point {
+        if let point, storage.length > 0 {
             let glyph = manager.glyphIndex(for: point, in: container)
-            let box = manager.boundingRect(forGlyphRange: NSRange(location: glyph, length: 1), in: container)
-            let index = manager.characterIndexForGlyph(at: glyph)
-            var found = NSRange()
-            if box.contains(point), index < storage.length,
-               storage.attribute(.updateNoticeHoverLink, at: index, effectiveRange: &found) != nil {
-                range = found
+            if glyph < manager.numberOfGlyphs {
+                let box = manager.boundingRect(forGlyphRange: NSRange(location: glyph, length: 1), in: container)
+                let index = manager.characterIndexForGlyph(at: glyph)
+                var found = NSRange()
+                if box.contains(point), index < storage.length,
+                   storage.attribute(.updateNoticeHoverLink, at: index, effectiveRange: &found) != nil {
+                    range = found
+                }
             }
         }
         guard range != hovered?.range else { return }

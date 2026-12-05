@@ -71,6 +71,7 @@ struct Resident {
     /// receive chords Captures owns.
     shortcuts_suspended: bool,
     settings_modified: Option<SystemTime>,
+    settings_checked: Instant,
     thread: u32,
     /// A message-only window that owns the clipboard for auto-copy.
     clipboard: Option<HWND>,
@@ -248,6 +249,7 @@ pub fn start(options: &Options, instance: Instance) {
             shortcuts: None,
             shortcuts_suspended: false,
             settings_modified: modified(options),
+            settings_checked: Instant::now(),
             thread,
             clipboard: unsafe {
                 let instance = GetModuleHandleW(None).ok().map(Into::into);
@@ -407,6 +409,10 @@ pub fn service() {
     let changed = RESIDENT.with(|r| {
         let mut r = r.borrow_mut();
         let r = r.as_mut()?;
+        if r.settings_checked.elapsed() < Duration::from_millis(250) {
+            return None;
+        }
+        r.settings_checked = Instant::now();
         let now = modified(&r.options);
         (now != r.settings_modified).then(|| r.settings_modified = now)
     });

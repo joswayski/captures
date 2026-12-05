@@ -1,8 +1,12 @@
-use std::{sync::Mutex, time::Duration};
+use std::{
+    sync::Mutex,
+    time::{Duration, Instant},
+};
 
 use dbus::{Path, blocking::Connection, blocking::stdintf::org_freedesktop_dbus::Properties};
 
 const QUERY_TIMEOUT: Duration = Duration::from_millis(250);
+const SCREEN_SAVER_REPROBE_INTERVAL: Duration = Duration::from_secs(5);
 const LOGIN1_DESTINATION: &str = "org.freedesktop.login1";
 const LOGIN1_MANAGER_PATH: &str = "/org/freedesktop/login1";
 const LOGIN1_MANAGER_INTERFACE: &str = "org.freedesktop.login1.Manager";
@@ -44,6 +48,7 @@ struct CachedDbus {
     login1_session_path: Option<Path<'static>>,
     session: Option<Connection>,
     screen_saver_index: Option<usize>,
+    screen_saver_absent_until: Option<Instant>,
 }
 
 static CACHED_DBUS: Mutex<CachedDbus> = Mutex::new(CachedDbus {
@@ -51,6 +56,7 @@ static CACHED_DBUS: Mutex<CachedDbus> = Mutex::new(CachedDbus {
     login1_session_path: None,
     session: None,
     screen_saver_index: None,
+    screen_saver_absent_until: None,
 });
 
 pub(super) fn capture_session_available() -> bool {
@@ -132,25 +138,29 @@ fn query_screen_saver(connection: &Connection, index: usize) -> Option<bool> {
     Some(active)
 }
 
-fn probe_screen_saver(connection: &Connection) -> Option<(usize, bool)> {
+fn probe_screen_saver(connection: &Connection) -> Result<Option<(usize, bool)>, dbus::Error> {
     let bus = connection.with_proxy(DBUS_DESTINATION, DBUS_PATH, QUERY_TIMEOUT);
-    SCREEN_SAVER_SERVICES
-        .iter()
-        .enumerate()
-        .find_map(|(index, (name, path, interface))| {
-            let (has_owner,): (bool,) = bus
-                .method_call(DBUS_INTERFACE, "NameHasOwner", (*name,))
-                .ok()?;
-            if !has_owner {
-                return None;
-            }
-            let proxy = connection.with_proxy(*name, *path, QUERY_TIMEOUT);
-            let (active,): (bool,) = proxy.method_call(*interface, "GetActive", ()).ok()?;
-            Some((index, active))
-        })
+    for (index, (name, path, interface)) in SCREEN_SAVER_SERVICES.iter().enumerate() {
+        let (has_owner,): (bool,) = bus.method_call(DBUS_INTERFACE, "NameHasOwner", (*name,))?;
+        if !has_owner {
+            continue;
+        }
+        let proxy = connection.with_proxy(*name, *path, QUERY_TIMEOUT);
+        if let Ok((active,)) = proxy.method_call::<(bool,), _, _, _>(*interface, "GetActive", ()) {
+            return Ok(Some((index, active)));
+        }
+    }
+    Ok(None)
 }
 
 fn screen_saver_locked(cache: &mut CachedDbus) -> Option<bool> {
+    if cache.screen_saver_index.is_none()
+        && cache
+            .screen_saver_absent_until
+            .is_some_and(|until| Instant::now() < until)
+    {
+        return None;
+    }
     for _ in 0..2 {
         let had_connection = cache.session.is_some();
         let connection = match cache.session.as_ref() {
@@ -163,15 +173,27 @@ fn screen_saver_locked(cache: &mut CachedDbus) -> Option<bool> {
             }
             cache.screen_saver_index = None;
         }
-        if let Some((index, active)) = probe_screen_saver(connection) {
-            cache.screen_saver_index = Some(index);
-            return Some(active);
+        match probe_screen_saver(connection) {
+            Ok(Some((index, active))) => {
+                cache.screen_saver_index = Some(index);
+                cache.screen_saver_absent_until = None;
+                return Some(active);
+            }
+            Ok(None) => {
+                // Bus is healthy, just no screensaver service is owned on this desktop.
+                cache.screen_saver_absent_until =
+                    Some(Instant::now() + SCREEN_SAVER_REPROBE_INTERVAL);
+                return None;
+            }
+            Err(_) => {
+                cache.screen_saver_absent_until = None;
+                if !had_connection {
+                    return None;
+                }
+                // Reconnect once in case the cached session bus closed.
+                cache.session = None;
+            }
         }
-        if !had_connection {
-            return None;
-        }
-        // Reconnect once in case the cached session bus closed.
-        cache.session = None;
     }
     None
 }

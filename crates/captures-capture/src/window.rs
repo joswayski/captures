@@ -309,6 +309,9 @@ fn window_rects_overlap(left: &WindowDescriptor, right: &WindowDescriptor) -> bo
 }
 
 pub fn image_is_effectively_blank(image: &RgbaImage) -> bool {
+    if image.width() == 0 || image.height() == 0 {
+        return false;
+    }
     // Solid / near-solid frames from failed CGWindow captures (common black full-screen).
     let mut samples = 0u32;
     let mut matching = 0u32;

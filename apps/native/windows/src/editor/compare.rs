@@ -52,11 +52,12 @@ pub struct CompareUi {
     pub split: f64,
     /// `compressCompareDismissed`.
     pub dismissed: bool,
-    /// The decoded file Save would write and its bitmap.
-    pub after: Option<Image>,
+    /// The decoded After bitmap uploaded to Direct2D (CPU pixels are dropped after upload).
     pub bitmap: Option<ID2D1Bitmap1>,
     /// The handle or range follows the pointer.
     pub dragging: bool,
+    /// Whether the After-side drawing hint was visible on the last pointer update.
+    hint_shown: bool,
 }
 
 impl Default for CompareUi {
@@ -64,9 +65,9 @@ impl Default for CompareUi {
         Self {
             split: compare::DEFAULT_SPLIT,
             dismissed: false,
-            after: None,
             bitmap: None,
             dragging: false,
+            hint_shown: false,
         }
     }
 }
@@ -187,16 +188,16 @@ impl Editor {
     pub(super) fn sync_compare(&mut self) {
         let visible = self.compare_visible();
         if !visible {
-            if self.compare.after.is_none() && !self.nodes[self.compare_node].visible {
+            if self.compare.bitmap.is_none() && !self.nodes[self.compare_node].visible {
                 return;
             }
-            self.compare.after = None;
             self.compare.bitmap = None;
             self.compare.dragging = false;
+            self.compare.hint_shown = false;
             if !self.export.estimating {
                 self.export.compare_sent = false;
             }
-        } else if self.compare.after.is_none()
+        } else if self.compare.bitmap.is_none()
             && !self.export.estimating
             && !self.export.compare_sent
         {
@@ -237,9 +238,24 @@ impl Editor {
         self.need = true;
     }
 
-    /// The After hint follows the pointer.
+    /// The After hint follows the pointer only while over the After half.
     pub(super) fn compare_pointer_moved(&mut self) {
-        if self.compare_visible() && self.compare_drawing() && self.compare.bitmap.is_some() {
+        if !self.compare_visible() || !self.compare_drawing() || self.compare.bitmap.is_none() {
+            self.compare.hint_shown = false;
+            return;
+        }
+        let in_after = !self.compare.dragging
+            && self
+                .compare_frame()
+                .zip(self.pointer)
+                .is_some_and(|(frame, (px, py))| {
+                    let edge = self.divider_x(frame).clamp(0., frame.w);
+                    let (lx, ly) = (px - self.l.well.x - frame.x, py - self.l.well.y - frame.y);
+                    lx > edge && lx <= frame.w && ly >= 0. && ly <= frame.h
+                });
+        let was_shown = self.compare.hint_shown;
+        self.compare.hint_shown = in_after;
+        if in_after || was_shown {
             self.compare_changed();
         }
     }
@@ -255,7 +271,6 @@ impl Editor {
             return;
         };
         self.compare.bitmap = bitmap(&self.g.dc, &after, (0, 0, after.width, after.height)).ok();
-        self.compare.after = Some(after);
         self.events.push(Event::Structure);
     }
 
@@ -265,8 +280,8 @@ impl Editor {
             return;
         }
         self.compare.dismissed = false;
-        self.compare.after = None;
         self.compare.bitmap = None;
+        self.compare.hint_shown = false;
         if self.options.quality == ExportQuality::Preserve {
             self.compare.split = compare::DEFAULT_SPLIT;
         }

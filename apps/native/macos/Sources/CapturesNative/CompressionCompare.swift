@@ -113,24 +113,40 @@ enum CompressionCompareCopy {
 final class CompressionCompareView: NSView {
     private var tokens: Tokens { didSet { needsDisplay = true } }
     /// The media box in this view's coordinates; the split is measured on it.
-    var mediaRect: NSRect = .zero { didSet { needsDisplay = true } }
-    var afterImage: CGImage? { didSet { needsDisplay = true } }
-    var split: CGFloat = 0.5 { didSet { needsDisplay = true; updateAccessibility() } }
-    var badges = CompressionCompareCopy.Badges(before: "Before", after: "After", savings: nil) {
-        didSet { needsDisplay = true }
+    var mediaRect: NSRect = .zero { didSet { if mediaRect != oldValue { needsDisplay = true } } }
+    var afterImage: CGImage? {
+        didSet {
+            guard afterImage !== oldValue else { return }
+            afterNSImage = afterImage.map {
+                NSImage(cgImage: $0, size: NSSize(width: $0.width, height: $0.height))
+            }
+            needsDisplay = true
+        }
     }
-    var processing = false { didSet { needsDisplay = true } }
-    var failureMessage: String? { didSet { needsDisplay = true } }
+    private var afterNSImage: NSImage?
+    var split: CGFloat = 0.5 {
+        didSet {
+            guard split != oldValue else { return }
+            needsDisplay = true; updateAccessibility()
+        }
+    }
+    var badges = CompressionCompareCopy.Badges(before: "Before", after: "After", savings: nil) {
+        didSet { if badges != oldValue { needsDisplay = true } }
+    }
+    var processing = false { didSet { if processing != oldValue { needsDisplay = true } } }
+    var failureMessage: String? { didSet { if failureMessage != oldValue { needsDisplay = true } } }
     /// The bottom strip also moves the split (off while a drawing tool is selected).
     var stripEnabled = true
     /// Cursor-following hint on the After side while a drawing tool is selected.
-    var afterHint: String? { didSet { needsDisplay = true } }
+    var afterHint: String? { didSet { if afterHint != oldValue { needsDisplay = true } } }
     var onDismiss: (() -> Void)?
     var onSplitChanged: ((CGFloat) -> Void)?
 
     private var dragging = false
     private var pressedDismiss = false
     private var hoverPoint: NSPoint?
+    private var dismissHovered = false
+    private var afterHintVisible = false
     private var hoverTracking: NSTrackingArea?
 
     static let handleSide: CGFloat = 36
@@ -265,12 +281,24 @@ final class CompressionCompareView: NSView {
         addTrackingArea(tracking); hoverTracking = tracking
     }
     override func mouseMoved(with event: NSEvent) {
-        hoverPoint = convert(event.locationInWindow, from: nil)
-        if afterHint != nil { needsDisplay = true }
+        let point = convert(event.locationInWindow, from: nil)
+        hoverPoint = point
+        let overDismiss = dismissRect.contains(point)
+        let dismissChanged = overDismiss != dismissHovered
+        dismissHovered = overDismiss
+        let visible = visibleMedia
+        let overAfter = afterHint != nil && afterImage != nil && !dragging
+            && visible.contains(point) && point.x > dividerX
+        let hintChanged = overAfter || afterHintVisible
+        afterHintVisible = overAfter
+        if dismissChanged || hintChanged { needsDisplay = true }
     }
     override func mouseExited(with event: NSEvent) {
         hoverPoint = nil
-        if afterHint != nil { needsDisplay = true }
+        let changed = dismissHovered || afterHintVisible
+        dismissHovered = false
+        afterHintVisible = false
+        if changed { needsDisplay = true }
     }
 
     private func pill(_ rect: NSRect, hovered: Bool = false) {
@@ -286,15 +314,14 @@ final class CompressionCompareView: NSView {
         NSGraphicsContext.saveGraphicsState()
         NSBezierPath(rect: visible).addClip()
         let strings = CompressionCompareCopy.copy
-        if let afterImage {
+        if let afterNSImage {
             // `object-fit: fill`: the file's pixels stretch over the Before box.
             let side = NSRect(x: dividerX, y: visible.minY, width: max(0, visible.maxX - dividerX),
                               height: visible.height)
             NSGraphicsContext.saveGraphicsState()
             NSBezierPath(rect: side).addClip()
-            NSImage(cgImage: afterImage, size: NSSize(width: afterImage.width, height: afterImage.height))
-                .draw(in: mediaRect, from: .zero, operation: .sourceOver, fraction: 1,
-                      respectFlipped: true, hints: nil)
+            afterNSImage.draw(in: mediaRect, from: .zero, operation: .sourceOver, fraction: 1,
+                              respectFlipped: true, hints: nil)
             NSGraphicsContext.restoreGraphicsState()
             // `.compression-preview-divider`: 2 pt glass text with a dark edge.
             NSColor.black.withAlphaComponent(0.35).setFill()

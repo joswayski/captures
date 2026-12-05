@@ -14,112 +14,114 @@ pub const NOTICE: &str = concat!(
 
 /// Reuse immutable bytes across workers. Each session owns its shaping state.
 pub fn bundled() -> FontAssets {
+    bundled_ref().clone()
+}
+
+fn bundled_ref() -> &'static FontAssets {
     static FONTS: OnceLock<FontAssets> = OnceLock::new();
-    FONTS
-        .get_or_init(|| FontAssets {
-            families: BTreeMap::from([
-                ("sans".into(), "Liberation Sans".into()),
-                ("serif".into(), "Liberation Serif".into()),
-                ("mono".into(), "Liberation Mono".into()),
-                ("rounded".into(), "Nunito".into()),
-            ]),
-            files: [
-                (
-                    "sans",
-                    "regular",
-                    include_bytes!("../fonts/liberation/LiberationSans-Regular.ttf").as_slice(),
-                ),
-                (
-                    "sans",
-                    "bold",
-                    include_bytes!("../fonts/liberation/LiberationSans-Bold.ttf").as_slice(),
-                ),
-                (
-                    "sans",
-                    "italic",
-                    include_bytes!("../fonts/liberation/LiberationSans-Italic.ttf").as_slice(),
-                ),
-                (
-                    "sans",
-                    "bold-italic",
-                    include_bytes!("../fonts/liberation/LiberationSans-BoldItalic.ttf").as_slice(),
-                ),
-                (
-                    "serif",
-                    "regular",
-                    include_bytes!("../fonts/liberation/LiberationSerif-Regular.ttf").as_slice(),
-                ),
-                (
-                    "serif",
-                    "bold",
-                    include_bytes!("../fonts/liberation/LiberationSerif-Bold.ttf").as_slice(),
-                ),
-                (
-                    "serif",
-                    "italic",
-                    include_bytes!("../fonts/liberation/LiberationSerif-Italic.ttf").as_slice(),
-                ),
-                (
-                    "serif",
-                    "bold-italic",
-                    include_bytes!("../fonts/liberation/LiberationSerif-BoldItalic.ttf").as_slice(),
-                ),
-                (
-                    "mono",
-                    "regular",
-                    include_bytes!("../fonts/liberation/LiberationMono-Regular.ttf").as_slice(),
-                ),
-                (
-                    "mono",
-                    "bold",
-                    include_bytes!("../fonts/liberation/LiberationMono-Bold.ttf").as_slice(),
-                ),
-                (
-                    "mono",
-                    "italic",
-                    include_bytes!("../fonts/liberation/LiberationMono-Italic.ttf").as_slice(),
-                ),
-                (
-                    "mono",
-                    "bold-italic",
-                    include_bytes!("../fonts/liberation/LiberationMono-BoldItalic.ttf").as_slice(),
-                ),
-                (
-                    "rounded",
-                    "regular",
-                    include_bytes!("../fonts/nunito/Nunito-Regular.ttf").as_slice(),
-                ),
-                (
-                    "rounded",
-                    "bold",
-                    include_bytes!("../fonts/nunito/Nunito-Bold.ttf").as_slice(),
-                ),
-                (
-                    "rounded",
-                    "italic",
-                    include_bytes!("../fonts/nunito/Nunito-Italic.ttf").as_slice(),
-                ),
-                (
-                    "rounded",
-                    "bold-italic",
-                    include_bytes!("../fonts/nunito/Nunito-BoldItalic.ttf").as_slice(),
-                ),
-            ]
-            .into_iter()
-            .map(|(family, style, bytes)| {
-                (
-                    if family == "rounded" {
-                        format!("nunito-rounded-3-601-{style}")
-                    } else {
-                        format!("liberation-{family}-2-1-5-{style}")
-                    },
-                    FontBytes::from_static(bytes),
-                )
-            })
-            .collect(),
-            notices: NOTICE.into(),
+    FONTS.get_or_init(|| FontAssets {
+        families: BTreeMap::from([
+            ("sans".into(), "Liberation Sans".into()),
+            ("serif".into(), "Liberation Serif".into()),
+            ("mono".into(), "Liberation Mono".into()),
+            ("rounded".into(), "Nunito".into()),
+        ]),
+        files: [
+            (
+                "sans",
+                "regular",
+                include_bytes!("../fonts/liberation/LiberationSans-Regular.ttf").as_slice(),
+            ),
+            (
+                "sans",
+                "bold",
+                include_bytes!("../fonts/liberation/LiberationSans-Bold.ttf").as_slice(),
+            ),
+            (
+                "sans",
+                "italic",
+                include_bytes!("../fonts/liberation/LiberationSans-Italic.ttf").as_slice(),
+            ),
+            (
+                "sans",
+                "bold-italic",
+                include_bytes!("../fonts/liberation/LiberationSans-BoldItalic.ttf").as_slice(),
+            ),
+            (
+                "serif",
+                "regular",
+                include_bytes!("../fonts/liberation/LiberationSerif-Regular.ttf").as_slice(),
+            ),
+            (
+                "serif",
+                "bold",
+                include_bytes!("../fonts/liberation/LiberationSerif-Bold.ttf").as_slice(),
+            ),
+            (
+                "serif",
+                "italic",
+                include_bytes!("../fonts/liberation/LiberationSerif-Italic.ttf").as_slice(),
+            ),
+            (
+                "serif",
+                "bold-italic",
+                include_bytes!("../fonts/liberation/LiberationSerif-BoldItalic.ttf").as_slice(),
+            ),
+            (
+                "mono",
+                "regular",
+                include_bytes!("../fonts/liberation/LiberationMono-Regular.ttf").as_slice(),
+            ),
+            (
+                "mono",
+                "bold",
+                include_bytes!("../fonts/liberation/LiberationMono-Bold.ttf").as_slice(),
+            ),
+            (
+                "mono",
+                "italic",
+                include_bytes!("../fonts/liberation/LiberationMono-Italic.ttf").as_slice(),
+            ),
+            (
+                "mono",
+                "bold-italic",
+                include_bytes!("../fonts/liberation/LiberationMono-BoldItalic.ttf").as_slice(),
+            ),
+            (
+                "rounded",
+                "regular",
+                include_bytes!("../fonts/nunito/Nunito-Regular.ttf").as_slice(),
+            ),
+            (
+                "rounded",
+                "bold",
+                include_bytes!("../fonts/nunito/Nunito-Bold.ttf").as_slice(),
+            ),
+            (
+                "rounded",
+                "italic",
+                include_bytes!("../fonts/nunito/Nunito-Italic.ttf").as_slice(),
+            ),
+            (
+                "rounded",
+                "bold-italic",
+                include_bytes!("../fonts/nunito/Nunito-BoldItalic.ttf").as_slice(),
+            ),
+        ]
+        .into_iter()
+        .map(|(family, style, bytes)| {
+            (
+                if family == "rounded" {
+                    format!("nunito-rounded-3-601-{style}")
+                } else {
+                    format!("liberation-{family}-2-1-5-{style}")
+                },
+                FontBytes::from_static(bytes),
+            )
         })
-        .clone()
+        .collect(),
+        notices: NOTICE.into(),
+    })
 }
 
 /// One bundled face for a document family key and trait pair, or `None` for a
@@ -138,14 +140,14 @@ pub fn bundled_face(family: &str, bold: bool, italic: bool) -> Option<FontBytes>
         "sans" | "serif" | "mono" => format!("liberation-{family}-2-1-5-{style}"),
         _ => return None,
     };
-    bundled().files.get(&id).cloned()
+    bundled_ref().files.get(&id).cloned()
 }
 
 /// Whether a draft's family key still names this build's bundled face (a
 /// reopened draft may pin its own font under the same key).
 #[must_use]
 pub fn is_bundled_family(key: &str, name: &str) -> bool {
-    bundled()
+    bundled_ref()
         .families
         .get(key)
         .is_some_and(|bundled| bundled == name)

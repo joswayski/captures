@@ -217,14 +217,15 @@ impl Setup {
         // Shipping pulses the button while setup can finish
         // (`screenReady && busy === null`); reduced motion rests on its
         // transparent final frame, so nothing repaints.
-        let pulsing = self.enabled();
-        let was = self.pulse.is_some() && !appearance::reduced_motion();
+        let pulsing = self.enabled() && !unsafe { IsIconic(self.hwnd).as_bool() };
+        let reduced = appearance::reduced_motion();
+        let was = self.pulse.is_some() && !reduced;
         if !pulsing {
             self.pulse = None;
         } else if self.pulse.is_none() {
             self.pulse = Some(Instant::now());
         }
-        let now = pulsing && !appearance::reduced_motion();
+        let now = pulsing && !reduced;
         if now != was {
             unsafe {
                 if now {
@@ -588,18 +589,26 @@ impl Setup {
                     (lp.0 as u16 as i16) as f32 / self.scale,
                     ((lp.0 >> 16) as u16 as i16) as f32 / self.scale,
                 );
+                let prev_hover = self.hover;
                 let over = self.hit(x, y);
                 self.hover = over;
                 match msg {
-                    WM_MOUSEMOVE if !self.tracking => unsafe {
-                        let _ = TrackMouseEvent(&mut TRACKMOUSEEVENT {
-                            cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
-                            dwFlags: TME_LEAVE,
-                            hwndTrack: self.hwnd,
-                            ..Default::default()
-                        });
-                        self.tracking = true;
-                    },
+                    WM_MOUSEMOVE => {
+                        if !self.tracking {
+                            unsafe {
+                                let _ = TrackMouseEvent(&mut TRACKMOUSEEVENT {
+                                    cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                                    dwFlags: TME_LEAVE,
+                                    hwndTrack: self.hwnd,
+                                    ..Default::default()
+                                });
+                            }
+                            self.tracking = true;
+                        }
+                        if over == prev_hover {
+                            return Some(false);
+                        }
+                    }
                     WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => unsafe {
                         // A click is not keyboard focus: no ring, like
                         // `:focus-visible`.

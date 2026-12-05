@@ -47,9 +47,16 @@ pub enum SavedExport {
 }
 
 struct Encoded {
-    output: Vec<u8>,
+    /// Separate export bytes when different from `history_png`; `None` reuses `history_png`.
+    output: Option<Vec<u8>>,
     history_png: Vec<u8>,
     preview_png: Vec<u8>,
+}
+
+impl Encoded {
+    fn output_bytes(&self) -> &[u8] {
+        self.output.as_deref().unwrap_or(&self.history_png)
+    }
 }
 
 /// Encode the export plus History's lossless PNG and thumbnail.
@@ -78,9 +85,9 @@ fn encode_outputs(image: &RgbaImage, options: ExportOptions) -> Result<Encoded, 
             .max_size_bytes
             .is_none_or(|maximum| u64::try_from(history_png.len()).unwrap_or(u64::MAX) <= maximum);
         let output = if fits {
-            history_png.clone()
+            None
         } else {
-            captures_image::encode_export(image, options).map_err(Error::Image)?
+            Some(captures_image::encode_export(image, options).map_err(Error::Image)?)
         };
         return Ok(Encoded {
             output,
@@ -97,7 +104,7 @@ fn encode_outputs(image: &RgbaImage, options: ExportOptions) -> Result<Encoded, 
             .map_err(Error::Image)?;
         let (history_png, preview_png) = history?;
         Ok(Encoded {
-            output,
+            output: Some(output),
             history_png,
             preview_png,
         })
@@ -125,15 +132,12 @@ pub fn save_new_export(
         size: ExportSize::Original,
         ..options
     };
-    let Encoded {
-        output,
-        history_png,
-        preview_png,
-    } = encode_outputs(image, options)?;
+    let encoded = encode_outputs(image, options)?;
+    let output = encoded.output_bytes();
 
     fs::create_dir_all(parent)?;
     let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
-    temporary.write_all(&output)?;
+    temporary.write_all(output)?;
     temporary.as_file().sync_all()?;
     temporary
         .persist_noclobber(destination)
@@ -157,9 +161,12 @@ pub fn save_new_export(
         has_microphone_audio: false,
         dropped_frames: 0,
     };
-    if let Err(error) =
-        captures_history::save_capture(history_root, &entry, &history_png, &preview_png)
-    {
+    if let Err(error) = captures_history::save_capture(
+        history_root,
+        &entry,
+        &encoded.history_png,
+        &encoded.preview_png,
+    ) {
         return Ok(SavedExport::SavedWithoutHistory {
             path: destination.to_owned(),
             warning: error.to_string(),
@@ -213,15 +220,12 @@ pub fn save_original_export(
         size: ExportSize::Original,
         ..options
     };
-    let Encoded {
-        output,
-        history_png,
-        preview_png,
-    } = encode_outputs(image, options)?;
+    let encoded = encode_outputs(image, options)?;
+    let output = encoded.output_bytes();
 
     let parent = destination.parent().expect("validated destination parent");
     let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
-    temporary.write_all(&output)?;
+    temporary.write_all(output)?;
     temporary.as_file().sync_all()?;
     temporary
         .persist(destination)
@@ -231,9 +235,12 @@ pub fn save_original_export(
     entry.height = image.height();
     entry.size_bytes = u64::try_from(output.len()).unwrap_or(u64::MAX);
     entry.mime_type = Some(mime_type(options.format).to_owned());
-    if let Err(error) =
-        captures_history::save_capture(history_root, &entry, &history_png, &preview_png)
-    {
+    if let Err(error) = captures_history::save_capture(
+        history_root,
+        &entry,
+        &encoded.history_png,
+        &encoded.preview_png,
+    ) {
         return Ok(SavedExport::SavedWithoutHistory {
             path: destination.to_owned(),
             warning: error.to_string(),

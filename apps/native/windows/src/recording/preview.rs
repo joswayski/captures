@@ -43,16 +43,17 @@ impl Frame {
 
     /// Convert on the media worker, never while painting a native control.
     pub fn new(image: &RgbaImage) -> Self {
-        let mut bgra = Vec::with_capacity(image.as_raw().len());
-        for pixel in image.pixels() {
-            let [r, g, b, a] = pixel.0;
+        let raw = image.as_raw();
+        let mut bgra = vec![0_u8; raw.len()];
+        for (dst, src) in bgra.chunks_exact_mut(4).zip(raw.chunks_exact(4)) {
+            let [r, g, b, a] = [src[0], src[1], src[2], src[3]];
             // Decoded video is opaque, and premultiplying by 255 is a no-op.
             if a == u8::MAX {
-                bgra.extend([b, g, r, a]);
-                continue;
+                dst.copy_from_slice(&[b, g, r, a]);
+            } else if a != 0 {
+                let premultiply = |c: u8| ((u16::from(c) * u16::from(a) + 127) / 255) as u8;
+                dst.copy_from_slice(&[premultiply(b), premultiply(g), premultiply(r), a]);
             }
-            let premultiply = |c: u8| ((u16::from(c) * u16::from(a) + 127) / 255) as u8;
-            bgra.extend([premultiply(b), premultiply(g), premultiply(r), a]);
         }
         Self {
             width: image.width(),
