@@ -46,6 +46,7 @@ const SCREEN_SAVER_SERVICES: [(&str, &str, &str); 5] = [
 struct CachedDbus {
     system: Option<Connection>,
     login1_session_path: Option<Path<'static>>,
+    login1_absent_until: Option<Instant>,
     session: Option<Connection>,
     screen_saver_index: Option<usize>,
     screen_saver_absent_until: Option<Instant>,
@@ -54,6 +55,7 @@ struct CachedDbus {
 static CACHED_DBUS: Mutex<CachedDbus> = Mutex::new(CachedDbus {
     system: None,
     login1_session_path: None,
+    login1_absent_until: None,
     session: None,
     screen_saver_index: None,
     screen_saver_absent_until: None,
@@ -93,29 +95,45 @@ fn query_login1_session(
     connection: &Connection,
     session_path: &Path<'static>,
 ) -> Option<(bool, bool)> {
+    use dbus::arg::prop_cast;
+
     let session = connection.with_proxy(LOGIN1_DESTINATION, session_path.clone(), QUERY_TIMEOUT);
-    let active = session.get(LOGIN1_SESSION_INTERFACE, "Active").ok()?;
-    let locked = session.get(LOGIN1_SESSION_INTERFACE, "LockedHint").ok()?;
+    let props = session.get_all(LOGIN1_SESSION_INTERFACE).ok()?;
+    let active = *prop_cast::<bool>(&props, "Active")?;
+    let locked = *prop_cast::<bool>(&props, "LockedHint")?;
     Some((active, locked))
 }
 
 fn login1_session_state(cache: &mut CachedDbus) -> Option<(bool, bool)> {
+    if cache.login1_session_path.is_none()
+        && cache
+            .login1_absent_until
+            .is_some_and(|until| Instant::now() < until)
+    {
+        return None;
+    }
     for _ in 0..2 {
         let had_cached = cache.system.is_some() && cache.login1_session_path.is_some();
         let connection = match cache.system.as_ref() {
             Some(connection) => connection,
-            None => cache.system.insert(Connection::new_system().ok()?),
+            None => match Connection::new_system() {
+                Ok(connection) => cache.system.insert(connection),
+                Err(_) => {
+                    cache.login1_absent_until =
+                        Some(Instant::now() + SCREEN_SAVER_REPROBE_INTERVAL);
+                    return None;
+                }
+            },
         };
         let session_path = match cache.login1_session_path.as_ref() {
             Some(path) => path,
             None => {
                 let Some(path) = resolve_login1_session_path(connection) else {
-                    cache.system = None;
-                    if had_cached {
-                        continue;
-                    }
+                    cache.login1_absent_until =
+                        Some(Instant::now() + SCREEN_SAVER_REPROBE_INTERVAL);
                     return None;
                 };
+                cache.login1_absent_until = None;
                 cache.login1_session_path.insert(path)
             }
         };
@@ -125,6 +143,7 @@ fn login1_session_state(cache: &mut CachedDbus) -> Option<(bool, bool)> {
         cache.login1_session_path = None;
         cache.system = None;
         if !had_cached {
+            cache.login1_absent_until = Some(Instant::now() + SCREEN_SAVER_REPROBE_INTERVAL);
             return None;
         }
     }

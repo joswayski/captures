@@ -69,7 +69,8 @@ mod win32 {
 
     use crate::PointerCursor;
 
-    static LAST_CURSOR: Mutex<Option<(usize, Arc<crate::CursorImage>)>> = Mutex::new(None);
+    static CURSOR_CACHE: Mutex<Vec<(usize, Arc<crate::CursorImage>)>> = Mutex::new(Vec::new());
+    const MAX_CACHED_CURSORS: usize = 8;
 
     struct OwnedIcon(HICON);
     impl Drop for OwnedIcon {
@@ -126,13 +127,16 @@ mod win32 {
             return None;
         }
         let key = handle as usize;
-        if let Some((cached_key, cached)) = LAST_CURSOR
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .as_ref()
-            && *cached_key == key
         {
-            return Some(Arc::clone(cached));
+            let mut cache = CURSOR_CACHE
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(pos) = cache.iter().position(|(cached_key, _)| *cached_key == key) {
+                let entry = cache.remove(pos);
+                let cloned = Arc::clone(&entry.1);
+                cache.push(entry);
+                return Some(cloned);
+            }
         }
         // SAFETY: handle is a live cursor. CopyIcon gives us a snapshot
         // independent of future cursor changes; owned wrappers release it and
@@ -156,9 +160,14 @@ mod win32 {
             super::from_bitmaps(color, mask, (bitmaps.0.xHotspot, bitmaps.0.yHotspot))
         }?;
         let image = Arc::new(image);
-        *LAST_CURSOR
+        let mut cache = CURSOR_CACHE
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((key, Arc::clone(&image)));
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        cache.retain(|(cached_key, _)| *cached_key != key);
+        if cache.len() >= MAX_CACHED_CURSORS {
+            cache.remove(0);
+        }
+        cache.push((key, Arc::clone(&image)));
         Some(image)
     }
 

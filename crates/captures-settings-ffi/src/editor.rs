@@ -378,10 +378,23 @@ pub unsafe extern "C" fn captures_editor_move_preview_v2(
             drag.preview(delta)
         } else {
             // SAFETY: caller retains readable input for this call.
-            let bounds = unsafe { text(text_bounds_json) }.and_then(|json| {
-                serde_json::from_str::<TextBounds>(json).map_err(|error| error.to_string())
-            });
-            bounds.and_then(|bounds| drag.preview_with(delta, &mut |text| bounds.bounds(text)))
+            unsafe { text(text_bounds_json) }.and_then(|json| {
+                thread_local! {
+                    static LAST_BOUNDS: std::cell::RefCell<Option<(String, TextBounds)>> =
+                        const { std::cell::RefCell::new(None) };
+                }
+                LAST_BOUNDS.with(|cell| {
+                    let mut cached = cell.borrow_mut();
+                    let needs_parse = cached.as_ref().is_none_or(|(raw, _)| raw.as_str() != json);
+                    if needs_parse {
+                        let parsed = serde_json::from_str::<TextBounds>(json)
+                            .map_err(|error| error.to_string())?;
+                        *cached = Some((json.to_owned(), parsed));
+                    }
+                    let (_, bounds) = cached.as_ref().expect("cached text bounds");
+                    drag.preview_with(delta, &mut |text| bounds.bounds(text))
+                })
+            })
         };
         let Ok(preview) = result else {
             return false;

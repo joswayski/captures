@@ -1046,7 +1046,9 @@ fn publish(
     if published.shows(Arc::as_ptr(&rgba)) {
         return None;
     }
-    if let Some(canvas) = &published.canvas {
+    if damage.is_none()
+        && let Some(canvas) = &published.canvas
+    {
         let _ = canvas.send(rgba.clone());
     }
     let pixels = |rect: Option<(u32, u32, u32, u32)>| Pixels {

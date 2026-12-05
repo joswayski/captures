@@ -1,12 +1,14 @@
 //! Shared screenshot encoders. Preserve shipping chroma, alpha and quality behavior.
-use image::{Rgb, RgbImage, RgbaImage};
+use image::{RgbImage, RgbaImage};
 
 pub fn encode_jpeg(image: &RgbImage, quality: u8) -> Result<Vec<u8>, String> {
     let width =
         u16::try_from(image.width()).map_err(|_| "JPEG width is too large to encode".to_owned())?;
     let height = u16::try_from(image.height())
         .map_err(|_| "JPEG height is too large to encode".to_owned())?;
-    let mut bytes = Vec::new();
+    let capacity = (usize::from(width).saturating_mul(usize::from(height)) / 4)
+        .clamp(4 * 1024, 2 * 1024 * 1024);
+    let mut bytes = Vec::with_capacity(capacity);
     let mut encoder = jpeg_encoder::Encoder::new(&mut bytes, quality.clamp(40, 100));
     // Preserve full-resolution chroma and matched luma/color quantization tables.
     encoder.set_sampling_factor(jpeg_encoder::SamplingFactor::F_1_1);
@@ -46,20 +48,30 @@ pub fn encode_webp(image: &RgbaImage, quality: Option<u8>) -> Result<Vec<u8>, St
 
 pub fn composite_onto_white(image: &RgbaImage) -> RgbImage {
     let mut output = RgbImage::new(image.width(), image.height());
-    for (pixel, destination) in image.pixels().zip(output.pixels_mut()) {
-        *destination = match pixel[3] {
-            255 => Rgb([pixel[0], pixel[1], pixel[2]]),
-            0 => Rgb([255, 255, 255]),
+    for (pixel, destination) in image
+        .as_raw()
+        .chunks_exact(4)
+        .zip(output.as_mut().chunks_exact_mut(3))
+    {
+        match pixel[3] {
+            255 => {
+                destination[0] = pixel[0];
+                destination[1] = pixel[1];
+                destination[2] = pixel[2];
+            }
+            0 => {
+                destination[0] = 255;
+                destination[1] = 255;
+                destination[2] = 255;
+            }
             a => {
                 let alpha = u16::from(a);
                 let inverse = 255 - alpha;
-                Rgb([
-                    ((u16::from(pixel[0]) * alpha + 255 * inverse) / 255) as u8,
-                    ((u16::from(pixel[1]) * alpha + 255 * inverse) / 255) as u8,
-                    ((u16::from(pixel[2]) * alpha + 255 * inverse) / 255) as u8,
-                ])
+                destination[0] = ((u16::from(pixel[0]) * alpha + 255 * inverse) / 255) as u8;
+                destination[1] = ((u16::from(pixel[1]) * alpha + 255 * inverse) / 255) as u8;
+                destination[2] = ((u16::from(pixel[2]) * alpha + 255 * inverse) / 255) as u8;
             }
-        };
+        }
     }
     output
 }

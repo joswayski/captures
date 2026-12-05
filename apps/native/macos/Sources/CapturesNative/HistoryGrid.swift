@@ -977,6 +977,8 @@ final class HistoryGridView: NSView {
     /// The tiled cards changed, so the window's Tab loop needs relinking.
     var onKeyViewsChanged: () -> Void = {}
     private var layoutCache: (width: CGFloat, layout: HistoryGridLayout)?
+    private var itemsRevision: UInt64 = 0
+    private var rowExtrasCache: (revision: UInt64, cardWidth: CGFloat, columns: Int, extras: [Int: CGFloat])?
     /// One card column in a compact window (shipping `@media (max-width: 720px)`).
     var compact = false {
         didSet { if oldValue != compact { layoutCache = nil; tile(force: true) } }
@@ -1033,6 +1035,8 @@ final class HistoryGridView: NSView {
 
     func reload(_ items: [HistoryGridItem]) {
         self.items = items
+        itemsRevision &+= 1
+        rowExtrasCache = nil
         if selectedRow >= items.count { selectedRow = -1 }
         tile(force: true)
     }
@@ -1060,6 +1064,12 @@ final class HistoryGridView: NSView {
 
     /// Rows grown by a card error or dropped-frame warning, keeping each row's tallest card.
     func rowExtras(_ layout: HistoryGridLayout) -> [Int: CGFloat] {
+        if let cached = rowExtrasCache,
+           cached.revision == itemsRevision,
+           cached.cardWidth == layout.cardWidth,
+           cached.columns == layout.columns {
+            return cached.extras
+        }
         var extras: [Int: CGFloat] = [:]
         for (index, item) in items.enumerated() {
             let warning = item.card?.warning == nil ? 0 : HistoryCardView.warningExtra
@@ -1069,6 +1079,7 @@ final class HistoryGridView: NSView {
             guard warning + error > 0 else { continue }
             extras[index / layout.columns] = max(extras[index / layout.columns] ?? 0, warning + error)
         }
+        rowExtrasCache = (itemsRevision, layout.cardWidth, layout.columns, extras)
         return extras
     }
 

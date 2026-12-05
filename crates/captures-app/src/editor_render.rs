@@ -30,7 +30,7 @@ pub fn render(
     document: &Document,
     assets: &BTreeMap<String, Arc<RgbaImage>>,
 ) -> Result<RgbaImage, String> {
-    render_inner(document, assets, None, 1.)
+    render_inner_arc(document, assets, None, 1.).map(Arc::unwrap_or_clone)
 }
 
 /// Opt in to paragraph text using caller-owned fonts. `families` maps
@@ -47,7 +47,18 @@ pub fn render_with_text(
     renderer: &mut TextRenderer,
     families: &BTreeMap<String, String>,
 ) -> Result<RgbaImage, String> {
-    render_inner(document, assets, Some((renderer, families)), 1.)
+    render_inner_arc(document, assets, Some((renderer, families)), 1.).map(Arc::unwrap_or_clone)
+}
+
+/// Zero-copy-capable render path used by [`crate::editor_session::EditorSession`]:
+/// returns an `Arc::clone` of the underlying asset when the document is a single
+/// 1:1 unrotated full-canvas opaque image (or on a transparent canvas).
+pub(crate) fn render_arc(
+    document: &Document,
+    assets: &BTreeMap<String, Arc<RgbaImage>>,
+    text: Option<(&mut TextRenderer, &BTreeMap<String, String>)>,
+) -> Result<Arc<RgbaImage>, String> {
+    render_inner_arc(document, assets, text, 1.)
 }
 
 /// Row-preview geometry is transformed after constructing the authored paths,
@@ -59,63 +70,15 @@ pub(crate) fn render_thumbnail_frame(
     text: Option<(&mut TextRenderer, &BTreeMap<String, String>)>,
     scale: f64,
 ) -> Result<RgbaImage, String> {
-    render_inner(document, assets, text, scale as f32)
+    render_inner_arc(document, assets, text, scale as f32).map(Arc::unwrap_or_clone)
 }
 
-/// Fast-path for a single 1:1 unrotated `Normal`-oriented image filling a
-/// transparent canvas at 100% opacity with `source-over` blending and no
-/// semi-transparent pixels that premultiplication could alter. Reuses the
-/// existing `Arc<RgbaImage>` directly instead of allocating and blitting a
-/// second 4K canvas on every fresh screenshot open.
-pub(crate) fn single_identity_image(
-    document: &Document,
-    assets: &BTreeMap<String, Arc<RgbaImage>>,
-) -> Result<Option<Arc<RgbaImage>>, String> {
-    if document.background.is_some() {
-        return Ok(None);
-    }
-    let (width, height) = validate_canvas(document)?;
-    let mut visible = document.elements.iter().filter(|e| e.base().visible);
-    let Some(Element::Image(image)) = visible.next() else {
-        return Ok(None);
-    };
-    if visible.next().is_some() {
-        return Ok(None);
-    }
-    validate_image(image, assets)?;
-    if image.base.opacity != 100.
-        || image.base.rotation() != 0.
-        || image.resolved_orientation() != ImageOrientation::Normal
-        || image.base.blend_mode != "source-over"
-        || image.base.x != 0.
-        || image.base.y != 0.
-        || image.width != f64::from(width)
-        || image.height != f64::from(height)
-    {
-        return Ok(None);
-    }
-    let Some(asset) = assets.get(&image.src) else {
-        return Ok(None);
-    };
-    if asset.dimensions() != (width, height) {
-        return Ok(None);
-    }
-    if asset
-        .as_raw()
-        .chunks_exact(4)
-        .all(|px| px[3] == 255 || px == [0, 0, 0, 0])
-    {
-        return Ok(Some(asset.clone()));
-    }
-    Ok(None)
-}
-
-fn render_inner(
+fn render_inner_arc(
     document: &Document,
     assets: &BTreeMap<String, Arc<RgbaImage>>,
     mut text: Option<(&mut TextRenderer, &BTreeMap<String, String>)>,
     scale: f32,
-) -> Result<RgbaImage, String> {
+) -> Result<Arc<RgbaImage>, String> {
     let (width, height) = validate_canvas(document)?;
     let background = document
         .background
@@ -211,6 +174,34 @@ fn render_inner(
         }
         // Canvas shadowBlur/offsets are not affected by its current transform.
         // Keep the resolved shadow metrics, as AnnotationLayerPreview does.
+    } else if layers.len() == 1
+        && shadows.is_empty()
+        && let Some(layer) = layers.first()
+        && layer.rotation_degrees == 0.
+        && layer.color[3] == 255
+        && layer.blend_mode == BlendMode::Normal
+        && let Shape::Image {
+            origin,
+            width: layer_w,
+            height: layer_h,
+            pixels,
+        } = &layer.shape
+        && origin.x == 0.
+        && origin.y == 0.
+        && *layer_w == width as f32
+        && *layer_h == height as f32
+        && pixels.width() == width
+        && pixels.height() == height
+        && if background.0 == [0; 4] {
+            pixels
+                .as_raw()
+                .chunks_exact(4)
+                .all(|px| px[3] == 255 || px == [0, 0, 0, 0])
+        } else {
+            pixels.as_raw().chunks_exact(4).all(|px| px[3] == 255)
+        }
+    {
+        return Ok(Arc::clone(pixels));
     }
     captures_image::render_with_shadows_owned(
         captures_image::Document {
@@ -226,6 +217,7 @@ fn render_inner(
         },
         &shadows,
     )
+    .map(Arc::new)
 }
 
 fn scale_layer(layer: &mut Layer, scale: f32) {
@@ -1090,57 +1082,16 @@ static ORIENTED_ASSET_CACHE: std::sync::LazyLock<std::sync::Mutex<Vec<OrientedEn
 /// Drop any cached rotated/flipped layers whose source `Arc<RgbaImage>` is no
 /// longer referenced (e.g. when a screenshot editor session closes).
 pub(crate) fn prune_oriented_asset_cache() {
-    if let Ok(mut cache) = ORIENTED_ASSET_CACHE.lock() {
-        cache.retain(|(weak, _, _)| weak.strong_count() > 0);
-    }
+    let mut cache = ORIENTED_ASSET_CACHE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    cache.retain(|(weak, _, _)| weak.strong_count() > 0);
 }
 
 /// Apply `orientation` directly without touching the full-resolution oriented
 /// asset cache (used for thumbnails and cache misses).
 pub(crate) fn orient_image(asset: &RgbaImage, orientation: ImageOrientation) -> RgbaImage {
-    match orientation {
-        ImageOrientation::Normal => asset.clone(),
-        ImageOrientation::Rotate90 => image::imageops::rotate90(asset),
-        ImageOrientation::Rotate180 => image::imageops::rotate180(asset),
-        ImageOrientation::Rotate270 => image::imageops::rotate270(asset),
-        ImageOrientation::FlipHorizontal => image::imageops::flip_horizontal(asset),
-        ImageOrientation::FlipVertical => image::imageops::flip_vertical(asset),
-        ImageOrientation::Transpose => {
-            let (width, height) = asset.dimensions();
-            let src = asset.as_raw();
-            let src_stride = width as usize * 4;
-            let dst_stride = height as usize * 4;
-            let mut dst = vec![0_u8; src.len()];
-            for y in 0..height as usize {
-                let src_row = &src[y * src_stride..(y + 1) * src_stride];
-                for x in 0..width as usize {
-                    let s = x * 4;
-                    let d = x * dst_stride + y * 4;
-                    dst[d..d + 4].copy_from_slice(&src_row[s..s + 4]);
-                }
-            }
-            RgbaImage::from_raw(height, width, dst).expect("exact dimensions")
-        }
-        ImageOrientation::Transverse => {
-            let (width, height) = asset.dimensions();
-            let src = asset.as_raw();
-            let src_stride = width as usize * 4;
-            let dst_stride = height as usize * 4;
-            let w = width as usize;
-            let h = height as usize;
-            let mut dst = vec![0_u8; src.len()];
-            for y in 0..h {
-                let src_row = &src[y * src_stride..(y + 1) * src_stride];
-                let dst_x = (h - 1 - y) * 4;
-                for x in 0..w {
-                    let s = x * 4;
-                    let d = (w - 1 - x) * dst_stride + dst_x;
-                    dst[d..d + 4].copy_from_slice(&src_row[s..s + 4]);
-                }
-            }
-            RgbaImage::from_raw(height, width, dst).expect("exact dimensions")
-        }
-    }
+    orient_rgba_image(asset, orientation)
 }
 
 pub(crate) fn oriented_asset(
@@ -1151,9 +1102,10 @@ pub(crate) fn oriented_asset(
         return asset.clone();
     }
     {
-        let cache = ORIENTED_ASSET_CACHE
+        let mut cache = ORIENTED_ASSET_CACHE
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        cache.retain(|(weak, _, _)| weak.strong_count() > 0);
         for (weak, cached_orientation, oriented) in cache.iter() {
             if *cached_orientation == orientation
                 && weak
@@ -1174,6 +1126,96 @@ pub(crate) fn oriented_asset(
     }
     cache.push((Arc::downgrade(asset), orientation, oriented.clone()));
     oriented
+}
+
+fn orient_rgba_image(asset: &RgbaImage, orientation: ImageOrientation) -> RgbaImage {
+    let width = asset.width() as usize;
+    let height = asset.height() as usize;
+    let src = asset.as_raw();
+    let swaps_axes = matches!(
+        orientation,
+        ImageOrientation::Rotate90
+            | ImageOrientation::Rotate270
+            | ImageOrientation::Transpose
+            | ImageOrientation::Transverse
+    );
+    let (out_w, out_h) = if swaps_axes {
+        (height, width)
+    } else {
+        (width, height)
+    };
+    let mut dst = vec![0_u8; out_w * out_h * 4];
+    match orientation {
+        ImageOrientation::Normal => unreachable!(),
+        ImageOrientation::FlipVertical => {
+            let row_bytes = width * 4;
+            for (y, dst_row) in dst.chunks_exact_mut(row_bytes).enumerate() {
+                let src_y = height - 1 - y;
+                dst_row.copy_from_slice(&src[src_y * row_bytes..(src_y + 1) * row_bytes]);
+            }
+        }
+        ImageOrientation::FlipHorizontal => {
+            let row_bytes = width * 4;
+            for (src_row, dst_row) in src
+                .chunks_exact(row_bytes)
+                .zip(dst.chunks_exact_mut(row_bytes))
+            {
+                for (s, d) in src_row
+                    .chunks_exact(4)
+                    .rev()
+                    .zip(dst_row.chunks_exact_mut(4))
+                {
+                    d.copy_from_slice(s);
+                }
+            }
+        }
+        ImageOrientation::Rotate180 => {
+            let row_bytes = width * 4;
+            for (src_row, dst_row) in src
+                .chunks_exact(row_bytes)
+                .rev()
+                .zip(dst.chunks_exact_mut(row_bytes))
+            {
+                for (s, d) in src_row
+                    .chunks_exact(4)
+                    .rev()
+                    .zip(dst_row.chunks_exact_mut(4))
+                {
+                    d.copy_from_slice(s);
+                }
+            }
+        }
+        ImageOrientation::Rotate90
+        | ImageOrientation::Rotate270
+        | ImageOrientation::Transpose
+        | ImageOrientation::Transverse => {
+            const TILE: usize = 32;
+            let src_stride = width * 4;
+            let dst_stride = out_w * 4;
+            for tile_y in (0..out_h).step_by(TILE) {
+                let y_end = (tile_y + TILE).min(out_h);
+                for tile_x in (0..out_w).step_by(TILE) {
+                    let x_end = (tile_x + TILE).min(out_w);
+                    for y in tile_y..y_end {
+                        let dst_row = y * dst_stride;
+                        for x in tile_x..x_end {
+                            let (sx, sy) = match orientation {
+                                ImageOrientation::Rotate90 => (y, height - 1 - x),
+                                ImageOrientation::Rotate270 => (width - 1 - y, x),
+                                ImageOrientation::Transpose => (y, x),
+                                ImageOrientation::Transverse => (width - 1 - y, height - 1 - x),
+                                _ => unreachable!(),
+                            };
+                            let s = sy * src_stride + sx * 4;
+                            let d = dst_row + x * 4;
+                            dst[d..d + 4].copy_from_slice(&src[s..s + 4]);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    RgbaImage::from_raw(out_w as u32, out_h as u32, dst).expect("exact oriented dimensions")
 }
 
 #[cfg(test)]

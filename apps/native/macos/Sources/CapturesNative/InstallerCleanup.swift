@@ -21,6 +21,12 @@ enum InstallerCleanup {
         }) {
             return false
         }
+        if !resolvedPath.hasPrefix("/Volumes/") {
+            let values = try? source.resourceValues(forKeys: [.volumeIsEjectableKey, .volumeIsRemovableKey])
+            if values?.volumeIsEjectable == false && values?.volumeIsRemovable == false {
+                return false
+            }
+        }
         guard let identifier = bundle.bundleIdentifier,
               image(containing: source, in: mountedImages()) != nil,
               // An installed copy is already running; election forwards to it.

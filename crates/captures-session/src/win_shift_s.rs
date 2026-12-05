@@ -50,9 +50,6 @@ pub fn set_handler(handler: Option<WinShiftSCallback>) {
 
 pub fn set_enabled(enabled: bool) {
     ENABLED.store(enabled, Ordering::Release);
-    if !enabled {
-        SWALLOWED_S.store(false, Ordering::Release);
-    }
 }
 
 pub fn ensure_hook() -> Result<(), String> {
@@ -85,7 +82,7 @@ pub fn uninstall_hook() {
 }
 
 extern "system" fn win_shift_s_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
-    if code >= 0 && ENABLED.load(Ordering::Acquire) && should_swallow(wparam, lparam) {
+    if code >= 0 && should_swallow(wparam, lparam) {
         return 1;
     }
     unsafe { CallNextHookEx(ptr::null_mut(), code, wparam, lparam) }
@@ -106,16 +103,24 @@ fn should_swallow(wparam: WPARAM, lparam: LPARAM) -> bool {
         return false;
     }
     if is_down {
-        if !win_and_shift_are_down() {
+        if !ENABLED.load(Ordering::Acquire) || !win_and_shift_are_down() {
             return false;
         }
-        SWALLOWED_S.store(true, Ordering::Release);
+        // OS key-repeat sends repeated WM_KEYDOWN events while S stays held;
+        // swallow them without re-sending synthetic keys or re-launching capture.
+        if SWALLOWED_S.swap(true, Ordering::AcqRel) {
+            return true;
+        }
         suppress_win_key_start_menu();
         dispatch(WinShiftSPhase::Pressed);
         return true;
     }
+    // Always swallow the matching key-up for a swallowed press even if the hook
+    // was disabled mid-hold so no orphan WM_KEYUP leaks to the foreground app.
     if SWALLOWED_S.swap(false, Ordering::AcqRel) {
-        dispatch(WinShiftSPhase::Released);
+        if ENABLED.load(Ordering::Acquire) {
+            dispatch(WinShiftSPhase::Released);
+        }
         return true;
     }
     false

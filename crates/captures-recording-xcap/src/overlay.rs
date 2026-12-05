@@ -510,12 +510,21 @@ impl PointerOverlay {
         // Retain the original rectangle before shared RGB/RGBA compositing.
         // Click highlights may have saved some pixels already; keep those
         // originals so restoring this frame removes both overlays.
-        for y in top.max(0)..bottom.min(height as i32) {
-            for x in left.max(0)..right.min(width as i32) {
-                let index = (y as usize * width as usize + x as usize) * 3;
-                patch
-                    .pixels
-                    .push((index, [rgb[index], rgb[index + 1], rgb[index + 2]]));
+        let y0 = top.max(0);
+        let y1 = bottom.min(height as i32);
+        let x0 = left.max(0);
+        let x1 = right.min(width as i32);
+        if x1 > x0 && y1 > y0 {
+            patch
+                .pixels
+                .reserve((x1 - x0) as usize * (y1 - y0) as usize);
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    let index = (y as usize * width as usize + x as usize) * 3;
+                    patch
+                        .pixels
+                        .push((index, [rgb[index], rgb[index + 1], rgb[index + 2]]));
+                }
             }
         }
         let scaled = self.cached_scaled_cursor(cursor, scale_x, scale_y);

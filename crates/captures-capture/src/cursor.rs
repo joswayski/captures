@@ -192,36 +192,93 @@ pub fn pointer_cursor() -> Option<PointerCursor> {
 }
 
 #[cfg(target_os = "linux")]
-pub fn pointer_cursor() -> Option<PointerCursor> {
-    use x11rb::{
-        connection::Connection,
-        protocol::{xfixes::ConnectionExt as XfixesExt, xproto::ConnectionExt as XprotoExt},
-    };
+struct CachedX11Pointer {
+    display: std::ffi::OsString,
+    connection: x11rb::rust_connection::RustConnection,
+    root: u32,
+    xfixes_ready: bool,
+}
+
+#[cfg(target_os = "linux")]
+fn with_x11_pointer<T>(
+    f: impl Fn(&x11rb::rust_connection::RustConnection, u32, bool) -> Option<T>,
+) -> Option<T> {
+    use std::sync::{LazyLock, Mutex};
+    use x11rb::{connection::Connection, protocol::xfixes::ConnectionExt as XfixesExt};
+
+    static X11_POINTER: LazyLock<Mutex<Option<CachedX11Pointer>>> =
+        LazyLock::new(|| Mutex::new(None));
+
     // A Wayland-only or disconnected X11 session must not enter mouse_position's
     // unchecked XOpenDisplay path. Coordinates are physical X11 root pixels.
-    std::env::var_os("DISPLAY")?;
-    let (connection, screen) = x11rb::connect(None).ok()?;
-    let root = connection.setup().roots.get(screen)?.root;
-    let pointer = connection.query_pointer(root).ok()?.reply().ok()?;
-    if !pointer.same_screen {
-        return None;
+    let display = std::env::var_os("DISPLAY")?;
+    let mut guard = X11_POINTER
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if guard
+        .as_ref()
+        .is_some_and(|cached| cached.display != display)
+    {
+        *guard = None;
     }
-    let position = (i32::from(pointer.root_x), i32::from(pointer.root_y));
-    let image = connection
-        .xfixes_query_version(4, 0)
-        .ok()
-        .and_then(|cookie| cookie.reply().ok())
-        .and_then(|_| connection.xfixes_get_cursor_image().ok())
-        .and_then(|cookie| cookie.reply().ok())
-        .and_then(|reply| {
-            cursor_from_premultiplied_argb(
-                u32::from(reply.width),
-                u32::from(reply.height),
-                &reply.cursor_image,
-                (reply.xhot, reply.yhot),
-            )
-        });
-    Some(PointerCursor { position, image })
+    for attempt in 0..2 {
+        if guard.is_none() {
+            let (connection, screen) = x11rb::connect(None).ok()?;
+            let root = connection.setup().roots.get(screen)?.root;
+            let xfixes_ready = connection
+                .xfixes_query_version(4, 0)
+                .ok()
+                .and_then(|cookie| cookie.reply().ok())
+                .is_some();
+            *guard = Some(CachedX11Pointer {
+                display: display.clone(),
+                connection,
+                root,
+                xfixes_ready,
+            });
+        }
+        let cached = guard.as_ref()?;
+        if let Some(value) = f(&cached.connection, cached.root, cached.xfixes_ready) {
+            return Some(value);
+        }
+        // Reconnect once if the cached X11 socket died.
+        *guard = None;
+        if attempt == 1 {
+            return None;
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "linux")]
+pub fn pointer_cursor() -> Option<PointerCursor> {
+    use x11rb::protocol::{xfixes::ConnectionExt as XfixesExt, xproto::ConnectionExt as XprotoExt};
+
+    with_x11_pointer(|connection, root, xfixes_ready| {
+        let pointer = connection.query_pointer(root).ok()?.reply().ok()?;
+        if !pointer.same_screen {
+            return Some(None);
+        }
+        let position = (i32::from(pointer.root_x), i32::from(pointer.root_y));
+        let image = if xfixes_ready {
+            connection
+                .xfixes_get_cursor_image()
+                .ok()
+                .and_then(|cookie| cookie.reply().ok())
+                .and_then(|reply| {
+                    cursor_from_premultiplied_argb(
+                        u32::from(reply.width),
+                        u32::from(reply.height),
+                        &reply.cursor_image,
+                        (reply.xhot, reply.yhot),
+                    )
+                })
+        } else {
+            None
+        };
+        Some(Some(PointerCursor { position, image }))
+    })
+    .flatten()
 }
 
 #[cfg(target_os = "windows")]
@@ -252,16 +309,17 @@ pub fn pointer_position() -> Option<(i32, i32)> {
 
 #[cfg(target_os = "linux")]
 pub fn pointer_position() -> Option<(i32, i32)> {
-    use x11rb::{connection::Connection, protocol::xproto::ConnectionExt};
-    // A Wayland-only or disconnected X11 session must not enter mouse_position's
-    // unchecked XOpenDisplay path. Coordinates are physical X11 root pixels.
-    std::env::var_os("DISPLAY")?;
-    let (connection, screen) = x11rb::connect(None).ok()?;
-    let root = connection.setup().roots.get(screen)?.root;
-    let pointer = connection.query_pointer(root).ok()?.reply().ok()?;
-    pointer
-        .same_screen
-        .then_some((i32::from(pointer.root_x), i32::from(pointer.root_y)))
+    use x11rb::protocol::xproto::ConnectionExt;
+
+    with_x11_pointer(|connection, root, _| {
+        let pointer = connection.query_pointer(root).ok()?.reply().ok()?;
+        Some(
+            pointer
+                .same_screen
+                .then_some((i32::from(pointer.root_x), i32::from(pointer.root_y))),
+        )
+    })
+    .flatten()
 }
 
 #[cfg(target_os = "macos")]

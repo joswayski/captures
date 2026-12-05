@@ -1,6 +1,6 @@
 use std::{
     collections::HashMap,
-    sync::Arc,
+    sync::{Arc, Mutex as StdMutex, RwLock},
     time::{Duration, Instant, SystemTime},
 };
 
@@ -16,20 +16,29 @@ use tokio::sync::Mutex;
 
 const MANIFEST_URL: &str =
     "https://github.com/joswayski/captures/releases/download/preview/latest.json";
-const MAX_BODY_BYTES: usize = 32 * 1024;
+pub(crate) const MAX_BODY_BYTES: usize = 32 * 1024;
 const MAX_FEEDBACK_CLIENTS: usize = 10_000;
+const MANIFEST_TTL: Duration = Duration::from_secs(60);
+const MANIFEST_FAILURE_BACKOFF: Duration = Duration::from_secs(30);
+const FEEDBACK_COOLDOWN: Duration = Duration::from_secs(60);
 
 #[derive(Clone)]
 pub struct ApiState {
     client: reqwest::Client,
     webhook: Option<String>,
-    manifest: Arc<Mutex<Option<CachedManifest>>>,
+    manifest: Arc<RwLock<ManifestCache>>,
     manifest_refresh: Arc<Mutex<()>>,
-    feedback_clients: Arc<Mutex<HashMap<String, Instant>>>,
+    feedback_clients: Arc<StdMutex<HashMap<String, Instant>>>,
+}
+
+#[derive(Default)]
+struct ManifestCache {
+    current: Option<CachedManifest>,
+    retry_after: Option<Instant>,
 }
 
 struct CachedManifest {
-    text: String,
+    bytes: Bytes,
     fetched: SystemTime,
     expires: Instant,
 }
@@ -40,21 +49,21 @@ impl ApiState {
         Self {
             client: reqwest::Client::new(),
             webhook,
-            manifest: Arc::new(Mutex::new(None)),
+            manifest: Arc::new(RwLock::new(ManifestCache::default())),
             manifest_refresh: Arc::new(Mutex::new(())),
-            feedback_clients: Arc::new(Mutex::new(HashMap::new())),
+            feedback_clients: Arc::new(StdMutex::new(HashMap::new())),
         }
     }
 }
 
 pub async fn preview(State(state): State<ApiState>) -> Response {
-    if let Some(response) = cached_manifest(&state, false).await {
+    if let Some(response) = cached_manifest(&state, false) {
         return response;
     }
     // Single-flight refresh so concurrent requests after cache expiry don't
     // stampede GitHub; waiters re-check the freshly populated cache.
     let _refresh_guard = state.manifest_refresh.lock().await;
-    if let Some(response) = cached_manifest(&state, false).await {
+    if let Some(response) = cached_manifest(&state, false) {
         return response;
     }
     let fetched = state
@@ -95,16 +104,26 @@ pub async fn preview(State(state): State<ApiState>) -> Response {
                 .is_some_and(|v| !v.trim().is_empty())
             && value.get("platforms").is_some_and(Value::is_object)
         {
-            let text = String::from_utf8_lossy(&bytes).into_owned();
-            *state.manifest.lock().await = Some(CachedManifest {
-                text: text.clone(),
-                fetched: SystemTime::now(),
-                expires: Instant::now() + Duration::from_secs(60),
-            });
-            return manifest_response(text, 0);
+            let payload = if std::str::from_utf8(&bytes).is_ok() {
+                Bytes::from(bytes)
+            } else {
+                Bytes::from(String::from_utf8_lossy(&bytes).into_owned())
+            };
+            if let Ok(mut cache) = state.manifest.write() {
+                cache.current = Some(CachedManifest {
+                    bytes: payload.clone(),
+                    fetched: SystemTime::now(),
+                    expires: Instant::now() + MANIFEST_TTL,
+                });
+                cache.retry_after = None;
+            }
+            return manifest_response(payload, 0);
         }
     }
-    cached_manifest(&state, true).await.unwrap_or_else(|| {
+    if let Ok(mut cache) = state.manifest.write() {
+        cache.retry_after = Some(Instant::now() + MANIFEST_FAILURE_BACKOFF);
+    }
+    cached_manifest(&state, true).unwrap_or_else(|| {
         api_json(
             StatusCode::BAD_GATEWAY,
             json!({"error":"updater manifest is unavailable"}),
@@ -113,21 +132,32 @@ pub async fn preview(State(state): State<ApiState>) -> Response {
     })
 }
 
-async fn cached_manifest(state: &ApiState, stale: bool) -> Option<Response> {
-    let cache = state.manifest.lock().await;
-    let value = cache.as_ref()?;
-    if !stale && Instant::now() >= value.expires {
-        return None;
+fn cached_manifest(state: &ApiState, stale: bool) -> Option<Response> {
+    let cache = state.manifest.read().ok()?;
+    let now = Instant::now();
+    if let Some(value) = cache.current.as_ref() {
+        let backed_off = cache.retry_after.is_some_and(|until| now < until);
+        if !stale && !backed_off && now >= value.expires {
+            return None;
+        }
+        let age = SystemTime::now()
+            .duration_since(value.fetched)
+            .unwrap_or_default()
+            .as_secs();
+        return Some(manifest_response(value.bytes.clone(), age));
     }
-    let age = SystemTime::now()
-        .duration_since(value.fetched)
-        .unwrap_or_default()
-        .as_secs();
-    Some(manifest_response(value.text.clone(), age))
+    if !stale && cache.retry_after.is_some_and(|until| now < until) {
+        return Some(api_json(
+            StatusCode::BAD_GATEWAY,
+            json!({"error":"updater manifest is unavailable"}),
+            None,
+        ));
+    }
+    None
 }
 
-fn manifest_response(text: String, age: u64) -> Response {
-    let mut response = (StatusCode::OK, text).into_response();
+fn manifest_response(bytes: Bytes, age: u64) -> Response {
+    let mut response = (StatusCode::OK, bytes).into_response();
     response.headers_mut().insert(
         header::CONTENT_TYPE,
         HeaderValue::from_static("application/json; charset=utf-8"),
@@ -189,25 +219,34 @@ pub async fn feedback(State(state): State<ApiState>, headers: HeaderMap, body: B
         .unwrap_or("unknown")
         .to_owned();
     let now = Instant::now();
-    let mut limits = state.feedback_clients.lock().await;
-    limits.retain(|_, time| now.saturating_duration_since(*time) < Duration::from_secs(60));
-    if limits.contains_key(&client) {
-        return api_json(
-            StatusCode::TOO_MANY_REQUESTS,
-            json!({"error":"please wait a minute before sending more feedback"}),
-            origin,
-        );
-    }
-    if limits.len() >= MAX_FEEDBACK_CLIENTS
-        && let Some(oldest) = limits
-            .iter()
-            .min_by_key(|(_, time)| *time)
-            .map(|(key, _)| key.clone())
     {
-        limits.remove(&oldest);
+        let mut limits = state
+            .feedback_clients
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if limits
+            .get(&client)
+            .is_some_and(|time| now.saturating_duration_since(*time) < FEEDBACK_COOLDOWN)
+        {
+            return api_json(
+                StatusCode::TOO_MANY_REQUESTS,
+                json!({"error":"please wait a minute before sending more feedback"}),
+                origin,
+            );
+        }
+        if limits.len() >= MAX_FEEDBACK_CLIENTS {
+            limits.retain(|_, time| now.saturating_duration_since(*time) < FEEDBACK_COOLDOWN);
+            if limits.len() >= MAX_FEEDBACK_CLIENTS
+                && let Some(oldest) = limits
+                    .iter()
+                    .min_by_key(|(_, time)| *time)
+                    .map(|(key, _)| key.clone())
+            {
+                limits.remove(&oldest);
+            }
+        }
+        limits.insert(client.clone(), now);
     }
-    limits.insert(client.clone(), now);
-    drop(limits);
     let result = state
         .client
         .post(webhook)
@@ -216,7 +255,11 @@ pub async fn feedback(State(state): State<ApiState>, headers: HeaderMap, body: B
         .send()
         .await;
     if !result.is_ok_and(|r| r.status().is_success()) {
-        state.feedback_clients.lock().await.remove(&client);
+        state
+            .feedback_clients
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&client);
         return api_json(
             StatusCode::BAD_GATEWAY,
             json!({"error":"failed to deliver feedback"}),

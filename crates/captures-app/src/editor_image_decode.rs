@@ -160,10 +160,11 @@ enum Source {
 fn decode(path: &Path, import: bool) -> Result<RgbaImage, String> {
     let maximum = captures_history::editor_draft::MAX_IMAGE_BYTES as u64;
     let file = File::open(path).map_err(|error| error.to_string())?;
-    if file.metadata().map_err(|error| error.to_string())?.len() > maximum {
+    let len = file.metadata().map_err(|error| error.to_string())?.len();
+    if len > maximum {
         return Err("This image is too large to open in Captures.".into());
     }
-    let mut bytes = Vec::new();
+    let mut bytes = Vec::with_capacity(usize::try_from(len).unwrap_or(0));
     file.take(maximum + 1)
         .read_to_end(&mut bytes)
         .map_err(|error| error.to_string())?;
@@ -662,36 +663,116 @@ fn cicp_source(cicp: png::CodingIndependentCodePoints) -> Option<Source> {
 /// Map PQ/HLG to SDR sRGB the way an 8-bit sRGB canvas receives it: HDR
 /// reference white (203 nits) becomes SDR white and brighter highlights clip.
 fn hdr_to_srgb(image: &DynamicImage, primaries: &ColorProfile, hlg: bool) -> RgbaImage {
-    let matrix = primaries.transform_matrix(&ColorProfile::new_srgb()).v;
-    let luminance = primaries.rgb_to_xyz_matrix().v[1];
-    let source = image.to_rgba32f();
-    RgbaImage::from_fn(source.width(), source.height(), |x, y| {
-        let [r, g, b, a] = source.get_pixel(x, y).0;
-        let mut linear = [r, g, b];
+    let m = primaries.transform_matrix(&ColorProfile::new_srgb()).v;
+    let m0 = [m[0][0] as f32, m[0][1] as f32, m[0][2] as f32];
+    let m1 = [m[1][0] as f32, m[1][1] as f32, m[1][2] as f32];
+    let m2 = [m[2][0] as f32, m[2][1] as f32, m[2][2] as f32];
+    let lum = primaries.rgb_to_xyz_matrix().v[1];
+    let lum = [lum[0] as f32, lum[1] as f32, lum[2] as f32];
+
+    let map_linear = |mut linear: [f32; 3], a_byte: u8| -> [u8; 4] {
         if hlg {
-            // BT.2100 HLG inverse OETF, then the OOTF for a 1000-nit display.
-            linear = linear.map(hlg_inverse_oetf);
-            let scene = (0..3)
-                .map(|channel| luminance[channel] as f32 * linear[channel])
-                .sum::<f32>();
-            let gain = 1000. * scene.max(0.).powf(0.2);
-            linear = linear.map(|value| value * gain / HDR_REFERENCE_WHITE);
-        } else {
-            linear = linear.map(|value| pq_eotf(value) / HDR_REFERENCE_WHITE);
+            let scene = lum[0] * linear[0] + lum[1] * linear[1] + lum[2] * linear[2];
+            let gain = 1000. * scene.max(0.).powf(0.2) / HDR_REFERENCE_WHITE;
+            linear[0] *= gain;
+            linear[1] *= gain;
+            linear[2] *= gain;
         }
-        let encoded = |row: [f64; 3]| {
-            let value = (0..3)
-                .map(|channel| row[channel] as f32 * linear[channel])
-                .sum::<f32>();
-            (srgb_oetf(value.clamp(0., 1.)) * 255.).round() as u8
-        };
-        image::Rgba([
-            encoded(matrix[0]),
-            encoded(matrix[1]),
-            encoded(matrix[2]),
-            (a.clamp(0., 1.) * 255.).round() as u8,
-        ])
-    })
+        let r = m0[0] * linear[0] + m0[1] * linear[1] + m0[2] * linear[2];
+        let g = m1[0] * linear[0] + m1[1] * linear[1] + m1[2] * linear[2];
+        let b = m2[0] * linear[0] + m2[1] * linear[1] + m2[2] * linear[2];
+        [
+            (srgb_oetf(r.clamp(0., 1.)) * 255.).round() as u8,
+            (srgb_oetf(g.clamp(0., 1.)) * 255.).round() as u8,
+            (srgb_oetf(b.clamp(0., 1.)) * 255.).round() as u8,
+            a_byte,
+        ]
+    };
+
+    let (width, height) = (image.width(), image.height());
+    let mut output = vec![0_u8; width as usize * height as usize * 4];
+    let eval_eotf = |v: f32| {
+        if hlg {
+            hlg_inverse_oetf(v)
+        } else {
+            pq_eotf(v) / HDR_REFERENCE_WHITE
+        }
+    };
+
+    match image {
+        DynamicImage::ImageRgb8(src) => {
+            let lut: [f32; 256] = std::array::from_fn(|i| eval_eotf(i as f32 / 255.));
+            for (px, dst) in src.as_raw().chunks_exact(3).zip(output.chunks_exact_mut(4)) {
+                dst.copy_from_slice(&map_linear(
+                    [
+                        lut[usize::from(px[0])],
+                        lut[usize::from(px[1])],
+                        lut[usize::from(px[2])],
+                    ],
+                    255,
+                ));
+            }
+        }
+        DynamicImage::ImageRgba8(src) => {
+            let lut: [f32; 256] = std::array::from_fn(|i| eval_eotf(i as f32 / 255.));
+            for (px, dst) in src.as_raw().chunks_exact(4).zip(output.chunks_exact_mut(4)) {
+                dst.copy_from_slice(&map_linear(
+                    [
+                        lut[usize::from(px[0])],
+                        lut[usize::from(px[1])],
+                        lut[usize::from(px[2])],
+                    ],
+                    px[3],
+                ));
+            }
+        }
+        DynamicImage::ImageRgb16(src) => {
+            let lut: Vec<f32> = (0..=65535_u16)
+                .map(|i| eval_eotf(f32::from(i) / 65535.))
+                .collect();
+            for (px, dst) in src.as_raw().chunks_exact(3).zip(output.chunks_exact_mut(4)) {
+                dst.copy_from_slice(&map_linear(
+                    [
+                        lut[usize::from(px[0])],
+                        lut[usize::from(px[1])],
+                        lut[usize::from(px[2])],
+                    ],
+                    255,
+                ));
+            }
+        }
+        DynamicImage::ImageRgba16(src) => {
+            let lut: Vec<f32> = (0..=65535_u16)
+                .map(|i| eval_eotf(f32::from(i) / 65535.))
+                .collect();
+            for (px, dst) in src.as_raw().chunks_exact(4).zip(output.chunks_exact_mut(4)) {
+                let a = ((f32::from(px[3]) / 65535.).clamp(0., 1.) * 255.).round() as u8;
+                dst.copy_from_slice(&map_linear(
+                    [
+                        lut[usize::from(px[0])],
+                        lut[usize::from(px[1])],
+                        lut[usize::from(px[2])],
+                    ],
+                    a,
+                ));
+            }
+        }
+        _ => {
+            let source = image.to_rgba32f();
+            for (px, dst) in source
+                .as_raw()
+                .chunks_exact(4)
+                .zip(output.chunks_exact_mut(4))
+            {
+                let a = (px[3].clamp(0., 1.) * 255.).round() as u8;
+                dst.copy_from_slice(&map_linear(
+                    [eval_eotf(px[0]), eval_eotf(px[1]), eval_eotf(px[2])],
+                    a,
+                ));
+            }
+        }
+    }
+    RgbaImage::from_raw(width, height, output).expect("exact HDR output dimensions")
 }
 
 /// SMPTE ST 2084 EOTF, in nits.

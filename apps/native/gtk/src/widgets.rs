@@ -390,7 +390,7 @@ mod thumbnail_imp {
                         rect.height(),
                     );
                     match streak.step {
-                        Some(step) => widget.streak_texture(step),
+                        Some(step) => widget.streak_texture(step).unwrap_or(texture),
                         None => texture,
                     }
                 }
@@ -480,7 +480,7 @@ impl Thumbnail {
         self.imp().drawn()
     }
 
-    fn streak_texture(&self, step: usize) -> gtk::gdk::Texture {
+    fn streak_texture(&self, step: usize) -> Option<gtk::gdk::Texture> {
         let imp = self.imp();
         if let Some((_, baked)) = imp
             .streak_textures
@@ -488,15 +488,15 @@ impl Thumbnail {
             .iter()
             .find(|(index, _)| *index == step)
         {
-            return baked.clone();
+            return Some(baked.clone());
         }
-        let streak = imp.streak.get().expect("streaking");
-        let (base, _) = imp.drawn_with(streak.keep_look).expect("a texture");
+        let streak = imp.streak.get()?;
+        let (base, _) = imp.drawn_with(streak.keep_look)?;
         let scale = imp.texture_scale().unwrap_or(1.);
         let sigma = STREAK_BLURS[step] / scale;
         let baked = dim_and_blur(&base, sigma, 1., false);
         imp.streak_textures.borrow_mut().push((step, baked.clone()));
-        baked
+        Some(baked)
     }
 }
 

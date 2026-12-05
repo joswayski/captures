@@ -553,7 +553,29 @@ impl Layer {
         {
             return false;
         }
-        let Ok(Some(bounds)) = self.geometry_bounds() else {
+        let sampled_path = match &self.shape {
+            Shape::SmoothPath(points) => {
+                if self.validate().is_err() {
+                    return false;
+                }
+                Some(path_samples(points, false))
+            }
+            Shape::ControlledPath(points) => {
+                if self.validate().is_err() {
+                    return false;
+                }
+                Some(path_samples(points, true))
+            }
+            _ => None,
+        };
+        let Some(bounds) = (if let Some(samples) = sampled_path.as_deref() {
+            Bounds::from_points(samples.iter().copied())
+        } else {
+            let Ok(bounds) = self.geometry_bounds() else {
+                return false;
+            };
+            bounds
+        }) else {
             return false;
         };
         let point = rotate(
@@ -568,12 +590,14 @@ impl Layer {
                 points.windows(2).any(|p| near(p[0], p[1]))
                     || (points.len() == 1 && near(points[0], points[0]))
             }
-            Shape::SmoothPath(points) => {
-                let samples = path_samples(points, false);
+            Shape::SmoothPath(_) => {
+                let samples = sampled_path.as_deref().unwrap_or(&[]);
                 samples.windows(2).any(|points| near(points[0], points[1]))
                     || (samples.len() == 1 && near(samples[0], samples[0]))
             }
-            Shape::ControlledPath(points) => path_samples(points, true)
+            Shape::ControlledPath(_) => sampled_path
+                .as_deref()
+                .unwrap_or(&[])
                 .windows(2)
                 .any(|points| near(points[0], points[1])),
             Shape::Polygon(points) => {
@@ -705,12 +729,15 @@ fn path_samples(points: &[Point], controlled_end: bool) -> Vec<Point> {
     if points.len() == 2 {
         return points.to_vec();
     }
-    let mut samples = vec![points[0]];
     let last_control = if controlled_end {
         points.len() - 2
     } else {
         points.len() - 1
     };
+    let segments = last_control.saturating_sub(1);
+    let extra = if controlled_end { STEPS } else { 1 };
+    let mut samples = Vec::with_capacity(1 + segments * STEPS + extra);
+    samples.push(points[0]);
     for index in 1..last_control {
         let from = *samples.last().expect("path starts with one sample");
         let to = Point {
@@ -935,8 +962,7 @@ fn draw_shadow(
         let raw = if let Some(vec) = coverage_vec.take() {
             vec
         } else {
-            let mask = mask_slot.take().expect("mask present");
-            mask.data().to_vec()
+            mask_slot.as_ref().expect("mask present").data().to_vec()
         };
         let coverage =
             GrayImage::from_raw(width, height, raw).ok_or("Invalid drop shadow raster")?;

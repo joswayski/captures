@@ -245,63 +245,77 @@ fn ensure_com() {
     });
 }
 
+struct ShellFlyoutEnumState {
+    found: bool,
+    checked_pids: std::collections::HashMap<u32, bool>,
+}
+
 fn shell_host_flyout_is_visible() -> bool {
-    let mut found = false;
-    // SAFETY: the callback only reads window handles supplied by EnumWindows
-    // and writes the `found` bool through lParam for the duration of the call.
+    let mut state = ShellFlyoutEnumState {
+        found: false,
+        checked_pids: std::collections::HashMap::new(),
+    };
+    // SAFETY: `enum_shell_flyout` is a valid EnumWindows callback and `state`
+    // outlives the synchronous EnumWindows call.
     unsafe {
-        EnumWindows(Some(enum_shell_flyout), &raw mut found as LPARAM);
+        EnumWindows(Some(enum_shell_flyout), &raw mut state as LPARAM);
     }
-    found
+    state.found
 }
 
 unsafe extern "system" fn enum_shell_flyout(hwnd: HWND, lparam: LPARAM) -> BOOL {
-    let found = unsafe { &mut *(lparam as *mut bool) };
-    if window_is_visible_shell_flyout(hwnd) {
-        *found = true;
+    let state = unsafe { &mut *(lparam as *mut ShellFlyoutEnumState) };
+    if window_is_visible_shell_flyout(hwnd, &mut state.checked_pids) {
+        state.found = true;
         return 0;
     }
     1
 }
 
-fn window_is_visible_shell_flyout(hwnd: HWND) -> bool {
-    // SAFETY: `hwnd` is a top-level window from EnumWindows. Short-circuit the
-    // vast majority of hidden/minimized HWNDs before querying rects or PIDs.
-    let (visible, iconic) = unsafe { (IsWindowVisible(hwnd) != 0, IsIconic(hwnd) != 0) };
-    if !visible || iconic {
+fn window_is_visible_shell_flyout(
+    hwnd: HWND,
+    checked_pids: &mut std::collections::HashMap<u32, bool>,
+) -> bool {
+    // SAFETY: `hwnd` is a top-level window from EnumWindows. Check cheap
+    // visibility and iconic flags before querying rects, DWM, or process paths.
+    unsafe {
+        if IsWindowVisible(hwnd) == 0 || IsIconic(hwnd) != 0 {
+            return false;
+        }
+    }
+    let mut rect = RECT {
+        left: 0,
+        top: 0,
+        right: 0,
+        bottom: 0,
+    };
+    let sized = unsafe { GetWindowRect(hwnd, &mut rect) } != 0;
+    let width = if sized {
+        rect.right.saturating_sub(rect.left)
+    } else {
+        0
+    };
+    let height = if sized {
+        rect.bottom.saturating_sub(rect.top)
+    } else {
+        0
+    };
+    if !window_qualifies_as_shell_flyout(true, false, width, height) {
         return false;
     }
-    let (width, height, pid) = unsafe {
-        let mut rect = RECT {
-            left: 0,
-            top: 0,
-            right: 0,
-            bottom: 0,
-        };
-        let sized = GetWindowRect(hwnd, &mut rect) != 0;
-        let mut pid = 0_u32;
+    if window_is_cloaked(hwnd) {
+        return false;
+    }
+    let mut pid = 0_u32;
+    unsafe {
         GetWindowThreadProcessId(hwnd, &mut pid);
-        (
-            if sized {
-                rect.right.saturating_sub(rect.left)
-            } else {
-                0
-            },
-            if sized {
-                rect.bottom.saturating_sub(rect.top)
-            } else {
-                0
-            },
-            pid,
-        )
-    };
+    }
     if pid == 0 {
         return false;
     }
-    if !window_qualifies_as_shell_flyout(visible, window_is_cloaked(hwnd), width, height) {
-        return false;
-    }
-    process_image_path(pid).is_some_and(|path| process_is_transient_shell_host(&path))
+    *checked_pids.entry(pid).or_insert_with(|| {
+        process_image_path(pid).is_some_and(|path| process_is_transient_shell_host(&path))
+    })
 }
 
 fn window_is_cloaked(hwnd: HWND) -> bool {

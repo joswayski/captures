@@ -287,7 +287,6 @@ pub(super) fn write_entry(
     fs::create_dir_all(path.parent().ok_or(Error::ArchivePath)?)?;
     let mut file = File::options().write(true).create_new(true).open(path)?;
     copy_entry(reader, &mut file, size, cancel)?;
-    file.sync_all()?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -307,7 +306,8 @@ fn extract_tar(
     extraction: &mut Extraction,
     cancel: &CancelToken,
 ) -> Result<(), Error> {
-    let decoder = flate2::read::GzDecoder::new(file);
+    let reader = io::BufReader::with_capacity(64 * 1024, file);
+    let decoder = flate2::read::GzDecoder::new(reader);
     // Include raw metadata, padding and headers, not only published file bytes.
     let mut limited = decoder.take(MAX_EXPANDED_BYTES + MAX_ENTRIES as u64 * 1024 + 1);
     let mut archive = tar::Archive::new(&mut limited);

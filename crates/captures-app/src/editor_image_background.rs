@@ -125,45 +125,72 @@ fn stamp(
     let radius_squared = radius * radius;
     let soft_start = radius * hardness;
     let soft_start_squared = soft_start * soft_start;
-    let min_x = (center_x - radius).floor().max(0.0) as u32;
-    let max_x = (center_x + radius)
-        .ceil()
-        .min(f64::from(working.width() - 1)) as u32;
-    let min_y = (center_y - radius).floor().max(0.0) as u32;
-    let max_y = (center_y + radius)
-        .ceil()
-        .min(f64::from(working.height() - 1)) as u32;
-    let img_width = working.width() as usize;
     let inv_feather = if radius > soft_start {
         1.0 / (radius - soft_start)
     } else {
         0.0
     };
+    let width = working.width();
+    let height = working.height();
+    let max_x_bound = width - 1;
+    let min_y = (center_y - radius).floor().max(0.0) as u32;
+    let max_y = (center_y + radius).ceil().min(f64::from(height - 1)) as u32;
+    let stride = width as usize * 4;
     let working_raw = working.as_mut();
-    let original_raw = original.map(|img| img.as_raw().as_slice());
+    let original_raw = original.map(RgbaImage::as_raw);
     let mut changed = 0;
 
     for y in min_y..=max_y {
         let dy = f64::from(y) + 0.5 - center_y;
         let dy_sq = dy * dy;
-        let row_offset = y as usize * img_width;
-        for x in min_x..=max_x {
+        let rem_sq = radius_squared - dy_sq;
+        if rem_sq < 0.0 {
+            continue;
+        }
+        let dx_max = rem_sq.sqrt();
+        let row_min_x = (center_x - dx_max - 0.5).floor().max(0.0) as u32;
+        let row_max_x = (center_x + dx_max - 0.5)
+            .ceil()
+            .clamp(0.0, f64::from(max_x_bound)) as u32;
+        if row_min_x > row_max_x {
+            continue;
+        }
+        let row_offset = y as usize * stride;
+        let dst_row = &mut working_raw[row_offset..row_offset + stride];
+        let src_row = original_raw.map(|raw| &raw[row_offset..row_offset + stride]);
+
+        for x in row_min_x..=row_max_x {
             let dx = f64::from(x) + 0.5 - center_x;
             let distance_squared = dx * dx + dy_sq;
             if distance_squared > radius_squared {
                 continue;
             }
-            let mut strength = 1.0;
-            if distance_squared > soft_start_squared && inv_feather > 0.0 {
-                let distance = distance_squared.sqrt();
-                strength = (1.0 - (distance - soft_start) * inv_feather).clamp(0.0, 1.0);
+            let off = x as usize * 4;
+            let pixel = &mut dst_row[off..off + 4];
+            if distance_squared <= soft_start_squared || inv_feather == 0.0 {
+                match mode {
+                    BrushMode::Erase => {
+                        if pixel[3] == 0 {
+                            continue;
+                        }
+                        pixel.copy_from_slice(&[0; 4]);
+                    }
+                    BrushMode::Restore => {
+                        let source = &src_row.expect("restore source validated")[off..off + 4];
+                        if pixel == source {
+                            continue;
+                        }
+                        pixel.copy_from_slice(source);
+                    }
+                }
+                changed += 1;
+                continue;
             }
+            let distance = distance_squared.sqrt();
+            let strength = (1.0 - (distance - soft_start) * inv_feather).clamp(0.0, 1.0);
             if strength <= 0.0 {
                 continue;
             }
-
-            let off = (row_offset + x as usize) * 4;
-            let pixel = &mut working_raw[off..off + 4];
             match mode {
                 BrushMode::Erase => {
                     let before = pixel[3];
@@ -181,15 +208,19 @@ fn stamp(
                     }
                 }
                 BrushMode::Restore => {
-                    let src_raw = original_raw.expect("restore source validated");
-                    let source = &src_raw[off..off + 4];
-                    let before = [pixel[0], pixel[1], pixel[2], pixel[3]];
+                    let source = &src_row.expect("restore source validated")[off..off + 4];
+                    let mut modified = false;
                     for channel in 0..4 {
-                        pixel[channel] = (f64::from(before[channel])
-                            + (f64::from(source[channel]) - f64::from(before[channel])) * strength)
+                        let before = pixel[channel];
+                        let next = (f64::from(before)
+                            + (f64::from(source[channel]) - f64::from(before)) * strength)
                             .round() as u8;
+                        if next != before {
+                            pixel[channel] = next;
+                            modified = true;
+                        }
                     }
-                    if pixel == before {
+                    if !modified {
                         continue;
                     }
                 }

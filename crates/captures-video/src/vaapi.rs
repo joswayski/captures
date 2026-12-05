@@ -411,6 +411,8 @@ fn nvenc_encoder_args(bitrate_bps: u32, frame_rate: u16) -> Vec<String> {
     ]
 }
 
+const MAX_PROBE_CACHE: usize = 64;
+
 /// The first render node whose VA-API driver encoded a test clip of this
 /// size with the system FFmpeg, cached per size and rate for the process.
 fn nvenc_available(key: ProbeKey) -> bool {
@@ -427,6 +429,9 @@ fn nvenc_available(key: ProbeKey) -> bool {
         .lock()
         .unwrap_or_else(|error| error.into_inner());
     if !probes.iter().any(|(probed, _)| *probed == key) {
+        if probes.len() >= MAX_PROBE_CACHE {
+            probes.remove(0);
+        }
         probes.push((key, available));
     }
     available
@@ -466,6 +471,9 @@ fn vaapi_device(width: u32, height: u32, frame_rate: u16) -> Option<PathBuf> {
         .lock()
         .unwrap_or_else(|error| error.into_inner());
     if !probes.iter().any(|(probed, _)| *probed == key) {
+        if probes.len() >= MAX_PROBE_CACHE {
+            probes.remove(0);
+        }
         probes.push((key, device.clone()));
     }
     device

@@ -943,7 +943,12 @@ impl Element {
         // Match the shipping zero-angle shortcut: subtracting/adding the
         // pivot can otherwise move an exact fractional edge outside.
         if base.rotation() != 0. {
-            let pivot = rect_center(self.selection_bounds()?);
+            let pivot_bounds = if matches!(self, Self::Text(_)) {
+                self.selection_bounds()?
+            } else {
+                bounds
+            };
+            let pivot = rect_center(pivot_bounds);
             let center_x = pivot.x;
             let center_y = pivot.y;
             let (sin, cos) = (-base.rotation()).sin_cos();
@@ -1033,7 +1038,12 @@ impl Element {
         if rotation != 0. {
             // Painting retains its legacy pivot so opening an existing rotated
             // label cannot move its pixels merely because metrics are available.
-            let center = rect_center(self.selection_bounds()?);
+            let pivot_bounds = if matches!(self, Self::Text(_)) {
+                self.selection_bounds()?
+            } else {
+                bounds
+            };
+            let center = rect_center(pivot_bounds);
             let (sin, cos) = rotation.sin_cos();
             for point in &mut points {
                 let dx = point.x - center.x;
@@ -1068,8 +1078,17 @@ impl Element {
             );
         }
         let bounds = self.selection_bounds_with(measure)?;
-        let center = rect_center(self.selection_bounds()?);
-        let local = rotate_point(point, center, -self.base().rotation());
+        let rotation = self.base().rotation();
+        let local = if rotation == 0. {
+            point
+        } else {
+            let pivot_bounds = if matches!(self, Self::Text(_)) {
+                self.selection_bounds()?
+            } else {
+                bounds
+            };
+            rotate_point(point, rect_center(pivot_bounds), -rotation)
+        };
         Ok(hit_test_resize_handle(bounds, local, radius))
     }
 
@@ -2770,9 +2789,11 @@ pub fn arrow_fill_polygon(shape: &ShapeElement) -> Vec<Point> {
     let shaft_steps = samples.len().max(8);
     let mut left = Vec::with_capacity(shaft_steps + 1);
     let mut right = Vec::with_capacity(shaft_steps + 1);
+    let mut cursor = 1;
     for step in 0..=shaft_steps {
         let distance = shaft_end * step as f64 / shaft_steps as f64;
-        let (point, tangent) = point_and_tangent_at_length(&samples, &cumulative, distance);
+        let (point, tangent) =
+            point_and_tangent_at_length_from(&samples, &cumulative, distance, &mut cursor);
         let mix = if shaft_end > 0. {
             distance / shaft_end
         } else {
@@ -2783,12 +2804,15 @@ pub fn arrow_fill_polygon(shape: &ShapeElement) -> Vec<Point> {
         left.push(left_point);
         right.push(right_point);
     }
-    let (neck, neck_tangent) = point_and_tangent_at_length(&samples, &cumulative, shaft_end);
+    let (neck, neck_tangent) =
+        point_and_tangent_at_length_from(&samples, &cumulative, shaft_end, &mut cursor);
     let (shoulder_left, shoulder_right) = offset_at(neck, neck_tangent, head_half);
     let tip = *samples
         .last()
         .expect("sampled arrow has at least two points");
-    let (tail, tail_tangent) = point_and_tangent_at_length(&samples, &cumulative, 0.);
+    let mut tail_cursor = 1;
+    let (tail, tail_tangent) =
+        point_and_tangent_at_length_from(&samples, &cumulative, 0., &mut tail_cursor);
     let tail_normal = Point {
         x: -tail_tangent.y,
         y: tail_tangent.x,
@@ -2850,7 +2874,9 @@ pub(crate) fn sample_controlled_path(vertices: &[Point], steps: usize) -> Vec<Po
             })
             .collect();
     }
-    let mut samples = vec![vertices[0]];
+    let segments = vertices.len().saturating_sub(2);
+    let mut samples = Vec::with_capacity(1 + segments * steps);
+    samples.push(vertices[0]);
     for index in 1..vertices.len() - 2 {
         let from = *samples
             .last()
@@ -2873,6 +2899,60 @@ pub(crate) fn sample_controlled_path(vertices: &[Point], steps: usize) -> Vec<Po
         (1..=steps).map(|step| quadratic_point(from, control, end, step as f64 / steps as f64)),
     );
     samples
+}
+
+fn point_and_tangent_at_length_from(
+    samples: &[Point],
+    cumulative: &[f64],
+    target: f64,
+    cursor: &mut usize,
+) -> (Point, Point) {
+    let first = samples[0];
+    let last = samples[samples.len() - 1];
+    let unit = |from: Point, to: Point| {
+        let dx = to.x - from.x;
+        let dy = to.y - from.y;
+        let length = dx.hypot(dy);
+        if length < 1e-6 {
+            Point { x: 1., y: 0. }
+        } else {
+            Point {
+                x: dx / length,
+                y: dy / length,
+            }
+        }
+    };
+    if target <= 0. {
+        return (first, unit(first, samples[1]));
+    }
+    let total = *cumulative
+        .last()
+        .expect("cumulative arrow lengths are nonempty");
+    if target >= total {
+        return (last, unit(samples[samples.len() - 2], last));
+    }
+    let start = (*cursor).max(1).min(samples.len() - 1);
+    for index in start..samples.len() {
+        if cumulative[index] >= target {
+            *cursor = index;
+            let span = cumulative[index] - cumulative[index - 1];
+            let t = if span > 0. {
+                (target - cumulative[index - 1]) / span
+            } else {
+                1.
+            };
+            let from = samples[index - 1];
+            let to = samples[index];
+            return (
+                Point {
+                    x: from.x + (to.x - from.x) * t,
+                    y: from.y + (to.y - from.y) * t,
+                },
+                unit(from, to),
+            );
+        }
+    }
+    (last, unit(samples[samples.len() - 2], last))
 }
 
 pub(crate) fn shape_selection_bounds(shape: &ShapeElement) -> Result<Rect, String> {
@@ -2904,55 +2984,6 @@ pub(crate) fn shape_selection_bounds(shape: &ShapeElement) -> Result<Rect, Strin
         }
         _ => Err("Unsupported shape selection geometry.".into()),
     }
-}
-
-fn point_and_tangent_at_length(
-    samples: &[Point],
-    cumulative: &[f64],
-    target: f64,
-) -> (Point, Point) {
-    let first = samples[0];
-    let last = samples[samples.len() - 1];
-    let unit = |from: Point, to: Point| {
-        let dx = to.x - from.x;
-        let dy = to.y - from.y;
-        let length = dx.hypot(dy);
-        if length < 1e-6 {
-            Point { x: 1., y: 0. }
-        } else {
-            Point {
-                x: dx / length,
-                y: dy / length,
-            }
-        }
-    };
-    if target <= 0. {
-        return (first, unit(first, samples[1]));
-    }
-    let total = *cumulative
-        .last()
-        .expect("cumulative arrow lengths are nonempty");
-    if target >= total {
-        return (last, unit(samples[samples.len() - 2], last));
-    }
-    let index = cumulative
-        .partition_point(|&len| len < target)
-        .clamp(1, samples.len() - 1);
-    let span = cumulative[index] - cumulative[index - 1];
-    let t = if span > 0. {
-        (target - cumulative[index - 1]) / span
-    } else {
-        1.
-    };
-    let from = samples[index - 1];
-    let to = samples[index];
-    (
-        Point {
-            x: from.x + (to.x - from.x) * t,
-            y: from.y + (to.y - from.y) * t,
-        },
-        unit(from, to),
-    )
 }
 
 pub(crate) fn annotation_drop_shadow_pad(style: &ElementStyle) -> f64 {
@@ -3071,7 +3102,13 @@ fn resolved_shadow_color(value: &str) -> Option<String> {
     raw.chars()
         .take(digits)
         .all(|character| character.is_ascii_hexdigit())
-        .then(|| value.chars().take(7).collect())
+        .then(|| {
+            if trimmed.starts_with('#') {
+                format!("#{}", &raw[..digits])
+            } else {
+                raw[..digits].to_owned()
+            }
+        })
 }
 
 pub(crate) fn image_bounds(image: &ImageElement) -> Rect {

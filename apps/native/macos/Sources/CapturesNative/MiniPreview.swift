@@ -3788,6 +3788,12 @@ final class MiniPreviewController {
         }
     }
 
+    /// Whether a mini-preview card currently exists for this capture.
+    func hasCard(for artifactID: String) -> Bool {
+        precondition(Thread.isMainThread)
+        return resources[artifactID] != nil
+    }
+
     /// The screenshot editor's canvas for this capture: the card shows the
     /// edit as it happens and keeps it through stack rebuilds.
     func showEdited(_ image: NSImage, for artifactID: String) {

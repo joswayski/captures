@@ -1015,31 +1015,77 @@ fn decode_frame_cropped(
             let start = (crop_y + row) * stride + x_offset;
             output_row.copy_from_slice(&source[start..start + out_row_bytes]);
         }
-    } else {
-        // Runs for every PipeWire buffer, so the format checks stay out of the
-        // pixel loop and each pixel is one little-endian `u32` swizzle.
-        let swap = matches!(format, VideoFormat::BGRA | VideoFormat::BGRx);
-        let opaque = if matches!(format, VideoFormat::RGBx | VideoFormat::BGRx) {
-            0xFF00_0000
-        } else {
-            0
-        };
+    } else if format == VideoFormat::RGBx {
         for (row, output_row) in output.chunks_exact_mut(out_row_bytes).enumerate() {
             let start = (crop_y + row) * stride + x_offset;
             let input = &source[start..start + out_row_bytes];
-            for (output, pixel) in output_row.chunks_exact_mut(4).zip(input.chunks_exact(4)) {
-                let pixel = u32::from_le_bytes([pixel[0], pixel[1], pixel[2], pixel[3]]);
-                let pixel = if swap {
-                    (pixel & 0xFF00_FF00) | ((pixel >> 16) & 0xFF) | ((pixel & 0xFF) << 16)
-                } else {
-                    pixel
-                };
-                output.copy_from_slice(&(pixel | opaque).to_le_bytes());
+            for (dst, src) in output_row.chunks_exact_mut(4).zip(input.chunks_exact(4)) {
+                dst[0] = src[0];
+                dst[1] = src[1];
+                dst[2] = src[2];
+                dst[3] = 255;
+            }
+        }
+    } else if format == VideoFormat::BGRx {
+        for (row, output_row) in output.chunks_exact_mut(out_row_bytes).enumerate() {
+            let start = (crop_y + row) * stride + x_offset;
+            let input = &source[start..start + out_row_bytes];
+            for (dst, src) in output_row.chunks_exact_mut(4).zip(input.chunks_exact(4)) {
+                dst[0] = src[2];
+                dst[1] = src[1];
+                dst[2] = src[0];
+                dst[3] = 255;
+            }
+        }
+    } else {
+        // BGRA
+        for (row, output_row) in output.chunks_exact_mut(out_row_bytes).enumerate() {
+            let start = (crop_y + row) * stride + x_offset;
+            let input = &source[start..start + out_row_bytes];
+            for (dst, src) in output_row.chunks_exact_mut(4).zip(input.chunks_exact(4)) {
+                dst[0] = src[2];
+                dst[1] = src[1];
+                dst[2] = src[0];
+                dst[3] = src[3];
             }
         }
     }
     RgbaImage::from_raw(out_width, out_height, output)
         .ok_or_else(|| error("invalid decoded video frame"))
+}
+
+fn rotate_pooled_frame(frame: RgbaImage, clockwise_90: bool) -> RgbaImage {
+    const TILE: usize = 32;
+    let width = frame.width() as usize;
+    let height = frame.height() as usize;
+    let out_w = height;
+    let out_h = width;
+    let src_raw = frame.into_raw();
+    let mut dst_raw = frame_buffer(out_w * out_h * 4);
+    let src_stride = width * 4;
+    let dst_stride = out_w * 4;
+    for tile_y in (0..out_h).step_by(TILE) {
+        let y_end = (tile_y + TILE).min(out_h);
+        for tile_x in (0..out_w).step_by(TILE) {
+            let x_end = (tile_x + TILE).min(out_w);
+            for y in tile_y..y_end {
+                let dst_row = y * dst_stride;
+                for x in tile_x..x_end {
+                    let (sx, sy) = if clockwise_90 {
+                        (y, height - 1 - x)
+                    } else {
+                        (width - 1 - y, x)
+                    };
+                    let s = sy * src_stride + sx * 4;
+                    let d = dst_row + x * 4;
+                    dst_raw[d..d + 4].copy_from_slice(&src_raw[s..s + 4]);
+                }
+            }
+        }
+    }
+    recycle(src_raw);
+    RgbaImage::from_raw(out_w as u32, out_h as u32, dst_raw)
+        .expect("exact rotated portal frame dimensions")
 }
 
 fn orient_frame(mut frame: RgbaImage, transform: u32) -> Result<RgbaImage, String> {
@@ -1053,14 +1099,14 @@ fn orient_frame(mut frame: RgbaImage, transform: u32) -> Result<RgbaImage, Strin
     }
     match transform % 4 {
         0 => Ok(frame),
-        1 if transform < 4 => Ok(image::imageops::rotate90(&frame)),
-        1 => Ok(image::imageops::rotate270(&frame)),
+        1 if transform < 4 => Ok(rotate_pooled_frame(frame, true)),
+        1 => Ok(rotate_pooled_frame(frame, false)),
         2 => {
             image::imageops::rotate180_in_place(&mut frame);
             Ok(frame)
         }
-        3 if transform < 4 => Ok(image::imageops::rotate270(&frame)),
-        _ => Ok(image::imageops::rotate90(&frame)),
+        3 if transform < 4 => Ok(rotate_pooled_frame(frame, false)),
+        _ => Ok(rotate_pooled_frame(frame, true)),
     }
 }
 

@@ -458,7 +458,6 @@ pub(super) fn rebuild(
                 if written != *size || digest != decode_hash(sha256)? {
                     return Err(Error::Hash);
                 }
-                file.sync_all()?;
                 set_executable(&file, *executable)?;
                 if *executable {
                     executables.insert(target.clone());

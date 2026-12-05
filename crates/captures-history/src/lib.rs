@@ -340,9 +340,16 @@ pub fn load(root: &Path, now: DateTime<Utc>) -> Result<Vec<HistoryEntry>, Error>
     let cutoff = now - Duration::days(HISTORY_RETENTION_DAYS);
     let mut history = vec![];
     for item in entries.flatten() {
-        let path = item.path();
         let name = item.file_name().to_string_lossy().into_owned();
-        if !path.is_dir() || name.starts_with('.') {
+        if name.starts_with('.') {
+            continue;
+        }
+        let path = item.path();
+        let is_dir = item
+            .file_type()
+            .map(|kind| kind.is_dir() || (kind.is_symlink() && path.is_dir()))
+            .unwrap_or_else(|_| path.is_dir());
+        if !is_dir {
             continue;
         }
         match valid_entry(&path, &name, cutoff) {
@@ -460,6 +467,9 @@ pub fn fast_thumbnail(image: &RgbaImage, width: u32, height: u32) -> RgbaImage {
         FilterType as ResizeFilter, PixelType, ResizeAlg, ResizeOptions, Resizer,
         images::{Image, ImageRef},
     };
+    thread_local! {
+        static RESIZER: std::cell::RefCell<Resizer> = std::cell::RefCell::new(Resizer::new());
+    }
     let width = width.max(1);
     let height = height.max(1);
     if image.width() == 0 || image.height() == 0 {
@@ -479,16 +489,19 @@ pub fn fast_thumbnail(image: &RgbaImage, width: u32, height: u32) -> RgbaImage {
         ),
         Image::from_slice_u8(width, height, &mut dst_buf, PixelType::U8x4),
     ) {
-        thread_local! {
-            static RESIZER: std::cell::RefCell<Resizer> = std::cell::RefCell::new(Resizer::new());
-        }
         let options = ResizeOptions::new()
             .resize_alg(ResizeAlg::Convolution(ResizeFilter::Box))
             .use_alpha(!opaque);
-        let resized = RESIZER.with(|resizer| resizer.borrow_mut().resize(&src, &mut dst, &options));
-        if resized.is_ok()
-            && let Some(out) = RgbaImage::from_raw(width, height, dst_buf)
-        {
+        let resized = RESIZER.with(|cell| {
+            let mut resizer = cell.borrow_mut();
+            let ok = resizer.resize(&src, &mut dst, &options).is_ok();
+            // Avoid retaining huge internal scratch buffers after unusually large images (>4K).
+            if u64::from(image.width()) * u64::from(image.height()) > 3840 * 2160 {
+                resizer.reset_internal_buffers();
+            }
+            ok
+        });
+        if resized && let Some(out) = RgbaImage::from_raw(width, height, dst_buf) {
             return out;
         }
     }

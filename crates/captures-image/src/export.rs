@@ -105,12 +105,7 @@ pub fn resize_for_export(
         return Err("Cannot resize an empty image.".into());
     }
     if image.as_raw().chunks_exact(4).all(|pixel| pixel[3] == 255) {
-        return Ok(Cow::Owned(image::imageops::resize(
-            image,
-            width,
-            height,
-            image::imageops::FilterType::Lanczos3,
-        )));
+        return Ok(Cow::Owned(resize_opaque_lanczos3(image, width, height)));
     }
     Ok(Cow::Owned(resize_premultiplied_lanczos3(
         image, width, height,
@@ -175,6 +170,74 @@ fn build_lanczos3_kernel(src_len: usize, dst_len: usize) -> AxisKernel {
         offsets,
         weights,
     }
+}
+
+/// Two-pass separable opaque sRGB Lanczos3 resizer directly from `&[u8]` into
+/// `RgbaImage`. Parallelizes both passes with Rayon and flips the vertical pass
+/// so every tap streams sequentially over contiguous row memory.
+fn resize_opaque_lanczos3(image: &RgbaImage, dst_w: u32, dst_h: u32) -> RgbaImage {
+    use rayon::prelude::*;
+
+    let src_w = image.width() as usize;
+    let src_h = image.height() as usize;
+    let dst_w_u = dst_w as usize;
+    let dst_h_u = dst_h as usize;
+    let h_kernel = build_lanczos3_kernel(src_w, dst_w_u);
+    let v_kernel = build_lanczos3_kernel(src_h, dst_h_u);
+    let src_raw = image.as_raw();
+    let src_stride = src_w * 4;
+
+    let mut horiz = vec![[0.0_f32; 3]; src_h * dst_w_u];
+    horiz
+        .par_chunks_exact_mut(dst_w_u)
+        .enumerate()
+        .for_each(|(y, out_row)| {
+            let src_row = &src_raw[y * src_stride..(y + 1) * src_stride];
+            for (x, out_px) in out_row.iter_mut().enumerate() {
+                let start = h_kernel.starts[x];
+                let ws = &h_kernel.weights[h_kernel.offsets[x]..h_kernel.offsets[x + 1]];
+                let mut r = 0.0_f32;
+                let mut g = 0.0_f32;
+                let mut b = 0.0_f32;
+                for (i, &w) in ws.iter().enumerate() {
+                    let idx = (start + i) * 4;
+                    r += f32::from(src_row[idx]) * w;
+                    g += f32::from(src_row[idx + 1]) * w;
+                    b += f32::from(src_row[idx + 2]) * w;
+                }
+                *out_px = [r, g, b];
+            }
+        });
+
+    let mut output = vec![0_u8; dst_w_u * dst_h_u * 4];
+    let dst_stride = dst_w_u * 4;
+    output
+        .par_chunks_exact_mut(dst_stride)
+        .enumerate()
+        .for_each_init(
+            || vec![[0.0_f32; 3]; dst_w_u],
+            |acc, (y, out_row)| {
+                let start = v_kernel.starts[y];
+                let ws = &v_kernel.weights[v_kernel.offsets[y]..v_kernel.offsets[y + 1]];
+                acc.fill([0.0; 3]);
+                for (i, &w) in ws.iter().enumerate() {
+                    let src_row = &horiz[(start + i) * dst_w_u..(start + i + 1) * dst_w_u];
+                    for (a, px) in acc.iter_mut().zip(src_row) {
+                        a[0] += px[0] * w;
+                        a[1] += px[1] * w;
+                        a[2] += px[2] * w;
+                    }
+                }
+                for (out_px, a) in out_row.chunks_exact_mut(4).zip(acc.iter()) {
+                    out_px[0] = a[0].clamp(0.0, 255.0).round() as u8;
+                    out_px[1] = a[1].clamp(0.0, 255.0).round() as u8;
+                    out_px[2] = a[2].clamp(0.0, 255.0).round() as u8;
+                    out_px[3] = 255;
+                }
+            },
+        );
+
+    RgbaImage::from_raw(dst_w, dst_h, output).expect("exact output dimensions")
 }
 
 /// Two-pass separable premultiplied sRGB Lanczos3 resizer directly from `&[u8]`

@@ -42,6 +42,7 @@ export default function ProductLightbox({
   const zoomRef = useRef<ZoomTransform>(FIT_TRANSFORM);
   const fittedRef = useRef<Size>({ width: 0, height: 0 });
   const viewportSizeRef = useRef<Size>({ width: 0, height: 0 });
+  const viewportRectRef = useRef<{ left: number; top: number } | null>(null);
   const pointersRef = useRef(new Map<number, Point>());
   const pinchRef = useRef<{ distance: number; transform: ZoomTransform } | null>(null);
   const panRef = useRef<{ x: number; y: number; transform: ZoomTransform } | null>(null);
@@ -79,6 +80,7 @@ export default function ProductLightbox({
     panRef.current = null;
     gestureStartRef.current = null;
     movedRef.current = false;
+    viewportRectRef.current = null;
     if (open) {
       if (!dialog.open) dialog.showModal();
       zoomRef.current = FIT_TRANSFORM;
@@ -129,6 +131,8 @@ export default function ProductLightbox({
     function updateSize() {
       fittedRef.current = { width: imageEl.offsetWidth, height: imageEl.offsetHeight };
       viewportSizeRef.current = { width: viewportEl.clientWidth, height: viewportEl.clientHeight };
+      const rect = viewportEl.getBoundingClientRect();
+      viewportRectRef.current = { left: rect.left, top: rect.top };
       const current = zoomRef.current;
       const clamped = clampPan(current, viewportSizeRef.current, fittedRef.current);
       if (clamped.scale === current.scale && clamped.x === current.x && clamped.y === current.y) {
@@ -157,7 +161,12 @@ export default function ProductLightbox({
 
     function onWheel(event: WheelEvent) {
       event.preventDefault();
-      const rect = viewportEl.getBoundingClientRect();
+      let rect = viewportRectRef.current;
+      if (!rect) {
+        const measured = viewportEl.getBoundingClientRect();
+        rect = { left: measured.left, top: measured.top };
+        viewportRectRef.current = rect;
+      }
       commit(
         scaleAroundPoint(
           zoomRef.current,
@@ -180,6 +189,10 @@ export default function ProductLightbox({
       event.currentTarget.setPointerCapture(event.pointerId);
     } catch {
       // Synthetic or unsupported pointer events may reject capture.
+    }
+    if (viewportRef.current) {
+      const measured = viewportRef.current.getBoundingClientRect();
+      viewportRectRef.current = { left: measured.left, top: measured.top };
     }
     pointersRef.current.set(event.pointerId, { x: event.clientX, y: event.clientY });
     const onImage = event.target === imageRef.current;
@@ -209,8 +222,9 @@ export default function ProductLightbox({
     if (!previous) return;
     const start = gestureStartRef.current;
     if (
-      (start && Math.hypot(event.clientX - start.x, event.clientY - start.y) > 6) ||
-      Math.hypot(event.clientX - previous.x, event.clientY - previous.y) > 6
+      !movedRef.current &&
+      ((start && Math.hypot(event.clientX - start.x, event.clientY - start.y) > 6) ||
+        Math.hypot(event.clientX - previous.x, event.clientY - previous.y) > 6)
     ) {
       movedRef.current = true;
     }
@@ -221,7 +235,12 @@ export default function ProductLightbox({
       if (!first || !second) return;
       const distance = Math.max(1, pointerDistance(first, second));
       const mid = pointerMidpoint(first, second);
-      const rect = viewportRef.current.getBoundingClientRect();
+      let rect = viewportRectRef.current;
+      if (!rect) {
+        const measured = viewportRef.current.getBoundingClientRect();
+        rect = { left: measured.left, top: measured.top };
+        viewportRectRef.current = rect;
+      }
       commit(
         scaleAroundPoint(
           pinchRef.current.transform,
@@ -290,7 +309,7 @@ export default function ProductLightbox({
   }
 
   function viewportPoint(clientX: number, clientY: number): Point {
-    const rect = viewportRef.current?.getBoundingClientRect();
+    const rect = viewportRectRef.current ?? viewportRef.current?.getBoundingClientRect();
     if (!rect) return { x: clientX, y: clientY };
     return { x: clientX - rect.left, y: clientY - rect.top };
   }

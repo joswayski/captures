@@ -696,18 +696,21 @@ impl MediaToolchain {
             && segments
                 .iter()
                 .any(|segment| segment.microphone_path.is_some());
+        let mut reused_probe = None;
         match kind {
             RecordingAssemblyKind::Video {
                 capture_system_audio,
-            } => self.assemble_recording_segments(
-                segments,
-                destination,
-                RecordingAudioLayout {
-                    system_audio: capture_system_audio,
-                    microphone_audio: has_microphone_audio,
-                },
-                cancel,
-            )?,
+            } => {
+                reused_probe = self.assemble_recording_segments_inner(
+                    segments,
+                    destination,
+                    RecordingAudioLayout {
+                        system_audio: capture_system_audio,
+                        microphone_audio: has_microphone_audio,
+                    },
+                    cancel,
+                )?;
+            }
             RecordingAssemblyKind::Gif {
                 frames_per_second,
                 max_width,
@@ -736,8 +739,12 @@ impl MediaToolchain {
                 )?;
             }
         }
+        let probe = match reused_probe {
+            Some(probe) => probe,
+            None => self.probe_with_cancel(destination, cancel)?,
+        };
         Ok(RecordingAssemblyOutcome {
-            probe: self.probe_with_cancel(destination, cancel)?,
+            probe,
             has_microphone_audio,
         })
     }
@@ -803,25 +810,39 @@ impl MediaToolchain {
         audio: RecordingAudioLayout,
         cancel: &CancelToken,
     ) -> Result<(), MediaToolError> {
+        self.assemble_recording_segments_inner(segments, destination, audio, cancel)
+            .map(|_| ())
+    }
+
+    fn assemble_recording_segments_inner(
+        &self,
+        segments: &[RecordingSegmentInput],
+        destination: &Path,
+        audio: RecordingAudioLayout,
+        cancel: &CancelToken,
+    ) -> Result<Option<ProbeResult>, MediaToolError> {
         if segments.is_empty() {
             return Err(MediaToolError::IncompleteMetadata);
         }
         let has_external_system_audio = segments
             .iter()
             .any(|segment| segment.system_audio_path.is_some());
-        let probed_has_audio = if audio.system_audio && !has_external_system_audio {
+        let probed_segments = if audio.system_audio && !has_external_system_audio {
             Some(
                 segments
                     .iter()
-                    .map(|segment| {
-                        self.probe_with_cancel(&segment.video_path, cancel)
-                            .map(|probe| probe.has_audio)
-                    })
+                    .map(|segment| self.probe_with_cancel(&segment.video_path, cancel))
                     .collect::<Result<Vec<_>, _>>()?,
             )
         } else {
             None
         };
+        let probed_has_audio = probed_segments.as_ref().map(|probes| {
+            probes
+                .iter()
+                .map(|probe| probe.has_audio)
+                .collect::<Vec<_>>()
+        });
         let has_missing_system_audio = probed_has_audio
             .as_ref()
             .is_some_and(|flags| flags.iter().any(|&has_audio| !has_audio));
@@ -830,7 +851,13 @@ impl MediaToolchain {
                 .iter()
                 .map(|segment| segment.video_path.clone())
                 .collect::<Vec<_>>();
-            return self.concatenate_segments(&paths, destination, cancel);
+            self.concatenate_segments(&paths, destination, cancel)?;
+            let reused = if segments.len() == 1 {
+                probed_segments.and_then(|mut probes| probes.pop())
+            } else {
+                None
+            };
+            return Ok(reused);
         }
 
         let parent = destination.parent().unwrap_or_else(|| Path::new("."));
@@ -854,7 +881,7 @@ impl MediaToolchain {
         for path in normalized {
             let _ = fs::remove_file(path);
         }
-        result
+        result.map(|()| None)
     }
 
     fn normalize_recording_segment(
@@ -1133,6 +1160,9 @@ impl MediaToolchain {
                 "-y",
                 "-ss",
                 &seconds(at_ms),
+                "-an",
+                "-sn",
+                "-dn",
                 "-i",
             ])
             .arg(input)
@@ -1187,6 +1217,9 @@ impl MediaToolchain {
                         "-y",
                         "-ss",
                         &seconds(seek_ms),
+                        "-an",
+                        "-sn",
+                        "-dn",
                         "-i",
                     ])
                     .arg(input);
@@ -1418,6 +1451,9 @@ impl MediaToolchain {
                     "error",
                     "-ss",
                     &seconds(seek_ms),
+                    "-an",
+                    "-sn",
+                    "-dn",
                     "-i",
                 ])
                 .arg(input);
@@ -1717,7 +1753,7 @@ impl MediaToolchain {
         let mut filter = format!("fps={frames_per_second},");
         filter.push_str(&spatial_video_filter(
             edit,
-            &format!("{width}:{height}:flags=lanczos"),
+            &format!("{width}:{height}:flags=bilinear"),
         ));
 
         let duration_ms = probe
@@ -3254,7 +3290,7 @@ fn gif_export_filter(edit: &EditSpec, attempt: &VideoAttempt) -> String {
         format!("crop={}:{}:{}:{},", crop.width, crop.height, crop.x, crop.y)
     });
     let scale = gif_scale_filter(edit, attempt);
-    format!("{crop}fps={},scale={scale}", attempt.frames_per_second)
+    format!("fps={},{}scale={scale}", attempt.frames_per_second, crop)
 }
 
 fn gif_scale_filter(edit: &EditSpec, attempt: &VideoAttempt) -> String {
@@ -3386,7 +3422,7 @@ fn run_command_stdout_bounded(
             "failed to capture media tool errors".to_owned(),
         ));
     };
-    let reserve = initial_capacity.min(max_stdout_bytes).min(16 * 1024 * 1024);
+    let reserve = initial_capacity.min(max_stdout_bytes);
     let stdout_reader = thread::spawn(move || -> io::Result<Vec<u8>> {
         let mut bytes = Vec::with_capacity(reserve);
         stdout
@@ -3491,7 +3527,7 @@ impl PlaybackVideoCommand {
             command.args(["-ss", &seconds(start_ms)]);
         }
         command
-            .arg("-i")
+            .args(["-an", "-sn", "-dn", "-i"])
             .arg(&self.input)
             .args(["-t", &seconds(duration_ms), "-map", "0:v:0"])
             .args(["-vf", &self.filter, "-an", "-pix_fmt", "rgba"])
@@ -3522,7 +3558,7 @@ impl PlaybackAudioCommand {
             command.args(["-ss", &seconds(start_ms)]);
         }
         command
-            .arg("-i")
+            .args(["-vn", "-sn", "-dn", "-i"])
             .arg(&self.input)
             .args(["-t", &seconds(duration_ms)])
             .args(["-filter_complex", &filter, "-map", "[playback_audio]"])
@@ -4815,7 +4851,7 @@ mod tests {
                 gif_colors: 128,
             },
         );
-        assert!(filter.starts_with("crop=640:360:10:20,fps=12"));
+        assert!(filter.starts_with("fps=12,crop=640:360:10:20"));
     }
 
     #[test]
@@ -4849,7 +4885,10 @@ mod tests {
             .unwrap();
             for (attempt, expected) in [(&attempts[0], first), (&attempts[3], last)] {
                 let filter = gif_export_filter(&edit, attempt);
-                assert!(filter.starts_with("crop=160:90:10:6,"), "{filter}");
+                assert!(
+                    filter.starts_with("fps=") && filter.contains(",crop=160:90:10:6,"),
+                    "{filter}"
+                );
                 assert!(filter.contains(expected), "{filter}");
                 assert!(filter.contains("setsar=1"), "{filter}");
             }

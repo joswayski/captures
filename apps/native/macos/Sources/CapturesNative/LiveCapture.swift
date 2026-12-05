@@ -3707,6 +3707,9 @@ final class LiveCaptureController: NSObject {
                     }
                     // Its mini preview follows the edit live, and its drag
                     // exports each saved draft.
+                    self.screenshotEditor?.needsCanvasThumbnail = { [weak self] artifactID in
+                        self?.miniPreviews?.hasCard(for: artifactID) == true
+                    }
                     self.screenshotEditor?.canvasChanged = { [weak self] artifactID, image in
                         self?.miniPreviews?.showEdited(image, for: artifactID)
                     }

@@ -966,7 +966,9 @@ fn encode_indexed_png(
         _ => png::BitDepth::Eight,
     };
 
-    let mut bytes = Vec::new();
+    let capacity =
+        ((width as usize).saturating_mul(height as usize) / 4).clamp(4 * 1024, 2 * 1024 * 1024);
+    let mut bytes = Vec::with_capacity(capacity);
     {
         let mut encoder = png::Encoder::new(&mut bytes, width, height);
         encoder.set_color(png::ColorType::Indexed);

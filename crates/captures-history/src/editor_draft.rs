@@ -146,6 +146,17 @@ pub fn save_with_fonts(
     request: SaveRequest,
     fonts: Option<&FontAssets>,
 ) -> Result<(), Error> {
+    save_with_verified_fonts(drafts, request, fonts, None)
+}
+
+/// Like [`save_with_fonts`], but skips re-reading font files byte-by-byte when
+/// their ID is in `verified_fonts` and their on-disk file length still matches.
+pub fn save_with_verified_fonts(
+    drafts: &Path,
+    request: SaveRequest,
+    fonts: Option<&FontAssets>,
+    verified_fonts: Option<&std::collections::BTreeSet<String>>,
+) -> Result<(), Error> {
     validate_component_id(&request.artifact_id)?;
     if request.assets.len() > MAX_ASSETS {
         return Err(Error::Invalid(
@@ -162,10 +173,16 @@ pub fn save_with_fonts(
         for (id, bytes) in &fonts.files {
             total_bytes += bytes.len();
             let path = fonts_dir.join(format!("{id}.font"));
-            if path.exists() && !file_matches_bytes(&path, bytes.as_ref())? {
-                return Err(Error::Invalid(
-                    "A draft font ID cannot change its bytes.".into(),
-                ));
+            if let Ok(metadata) = fs::metadata(&path)
+                && metadata.is_file()
+            {
+                let already_verified = verified_fonts.is_some_and(|set| set.contains(id))
+                    && metadata.len() == bytes.len() as u64;
+                if !already_verified && !file_matches_bytes(&path, bytes.as_ref())? {
+                    return Err(Error::Invalid(
+                        "A draft font ID cannot change its bytes.".into(),
+                    ));
+                }
             }
         }
     }
@@ -316,7 +333,7 @@ fn file_matches_bytes(path: &Path, expected: &[u8]) -> Result<bool, Error> {
     if file.metadata()?.len() != expected.len() as u64 {
         return Ok(false);
     }
-    let mut chunk = [0_u8; 8192];
+    let mut chunk = vec![0_u8; 64 * 1024];
     let mut offset = 0;
     loop {
         let read = file.read(&mut chunk)?;
@@ -332,10 +349,15 @@ fn file_matches_bytes(path: &Path, expected: &[u8]) -> Result<bool, Error> {
 }
 
 fn read_font(path: &Path, budget: usize) -> Result<Vec<u8>, Error> {
-    let mut bytes = Vec::new();
-    fs::File::open(path)?
-        .take(budget as u64 + 1)
-        .read_to_end(&mut bytes)?;
+    let file = fs::File::open(path)?;
+    let capacity = file
+        .metadata()
+        .ok()
+        .and_then(|meta| usize::try_from(meta.len()).ok())
+        .map(|len| len.min(budget))
+        .unwrap_or(0);
+    let mut bytes = Vec::with_capacity(capacity);
+    file.take(budget as u64 + 1).read_to_end(&mut bytes)?;
     if bytes.is_empty() || bytes.len() > budget {
         return Err(Error::Invalid("Draft fonts are empty or too large.".into()));
     }

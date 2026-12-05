@@ -300,7 +300,11 @@ impl Host {
     /// Preferences is on screen: visible and not minimized. Only then do
     /// the drag style demos loop.
     fn on_screen(&self) -> bool {
-        unsafe { IsWindowVisible(self.hwnd).as_bool() && !IsIconic(self.hwnd).as_bool() }
+        unsafe {
+            IsWindowVisible(self.hwnd).as_bool()
+                && !IsIconic(self.hwnd).as_bool()
+                && !crate::capture::cloaked(self.hwnd)
+        }
     }
 
     fn frame(&mut self) -> Result<()> {

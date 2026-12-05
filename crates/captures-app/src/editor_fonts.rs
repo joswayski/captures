@@ -17,6 +17,10 @@ pub fn bundled() -> FontAssets {
     bundled_ref().clone()
 }
 
+pub(crate) fn is_bundled(assets: &FontAssets) -> bool {
+    assets == bundled_ref()
+}
+
 fn bundled_ref() -> &'static FontAssets {
     static FONTS: OnceLock<FontAssets> = OnceLock::new();
     FONTS.get_or_init(|| FontAssets {

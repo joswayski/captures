@@ -1067,9 +1067,31 @@ final class EditorSelectionOverlay: EditorViewportGestureView {
             && point.y >= minY - margin && point.y <= maxY + margin
     }
 
+    private static func pointNearSegment(_ p: CGPoint, _ a: CGPoint, _ b: CGPoint, margin: CGFloat) -> Bool {
+        let dx = b.x - a.x, dy = b.y - a.y
+        let lengthSq = dx * dx + dy * dy
+        let t: CGFloat = lengthSq <= 1e-12
+            ? 0
+            : max(0, min(1, ((p.x - a.x) * dx + (p.y - a.y) * dy) / lengthSq))
+        let distX = p.x - (a.x + t * dx)
+        let distY = p.y - (a.y + t * dy)
+        return distX * distX + distY * distY <= margin * margin
+    }
+
     private func nearSelectedOutline(_ point: CGPoint, margin: CGFloat) -> Bool {
         guard let outline = displayedOutline, !outline.isEmpty else { return true }
-        return Self.pointsContain(outline, point: point, margin: margin)
+        guard outline.count >= 2 else {
+            return Self.pointsContain(outline, point: point, margin: margin)
+        }
+        // Resize grips lie on the polygon corners and edge midpoints; skip FFI
+        // when the pointer is well inside the interior or outside the frame.
+        for index in outline.indices {
+            let next = (index + 1) % outline.count
+            if Self.pointNearSegment(point, outline[index], outline[next], margin: margin) {
+                return true
+            }
+        }
+        return false
     }
 
     private func nearCurveHandles(_ point: CGPoint, margin: CGFloat) -> Bool {
@@ -2266,7 +2288,9 @@ final class ScreenshotEditorController: NSObject, NSWindowDelegate, NSTableViewD
         window = editorWindow
         super.init()
         editorWindow.editorEvent = { [weak self] in self?.handleEditorEvent($0) ?? false }
-        window.isReleasedWhenClosed = false; window.title = EditorWindowTitle.screenshot
+        window.isReleasedWhenClosed = false
+        window.colorSpace = .sRGB
+        window.title = EditorWindowTitle.screenshot
         // Shipping `min_inner_size(860, 600)` (screenshot_editor.rs).
         window.contentMinSize = NSSize(width: 860, height: 600)
         window.delegate = self
@@ -2400,6 +2424,10 @@ final class ScreenshotEditorController: NSObject, NSWindowDelegate, NSTableViewD
     }
     /// Called on the main thread whenever `presentArtifactIDs` changes.
     var presenceChanged: (Set<String>) -> Void = { _ in }
+    /// Whether a mini-preview card currently needs live canvas thumbnails for
+    /// this capture; defaults to true so tests and standalone callers still
+    /// receive `canvasChanged`.
+    var needsCanvasThumbnail: (String) -> Bool = { _ in true }
     /// Called on the main thread with the canvas as shown, including drawing
     /// previews, at mini preview size, so the capture's card follows the edit
     /// live.
@@ -2413,7 +2441,8 @@ final class ScreenshotEditorController: NSObject, NSWindowDelegate, NSTableViewD
     /// Scale each shown frame for the card off the main thread, one at a
     /// time; frames shown meanwhile collapse into the newest.
     private func canvasShown(_ image: NSImage?) {
-        guard let image, let artifactID = state.artifactID else { return }
+        guard let image, let artifactID = state.artifactID,
+              needsCanvasThumbnail(artifactID) else { return }
         pendingCanvas = (artifactID, image)
         publishCanvas()
     }

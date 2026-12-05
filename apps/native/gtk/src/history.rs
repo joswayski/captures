@@ -507,12 +507,12 @@ impl State {
     /// Give cards to rows within a screen of the viewport and take them
     /// from the rest, once per frame at most.
     fn queue_visibility(self: &Rc<Self>) {
-        if self.visibility_queued.replace(true) {
-            return;
-        }
         let Some(list) = self.list.borrow().clone() else {
             return;
         };
+        if self.visibility_queued.replace(true) {
+            return;
+        }
         // On the next frame, before its layout: rows have this frame's layout.
         let weak = Rc::downgrade(self);
         list.add_tick_callback(move |_, _| {

@@ -800,6 +800,11 @@ final class OnboardingView: NSView {
         pulseTimer?.invalidate(); pulseTimer = nil; pulseStarted = nil
     }
 
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        if window == nil { stopPulse() }
+    }
+
     deinit { pulseTimer?.invalidate() }
 
     override func draw(_ dirtyRect: NSRect) {

@@ -30,7 +30,7 @@ use crate::{
     editor_image_background::{BrushMode, paint_stroke, paint_stroke_from},
     editor_render::{
         MAX_RENDER_DIMENSION, MAX_RENDER_PIXELS, drop_shadow_padding, measured_text_bounds,
-        prepare_text_edit, render, render_with_text,
+        prepare_text_edit,
     },
 };
 
@@ -509,6 +509,12 @@ pub struct EditorSession {
     /// Image sources whose PNG the saved draft already holds. Sources are
     /// immutable, so later autosaves only write new images and the manifest.
     persisted_assets: BTreeSet<String>,
+    /// Draft font IDs already verified on disk by this session, avoiding
+    /// re-reading 6 MB of bundled TTF files byte-by-byte on every autosave.
+    persisted_fonts: BTreeSet<String>,
+    /// Asset source key corresponding to the unmodified `original_path` PNG on
+    /// disk, so the first draft autosave can copy it without re-encoding 4K RGBA.
+    original_source: Option<String>,
     /// Last rendered frame persisted to the draft's `render.png`, avoiding
     /// redundant 4K PNG re-encoding on metadata-only autosaves.
     persisted_render: Option<std::sync::Weak<RgbaImage>>,
@@ -526,6 +532,7 @@ pub struct EditorSession {
 impl Drop for EditorSession {
     fn drop(&mut self) {
         self.assets.clear();
+        self.layer_clipboard = None;
         crate::editor_render::prune_oriented_asset_cache();
     }
 }
@@ -594,13 +601,15 @@ fn render_text_input_frame(
             element.base_mut().visible = false;
         }
     }
-    let pixels = Arc::new(render_frame(&hidden, assets, fonts.as_deref_mut())?);
+    let pixels = render_frame(&hidden, assets, fonts.as_deref_mut())?;
     prepare_geometry(document, pixels, fonts)
 }
 
 struct SessionFonts {
     /// The pinned set: what renders, and what a text-bearing draft saves.
     assets: editor_draft::FontAssets,
+    /// Lazily initialized for bundled fonts so opening a screenshot with zero
+    /// text layers does not parse 6 MB of TrueType faces into `fontdb`.
     renderer: Option<TextRenderer>,
     /// Host defaults a reopened draft did not pin. Choosing one of their
     /// families pins its faces (see [`SessionFonts::pin`]).
@@ -616,30 +625,33 @@ struct SessionFonts {
 const FALLBACK_FAMILY_ORDER: [&str; 4] = ["sans", "serif", "mono", "rounded"];
 
 impl SessionFonts {
+    fn build_renderer(
+        assets: &editor_draft::FontAssets,
+        platform: &PlatformFonts,
+    ) -> Result<TextRenderer, String> {
+        let mut order = Vec::new();
+        for key in FALLBACK_FAMILY_ORDER
+            .iter()
+            .copied()
+            .chain(assets.families.keys().map(String::as_str))
+        {
+            if let Some(name) = assets.families.get(key)
+                && !order.contains(&name.as_str())
+            {
+                order.push(name.as_str());
+            }
+        }
+        TextRenderer::with_fallback(assets.files.values().cloned(), &order, platform.clone())
+    }
+
     fn renderer_and_families(
         &mut self,
     ) -> Result<(&mut TextRenderer, &BTreeMap<String, String>), String> {
         if self.renderer.is_none() {
-            let mut order = Vec::new();
-            for key in FALLBACK_FAMILY_ORDER
-                .iter()
-                .copied()
-                .chain(self.assets.families.keys().map(String::as_str))
-            {
-                if let Some(name) = self.assets.families.get(key)
-                    && !order.contains(&name.as_str())
-                {
-                    order.push(name.as_str());
-                }
-            }
-            self.renderer = Some(TextRenderer::with_fallback(
-                self.assets.files.values().cloned(),
-                &order,
-                self.platform.clone(),
-            )?);
+            self.renderer = Some(Self::build_renderer(&self.assets, &self.platform)?);
         }
         Ok((
-            self.renderer.as_mut().expect("renderer initialized above"),
+            self.renderer.as_mut().expect("renderer initialized"),
             &self.assets.families,
         ))
     }
@@ -655,6 +667,14 @@ impl SessionFonts {
         platform: PlatformFonts,
     ) -> Result<Self, String> {
         assets.validate().map_err(|error| error.to_string())?;
+        // Bundled fonts are static and known-valid; defer parsing their 6 MB of
+        // TTF tables until a text layer is actually measured or rendered.
+        // Non-bundled (custom/reopened-draft) fonts still validate eagerly.
+        let renderer = if crate::editor_fonts::is_bundled(&assets) {
+            None
+        } else {
+            Some(Self::build_renderer(&assets, &platform)?)
+        };
         let host =
             host.filter(|host| host.families != assets.families || host.files != assets.files);
         let mut offered = assets.families.clone();
@@ -674,7 +694,7 @@ impl SessionFonts {
         }
         Ok(Self {
             assets,
-            renderer: None,
+            renderer,
             host,
             offered,
             platform,
@@ -738,16 +758,16 @@ fn render_frame(
     document: &Document,
     assets: &BTreeMap<String, Arc<RgbaImage>>,
     fonts: Option<&mut SessionFonts>,
-) -> Result<RgbaImage, String> {
+) -> Result<Arc<RgbaImage>, String> {
     if !has_visible_text(document) {
-        return render(document, assets);
+        return crate::editor_render::render_arc(document, assets, None);
     }
     match fonts {
         Some(fonts) => {
             let (renderer, families) = fonts.renderer_and_families()?;
-            render_with_text(document, assets, renderer, families)
+            crate::editor_render::render_arc(document, assets, Some((renderer, families)))
         }
-        None => render(document, assets),
+        None => crate::editor_render::render_arc(document, assets, None),
     }
 }
 
@@ -974,10 +994,7 @@ fn prepare_frame(
     assets: &BTreeMap<String, Arc<RgbaImage>>,
     mut fonts: Option<&mut SessionFonts>,
 ) -> Result<DrawingPreview, String> {
-    let pixels = match crate::editor_render::single_identity_image(document, assets)? {
-        Some(pixels) => pixels,
-        None => Arc::new(render_frame(document, assets, fonts.as_deref_mut())?),
-    };
+    let pixels = render_frame(document, assets, fonts.as_deref_mut())?;
     prepare_geometry(document, pixels, fonts)
 }
 
@@ -1103,6 +1120,9 @@ impl EditorSession {
             }
             None => original_document(&original_path, source_id, &mut assets)?,
         };
+        let original_source = (!has_draft)
+            .then(|| sources(&document).into_iter().next().map(str::to_owned))
+            .flatten();
         let mut fonts = fonts
             .map(|assets| SessionFonts::new(assets, host, platform))
             .transpose()?;
@@ -1130,6 +1150,8 @@ impl EditorSession {
             frame,
             has_draft,
             persisted_assets,
+            persisted_fonts: BTreeSet::new(),
+            original_source,
             persisted_render: None,
             layer_clipboard: None,
             clipboard_scope: Arc::new(()),
@@ -1155,7 +1177,7 @@ impl EditorSession {
                 let text = if has_visible_text(document) {
                     fonts
                         .as_mut()
-                        .map(|fonts| fonts.renderer_and_families())
+                        .map(SessionFonts::renderer_and_families)
                         .transpose()?
                 } else {
                     None
@@ -1205,7 +1227,11 @@ impl EditorSession {
                 referenced.insert(key.clone());
             }
         }
+        let before = self.assets.len();
         self.assets.retain(|key, _| referenced.contains(key));
+        if self.assets.len() < before {
+            crate::editor_render::prune_oriented_asset_cache();
+        }
     }
 
     fn visible_document(&self) -> &Document {
@@ -2091,7 +2117,7 @@ impl EditorSession {
         // rendered in `self.frame.pixels`. Reuse it directly instead of running
         // two full-canvas renders for the same pixels.
         let combined: Arc<RgbaImage> = match raster_document {
-            Some(raster) => Arc::new(render_frame(&raster, &self.assets, self.fonts.as_mut())?),
+            Some(raster) => render_frame(&raster, &self.assets, self.fonts.as_mut())?,
             None => self.frame.pixels.clone(),
         };
         let asset_id = fresh_id(|id| self.assets.contains_key(&format!("{ASSET_PREFIX}{id}")));
@@ -2517,7 +2543,11 @@ impl EditorSession {
                     .fonts
                     .as_mut()
                     .ok_or("Text requires explicit font bytes.")?;
+                let prev_font_count = fonts.assets.files.len();
                 fonts.pin(&element.font_family)?;
+                if fonts.assets.files.len() != prev_font_count {
+                    self.persisted_fonts.clear();
+                }
                 let (renderer, families) = fonts.renderer_and_families()?;
                 *element = prepare_text_edit(element, refit, renderer, families)?;
                 next.commit(document);
@@ -2671,6 +2701,7 @@ impl EditorSession {
                 .map_err(|error| error.to_string())?;
             self.persisted = document.clone();
             self.persisted_assets.clear();
+            self.persisted_fonts.clear();
             self.persisted_render = None;
             self.has_draft = false;
             self.prune_unreferenced_assets();
@@ -2684,6 +2715,7 @@ impl EditorSession {
             // The draft folder changed underneath us: resend every image.
             Err(error) if error.contains(editor_draft::ASSET_MISSING) => {
                 self.persisted_assets.clear();
+                self.persisted_fonts.clear();
                 self.persisted_render = None;
                 self.write_draft(updated_at_ms)
             }
@@ -2699,8 +2731,20 @@ impl EditorSession {
             let png = if self.persisted_assets.contains(source) {
                 None
             } else {
-                let png = captures_history::encode_png(&self.assets[source])
-                    .map_err(|error| error.to_string())?;
+                // On the first autosave of an unedited capture, reuse the
+                // original PNG bytes from disk instead of re-encoding 4K RGBA.
+                let png = if self.original_source.as_deref() == Some(source) {
+                    read_bounded(&self.original_path, editor_draft::MAX_IMAGE_BYTES as u64)
+                        .ok()
+                        .filter(|bytes| !bytes.is_empty())
+                } else {
+                    None
+                };
+                let png = match png {
+                    Some(bytes) => bytes,
+                    None => captures_history::encode_png(&self.assets[source])
+                        .map_err(|error| error.to_string())?,
+                };
                 total += png.len();
                 if total > 80 * 1024 * 1024 {
                     return Err("Unsaved edits are too large to keep as a draft.".into());
@@ -2712,7 +2756,17 @@ impl EditorSession {
                 png,
             });
         }
-        editor_draft::save_with_fonts(
+        let draft_fonts = self
+            .fonts
+            .as_ref()
+            .filter(|_| {
+                document
+                    .elements
+                    .iter()
+                    .any(|element| matches!(element, Element::Text(_)))
+            })
+            .map(|fonts| &fonts.assets);
+        editor_draft::save_with_verified_fonts(
             &self.drafts_root,
             editor_draft::SaveRequest {
                 artifact_id: self.artifact_id.clone(),
@@ -2720,17 +2774,15 @@ impl EditorSession {
                 assets,
                 updated_at_ms,
             },
-            self.fonts
-                .as_ref()
-                .filter(|_| {
-                    document
-                        .elements
-                        .iter()
-                        .any(|element| matches!(element, Element::Text(_)))
-                })
-                .map(|fonts| &fonts.assets),
+            draft_fonts,
+            Some(&self.persisted_fonts),
         )
         .map_err(|error| error.to_string())?;
+        if let Some(fonts) = draft_fonts {
+            self.persisted_fonts = fonts.files.keys().cloned().collect();
+        } else {
+            self.persisted_fonts.clear();
+        }
         // Mini preview and History drags export the edited image from here.
         let render_current = self
             .persisted_render
@@ -2765,6 +2817,7 @@ impl EditorSession {
                 .unwrap_or(&self.artifact_id),
             &mut assets,
         )?;
+        let original_source = sources(&original).into_iter().next().map(str::to_owned);
         let frame = prepare_frame(&original, &assets, self.fonts.as_mut())?;
         editor_draft::discard(&self.drafts_root, &self.artifact_id)
             .map_err(|error| error.to_string())?;
@@ -2772,8 +2825,11 @@ impl EditorSession {
         self.baseline = Some(original.clone());
         self.persisted = original;
         self.persisted_assets.clear();
+        self.persisted_fonts.clear();
+        self.original_source = original_source;
         self.persisted_render = None;
         self.assets = assets;
+        crate::editor_render::prune_oriented_asset_cache();
         self.frame = frame;
         self.has_draft = false;
         self.layer_clipboard = None;
@@ -3268,10 +3324,11 @@ fn asset_id(source: &str) -> Result<&str, String> {
 
 fn read_bounded(path: &Path, maximum: u64) -> Result<Vec<u8>, String> {
     let file = File::open(path).map_err(|error| error.to_string())?;
-    if file.metadata().map_err(|error| error.to_string())?.len() > maximum {
+    let len = file.metadata().map_err(|error| error.to_string())?.len();
+    if len > maximum {
         return Err("Editor input exceeds its size limit.".into());
     }
-    let mut bytes = Vec::new();
+    let mut bytes = Vec::with_capacity(usize::try_from(len).unwrap_or(0));
     file.take(maximum + 1)
         .read_to_end(&mut bytes)
         .map_err(|error| error.to_string())?;

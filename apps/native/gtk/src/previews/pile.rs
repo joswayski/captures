@@ -1803,11 +1803,14 @@ impl Pile {
             pile.prune_drags();
             pile.tick_reorder();
             pile.tick_carry();
-            pile.queue_resize();
-            if !pile.imp().dust.borrow().is_empty() {
+            let (geometry_running, toolbar_running) = pile.animation_state();
+            if geometry_running {
+                pile.queue_resize();
+            }
+            if toolbar_running || !pile.imp().dust.borrow().is_empty() {
                 pile.queue_draw();
             }
-            if pile.running() {
+            if geometry_running || toolbar_running {
                 return glib::ControlFlow::Continue;
             }
             pile.imp().ticking.set(false);
@@ -1816,7 +1819,7 @@ impl Pile {
         });
     }
 
-    fn running(&self) -> bool {
+    fn animation_state(&self) -> (bool, bool) {
         let imp = self.imp();
         if self.is_clearing()
             && !matches!(
@@ -1830,9 +1833,6 @@ impl Pile {
             self.update_cards();
         }
         let toolbar = self.settle_toolbar();
-        if toolbar {
-            self.queue_draw();
-        }
         let now = self.now_ms();
         let reduced = self.reduced();
         let (fly, fan, arrive) = self.tweens();
@@ -1841,8 +1841,7 @@ impl Pile {
             .borrow_mut()
             .retain(|_, start| arrive.running(now - *start, reduced));
         let deepest = imp.cards.borrow().len().saturating_sub(1);
-        toolbar
-            || fly.running(now - since, reduced)
+        let geometry = fly.running(now - since, reduced)
             || imp.fan.borrow().running(deepest, now, &fan, reduced)
             || !imp.arrivals.borrow().is_empty()
             || !imp.exits.borrow().is_empty()
@@ -1856,7 +1855,8 @@ impl Pile {
             || imp
                 .scroll
                 .get()
-                .is_some_and(|(_, _, since)| !reduced && now - since < SCROLL_MS)
+                .is_some_and(|(_, _, since)| !reduced && now - since < SCROLL_MS);
+        (geometry, toolbar)
     }
 
     /// Clear all is emptying the stack: every card is leaving.

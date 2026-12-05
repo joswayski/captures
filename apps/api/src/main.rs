@@ -96,7 +96,11 @@ fn router(discord_webhook_url: Option<String>) -> Router {
         .route("/api/updates/preview", get(public_api::preview))
         .route(
             "/api/feedback",
-            post(public_api::feedback).options(public_api::feedback_options),
+            post(public_api::feedback)
+                .options(public_api::feedback_options)
+                .layer(axum::extract::DefaultBodyLimit::max(
+                    public_api::MAX_BODY_BYTES * 2,
+                )),
         )
         .with_state(public_api::ApiState::new(discord_webhook_url))
 }

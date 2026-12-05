@@ -410,12 +410,17 @@ private final class CapturesMediaWriter {
                 sourceBytesPerRow,
                 destinationBytesPerRow
             )
-            for row in 0..<CVPixelBufferGetHeightOfPlane(destination, plane) {
-                memcpy(
-                    destinationBase.advanced(by: row * destinationBytesPerRow),
-                    sourceBase.advanced(by: row * sourceBytesPerRow),
-                    bytesPerRow
-                )
+            let planeHeight = CVPixelBufferGetHeightOfPlane(destination, plane)
+            if sourceBytesPerRow == destinationBytesPerRow {
+                memcpy(destinationBase, sourceBase, planeHeight * destinationBytesPerRow)
+            } else {
+                for row in 0..<planeHeight {
+                    memcpy(
+                        destinationBase.advanced(by: row * destinationBytesPerRow),
+                        sourceBase.advanced(by: row * sourceBytesPerRow),
+                        bytesPerRow
+                    )
+                }
             }
             planes.append((destinationBase, destinationBytesPerRow))
         }
@@ -651,6 +656,9 @@ private final class CapturesMediaWriter {
             }
         }
         guard videoInput.isReadyForMoreMediaData else {
+            if latestVideoGeneration > appendedVideoGeneration {
+                setVideoDrainFast(true)
+            }
             return !waitUntilReady
         }
 
@@ -946,6 +954,7 @@ public func capturesHevcEncodeRate(_ width: UInt32, _ height: UInt32) -> Double 
         frames.append(buffer)
     }
 
+    let failLock = NSLock()
     var failed = false
     var frameNumber: Int64 = 0
     func encode(_ count: Int) -> Bool {
@@ -957,12 +966,23 @@ public func capturesHevcEncodeRate(_ width: UInt32, _ height: UInt32) -> Double 
                 duration: CMTime(value: 1, timescale: 120),
                 frameProperties: nil,
                 infoFlagsOut: nil
-            ) { status, _, _ in if status != noErr { failed = true } }
+            ) { status, _, _ in
+                if status != noErr {
+                    failLock.lock()
+                    failed = true
+                    failLock.unlock()
+                }
+            }
             frameNumber += 1
             if status != noErr { return false }
         }
-        return VTCompressionSessionCompleteFrames(session, untilPresentationTimeStamp: .invalid) == noErr
-            && !failed
+        let completed =
+            VTCompressionSessionCompleteFrames(session, untilPresentationTimeStamp: .invalid)
+                == noErr
+        failLock.lock()
+        let didFail = failed
+        failLock.unlock()
+        return completed && !didFail
     }
     guard encode(12) else { return 0 }
     var best = 0.0

@@ -1218,7 +1218,9 @@ final class RecordingEditorController: NSObject, NSWindowDelegate, NSTextFieldDe
     private var layoutSignature = ""
     private var lastPreviewImageRect = NSRect.zero
     private var cachedCaptionKey: (UInt64, UInt64)?
+    private var cachedDurationLabel: (UInt64, String)?
     private var cachedCompareBadgesKey: (UInt64?, UInt64?, Bool)?
+    private var previewTrackingArea: NSTrackingArea?
     private var showInFolderButton: CaptureButton!
     /// The last new copy this editor saved, for shipping's Show in Folder.
     private var lastSavedPath: String?
@@ -1248,6 +1250,7 @@ final class RecordingEditorController: NSObject, NSWindowDelegate, NSTextFieldDe
         super.init()
         editorWindow.editorKey = { [weak self] in self?.handleEditorKey($0) ?? false }
         window.isReleasedWhenClosed = false
+        window.colorSpace = .sRGB
         window.title = EditorWindowTitle.recording
         window.minSize = NSSize(width: 760, height: 540)
         window.appearance = NSAppearance(named: tokens.color("text").brightnessComponent > 0.5
@@ -1262,6 +1265,9 @@ final class RecordingEditorController: NSObject, NSWindowDelegate, NSTextFieldDe
     }
 
     deinit {
+        if let tracking = previewTrackingArea {
+            previewViewport.removeTrackingArea(tracking)
+        }
         NotificationCenter.default.removeObserver(self)
     }
 
@@ -1478,6 +1484,7 @@ final class RecordingEditorController: NSObject, NSWindowDelegate, NSTextFieldDe
     }
 
     func windowDidResize(_ notification: Notification) { cropOverlay.endDrag(); layout() }
+    func windowDidEndLiveResize(_ notification: Notification) { updatePreviewDisplayImage() }
     func windowDidResignKey(_ notification: Notification) {
         trimTimeline.endDrag(); cropOverlay.endDrag(); pausePlayback()
     }
@@ -1657,8 +1664,10 @@ final class RecordingEditorController: NSObject, NSWindowDelegate, NSTextFieldDe
         // Shipping's `<video onClick>` toggles playback; the overlay button
         // fades while playing and returns while the pointer is over the media.
         preview.addGestureRecognizer(NSClickGestureRecognizer(target: self, action: #selector(previewClicked)))
-        previewViewport.addTrackingArea(NSTrackingArea(rect: .zero,
-            options: [.mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect], owner: self))
+        let tracking = NSTrackingArea(rect: .zero,
+            options: [.mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect], owner: self)
+        previewTrackingArea = tracking
+        previewViewport.addTrackingArea(tracking)
         playbackLoop.tokens = tokens
         playbackLoop.target = self; playbackLoop.action = #selector(playbackLoopChanged)
         playbackLoop.setAccessibilityLabel("Loop recording preview")
@@ -2370,6 +2379,7 @@ final class RecordingEditorController: NSObject, NSWindowDelegate, NSTextFieldDe
               source.size.width > 0, source.size.height > 0,
               let image = source.cgImage(forProposedRect: nil, context: nil, hints: nil)
         else { return showSource() }
+        if window.inLiveResize { return }
         let scale = window.backingScaleFactor
         let fit = min(preview.bounds.width / source.size.width, preview.bounds.height / source.size.height)
         let pixels = CGSize(width: (source.size.width * fit * scale).rounded(),
@@ -4337,6 +4347,7 @@ final class RecordingEditorController: NSObject, NSWindowDelegate, NSTextFieldDe
     private func refreshCaption() {
         guard let snapshot = presentation?.snapshot else {
             cachedCaptionKey = nil
+            cachedDurationLabel = nil
             timeLabel.stringValue = ""
             return
         }
@@ -4349,14 +4360,25 @@ final class RecordingEditorController: NSObject, NSWindowDelegate, NSTextFieldDe
             position = trimTimeline.playheadMilliseconds ?? snapshot.positionMilliseconds
         }
         let duration = snapshot.durationMilliseconds
-        if let cached = cachedCaptionKey, cached.0 == position, cached.1 == duration { return }
-        cachedCaptionKey = (position, duration)
-        timeLabel.stringValue = "\(time(position)) / \(time(duration))"
+        // `format_editor_time` renders whole seconds once duration reaches 60 s,
+        // and milliseconds below 60 s.
+        let positionKey = duration >= 60_000 ? position / 1_000 : position
+        if let cached = cachedCaptionKey, cached.0 == positionKey, cached.1 == duration { return }
+        cachedCaptionKey = (positionKey, duration)
+        let durationText: String
+        if let cached = cachedDurationLabel, cached.0 == duration {
+            durationText = cached.1
+        } else {
+            let formatted = time(duration)
+            cachedDurationLabel = (duration, formatted)
+            durationText = formatted
+        }
+        timeLabel.stringValue = "\(time(position)) / \(durationText)"
     }
 
     private func closeSession() {
         comparisonDismissed = false; comparisonAttempt = nil; saveAsNew = false
-        cachedCaptionKey = nil; cachedCompareBadgesKey = nil
+        cachedCaptionKey = nil; cachedDurationLabel = nil; cachedCompareBadgesKey = nil
         invalidateComparison()
         generation += 1; artifactID = nil; presentation = nil; activeCancel = nil
         originalPath = nil; requiresReopen = false

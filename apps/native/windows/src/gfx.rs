@@ -1366,7 +1366,7 @@ pub fn tactile_finish(
     unsafe {
         let clip = factory.CreateRoundedRectangleGeometry(&rounded(r, radius))?;
         let mut layer = D2D1_LAYER_PARAMETERS1 {
-            contentBounds: rect(-1e6, -1e6, 1e6, 1e6),
+            contentBounds: r,
             geometricMask: std::mem::ManuallyDrop::new(Some(clip.cast()?)),
             maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
             maskTransform: Matrix3x2::identity(),
@@ -2125,7 +2125,7 @@ pub fn swatch(
                 sink.EndFigure(D2D1_FIGURE_END_CLOSED);
                 sink.Close()?;
                 let mut layer = D2D1_LAYER_PARAMETERS1 {
-                    contentBounds: rect(-1e6, -1e6, 1e6, 1e6),
+                    contentBounds: r,
                     geometricMask: std::mem::ManuallyDrop::new(Some(tile.cast()?)),
                     maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
                     maskTransform: Matrix3x2::identity(),
