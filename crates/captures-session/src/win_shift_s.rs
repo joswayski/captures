@@ -134,7 +134,7 @@ fn key_is_down(vk: i32) -> bool {
 }
 
 fn dispatch(phase: WinShiftSPhase) {
-    let handler = handler_slot().lock().ok().and_then(|slot| *slot);
+    let handler = handler_slot().try_lock().ok().and_then(|slot| *slot);
     if let Some(handler) = handler {
         handler(phase);
     }

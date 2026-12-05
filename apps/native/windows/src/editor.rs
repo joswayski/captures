@@ -4652,32 +4652,15 @@ impl Editor {
         {
             Some(Some(hex)) => gfx::fill(dc, inner, hex_color(&hex))?,
             Some(None) => {
-                gfx::fill(dc, inner, t.color("canvas-checker-b"))?;
-                let a = t.color("canvas-checker-a");
-                let half = CHECKER / 2.;
-                // Squares aligned to the image's top-left, as shipping's
-                // `background-position: 0 0`.
-                let first =
-                    |edge: f32, origin: f32| origin + ((edge - origin) / half).floor() * half;
-                let mut y = first(inner.top, image.top);
-                while y < inner.bottom {
-                    let row = ((y - image.top) / half).round() as i64;
-                    let mut x = first(inner.left, image.left);
-                    while x < inner.right {
-                        let column = ((x - image.left) / half).round() as i64;
-                        if (row + column).rem_euclid(2) == 0 {
-                            let cell = rect(
-                                x.max(inner.left),
-                                y.max(inner.top),
-                                (x + half).min(inner.right),
-                                (y + half).min(inner.bottom),
-                            );
-                            gfx::fill(dc, cell, a)?;
-                        }
-                        x += half;
-                    }
-                    y += half;
-                }
+                let brush = gfx::checkerboard_brush(
+                    dc,
+                    image.left,
+                    image.top,
+                    CHECKER / 2.,
+                    t.color("canvas-checker-a"),
+                    t.color("canvas-checker-b"),
+                )?;
+                unsafe { dc.FillRectangle(&inner, &brush) };
             }
             None => {}
         }
@@ -5803,6 +5786,7 @@ impl Editor {
             unsafe { visual.SetContent(&surface)? };
             self.surfaces[i] = Some((surface, size));
             self.nodes[i].props = true;
+            self.need = true;
         }
         let (x, y, w, h) = if fresh {
             (0, 0, size.0, size.1)
@@ -6714,27 +6698,20 @@ fn bitmap(
 /// scaled with the image. Clip the rounded fill to each cell so the two colors
 /// never overlap (hidden layers fade both colors by the same amount).
 fn draw_thumb_well(dc: &ID2D1DeviceContext, t: &Tokens, well: D2D_RECT_F, fade: f32) -> Result<()> {
-    let a = gfx::brush(dc, t.color_alpha("canvas-checker-a", fade))?;
-    let b = gfx::brush(dc, t.color_alpha("canvas-checker-b", fade))?;
+    let brush = gfx::checkerboard_brush(
+        dc,
+        well.left,
+        well.top,
+        5.,
+        t.color_alpha("canvas-checker-a", fade),
+        t.color_alpha("canvas-checker-b", fade),
+    )?;
     let rounded = D2D1_ROUNDED_RECT {
         rect: well,
         radiusX: t.n("r-sm"),
         radiusY: t.n("r-sm"),
     };
-    let columns = ((well.right - well.left) / 5.).ceil() as i32;
-    let rows = ((well.bottom - well.top) / 5.).ceil() as i32;
-    for row in 0..rows {
-        for column in 0..columns {
-            let x = well.left + column as f32 * 5.;
-            let y = well.top + row as f32 * 5.;
-            let cell = rect(x, y, (x + 5.).min(well.right), (y + 5.).min(well.bottom));
-            unsafe {
-                dc.PushAxisAlignedClip(&cell, D2D1_ANTIALIAS_MODE_ALIASED);
-                dc.FillRoundedRectangle(&rounded, if (row + column) % 2 == 0 { &a } else { &b });
-                dc.PopAxisAlignedClip();
-            }
-        }
-    }
+    unsafe { dc.FillRoundedRectangle(&rounded, &brush) };
     Ok(())
 }
 

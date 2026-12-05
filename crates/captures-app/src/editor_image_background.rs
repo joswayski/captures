@@ -1,7 +1,7 @@
 //! Natural-resolution image alpha edits, matching the shipping pixel tools.
 //! Callers retain the original asset and publish edited pixels transactionally.
 
-use image::{Rgba, RgbaImage};
+use image::RgbaImage;
 use serde::Deserialize;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -133,26 +133,37 @@ fn stamp(
     let max_y = (center_y + radius)
         .ceil()
         .min(f64::from(working.height() - 1)) as u32;
+    let img_width = working.width() as usize;
+    let inv_feather = if radius > soft_start {
+        1.0 / (radius - soft_start)
+    } else {
+        0.0
+    };
+    let working_raw = working.as_mut();
+    let original_raw = original.map(|img| img.as_raw().as_slice());
     let mut changed = 0;
 
     for y in min_y..=max_y {
+        let dy = f64::from(y) + 0.5 - center_y;
+        let dy_sq = dy * dy;
+        let row_offset = y as usize * img_width;
         for x in min_x..=max_x {
             let dx = f64::from(x) + 0.5 - center_x;
-            let dy = f64::from(y) + 0.5 - center_y;
-            let distance_squared = dx * dx + dy * dy;
+            let distance_squared = dx * dx + dy_sq;
             if distance_squared > radius_squared {
                 continue;
             }
             let mut strength = 1.0;
-            if distance_squared > soft_start_squared && radius > soft_start {
+            if distance_squared > soft_start_squared && inv_feather > 0.0 {
                 let distance = distance_squared.sqrt();
-                strength = (1.0 - (distance - soft_start) / (radius - soft_start)).clamp(0.0, 1.0);
+                strength = (1.0 - (distance - soft_start) * inv_feather).clamp(0.0, 1.0);
             }
             if strength <= 0.0 {
                 continue;
             }
 
-            let pixel = working.get_pixel_mut(x, y);
+            let off = (row_offset + x as usize) * 4;
+            let pixel = &mut working_raw[off..off + 4];
             match mode {
                 BrushMode::Erase => {
                     let before = pixel[3];
@@ -164,20 +175,21 @@ fn stamp(
                         continue;
                     }
                     if alpha == 0 {
-                        *pixel = Rgba([0; 4]);
+                        pixel.copy_from_slice(&[0; 4]);
                     } else {
                         pixel[3] = alpha;
                     }
                 }
                 BrushMode::Restore => {
-                    let source = original.expect("restore source validated").get_pixel(x, y);
-                    let before = *pixel;
+                    let src_raw = original_raw.expect("restore source validated");
+                    let source = &src_raw[off..off + 4];
+                    let before = [pixel[0], pixel[1], pixel[2], pixel[3]];
                     for channel in 0..4 {
                         pixel[channel] = (f64::from(before[channel])
                             + (f64::from(source[channel]) - f64::from(before[channel])) * strength)
                             .round() as u8;
                     }
-                    if *pixel == before {
+                    if pixel == before {
                         continue;
                     }
                 }
@@ -440,8 +452,8 @@ mod loupe_tests {
     #[test]
     fn loupe_magnifies_the_wand_target_and_labels_its_colour() {
         let document = Document::new_capture("fixture:base", 20., 10., None);
-        let mut pixels = RgbaImage::from_pixel(20, 10, Rgba([0x12, 0x34, 0x56, 255]));
-        pixels.put_pixel(0, 0, Rgba([255, 0, 0, 0]));
+        let mut pixels = RgbaImage::from_pixel(20, 10, image::Rgba([0x12, 0x34, 0x56, 255]));
+        pixels.put_pixel(0, 0, image::Rgba([255, 0, 0, 0]));
         let asset = |src: &str| (src == "fixture:base").then_some(&pixels);
 
         let loupe = wand_loupe(&document, asset, Point { x: 3.5, y: 4.5 }).unwrap();

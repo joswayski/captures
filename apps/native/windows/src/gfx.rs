@@ -753,6 +753,10 @@ impl Gfx {
     /// the device [`prewarm`] is creating is ready; `None` until then. WARP
     /// drew a 4K selection drag on the CPU at ~30 times the hardware cost.
     pub fn hardware_ready(tokens: &Tokens) -> Option<Self> {
+        static HARDWARE_FAILED: AtomicBool = AtomicBool::new(false);
+        if HARDWARE_FAILED.load(Ordering::Acquire) {
+            return None;
+        }
         if let Some(g) = SHARED.with(|s| s.borrow().as_ref().filter(|g| !g.lost()).cloned()) {
             return Some(g);
         }
@@ -769,7 +773,10 @@ impl Gfx {
         };
         pending.take();
         drop(pending);
-        let g = Self::create(tokens, true, device).ok()?;
+        let Ok(g) = Self::create(tokens, true, device) else {
+            HARDWARE_FAILED.store(true, Ordering::Release);
+            return None;
+        };
         SHARED.with(|s| *s.borrow_mut() = Some(g.clone()));
         set_alive(Some(&g));
         Some(g)
@@ -1201,6 +1208,68 @@ pub fn rect(l: f32, t: f32, r: f32, b: f32) -> D2D_RECT_F {
 
 pub fn brush(dc: &ID2D1DeviceContext, color: D2D1_COLOR_F) -> Result<ID2D1SolidColorBrush> {
     unsafe { dc.CreateSolidColorBrush(&color, None) }
+}
+
+/// Creates a 2×2 tiled checkerboard `ID2D1BitmapBrush` aligned to
+/// `(origin_x, origin_y)` with `cell_size` DIP squares, replacing per-cell
+/// brush creation and fill loops with a single draw call.
+pub fn checkerboard_brush(
+    dc: &ID2D1DeviceContext,
+    origin_x: f32,
+    origin_y: f32,
+    cell_size: f32,
+    a: D2D1_COLOR_F,
+    b: D2D1_COLOR_F,
+) -> Result<ID2D1BitmapBrush> {
+    let pack = |c: D2D1_COLOR_F| -> [u8; 4] {
+        let alpha = c.a.clamp(0., 1.);
+        let ch = |v: f32| (v.clamp(0., 1.) * alpha * 255.).round() as u8;
+        [ch(c.b), ch(c.g), ch(c.r), (alpha * 255.).round() as u8]
+    };
+    let ca = pack(a);
+    let cb = pack(b);
+    let pixels: [u8; 16] = [
+        ca[0], ca[1], ca[2], ca[3], cb[0], cb[1], cb[2], cb[3], cb[0], cb[1], cb[2], cb[3], ca[0],
+        ca[1], ca[2], ca[3],
+    ];
+    let target: &ID2D1RenderTarget = dc;
+    unsafe {
+        let bitmap = target.CreateBitmap(
+            D2D_SIZE_U {
+                width: 2,
+                height: 2,
+            },
+            Some(pixels.as_ptr().cast()),
+            8,
+            &D2D1_BITMAP_PROPERTIES {
+                pixelFormat: D2D1_PIXEL_FORMAT {
+                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                },
+                dpiX: 96.,
+                dpiY: 96.,
+            },
+        )?;
+        target.CreateBitmapBrush(
+            &bitmap,
+            Some(&D2D1_BITMAP_BRUSH_PROPERTIES {
+                extendModeX: D2D1_EXTEND_MODE_WRAP,
+                extendModeY: D2D1_EXTEND_MODE_WRAP,
+                interpolationMode: D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
+            }),
+            Some(&D2D1_BRUSH_PROPERTIES {
+                opacity: 1.,
+                transform: Matrix3x2 {
+                    M11: cell_size,
+                    M12: 0.,
+                    M21: 0.,
+                    M22: cell_size,
+                    M31: origin_x,
+                    M32: origin_y,
+                },
+            }),
+        )
+    }
 }
 
 fn rounded(r: D2D_RECT_F, radius: f32) -> D2D1_ROUNDED_RECT {

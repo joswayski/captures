@@ -1289,8 +1289,11 @@ pub unsafe extern "C" fn captures_editor_request_v1(
         let request = serde_json::from_str::<Request>(unsafe { text(request_json) }?)
             .map_err(|error| error.to_string())?;
         let session = unsafe { handle.as_mut() }.ok_or("editor handle is null")?;
+        let skip_thumbnails = matches!(request, Request::AutosaveDraft { .. });
         session.execute(request)?;
-        session.refresh_layer_thumbnails();
+        if !skip_thumbnails {
+            session.refresh_layer_thumbnails();
+        }
         Ok::<_, String>(crate::region::ok_response(&session.snapshot()))
     }))
     .unwrap_or_else(|_| Err("internal panic".into()));

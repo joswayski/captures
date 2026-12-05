@@ -650,7 +650,6 @@ final class UpdateNoticeLinkHotspot: NSView {
 /// Solid `--surface-raised` card with a tray caret in a transparent window.
 final class UpdateNoticeView: NSView {
     private let tokens: Tokens
-    private var targets: [UpdateNoticeButtonTarget] = []
     var onAction: (UpdateNoticeAction) -> Void = { _ in }
     /// An update's card height for its rendered content: the header, the
     /// list at its natural height and the footer bar. Nil on other cards.
@@ -728,7 +727,6 @@ final class UpdateNoticeView: NSView {
 
     func render(_ p: UpdateNoticePresentation, placement: UpdateNoticePlacement) {
         subviews.forEach { $0.removeFromSuperview() }
-        targets.removeAll()
         fittedHeight = nil
         restartBar = nil
         layer?.sublayers?.filter { $0.name == "update-caret" }.forEach { $0.removeFromSuperlayer() }
@@ -1177,13 +1175,6 @@ final class UpdateNoticeView: NSView {
         attachment.bounds = NSRect(x: 0, y: y, width: gap + side, height: side)
         return NSAttributedString(attachment: attachment)
     }
-}
-
-/// Retained closure target for AppKit buttons that are not CaptureButtons.
-final class UpdateNoticeButtonTarget: NSObject {
-    let block: () -> Void
-    init(_ block: @escaping () -> Void) { self.block = block }
-    @objc func fire() { block() }
 }
 
 final class UpdateNoticePanel: NSPanel {

@@ -2157,7 +2157,7 @@ final class UnifiedCaptureSelectionView: NSView {
         updateSelectionLayers(); shade.update()
         if !(target == .region && region.mode != nil) {
             lastCanvasCursor = nil
-            canvas.discardCursorRects(); canvas.resetCursorRects()
+            window?.invalidateCursorRects(for: canvas)
         }
     }
 

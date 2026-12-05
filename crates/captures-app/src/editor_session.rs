@@ -601,7 +601,7 @@ fn render_text_input_frame(
 struct SessionFonts {
     /// The pinned set: what renders, and what a text-bearing draft saves.
     assets: editor_draft::FontAssets,
-    renderer: TextRenderer,
+    renderer: Option<TextRenderer>,
     /// Host defaults a reopened draft did not pin. Choosing one of their
     /// families pins its faces (see [`SessionFonts::pin`]).
     host: Option<editor_draft::FontAssets>,
@@ -616,8 +616,37 @@ struct SessionFonts {
 const FALLBACK_FAMILY_ORDER: [&str; 4] = ["sans", "serif", "mono", "rounded"];
 
 impl SessionFonts {
+    fn renderer_and_families(
+        &mut self,
+    ) -> Result<(&mut TextRenderer, &BTreeMap<String, String>), String> {
+        if self.renderer.is_none() {
+            let mut order = Vec::new();
+            for key in FALLBACK_FAMILY_ORDER
+                .iter()
+                .copied()
+                .chain(self.assets.families.keys().map(String::as_str))
+            {
+                if let Some(name) = self.assets.families.get(key)
+                    && !order.contains(&name.as_str())
+                {
+                    order.push(name.as_str());
+                }
+            }
+            self.renderer = Some(TextRenderer::with_fallback(
+                self.assets.files.values().cloned(),
+                &order,
+                self.platform.clone(),
+            )?);
+        }
+        Ok((
+            self.renderer.as_mut().expect("renderer initialized above"),
+            &self.assets.families,
+        ))
+    }
+
     fn bounds(&mut self, element: &TextElement) -> Result<Rect, String> {
-        measured_text_bounds(element, &mut self.renderer, &self.assets.families)
+        let (renderer, families) = self.renderer_and_families()?;
+        measured_text_bounds(element, renderer, families)
     }
 
     fn new(
@@ -626,20 +655,6 @@ impl SessionFonts {
         platform: PlatformFonts,
     ) -> Result<Self, String> {
         assets.validate().map_err(|error| error.to_string())?;
-        let mut order = Vec::new();
-        for key in FALLBACK_FAMILY_ORDER
-            .iter()
-            .copied()
-            .chain(assets.families.keys().map(String::as_str))
-        {
-            if let Some(name) = assets.families.get(key)
-                && !order.contains(&name.as_str())
-            {
-                order.push(name.as_str());
-            }
-        }
-        let renderer =
-            TextRenderer::with_fallback(assets.files.values().cloned(), &order, platform.clone())?;
         let host =
             host.filter(|host| host.families != assets.families || host.files != assets.files);
         let mut offered = assets.families.clone();
@@ -659,7 +674,7 @@ impl SessionFonts {
         }
         Ok(Self {
             assets,
-            renderer,
+            renderer: None,
             host,
             offered,
             platform,
@@ -712,18 +727,26 @@ impl SessionFonts {
     }
 }
 
+fn has_visible_text(document: &Document) -> bool {
+    document
+        .elements
+        .iter()
+        .any(|element| element.base().visible && matches!(element, Element::Text(_)))
+}
+
 fn render_frame(
     document: &Document,
     assets: &BTreeMap<String, Arc<RgbaImage>>,
     fonts: Option<&mut SessionFonts>,
 ) -> Result<RgbaImage, String> {
+    if !has_visible_text(document) {
+        return render(document, assets);
+    }
     match fonts {
-        Some(fonts) => render_with_text(
-            document,
-            assets,
-            &mut fonts.renderer,
-            &fonts.assets.families,
-        ),
+        Some(fonts) => {
+            let (renderer, families) = fonts.renderer_and_families()?;
+            render_with_text(document, assets, renderer, families)
+        }
         None => render(document, assets),
     }
 }
@@ -951,7 +974,10 @@ fn prepare_frame(
     assets: &BTreeMap<String, Arc<RgbaImage>>,
     mut fonts: Option<&mut SessionFonts>,
 ) -> Result<DrawingPreview, String> {
-    let pixels = Arc::new(render_frame(document, assets, fonts.as_deref_mut())?);
+    let pixels = match crate::editor_render::single_identity_image(document, assets)? {
+        Some(pixels) => pixels,
+        None => Arc::new(render_frame(document, assets, fonts.as_deref_mut())?),
+    };
     prepare_geometry(document, pixels, fonts)
 }
 
@@ -1126,14 +1152,15 @@ impl EditorSession {
         let fonts = &mut self.fonts;
         self.thumbnails
             .refresh_with_assets(document, assets, |document, scale| {
-                crate::editor_render::render_thumbnail_frame(
-                    document,
-                    assets,
+                let text = if has_visible_text(document) {
                     fonts
                         .as_mut()
-                        .map(|fonts| (&mut fonts.renderer, &fonts.assets.families)),
-                    scale,
-                )
+                        .map(|fonts| fonts.renderer_and_families())
+                        .transpose()?
+                } else {
+                    None
+                };
+                crate::editor_render::render_thumbnail_frame(document, assets, text, scale)
             });
     }
 
@@ -2186,7 +2213,8 @@ impl EditorSession {
             .fonts
             .as_mut()
             .ok_or("Text requires explicit font bytes.")?;
-        *element = prepare_text_edit(element, true, &mut fonts.renderer, &fonts.assets.families)?;
+        let (renderer, families) = fonts.renderer_and_families()?;
+        *element = prepare_text_edit(element, true, renderer, families)?;
         // Only the edited layer changed, and the preview hides it; every other
         // mutation waits for this input to finish. So the pixels from
         // `begin_text_input` still apply: reuse them instead of recompositing
@@ -2490,8 +2518,8 @@ impl EditorSession {
                     .as_mut()
                     .ok_or("Text requires explicit font bytes.")?;
                 fonts.pin(&element.font_family)?;
-                *element =
-                    prepare_text_edit(element, refit, &mut fonts.renderer, &fonts.assets.families)?;
+                let (renderer, families) = fonts.renderer_and_families()?;
+                *element = prepare_text_edit(element, refit, renderer, families)?;
                 next.commit(document);
             }
             Request::Layer { id, edit } => {
@@ -2838,7 +2866,8 @@ fn prepare_text_create(
             element.font_family
         ));
     }
-    let element = prepare_text_edit(&element, true, &mut fonts.renderer, &fonts.assets.families)?;
+    let (renderer, families) = fonts.renderer_and_families()?;
+    let element = prepare_text_edit(&element, true, renderer, families)?;
     document.elements.push(Element::Text(element));
     Ok(id)
 }

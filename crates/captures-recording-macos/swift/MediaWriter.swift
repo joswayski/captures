@@ -37,7 +37,9 @@ private final class CapturesMediaWriter {
     private var appendedVideoGeneration: UInt64 = 0
     private var videoFramesWritten: UInt64 = 0
     private var videoDrainTimer: DispatchSourceTimer?
+    private var videoDrainFast = false
     private let videoDrainInterval: DispatchTimeInterval
+    private static let videoHeartbeatInterval: DispatchTimeInterval = .milliseconds(250)
     private var clickMonitor: Any?
     private var clickMonitorCancelled = false
     private var clickRipples: [CapturesClickRipple] = []
@@ -183,6 +185,9 @@ private final class CapturesMediaWriter {
                     startedAt: event.timestamp
                 ))
                 self.clickLock.unlock()
+                DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                    self?.enableFastVideoDrain()
+                }
             }
             self.clickLock.lock()
             if self.clickMonitorCancelled {
@@ -231,22 +236,41 @@ private final class CapturesMediaWriter {
     private func startVideoDrainIfNeeded() {
         guard videoDrainTimer == nil else { return }
         // AVAssetWriter can briefly apply backpressure while ScreenCaptureKit
-        // continues delivering frames. Drain the newest pending real frame as
-        // soon as the encoder is ready. Only repeat a frame when there has
-        // genuinely been no newer content for 250 ms.
+        // continues delivering frames. Run a 250 ms heartbeat in steady state
+        // and switch to the per-frame drain interval only while a newer frame
+        // is waiting on encoder backpressure or click ripples are animating.
         let timer = DispatchSource.makeTimerSource(
             queue: DispatchQueue.global(qos: .userInitiated)
         )
+        videoDrainFast = false
         timer.schedule(
-            deadline: .now() + videoDrainInterval,
-            repeating: videoDrainInterval,
-            leeway: .milliseconds(2)
+            deadline: .now() + Self.videoHeartbeatInterval,
+            repeating: Self.videoHeartbeatInterval,
+            leeway: .milliseconds(10)
         )
         timer.setEventHandler { [weak self] in
             self?.drainVideoFrame()
         }
         videoDrainTimer = timer
         timer.resume()
+    }
+
+    private func setVideoDrainFast(_ fast: Bool) {
+        guard videoDrainFast != fast, let timer = videoDrainTimer else { return }
+        videoDrainFast = fast
+        let interval = fast ? videoDrainInterval : Self.videoHeartbeatInterval
+        timer.schedule(
+            deadline: .now() + interval,
+            repeating: interval,
+            leeway: fast ? .milliseconds(2) : .milliseconds(10)
+        )
+    }
+
+    private func enableFastVideoDrain() {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !finished, failure == nil else { return }
+        setVideoDrainFast(true)
     }
 
     private func currentPresentationTimestamp() -> CMTime? {
@@ -290,12 +314,18 @@ private final class CapturesMediaWriter {
                 waitUntilReady: false
             )
         } else {
+            let needsFast = !activeClickRipples(at: ProcessInfo.processInfo.systemUptime).isEmpty
+            setVideoDrainFast(needsFast)
             return
         }
         if !appended {
             failure = writer.error?.localizedDescription
                 ?? "AVAssetWriter could not append a recording frame"
+            return
         }
+        let needsFast = latestVideoGeneration > appendedVideoGeneration
+            || !activeClickRipples(at: ProcessInfo.processInfo.systemUptime).isEmpty
+        setVideoDrainFast(needsFast)
     }
 
     private func shouldAppendHeartbeat(at timestamp: CMTime) -> Bool {
@@ -590,6 +620,9 @@ private final class CapturesMediaWriter {
                 failure = writer.error?.localizedDescription
                     ?? "AVAssetWriter rejected a video frame"
                 return false
+            }
+            if latestVideoGeneration > appendedVideoGeneration {
+                setVideoDrainFast(true)
             }
             return true
         }

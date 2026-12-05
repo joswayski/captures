@@ -2526,7 +2526,7 @@ fn conic(
             radiusY: radius,
         })?;
         let mut layer = D2D1_LAYER_PARAMETERS1 {
-            contentBounds: rect(-1e6, -1e6, 1e6, 1e6),
+            contentBounds: r,
             geometricMask: std::mem::ManuallyDrop::new(Some(tile.cast()?)),
             maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
             maskTransform: windows_numerics::Matrix3x2::identity(),
@@ -2534,6 +2534,7 @@ fn conic(
             ..Default::default()
         };
         dc.PushLayer(&layer, None::<&ID2D1Layer>);
+        let brush = gfx::brush(dc, color_at(0.))?;
         let mut result = Ok(());
         for k in 0..WEDGES {
             // CSS conic gradients start at 12 o'clock and run clockwise.
@@ -2553,7 +2554,8 @@ fn conic(
                 sink.AddLines(&[at(a0), at(a1)]);
                 sink.EndFigure(D2D1_FIGURE_END_CLOSED);
                 sink.Close()?;
-                dc.FillGeometry(&path, &gfx::brush(dc, color_at((a0 + a1) / 2.))?, None);
+                brush.SetColor(&color_at((a0 + a1) / 2.));
+                dc.FillGeometry(&path, &brush, None);
                 Ok(())
             })();
             if wedge.is_err() {

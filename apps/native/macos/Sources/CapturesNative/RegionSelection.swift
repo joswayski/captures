@@ -303,7 +303,10 @@ final class RegionSelectionView: NSView {
     }
     override func mouseMoved(with event: NSEvent) { guidance.duck(at: convert(event.locationInWindow, from: nil)) }
     override func mouseUp(with event: NSEvent) { drag(convert(event.locationInWindow, from: nil), shift: event.modifierFlags.contains(.shift)); end() }
-    override func flagsChanged(with event: NSEvent) { selection.recompute(shift: event.modifierFlags.contains(.shift)); update() }
+    override func flagsChanged(with event: NSEvent) {
+        guard selection.mode != nil else { return }
+        selection.recompute(shift: event.modifierFlags.contains(.shift)); update()
+    }
     override func keyDown(with event: NSEvent) {
         if event.keyCode == 53 { cancel() }
         else if event.keyCode == 36 || event.keyCode == 76 { confirmSelection() }

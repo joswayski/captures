@@ -571,8 +571,9 @@ impl RecordingSession {
                 .map(|s| s.dropped_frames)
                 .sum(),
         };
-        let path = captures_history::save_recording(history_root, &entry, &poster, &assembled)
-            .map_err(string)?;
+        let path =
+            captures_history::save_recording_owned(history_root, &entry, &poster, &assembled)
+                .map_err(string)?;
         Ok((entry, path))
     }
 

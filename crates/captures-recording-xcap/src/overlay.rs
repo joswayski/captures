@@ -298,36 +298,59 @@ impl PointerOverlay {
         &self.cached_cursor.as_ref().expect("just populated").scaled
     }
 
-    /// Advances click animations and computes the clamped output rectangle
-    /// `(left, top, right, bottom)` enclosing every pixel the overlay will
-    /// touch for `(sample, cursor, now)`, without needing a full-frame RGB
-    /// buffer. Pair with [`Self::draw_region`].
+    /// Advances click animations and computes pairwise-disjoint clamped output
+    /// rectangles `(left, top, right, bottom)` covering every pixel the overlay
+    /// will touch for `(sample, cursor, now)`. Returning separate non-overlapping
+    /// regions prevents a click in one corner and a cursor in another from
+    /// expanding readback/upload to the entire frame. Pair with [`Self::draw_region`].
     #[cfg(any(target_os = "windows", test))]
-    pub fn prepare_bounds(
+    pub fn prepare_regions(
         &mut self,
         sample: Option<PointerSample>,
         cursor: Option<&captures_capture::CursorImage>,
         now: Instant,
-    ) -> Option<(u32, u32, u32, u32)> {
+    ) -> Vec<(u32, u32, u32, u32)> {
         let mapped = sample.and_then(|sample| self.layout.map(sample));
         self.advance_clicks(sample, mapped, now);
 
         let out_w = self.layout.output_width as i32;
         let out_h = self.layout.output_height as i32;
-        let mut left = i32::MAX;
-        let mut top = i32::MAX;
-        let mut right = i32::MIN;
-        let mut bottom = i32::MIN;
+        let mut regions: Vec<(u32, u32, u32, u32)> = Vec::with_capacity(self.clicks.len() + 1);
         let mut include = |x0: i32, y0: i32, x1: i32, y1: i32| {
             let x0 = x0.clamp(0, out_w);
             let y0 = y0.clamp(0, out_h);
             let x1 = x1.clamp(0, out_w);
             let y1 = y1.clamp(0, out_h);
             if x0 < x1 && y0 < y1 {
-                left = left.min(x0);
-                top = top.min(y0);
-                right = right.max(x1);
-                bottom = bottom.max(y1);
+                let mut merged = (x0 as u32, y0 as u32, x1 as u32, y1 as u32);
+                // Merge with any existing overlapping region so all returned
+                // regions stay pairwise disjoint (pixel-exact with full-frame
+                // compositing when `draw_region` runs on each region).
+                loop {
+                    let mut changed = false;
+                    let mut i = 0;
+                    while i < regions.len() {
+                        let r = regions[i];
+                        let overlaps =
+                            merged.0 < r.2 && r.0 < merged.2 && merged.1 < r.3 && r.1 < merged.3;
+                        if overlaps {
+                            merged = (
+                                merged.0.min(r.0),
+                                merged.1.min(r.1),
+                                merged.2.max(r.2),
+                                merged.3.max(r.3),
+                            );
+                            regions.swap_remove(i);
+                            changed = true;
+                        } else {
+                            i += 1;
+                        }
+                    }
+                    if !changed {
+                        break;
+                    }
+                }
+                regions.push(merged);
             }
         };
 
@@ -367,12 +390,23 @@ impl PointerOverlay {
             }
         }
 
-        (left < right && top < bottom).then_some((
-            left as u32,
-            top as u32,
-            right as u32,
-            bottom as u32,
-        ))
+        regions
+    }
+
+    /// Advances click animations and computes the clamped output rectangle
+    /// `(left, top, right, bottom)` enclosing every pixel the overlay will
+    /// touch for `(sample, cursor, now)`, without needing a full-frame RGB
+    /// buffer. Pair with [`Self::draw_region`].
+    #[cfg(test)]
+    pub fn prepare_bounds(
+        &mut self,
+        sample: Option<PointerSample>,
+        cursor: Option<&captures_capture::CursorImage>,
+        now: Instant,
+    ) -> Option<(u32, u32, u32, u32)> {
+        self.prepare_regions(sample, cursor, now)
+            .into_iter()
+            .reduce(|a, b| (a.0.min(b.0), a.1.min(b.1), a.2.max(b.2), a.3.max(b.3)))
     }
 
     /// Composites the already-prepared clicks and cursor onto a tight RGB
@@ -926,6 +960,72 @@ mod tests {
             let src = row * sub_w * 3;
             let dst = ((top as usize + row) * 1_600 + left as usize) * 3;
             patched[dst..dst + sub_w * 3].copy_from_slice(&sub_rgb[src..src + sub_w * 3]);
+        }
+        assert_eq!(patched, full_rgb);
+    }
+
+    #[test]
+    fn prepare_regions_splits_disjoint_cursor_and_click_and_matches_full_frame() {
+        let now = Instant::now();
+        let cursor = captures_capture::CursorImage {
+            pixels: image::RgbaImage::from_pixel(5, 4, image::Rgba([180, 23, 61, 180])),
+            and_mask: None,
+            logical_width: 5.,
+            logical_height: 4.,
+            hot_spot_x: 2.,
+            hot_spot_y: 1.,
+        };
+        let original: Vec<u8> = (0..1_600 * 900 * 3)
+            .map(|index| ((index * 19) % 251) as u8)
+            .collect();
+        // Click near top-left of layout()'s region, then move cursor far away to bottom-right while the ripple is active.
+        let click_sample = Some(PointerSample {
+            x: 500,
+            y: 300,
+            primary_down: true,
+            secondary_down: false,
+        });
+        let moved_sample = Some(PointerSample {
+            x: 1_400,
+            y: 780,
+            primary_down: false,
+            secondary_down: false,
+        });
+        let t0 = now;
+        let t1 = now + Duration::from_millis(80);
+
+        let mut full_overlay = PointerOverlay::new(layout(), true, true);
+        let mut scratch = original.clone();
+        let _ = full_overlay.draw(&mut scratch, click_sample, Some(&cursor), t0);
+        let mut full_rgb = original.clone();
+        let _ = full_overlay.draw(&mut full_rgb, moved_sample, Some(&cursor), t1);
+
+        let mut region_overlay = PointerOverlay::new(layout(), true, true);
+        let _ = region_overlay.prepare_regions(click_sample, Some(&cursor), t0);
+        let regions = region_overlay.prepare_regions(moved_sample, Some(&cursor), t1);
+        assert_eq!(
+            regions.len(),
+            2,
+            "disjoint click and cursor should stay separate: {regions:?}"
+        );
+
+        let mut patched = original.clone();
+        for bounds in regions {
+            let (left, top, right, bottom) = bounds;
+            let sub_w = (right - left) as usize;
+            let sub_h = (bottom - top) as usize;
+            let mut sub_rgb = vec![0u8; sub_w * sub_h * 3];
+            for row in 0..sub_h {
+                let src = ((top as usize + row) * 1_600 + left as usize) * 3;
+                let dst = row * sub_w * 3;
+                sub_rgb[dst..dst + sub_w * 3].copy_from_slice(&patched[src..src + sub_w * 3]);
+            }
+            region_overlay.draw_region(&mut sub_rgb, bounds, moved_sample, Some(&cursor), t1);
+            for row in 0..sub_h {
+                let src = row * sub_w * 3;
+                let dst = ((top as usize + row) * 1_600 + left as usize) * 3;
+                patched[dst..dst + sub_w * 3].copy_from_slice(&sub_rgb[src..src + sub_w * 3]);
+            }
         }
         assert_eq!(patched, full_rgb);
     }

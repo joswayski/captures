@@ -1,9 +1,7 @@
 //! The shipping vector icon set for native hosts.
 use std::ffi::c_char;
 
-use serde_json::json;
-
-use crate::region::{response, text};
+use crate::region::{err_response, ok_response, text};
 
 /// Polylines for a named shipping icon in its 24-unit viewBox (y down), as
 /// owned JSON `{ok,result:[[[x,y],...],...]}` or `{ok:false,error}`. Stroke
@@ -17,17 +15,18 @@ pub unsafe extern "C" fn captures_icon_polylines_v1(name: *const c_char) -> *mut
     // SAFETY: The caller guarantees a readable C string or null.
     let name = match unsafe { text(name) } {
         Ok(name) => name,
-        Err(error) => return response(json!({"ok":false,"error":error})),
+        Err(error) => return err_response(&error),
     };
-    match captures_app::icons::polylines(name) {
-        Some(lines) => response(json!({"ok":true,"result":lines})),
-        None => response(json!({"ok":false,"error":format!("unknown icon {name}")})),
+    match captures_app::icons::polylines_cached(name) {
+        Some(lines) => ok_response(&lines.as_ref()),
+        None => err_response(&format!("unknown icon {name}")),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
     use std::ffi::{CStr, CString};
 
     #[test]

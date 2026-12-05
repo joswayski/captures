@@ -190,7 +190,7 @@ final class UpdateCheckModel {
         } catch {
             presentation["status"] = error.localizedDescription; presentation["failed"] = true; didChange?()
         }
-        if busy && timer == nil {
+        if !closed && busy && timer == nil {
             let timer = Timer(timeInterval: 0.1, repeats: true) { [weak self] _ in self?.poll() }
             self.timer = timer
             RunLoop.main.add(timer, forMode: .common)
@@ -199,7 +199,10 @@ final class UpdateCheckModel {
     }
 
     func poll() {
-        guard !closed, busy else { return }
+        guard !closed, busy else {
+            timer?.invalidate(); timer = nil
+            return
+        }
         refresh()
     }
 
@@ -229,7 +232,12 @@ final class UpdateCheckModel {
         do {
             try apply(transport.request(["operation": "poll", "show_changelog": showChangelog,
                                          "open_captures": openCaptures, "installing": installRequested]))
-        } catch { presentation["status"] = error.localizedDescription; presentation["failed"] = true; didChange?() }
+        } catch {
+            let message = error.localizedDescription
+            let changed = (presentation["status"] as? String) != message || (presentation["failed"] as? Bool) != true
+            presentation["status"] = message; presentation["failed"] = true
+            if changed { didChange?() }
+        }
     }
 
     private func apply(_ reply: [String: Any]) throws {

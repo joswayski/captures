@@ -19,7 +19,7 @@ use ringbuf::{
 
 use crate::{
     CancelToken, MediaToolError,
-    playback_loop::{DecoderProcess, LapGate, error_message},
+    playback_loop::{DecoderProcess, LapGate, LapTiming, error_message},
 };
 
 const BUFFER_MILLISECONDS: u64 = 250;
@@ -419,7 +419,7 @@ pub(crate) fn read_audio_samples(
     channels: u16,
     shape: LapShape,
     held: &mut Vec<f32>,
-    on_chunk: &mut dyn FnMut(),
+    on_chunk: &mut dyn FnMut(usize),
 ) -> io::Result<bool> {
     let channel_count = usize::from(channels);
     if channel_count == 0 {
@@ -438,7 +438,7 @@ pub(crate) fn read_audio_samples(
         if cancel.is_cancelled() || control.stopped() {
             return Ok(false);
         }
-        on_chunk();
+        on_chunk(lap_samples);
         let count = reader.read(&mut bytes[carry_len..])?;
         if count == 0 {
             if carry_len == 0 && held.len().is_multiple_of(channel_count) {
@@ -522,14 +522,18 @@ pub(crate) fn fade_out(samples: &mut [f32], channels: u16) {
     }
 }
 
+const LOOP_PREROLL_MILLISECONDS: u64 = 2_000;
+
 /// Decode every audio lap of one playback stream into the one persistent
 /// output ring. The device keeps running across lap boundaries: the next lap's
-/// decoder is pre-spawned while the current lap plays and its PCM follows the
-/// held, faded tail with no gap, so the audio clock stays continuous.
+/// decoder is pre-spawned as the current lap nears its end and its PCM follows
+/// the held, faded tail with no gap, so the audio clock stays continuous.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn read_audio_laps(
     first: DecoderProcess,
     spawn_lap: &dyn Fn(u64) -> Result<DecoderProcess, MediaToolError>,
     gate: &LapGate,
+    timing: LapTiming,
     mut producer: ringbuf::HeapProd<f32>,
     control: &AudioProducerControl,
     cancel: &CancelToken,
@@ -542,6 +546,8 @@ pub(crate) fn read_audio_laps(
             / 1_000,
     )
     .unwrap_or(0);
+    let samples_per_second =
+        u64::from(format.sample_rate).saturating_mul(u64::from(format.channels).max(1));
     let mut lap = 0_u64;
     let mut process = first;
     let mut next: Option<Result<DecoderProcess, MediaToolError>> = None;
@@ -555,6 +561,7 @@ pub(crate) fn read_audio_laps(
             fade_in_frames: if lap == 0 { 0 } else { edge_frames },
             hold_frames: edge_frames,
         };
+        let lap_duration_ms = timing.duration_ms(lap);
         let read = read_audio_samples(
             stdout,
             &mut producer,
@@ -563,9 +570,15 @@ pub(crate) fn read_audio_laps(
             format.channels,
             shape,
             &mut held,
-            &mut || {
+            &mut |lap_samples| {
                 if next.is_none() && gate.looping() {
-                    next = Some(spawn_lap(lap + 1));
+                    let decoded_ms = (lap_samples as u64)
+                        .saturating_mul(1_000)
+                        .checked_div(samples_per_second)
+                        .unwrap_or(lap_duration_ms);
+                    if lap_duration_ms.saturating_sub(decoded_ms) <= LOOP_PREROLL_MILLISECONDS {
+                        next = Some(spawn_lap(lap + 1));
+                    }
                 }
             },
         );
@@ -843,7 +856,7 @@ mod tests {
             2,
             LapShape::default(),
             &mut Vec::new(),
-            &mut || {},
+            &mut |_| {},
         )
         .unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
@@ -867,7 +880,7 @@ mod tests {
             2,
             LapShape::default(),
             &mut Vec::new(),
-            &mut || {},
+            &mut |_| {},
         )
         .unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
@@ -899,7 +912,7 @@ mod tests {
                 1,
                 LapShape::default(),
                 &mut Vec::new(),
-                &mut || {},
+                &mut |_| {},
             )
         });
         thread::sleep(Duration::from_millis(20));
@@ -932,7 +945,7 @@ mod tests {
                 hold_frames: 2,
             },
             &mut held,
-            &mut || chunks += 1,
+            &mut |_| chunks += 1,
         )
         .unwrap();
         assert!(eof);

@@ -752,7 +752,13 @@ impl MediaToolchain {
             return Err(MediaToolError::IncompleteMetadata);
         }
         if segments.len() == 1 {
-            return atomic_copy(&segments[0], destination);
+            let parent = destination.parent().unwrap_or_else(|| Path::new("."));
+            fs::create_dir_all(parent)?;
+            return match fs::hard_link(&segments[0], destination) {
+                Ok(()) => Ok(()),
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Err(error.into()),
+                Err(_) => atomic_copy(&segments[0], destination),
+            };
         }
         let parent = destination.parent().unwrap_or_else(|| Path::new("."));
         fs::create_dir_all(parent)?;
@@ -1840,6 +1846,7 @@ impl MediaToolchain {
                 first,
                 &spawn_lap,
                 &reader_gate,
+                timing,
                 producer,
                 &reader_control,
                 &reader_cancel,
@@ -3702,10 +3709,13 @@ impl PlaybackVideoReader {
             }) {
                 return VideoLapEnd::Stopped;
             }
-            if next.is_none() && self.gate.looping() {
-                // Pre-roll the next lap once this one is presenting: its
-                // decoder opens, seeks and decodes while this lap plays, then
-                // blocks on its pipe until the boundary.
+            if next.is_none()
+                && self.gate.looping()
+                && self.timing.end_ms.saturating_sub(position_ms) <= 2_000
+            {
+                // Pre-roll the next lap as this one approaches its end: its
+                // decoder opens, seeks and decodes while the final seconds play,
+                // avoiding an idle second FFmpeg process for the whole recording.
                 *next = Some(self.spawn_lap(lap + 1));
             }
         }

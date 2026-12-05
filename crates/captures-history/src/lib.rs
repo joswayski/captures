@@ -170,6 +170,29 @@ pub fn save_recording(
     preview: &[u8],
     source: &Path,
 ) -> Result<PathBuf, Error> {
+    save_recording_inner(root, entry, preview, source, false)
+}
+
+/// Persists an owned recording file (such as an internal recovery bundle that
+/// will be deleted right after saving), hard-linking into history on the same
+/// filesystem to avoid duplicating multi-gigabyte video files and falling back
+/// to a copy across devices.
+pub fn save_recording_owned(
+    root: &Path,
+    entry: &HistoryEntry,
+    preview: &[u8],
+    source: &Path,
+) -> Result<PathBuf, Error> {
+    save_recording_inner(root, entry, preview, source, true)
+}
+
+fn save_recording_inner(
+    root: &Path,
+    entry: &HistoryEntry,
+    preview: &[u8],
+    source: &Path,
+    allow_hard_link: bool,
+) -> Result<PathBuf, Error> {
     if !entry.kind.is_recording() {
         return Err(Error::Invalid(
             "recording history metadata is incomplete".into(),
@@ -182,8 +205,15 @@ pub fn save_recording(
     }
     let name = recording_media_file_name(entry.kind, source)
         .ok_or_else(|| Error::Invalid("recording history metadata is incomplete".into()))?;
-    save_entry(root, entry, None, preview, Some((source, &name)))?
-        .ok_or_else(|| Error::Invalid("recording history media was not written".into()))
+    save_entry_inner(
+        root,
+        entry,
+        None,
+        preview,
+        Some((source, &name)),
+        allow_hard_link,
+    )?
+    .ok_or_else(|| Error::Invalid("recording history media was not written".into()))
 }
 
 pub fn save_recording_reference(
@@ -215,6 +245,17 @@ pub fn save_entry(
     preview: &[u8],
     media: Option<(&Path, &str)>,
 ) -> Result<Option<PathBuf>, Error> {
+    save_entry_inner(root, entry, image, preview, media, false)
+}
+
+fn save_entry_inner(
+    root: &Path,
+    entry: &HistoryEntry,
+    image: Option<&[u8]>,
+    preview: &[u8],
+    media: Option<(&Path, &str)>,
+    allow_hard_link: bool,
+) -> Result<Option<PathBuf>, Error> {
     fs::create_dir_all(root)?;
     let destination = entry_directory(root, &entry.id)?;
     let temporary = root.join(format!(".{}.{}.tmp", entry.id, Uuid::new_v4()));
@@ -227,7 +268,7 @@ pub fn save_entry(
         fs::write(temporary.join(HISTORY_PREVIEW_FILE), preview)?;
         let recovery = if let Some((source, name)) = media {
             let target = temporary.join(name);
-            if source != target {
+            if source != target && (!allow_hard_link || fs::hard_link(source, &target).is_err()) {
                 fs::copy(source, &target)?;
             }
             Some(target)

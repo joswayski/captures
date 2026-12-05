@@ -974,37 +974,7 @@ impl Element {
                 height: image.height,
             }),
             Self::Text(text) => measure(text),
-            Self::Shape(shape) => match shape.shape.as_str() {
-                "rectangle" | "ellipse" | "triangle" | "diamond" | "star" => {
-                    Ok(closed_shape_bounds(shape))
-                }
-                "line" | "arrow" => {
-                    let shadow_pad = annotation_drop_shadow_pad(&shape.style);
-                    if shape.shape == "arrow" {
-                        let polygon = arrow_fill_polygon(shape);
-                        if polygon.len() >= 3 {
-                            return Ok(bounds_from_points(&polygon, 1. + shadow_pad));
-                        }
-                    }
-                    let vertices = std::iter::once(Point {
-                        x: shape.base.x,
-                        y: shape.base.y,
-                    })
-                    .chain(shape.controls.iter().copied())
-                    .chain(std::iter::once(Point {
-                        x: shape.end_x,
-                        y: shape.end_y,
-                    }))
-                    .collect::<Vec<_>>();
-                    let padding =
-                        ((shape.style.stroke_width / 2.).ceil() + 1.).max(1.) + shadow_pad;
-                    Ok(bounds_from_points(
-                        &sample_controlled_path(&vertices, 48),
-                        padding,
-                    ))
-                }
-                _ => Err("Unsupported shape selection geometry.".into()),
-            },
+            Self::Shape(shape) => shape_selection_bounds(shape),
             Self::Path(path) if path.points.is_empty() => Ok(Rect {
                 x: path.base.x,
                 y: path.base.y,
@@ -2905,6 +2875,37 @@ pub(crate) fn sample_controlled_path(vertices: &[Point], steps: usize) -> Vec<Po
     samples
 }
 
+pub(crate) fn shape_selection_bounds(shape: &ShapeElement) -> Result<Rect, String> {
+    match shape.shape.as_str() {
+        "rectangle" | "ellipse" | "triangle" | "diamond" | "star" => Ok(closed_shape_bounds(shape)),
+        "line" | "arrow" => {
+            let shadow_pad = annotation_drop_shadow_pad(&shape.style);
+            if shape.shape == "arrow" {
+                let polygon = arrow_fill_polygon(shape);
+                if polygon.len() >= 3 {
+                    return Ok(bounds_from_points(&polygon, 1. + shadow_pad));
+                }
+            }
+            let vertices = std::iter::once(Point {
+                x: shape.base.x,
+                y: shape.base.y,
+            })
+            .chain(shape.controls.iter().copied())
+            .chain(std::iter::once(Point {
+                x: shape.end_x,
+                y: shape.end_y,
+            }))
+            .collect::<Vec<_>>();
+            let padding = ((shape.style.stroke_width / 2.).ceil() + 1.).max(1.) + shadow_pad;
+            Ok(bounds_from_points(
+                &sample_controlled_path(&vertices, 48),
+                padding,
+            ))
+        }
+        _ => Err("Unsupported shape selection geometry.".into()),
+    }
+}
+
 fn point_and_tangent_at_length(
     samples: &[Point],
     cumulative: &[f64],
@@ -2934,26 +2935,24 @@ fn point_and_tangent_at_length(
     if target >= total {
         return (last, unit(samples[samples.len() - 2], last));
     }
-    for index in 1..samples.len() {
-        if cumulative[index] >= target {
-            let span = cumulative[index] - cumulative[index - 1];
-            let t = if span > 0. {
-                (target - cumulative[index - 1]) / span
-            } else {
-                1.
-            };
-            let from = samples[index - 1];
-            let to = samples[index];
-            return (
-                Point {
-                    x: from.x + (to.x - from.x) * t,
-                    y: from.y + (to.y - from.y) * t,
-                },
-                unit(from, to),
-            );
-        }
-    }
-    (last, unit(samples[samples.len() - 2], last))
+    let index = cumulative
+        .partition_point(|&len| len < target)
+        .clamp(1, samples.len() - 1);
+    let span = cumulative[index] - cumulative[index - 1];
+    let t = if span > 0. {
+        (target - cumulative[index - 1]) / span
+    } else {
+        1.
+    };
+    let from = samples[index - 1];
+    let to = samples[index];
+    (
+        Point {
+            x: from.x + (to.x - from.x) * t,
+            y: from.y + (to.y - from.y) * t,
+        },
+        unit(from, to),
+    )
 }
 
 pub(crate) fn annotation_drop_shadow_pad(style: &ElementStyle) -> f64 {

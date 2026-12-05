@@ -416,6 +416,8 @@ struct State {
     compare_suppressed: Cell<bool>,
     /// Last synced comparison parameters so redundant refreshes skip relayout/redraw.
     compare_last: Cell<Option<CompareSyncKey>>,
+    /// Generation counter for off-thread mini-preview card thumbnail downscales.
+    card_thumb_generation: Cell<u64>,
     /// Set while the zoom readouts follow the viewport, so the slider's
     /// change handler ignores it.
     zoom_syncing: Cell<bool>,
@@ -1250,6 +1252,7 @@ pub fn build(
         compare,
         compare_suppressed: Cell::default(),
         compare_last: Cell::default(),
+        card_thumb_generation: Cell::default(),
         zoom_syncing: Cell::default(),
         zoom_synced: Cell::default(),
         preview_dirty: Cell::default(),
@@ -2332,7 +2335,7 @@ impl State {
             }
             Outcome::Presented(presented) => {
                 self.busy.set(false);
-                self.gesture_frame.borrow_mut().take();
+                let had_preview = self.gesture_frame.borrow_mut().take().is_some();
                 self.drain_queued();
                 let first = self.presented.borrow().is_none();
                 let changed_pixels = self
@@ -2340,7 +2343,7 @@ impl State {
                     .borrow()
                     .as_ref()
                     .is_none_or(|old| !Arc::ptr_eq(&old.pixels, &presented.pixels));
-                if changed_pixels {
+                if changed_pixels || had_preview {
                     self.show_frame(&presented.pixels);
                 }
                 let old_count = self
@@ -2411,6 +2414,8 @@ impl State {
             Outcome::Card(frame) => {
                 self.card_busy.set(false);
                 if let Some(frame) = frame {
+                    self.card_thumb_generation
+                        .set(self.card_thumb_generation.get().wrapping_add(1));
                     (self.canvas_changed.borrow())(&texture_of(frame));
                 }
                 if self.card_dirty.replace(false) {
@@ -3108,7 +3113,9 @@ impl State {
         let same = self.estimate_key.borrow().as_ref().is_some_and(
             |(weak, prev_options, prev_comparing)| {
                 *prev_options == options
-                    && *prev_comparing == comparing
+                    && (*prev_comparing == comparing
+                        || !comparing
+                        || self.compare.texture.borrow().is_some())
                     && weak
                         .upgrade()
                         .is_some_and(|prev| Arc::ptr_eq(&prev, pixels))
@@ -4509,12 +4516,29 @@ impl State {
     fn show_frame(&self, pixels: &Arc<RgbaImage>) {
         let texture = texture_of(Arc::clone(pixels));
         if (self.card_shown.borrow())() {
-            let card_texture = if pixels.width().max(pixels.height()) > 640 {
-                texture_of(captures_history::live_thumbnail(pixels))
+            let generation = self.card_thumb_generation.get().wrapping_add(1);
+            self.card_thumb_generation.set(generation);
+            if pixels.width().max(pixels.height()) <= 640 {
+                (self.canvas_changed.borrow())(&texture);
             } else {
-                texture.clone()
-            };
-            (self.canvas_changed.borrow())(&card_texture);
+                let pixels = Arc::clone(pixels);
+                let me = self.me.clone();
+                glib::spawn_future_local(async move {
+                    let Ok(thumb) =
+                        gtk::gio::spawn_blocking(move || captures_history::live_thumbnail(&pixels))
+                            .await
+                    else {
+                        return;
+                    };
+                    let Some(state) = me.upgrade() else { return };
+                    if state.card_thumb_generation.get() != generation
+                        || !(state.card_shown.borrow())()
+                    {
+                        return;
+                    }
+                    (state.canvas_changed.borrow())(&texture_of(thumb));
+                });
+            }
         }
         *self.texture.borrow_mut() = Some(texture);
     }

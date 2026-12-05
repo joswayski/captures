@@ -228,7 +228,7 @@ impl NativeRecordingSegment {
             if let Some(audio_output_id) = audio_output_id {
                 let _ = stream.remove_output_handler(audio_output_id, SCStreamOutputType::Audio);
             }
-            let _ = writer.finish();
+            writer.cancel();
             let _ = fs::remove_file(output_path);
             return Err(MacRecordingError::ScreenCaptureKit(error.to_string()));
         }
@@ -254,7 +254,7 @@ impl NativeRecordingSegment {
             if let Some(audio_output_id) = audio_output_id {
                 let _ = stream.remove_output_handler(audio_output_id, SCStreamOutputType::Audio);
             }
-            let _ = writer.finish();
+            writer.cancel();
             let _ = fs::remove_file(output_path);
             return Err(MacRecordingError::RecordingFailed(
                 stream_error.unwrap_or_else(|| {

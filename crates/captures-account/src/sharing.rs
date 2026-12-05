@@ -238,24 +238,28 @@ struct PartSpec<'a> {
     total: u64,
 }
 
+fn shared_object_http() -> Result<Client, Error> {
+    static CLIENT: std::sync::OnceLock<Client> = std::sync::OnceLock::new();
+    if let Some(client) = CLIENT.get() {
+        return Ok(client.clone());
+    }
+    crate::ensure_tls_provider();
+    let built = Client::builder()
+        .timeout(Duration::from_secs(120))
+        .redirect(Policy::none())
+        .build()
+        .map_err(|_| Error::Protocol)?;
+    let _ = CLIENT.set(built.clone());
+    Ok(CLIENT.get().cloned().unwrap_or(built))
+}
+
 pub struct SharingCoordinator<'a, V: Vault> {
     account: &'a mut AccountClient<V>,
     store: AssociationStore,
-    object_http: Client,
 }
 impl<'a, V: Vault> SharingCoordinator<'a, V> {
     pub fn new(account: &'a mut AccountClient<V>, store: AssociationStore) -> Result<Self, Error> {
-        crate::ensure_tls_provider();
-        let object_http = Client::builder()
-            .timeout(Duration::from_secs(120))
-            .redirect(Policy::none())
-            .build()
-            .map_err(|_| Error::Protocol)?;
-        Ok(Self {
-            account,
-            store,
-            object_http,
-        })
+        Ok(Self { account, store })
     }
 
     /// Fetch the account's remote asset. Never creates or uploads on reopen.
@@ -508,7 +512,7 @@ impl<'a, V: Vault> SharingCoordinator<'a, V> {
             {
                 return Err(Error::Protocol);
             }
-            let mut request = self.object_http.put(url);
+            let mut request = shared_object_http()?.put(url);
             for (name, value) in signed.headers {
                 if ["authorization", "cookie", "proxy-authorization", "host"]
                     .contains(&name.to_ascii_lowercase().as_str())

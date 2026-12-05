@@ -1078,8 +1078,15 @@ enum RecordingEditorCopy {
     }
 
     static func time(_ milliseconds: UInt64, duration: UInt64) -> String {
-        request(["operation": "time", "ms": milliseconds, "duration_ms": duration])?["label"]
-            as? String ?? "\(milliseconds) ms"
+        // Matches `captures_app::recording_editor_ui::format_editor_time` exactly,
+        // avoiding ~60-180 JSON FFI round-trips/sec during playback and scrubbing.
+        let minutes = milliseconds / 60_000
+        let seconds = (milliseconds % 60_000) / 1_000
+        if duration < 60_000 {
+            let ms = milliseconds % 1_000
+            return String(format: "%llu:%02llu.%03llu", minutes, seconds, ms)
+        }
+        return String(format: "%llu:%02llu", minutes, seconds)
     }
 
     static func trimSummary(start: UInt64, end: UInt64, duration: UInt64) -> String {

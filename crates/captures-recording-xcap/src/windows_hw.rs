@@ -53,7 +53,7 @@ use windows::Win32::Graphics::Dxgi::IDXGIDevice;
 use windows::Win32::Media::MediaFoundation::{
     CODECAPI_AVEncCommonMeanBitRate, CODECAPI_AVEncCommonRateControlMode,
     CODECAPI_AVEncMPVDefaultBPictureCount, CODECAPI_AVEncMPVGOPSize, CODECAPI_AVLowLatencyMode,
-    ICodecAPI, IMF2DBuffer, IMFActivate, IMFAttributes, IMFDXGIDeviceManager,
+    ICodecAPI, IMF2DBuffer, IMFActivate, IMFAttributes, IMFDXGIDeviceManager, IMFMediaBuffer,
     IMFMediaEventGenerator, IMFMediaType, IMFSample, IMFTransform, METransformDrainComplete,
     METransformHaveOutput, METransformNeedInput, MF_E_NO_EVENTS_AVAILABLE,
     MF_E_TRANSFORM_STREAM_CHANGE, MF_EVENT_FLAG_NO_WAIT, MF_EVENT_TYPE, MF_MT_AVG_BITRATE,
@@ -61,17 +61,17 @@ use windows::Win32::Media::MediaFoundation::{
     MF_MT_MPEG_SEQUENCE_HEADER, MF_MT_MPEG2_PROFILE, MF_MT_PIXEL_ASPECT_RATIO, MF_MT_SUBTYPE,
     MF_MT_TRANSFER_FUNCTION, MF_MT_VIDEO_NOMINAL_RANGE, MF_MT_VIDEO_PRIMARIES, MF_MT_YUV_MATRIX,
     MF_TRANSFORM_ASYNC, MF_TRANSFORM_ASYNC_UNLOCK, MF_VERSION, MFCreateAttributes,
-    MFCreateDXGIDeviceManager, MFCreateDXGISurfaceBuffer, MFCreateMediaType, MFCreateSample,
-    MFMediaType_Video, MFNominalRange_16_235, MFSTARTUP_NOSOCKET, MFSampleExtension_CleanPoint,
-    MFShutdown, MFStartup, MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_ADAPTER_LUID,
-    MFT_ENUM_FLAG_HARDWARE, MFT_ENUM_FLAG_SORTANDFILTER, MFT_MESSAGE_COMMAND_DRAIN,
-    MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, MFT_MESSAGE_NOTIFY_END_OF_STREAM,
-    MFT_MESSAGE_NOTIFY_END_STREAMING, MFT_MESSAGE_NOTIFY_START_OF_STREAM,
-    MFT_MESSAGE_SET_D3D_MANAGER, MFT_OUTPUT_DATA_BUFFER, MFT_OUTPUT_STREAM_PROVIDES_SAMPLES,
-    MFT_REGISTER_TYPE_INFO, MFTEnum2, MFTEnumEx, MFVideoFormat_H264, MFVideoFormat_NV12,
-    MFVideoInterlace_Progressive, MFVideoPrimaries_SMPTE170M, MFVideoTransFunc_709,
-    MFVideoTransferMatrix_BT601, eAVEncCommonRateControlMode_UnconstrainedVBR,
-    eAVEncH264VProfile_Main,
+    MFCreateDXGIDeviceManager, MFCreateDXGISurfaceBuffer, MFCreateMediaType, MFCreateMemoryBuffer,
+    MFCreateSample, MFMediaType_Video, MFNominalRange_16_235, MFSTARTUP_NOSOCKET,
+    MFSampleExtension_CleanPoint, MFShutdown, MFStartup, MFT_CATEGORY_VIDEO_ENCODER,
+    MFT_ENUM_ADAPTER_LUID, MFT_ENUM_FLAG_HARDWARE, MFT_ENUM_FLAG_SORTANDFILTER,
+    MFT_MESSAGE_COMMAND_DRAIN, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,
+    MFT_MESSAGE_NOTIFY_END_OF_STREAM, MFT_MESSAGE_NOTIFY_END_STREAMING,
+    MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_MESSAGE_SET_D3D_MANAGER, MFT_OUTPUT_DATA_BUFFER,
+    MFT_OUTPUT_STREAM_PROVIDES_SAMPLES, MFT_REGISTER_TYPE_INFO, MFTEnum2, MFTEnumEx,
+    MFVideoFormat_H264, MFVideoFormat_NV12, MFVideoInterlace_Progressive,
+    MFVideoPrimaries_SMPTE170M, MFVideoTransFunc_709, MFVideoTransferMatrix_BT601,
+    eAVEncCommonRateControlMode_UnconstrainedVBR, eAVEncH264VProfile_Main,
 };
 use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::System::Variant::VARIANT;
@@ -258,9 +258,10 @@ impl HardwareEncoder {
             if kind == METransformNeedInput {
                 self.mft.need_input += 1;
             } else if kind == METransformHaveOutput {
-                if let Some(output) = self.mft.output()? {
+                if self.mft.output_into(|time_100ns, key, annex_b, mft| {
+                    self.mux.write(time_100ns, key, annex_b, mft)
+                })? {
                     self.outputs += 1;
-                    self.mux.write(&output, &self.mft)?;
                 }
             } else if kind == METransformDrainComplete {
                 drained = true;
@@ -503,8 +504,9 @@ impl Gpu {
             .then(|| pointer.cursor_image())
             .flatten();
         let now = Instant::now();
-        let bounds = overlay.prepare_bounds(sample, cursor.as_deref(), now);
+        let regions = overlay.prepare_regions(sample, cursor.as_deref(), now);
 
+        let mut region_spans = Vec::with_capacity(regions.len());
         let texture = {
             let _lock = self.lock();
             let source = self.source_view.as_ref().ok_or_else(Error::empty)?;
@@ -516,11 +518,17 @@ impl Gpu {
                 &target.output_view,
             )?;
             let texture = target.texture.clone();
-            if let Some(bounds) = bounds {
-                let region_len =
-                    (bounds.2 - bounds.0) as usize * (bounds.3 - bounds.1) as usize * 3;
-                canvas.rgb.resize(region_len, 0);
-                self.read_region(&texture, bounds, &mut canvas.rgb)?;
+            if !regions.is_empty() {
+                let mut total_rgb = 0usize;
+                for &bounds in &regions {
+                    let len = (bounds.2 - bounds.0) as usize * (bounds.3 - bounds.1) as usize * 3;
+                    region_spans.push((bounds, total_rgb, len));
+                    total_rgb += len;
+                }
+                canvas.rgb.resize(total_rgb, 0);
+                for &(bounds, offset, len) in &region_spans {
+                    self.read_region(&texture, bounds, &mut canvas.rgb[offset..offset + len])?;
+                }
             } else {
                 let (_, convert) = self.convert.as_ref().ok_or_else(Error::empty)?;
                 let target = self.canvas.as_ref().ok_or_else(Error::empty)?;
@@ -535,22 +543,26 @@ impl Gpu {
             texture
         };
 
-        let bounds = bounds.expect("checked Some above");
-        overlay.draw_region(&mut canvas.rgb, bounds, sample, cursor.as_deref(), now);
-        let (width, height) = (
-            (bounds.2 - bounds.0) as usize,
-            (bounds.3 - bounds.1) as usize,
-        );
         canvas.upload.clear();
-        canvas.upload.reserve(width * height * 4);
-        for pixel in canvas.rgb[..width * height * 3].chunks_exact(3) {
-            canvas
-                .upload
-                .extend_from_slice(&[pixel[2], pixel[1], pixel[0], 255]);
+        let mut upload_spans = Vec::with_capacity(region_spans.len());
+        let total_bgra = (canvas.rgb.len() / 3) * 4;
+        canvas.upload.reserve(total_bgra);
+        for &(bounds, offset, len) in &region_spans {
+            let rgb = &mut canvas.rgb[offset..offset + len];
+            overlay.draw_region(rgb, bounds, sample, cursor.as_deref(), now);
+            let upload_start = canvas.upload.len();
+            for pixel in rgb.chunks_exact(3) {
+                canvas
+                    .upload
+                    .extend_from_slice(&[pixel[2], pixel[1], pixel[0], 255]);
+            }
+            upload_spans.push((bounds, upload_start, canvas.upload.len()));
         }
 
         let _lock = self.lock();
-        self.upload_region(&texture, bounds, &canvas.upload);
+        for (bounds, start, end) in upload_spans {
+            self.upload_region(&texture, bounds, &canvas.upload[start..end]);
+        }
         let (_, convert) = self.convert.as_ref().ok_or_else(Error::empty)?;
         let target = self.canvas.as_ref().ok_or_else(Error::empty)?;
         blt(
@@ -576,7 +588,8 @@ impl Gpu {
             .is_some_and(|(_, w, h)| *w >= width && *h >= height)
         {
             let device = unsafe { self.context.GetDevice()? };
-            let size = (width.max(64), height.max(64));
+            let (prev_w, prev_h) = self.staging.as_ref().map_or((64, 64), |(_, w, h)| (*w, *h));
+            let size = (width.max(prev_w), height.max(prev_h));
             let desc = D3D11_TEXTURE2D_DESC {
                 Width: size.0,
                 Height: size.1,
@@ -833,8 +846,9 @@ struct Mft {
     _manager: IMFDXGIDeviceManager,
     input_id: u32,
     output_id: u32,
-    provides_samples: bool,
-    output_size: u32,
+    /// Reusable output sample & memory buffer when the MFT does not provide
+    /// its own output samples (e.g., Intel Quick Sync / some AMD MFTs).
+    output_sample: Option<(IMFSample, IMFMediaBuffer)>,
     need_input: u32,
     /// Must remain the last field so `MFShutdown()` runs after all COM objects release.
     _mf_session: MfSession,
@@ -995,6 +1009,7 @@ impl Mft {
             transform.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0)?;
             transform.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0)?;
         }
+        let output_sample = create_output_sample(info.dwFlags, info.cbSize)?;
         Ok(OpenedMft {
             activate,
             transform,
@@ -1002,23 +1017,25 @@ impl Mft {
             manager,
             input_id: input_ids[0],
             output_id: output_ids[0],
-            provides_samples: info.dwFlags & MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 as u32 != 0,
-            output_size: info.cbSize.max(1 << 20),
+            output_sample,
         })
     }
 
-    /// One encoded access unit, or `None` after a format change.
-    fn output(&mut self) -> Result<Option<EncodedFrame>> {
-        let sample = if self.provides_samples {
-            None
-        } else {
-            unsafe {
-                let sample = MFCreateSample()?;
-                let buffer =
-                    windows::Win32::Media::MediaFoundation::MFCreateMemoryBuffer(self.output_size)?;
-                sample.AddBuffer(&buffer)?;
-                Some(sample)
+    /// Reads one encoded access unit directly from the locked MFT buffer into
+    /// `write`, returning `Ok(false)` after a stream format change.
+    fn output_into(
+        &mut self,
+        write: impl FnOnce(u64, bool, &[u8], &Mft) -> Result<()>,
+    ) -> Result<bool> {
+        let sample = match &self.output_sample {
+            Some((sample, buf)) => {
+                unsafe {
+                    sample.DeleteAllItems()?;
+                    buf.SetCurrentLength(0)?;
+                }
+                Some(sample.clone())
             }
+            None => None,
         };
         let mut buffer = MFT_OUTPUT_DATA_BUFFER {
             dwStreamID: self.output_id,
@@ -1042,10 +1059,8 @@ impl Mft {
                         .SetOutputType(self.output_id, &media_type, 0)?;
                     self.transform.GetOutputStreamInfo(self.output_id)?
                 };
-                self.provides_samples =
-                    info.dwFlags & MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 as u32 != 0;
-                self.output_size = info.cbSize.max(1 << 20);
-                return Ok(None);
+                self.output_sample = create_output_sample(info.dwFlags, info.cbSize)?;
+                return Ok(false);
             }
             Err(error) => return Err(error),
         }
@@ -1057,17 +1072,16 @@ impl Mft {
             let mut data = std::ptr::null_mut();
             let mut len = 0;
             buffer.Lock(&mut data, None, Some(&mut len))?;
-            let bytes = if len == 0 || data.is_null() {
-                Vec::new()
+            let slice = if len == 0 || data.is_null() {
+                &[]
             } else {
-                std::slice::from_raw_parts(data, len as usize).to_vec()
+                std::slice::from_raw_parts(data, len as usize)
             };
-            buffer.Unlock()?;
-            Ok(Some(EncodedFrame {
-                time_100ns: u64::try_from(time).unwrap_or(0),
-                key,
-                annex_b: bytes,
-            }))
+            let write_result = write(u64::try_from(time).unwrap_or(0), key, slice, self);
+            let unlock_result = buffer.Unlock();
+            write_result?;
+            unlock_result?;
+            Ok(true)
         }
     }
 
@@ -1086,6 +1100,22 @@ impl Mft {
     }
 }
 
+fn create_output_sample(
+    dw_flags: u32,
+    cb_size: u32,
+) -> Result<Option<(IMFSample, IMFMediaBuffer)>> {
+    if dw_flags & MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 as u32 != 0 {
+        return Ok(None);
+    }
+    let output_size = cb_size.max(1 << 20);
+    unsafe {
+        let sample = MFCreateSample()?;
+        let buffer = MFCreateMemoryBuffer(output_size)?;
+        sample.AddBuffer(&buffer)?;
+        Ok(Some((sample, buffer)))
+    }
+}
+
 struct OpenedMft {
     activate: IMFActivate,
     transform: IMFTransform,
@@ -1093,8 +1123,7 @@ struct OpenedMft {
     manager: IMFDXGIDeviceManager,
     input_id: u32,
     output_id: u32,
-    provides_samples: bool,
-    output_size: u32,
+    output_sample: Option<(IMFSample, IMFMediaBuffer)>,
 }
 
 impl OpenedMft {
@@ -1106,8 +1135,7 @@ impl OpenedMft {
             _manager: self.manager,
             input_id: self.input_id,
             output_id: self.output_id,
-            provides_samples: self.provides_samples,
-            output_size: self.output_size,
+            output_sample: self.output_sample,
             need_input: 0,
             _mf_session: mf_session,
         }
@@ -1123,12 +1151,6 @@ impl Drop for Mft {
             let _ = self.activate.ShutdownObject();
         }
     }
-}
-
-struct EncodedFrame {
-    time_100ns: u64,
-    key: bool,
-    annex_b: Vec<u8>,
 }
 
 struct PendingSample {
@@ -1161,11 +1183,11 @@ impl Mux {
         }
     }
 
-    fn write(&mut self, frame: &EncodedFrame, mft: &Mft) -> Result<()> {
+    fn write(&mut self, time_100ns: u64, key: bool, annex_b: &[u8], mft: &Mft) -> Result<()> {
         let mut sps = None;
         let mut pps = None;
-        let mut bytes = Vec::with_capacity(frame.annex_b.len() + 16);
-        for nal in nal_units(&frame.annex_b) {
+        let mut bytes = Vec::with_capacity(annex_b.len() + 16);
+        for nal in nal_units(annex_b) {
             match nal[0] & 0x1f {
                 7 => sps = Some(nal.to_vec()),
                 8 => pps = Some(nal.to_vec()),
@@ -1195,13 +1217,13 @@ impl Mux {
             };
             self.writer = Some(self.create(sps, pps).map_err(|_| Error::empty())?);
         }
-        let start_ticks = frame.time_100ns * u64::from(MP4_TIMESCALE) / 10_000_000;
+        let start_ticks = time_100ns * u64::from(MP4_TIMESCALE) / 10_000_000;
         if let Some(pending) = self.pending.take() {
             self.write_pending(pending, start_ticks, 1)?;
         }
         self.pending = Some(PendingSample {
             start_ticks,
-            is_sync: frame.key,
+            is_sync: key,
             bytes: bytes.into(),
         });
         self.encoded += 1;

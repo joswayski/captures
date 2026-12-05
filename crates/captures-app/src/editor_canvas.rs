@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::editor::{
     Document, Element, Point, Rect, ShapeElement, TextMeasurer, rect_center, rotate_point,
-    sample_controlled_path,
+    sample_controlled_path, shape_selection_bounds,
 };
 
 /// Shipping `.screenshot-canvas-expand-action` label.
@@ -612,13 +612,33 @@ pub fn straighten_label(shape: &ShapeElement) -> &'static str {
 }
 
 fn rotation_origin(shape: &ShapeElement) -> Point {
-    Element::Shape(shape.clone()).selection_bounds().map_or(
+    shape_selection_bounds(shape).map_or(
         Point {
             x: shape.base.x,
             y: shape.base.y,
         },
         rect_center,
     )
+}
+
+fn world_point_mapper(shape: &ShapeElement) -> impl Fn(Point) -> Point + Copy {
+    let rotation = shape.base.rotation();
+    let transform = (rotation != 0.).then(|| {
+        let origin = rotation_origin(shape);
+        let (sin, cos) = rotation.sin_cos();
+        (origin, sin, cos)
+    });
+    move |local: Point| match transform {
+        Some((origin, sin, cos)) => {
+            let dx = local.x - origin.x;
+            let dy = local.y - origin.y;
+            Point {
+                x: origin.x + dx * cos - dy * sin,
+                y: origin.y + dx * sin + dy * cos,
+            }
+        }
+        None => local,
+    }
 }
 
 fn local_point(shape: &ShapeElement, world: Point) -> Point {
@@ -804,7 +824,7 @@ pub fn curve_handles(shape: &ShapeElement) -> Option<CurveHandles> {
     if !is_curveable(shape) {
         return None;
     }
-    let world = |point: Point| world_point(shape, point);
+    let world = world_point_mapper(shape);
     let bend = curve_bend_amount(shape);
     Some(CurveHandles {
         start: world(Point {

@@ -499,6 +499,10 @@ final class CaptureButton: NSButton, TokenRestyling {
         return pose.opacity > 0 ? (CGFloat(pose.scale), CGFloat(pose.opacity)) : nil
     }
 
+    override var isHidden: Bool {
+        didSet { if isHidden { stopReadyPing() } }
+    }
+
     private func stopReadyPing() {
         readyPingTimer?.invalidate(); readyPingTimer = nil; readyPingStarted = nil
     }

@@ -1,3 +1,4 @@
+import Accelerate
 import CoreGraphics
 import Foundation
 import ImageIO
@@ -98,20 +99,21 @@ enum EditorImageDecoder {
         let alphaInfo = image.alphaInfo
         let isOpaque = alphaInfo == .none || alphaInfo == .noneSkipLast || alphaInfo == .noneSkipFirst
         if !isOpaque {
-            pixels.withUnsafeMutableBytes { bytes in
-                let values = bytes.bindMemory(to: UInt8.self)
-                for offset in stride(from: 0, to: values.count, by: 4) {
-                    let alpha = Int(values[offset + 3])
-                    guard alpha > 0 else {
-                        values[offset] = 0; values[offset + 1] = 0; values[offset + 2] = 0
-                        continue
-                    }
-                    guard alpha < 255 else { continue }
-                    for channel in 0..<3 {
-                        values[offset + channel] = UInt8(min(255,
-                            (Int(values[offset + channel]) * 255 + alpha / 2) / alpha))
-                    }
+            let unpremultiplied = pixels.withUnsafeMutableBytes { bytes -> Bool in
+                guard let base = bytes.baseAddress else { return false }
+                let buffer = vImage_Buffer(
+                    data: base,
+                    height: vImagePixelCount(height),
+                    width: vImagePixelCount(width),
+                    rowBytes: bytesPerRow
+                )
+                return withUnsafePointer(to: buffer) { ptr in
+                    vImageUnpremultiplyData_RGBA8888(ptr, ptr, vImage_Flags(kvImageNoFlags))
+                        == kvImageNoError
                 }
+            }
+            guard unpremultiplied else {
+                throw AppBridgeError.backend("The selected image could not be rendered.")
             }
         }
         let name = name.trimmingCharacters(in: .whitespacesAndNewlines)

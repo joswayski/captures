@@ -393,7 +393,7 @@ impl RecordingRecovery {
         check_cancel(cancel)?;
         progress(RecoveryProgress::Publishing);
         let path =
-            captures_history::save_recording(&self.history_root, &entry, &poster, &assembled)
+            captures_history::save_recording_owned(&self.history_root, &entry, &poster, &assembled)
                 .map_err(string)?;
         // Do not turn successful publication into a retryable failure.
         manifest.state = RecordingState::Ready;

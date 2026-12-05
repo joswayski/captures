@@ -378,43 +378,20 @@ impl Pending {
                 Err(_) => {}
             }
         }
-        let bytes = self.fetch(
+        let (download, _file) = self.fetch_verified(
+            directory,
+            "artifact",
             self.url.clone(),
             MAX_ARTIFACT_BYTES,
             self.full_size,
-            cancel,
-            &mut progress,
-        )?;
-        if let Some(verifying) = verifying.take() {
-            verifying();
-        }
-        verify(
-            &self.key,
+            false,
             &self.signature,
-            &bytes,
-            self.info.target,
-            &self.info.version,
-        )?;
-        let mldsa_signature = self.verify_mldsa_sidecar(
-            &self.url,
-            &bytes,
             &artifact_name(self.info.target, &self.info.version),
-            cancel,
-        )?;
-        let download = self.download_folder(
-            directory,
-            &bytes,
-            &self.signature,
-            mldsa_signature,
             None,
             cancel,
+            &mut progress,
+            &mut verifying,
         )?;
-        let mut artifact = fs::File::options()
-            .write(true)
-            .create_new(true)
-            .open(download.directory.path().join("artifact"))?;
-        artifact.write_all(&bytes)?;
-        artifact.sync_all()?;
         Ok(download)
     }
 
@@ -431,32 +408,23 @@ impl Pending {
         verifying: &mut Option<impl FnOnce()>,
     ) -> Result<Download, Error> {
         let base = delta::base(&self.installation)?;
-        let patch_url = patch.url()?;
-        let bytes = self.fetch(patch_url.clone(), patch.size, patch.size, cancel, progress)?;
-        if bytes.len() as u64 != patch.size {
-            return Err(Error::Size);
-        }
         let from = self.current.to_string();
-        let patch_filename = delta::patch_name(self.info.target, &self.info.version, &from);
-        verify_named(&self.key, &patch.signature, &bytes, &patch_filename)?;
-        let mldsa_signature =
-            self.verify_mldsa_sidecar(&patch_url, &bytes, &patch_filename, cancel)?;
-        let download = self.download_folder(
+        let patch_name = delta::patch_name(self.info.target, &self.info.version, &from);
+        let mut no_early_verifying: Option<fn()> = None;
+        let (download, mut file) = self.fetch_verified(
             directory,
-            &bytes,
+            "patch",
+            patch.url()?,
+            patch.size,
+            patch.size,
+            true,
             &patch.signature,
-            mldsa_signature,
+            &patch_name,
             Some(from),
             cancel,
+            progress,
+            &mut no_early_verifying,
         )?;
-        let path = download.directory.path().join("patch");
-        let mut file = fs::File::options()
-            .read(true)
-            .write(true)
-            .create_new(true)
-            .open(&path)?;
-        file.write_all(&bytes)?;
-        file.sync_all()?;
         let stage = download.directory.path().join("stage");
         delta::rebuild(
             &mut file,
@@ -478,10 +446,10 @@ impl Pending {
         Ok(download)
     }
 
-    fn verify_mldsa_sidecar(
+    fn verify_mldsa_sidecar_digest(
         &self,
         artifact_url: &Url,
-        bytes: &[u8],
+        digest: &str,
         filename: &str,
         cancel: &CancelToken,
     ) -> Result<Option<String>, Error> {
@@ -491,26 +459,57 @@ impl Pending {
         let sidecar = sidecar_url(artifact_url, ".mldsa65.sig")?;
         let raw = fetch_metadata(&self.http, &sidecar, MAX_SIGNATURE_BYTES, cancel)?;
         let signature = String::from_utf8(raw).map_err(|_| Error::Signature)?;
-        verify_mldsa_named(mldsa_key, &signature, bytes, filename)?;
+        verify_mldsa_digest(mldsa_key, &signature, digest, filename)?;
         Ok(Some(signature.trim().to_owned()))
     }
 
-    fn fetch(
+    #[allow(clippy::too_many_arguments)]
+    fn fetch_verified(
         &self,
+        directory: &Path,
+        file_name: &str,
         url: Url,
         limit: u64,
         expected: u64,
+        exact_size: bool,
+        signature: &str,
+        signed_filename: &str,
+        patch: Option<String>,
         cancel: &CancelToken,
         progress: &mut impl FnMut(u64, u64),
-    ) -> Result<Vec<u8>, Error> {
+        verifying: &mut Option<impl FnOnce()>,
+    ) -> Result<(Download, fs::File), Error> {
+        use std::io::{Seek, SeekFrom};
+
         check_cancel(cancel)?;
-        let mut response = successful(self.http.get(url).send()?)?;
+        let mut response = successful(self.http.get(url.clone()).send()?)?;
         if response.content_length().is_some_and(|size| size > limit) {
             return Err(Error::Size);
         }
         let total = response.content_length().unwrap_or(expected);
-        let initial_capacity = usize::try_from(total.min(limit)).unwrap_or(0);
-        let mut bytes = Vec::with_capacity(initial_capacity);
+        let expected_comment = format!("file:{signed_filename}");
+        let parsed_signature = decode_envelope(signature).ok().and_then(|decoded| {
+            let text = std::str::from_utf8(&decoded).ok()?;
+            let parsed = Signature::decode(text).ok()?;
+            parsed
+                .trusted_comment()
+                .split('\t')
+                .any(|field| field == expected_comment)
+                .then_some(parsed)
+        });
+        let mut verifier = parsed_signature
+            .as_ref()
+            .and_then(|parsed| self.key.verify_stream(parsed).ok());
+        let tempdir = tempfile::Builder::new()
+            .prefix("captures-preview-")
+            .tempdir_in(directory)?;
+        let mut file = fs::File::options()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(tempdir.path().join(file_name))?;
+        let mut hasher = Sha256::new();
+        let mut written = 0_u64;
         let mut buffer = [0u8; 64 * 1024];
         loop {
             check_cancel(cancel)?;
@@ -518,33 +517,37 @@ impl Pending {
             if count == 0 {
                 break;
             }
-            if bytes.len() as u64 + count as u64 > limit {
+            written += count as u64;
+            if written > limit {
                 return Err(Error::Size);
             }
-            bytes.extend_from_slice(&buffer[..count]);
-            progress(bytes.len() as u64, total);
+            let chunk = &buffer[..count];
+            file.write_all(chunk)?;
+            hasher.update(chunk);
+            if let Some(stream_verifier) = verifier.as_mut() {
+                stream_verifier.update(chunk);
+            }
+            progress(written, total);
         }
-        Ok(bytes)
-    }
-
-    /// The private request folder for verified bytes and the signature the
-    /// helper checks again.
-    fn download_folder(
-        &self,
-        directory: &Path,
-        bytes: &[u8],
-        signature: &str,
-        mldsa65_signature: Option<String>,
-        patch: Option<String>,
-        cancel: &CancelToken,
-    ) -> Result<Download, Error> {
+        if exact_size && written != expected {
+            return Err(Error::Size);
+        }
+        if let Some(verifying) = verifying.take() {
+            verifying();
+        }
+        let Some(mut verifier) = verifier else {
+            return Err(Error::Signature);
+        };
+        verifier.finalize().map_err(|_| Error::Signature)?;
+        let sha256 = format!("{:x}", hasher.finalize());
+        let mldsa65_signature =
+            self.verify_mldsa_sidecar_digest(&url, &sha256, signed_filename, cancel)?;
+        file.sync_all()?;
+        file.seek(SeekFrom::Start(0))?;
         check_cancel(cancel)?;
-        let directory = tempfile::Builder::new()
-            .prefix("captures-preview-")
-            .tempdir_in(directory)?;
-        Ok(Download {
-            directory,
-            sha256: format!("{:x}", Sha256::digest(bytes)),
+        let download = Download {
+            directory: tempdir,
+            sha256,
             request: InstallRequest {
                 version: self.info.version.clone(),
                 target: self.info.target,
@@ -560,18 +563,9 @@ impl Pending {
                 recovery: None,
                 patch,
             },
-        })
+        };
+        Ok((download, file))
     }
-}
-
-fn verify(
-    key: &PublicKey,
-    signature: &str,
-    bytes: &[u8],
-    target: Target,
-    version: &str,
-) -> Result<(), Error> {
-    verify_named(key, signature, bytes, &artifact_name(target, version))
 }
 
 fn verify_named(
@@ -723,6 +717,10 @@ fn decode_mldsa_seed(encoded: &str) -> Result<[u8; MLDSA65_SEED_BYTES], Error> {
 
 fn mldsa_message(filename: &str, bytes: &[u8]) -> Vec<u8> {
     let digest = format!("{:x}", Sha256::digest(bytes));
+    mldsa_message_from_digest(filename, &digest)
+}
+
+fn mldsa_message_from_digest(filename: &str, digest: &str) -> Vec<u8> {
     format!("captures-update-mldsa65-v1\n{filename}\n{digest}\n").into_bytes()
 }
 
@@ -789,20 +787,30 @@ fn sign_mldsa_named(
     Ok(crate::editor_layers::base64(&signature))
 }
 
-fn verify_mldsa_named(
+fn verify_mldsa_digest(
     key: &MldsaPublicKey,
     signature: &str,
-    bytes: &[u8],
+    digest: &str,
     filename: &str,
 ) -> Result<(), Error> {
     let decoded = decode_envelope(signature)?;
     if decoded.len() != MLDSA65_SIGNATURE_BYTES {
         return Err(Error::Signature);
     }
-    let message = mldsa_message(filename, bytes);
+    let message = mldsa_message_from_digest(filename, digest);
     aws_lc_rs::signature::UnparsedPublicKey::new(&aws_lc_rs::signature::ML_DSA_65, &key.0)
         .verify(&message, &decoded)
         .map_err(|_| Error::Signature)
+}
+
+fn verify_mldsa_named(
+    key: &MldsaPublicKey,
+    signature: &str,
+    bytes: &[u8],
+    filename: &str,
+) -> Result<(), Error> {
+    let digest = format!("{:x}", Sha256::digest(bytes));
+    verify_mldsa_digest(key, signature, &digest, filename)
 }
 
 /// Packaging gate: authenticate the final bytes with the compiled shipping key,

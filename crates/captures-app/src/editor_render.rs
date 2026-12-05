@@ -62,6 +62,54 @@ pub(crate) fn render_thumbnail_frame(
     render_inner(document, assets, text, scale as f32)
 }
 
+/// Fast-path for a single 1:1 unrotated `Normal`-oriented image filling a
+/// transparent canvas at 100% opacity with `source-over` blending and no
+/// semi-transparent pixels that premultiplication could alter. Reuses the
+/// existing `Arc<RgbaImage>` directly instead of allocating and blitting a
+/// second 4K canvas on every fresh screenshot open.
+pub(crate) fn single_identity_image(
+    document: &Document,
+    assets: &BTreeMap<String, Arc<RgbaImage>>,
+) -> Result<Option<Arc<RgbaImage>>, String> {
+    if document.background.is_some() {
+        return Ok(None);
+    }
+    let (width, height) = validate_canvas(document)?;
+    let mut visible = document.elements.iter().filter(|e| e.base().visible);
+    let Some(Element::Image(image)) = visible.next() else {
+        return Ok(None);
+    };
+    if visible.next().is_some() {
+        return Ok(None);
+    }
+    validate_image(image, assets)?;
+    if image.base.opacity != 100.
+        || image.base.rotation() != 0.
+        || image.resolved_orientation() != ImageOrientation::Normal
+        || image.base.blend_mode != "source-over"
+        || image.base.x != 0.
+        || image.base.y != 0.
+        || image.width != f64::from(width)
+        || image.height != f64::from(height)
+    {
+        return Ok(None);
+    }
+    let Some(asset) = assets.get(&image.src) else {
+        return Ok(None);
+    };
+    if asset.dimensions() != (width, height) {
+        return Ok(None);
+    }
+    if asset
+        .as_raw()
+        .chunks_exact(4)
+        .all(|px| px[3] == 255 || px == [0, 0, 0, 0])
+    {
+        return Ok(Some(asset.clone()));
+    }
+    Ok(None)
+}
+
 fn render_inner(
     document: &Document,
     assets: &BTreeMap<String, Arc<RgbaImage>>,

@@ -268,8 +268,9 @@ final class HistoryButton: NSButton {
     }
 
     override func setFrameSize(_ newSize: NSSize) {
+        let changed = newSize != frame.size
         super.setFrameSize(newSize)
-        refreshElevation()
+        if changed { refreshElevation() }
     }
 
     override func resetCursorRects() {
@@ -618,7 +619,7 @@ final class HistoryCardView: NSView {
     let errorBox = NSView()
     let errorLabel = NSTextField(wrappingLabelWithString: "")
     /// The unstretched card height; actions stay at its bottom in a grown row.
-    var baseHeight: CGFloat = 273 { didSet { needsLayout = true } }
+    var baseHeight: CGFloat = 273 { didSet { if baseHeight != oldValue { needsLayout = true } } }
     private(set) var actionButtons: [HistoryButton] = []
     private var actionIconOnly: [Bool] = []
     private(set) var deleteButton: HistoryButton!
@@ -1128,11 +1129,11 @@ final class HistoryGridView: NSView {
                 if item.image == nil { onNeedsThumbnail(index) }
                 created = true
             }
-            view.isHidden = false
-            view.baseHeight = layout.cardHeight
+            if view.isHidden { view.isHidden = false }
+            if view.baseHeight != layout.cardHeight { view.baseHeight = layout.cardHeight }
             let cardFrame = layout.frame(index, extras: extras)
             let resized = view.frame.size != cardFrame.size
-            view.frame = cardFrame
+            if view.frame != cardFrame { view.frame = cardFrame }
             // A scroll only moves cards; every item, selection or enabled
             // change tiles with `force`. Reconfiguring redraws each visible
             // card, which made every scroll frame re-render them all.

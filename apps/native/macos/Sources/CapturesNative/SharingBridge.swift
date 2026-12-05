@@ -193,7 +193,10 @@ final class SharingModel {
             }
             if !events.isEmpty { didChange?() }
         } catch {
-            failure = error.localizedDescription; status = failure!; didChange?()
+            let message = error.localizedDescription
+            let changed = failure != message || status != message
+            failure = message; status = message
+            if changed { didChange?() }
             // An unread reply is not proof the accepted worker has finished.
             // Keep it pinned and retry Poll; never silently accept another job.
         }
