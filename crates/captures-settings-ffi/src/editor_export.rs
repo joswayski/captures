@@ -246,7 +246,13 @@ mod tests {
         }));
         assert_eq!(first["ok"], true, "{first}");
         let view = &first["result"]["view"];
-        assert_eq!(view["summary"], "PNG · 1920 × 1080 · ≈ 240 KB");
+        assert_eq!(
+            view["summary"],
+            format!(
+                "PNG · 1920 × 1080 · ≈ {}",
+                captures_app::editor_export::format_file_size(240_000)
+            )
+        );
         assert_eq!(view["suffix"], ".png");
         assert_eq!(view["delta"]["label"], "−20%");
         assert_eq!(view["plan"]["kind"], "overwrite");

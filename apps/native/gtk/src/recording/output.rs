@@ -876,7 +876,7 @@ impl Output {
             .unit
             .get()
             .bytes(&self.model.limit.borrow())
-            .filter(|bytes| *bytes >= 100_000)
+            .filter(|bytes| *bytes >= ui::MINIMUM_MAX_SIZE_BYTES)
     }
 
     /// Shipping's `buildExportRequestSpecs` for the staged trim; `None` while

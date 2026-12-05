@@ -929,32 +929,10 @@ pub fn thumbnail_geometry(
     }
 }
 
-/// Compact decimal file size, like the shipping `formatFileSize` except that a
-/// whole value drops its ".0" ("21 KB", not "21.0 KB").
+/// Compact host-native file size (`1,024` on Windows, `1,000` on macOS/Linux)
+/// that drops a whole value's ".0" ("21 KB", not "21.0 KB").
 pub fn format_file_size(bytes: u64) -> String {
-    const UNITS: [&str; 4] = ["B", "KB", "MB", "GB"];
-    if bytes == 0 {
-        return "0 B".to_owned();
-    }
-    let mut value = bytes as f64;
-    let mut unit = 0;
-    // 999.5 and up would round to "1000" in the smaller unit.
-    while value >= 999.5 && unit < UNITS.len() - 1 {
-        value /= 1_000.;
-        unit += 1;
-    }
-    if unit == 0 {
-        format!("{} {}", value.round(), UNITS[unit])
-    } else if value >= 99.95 {
-        format!("{value:.0} {}", UNITS[unit])
-    } else {
-        let value = format!("{value:.1}");
-        format!(
-            "{} {}",
-            value.strip_suffix(".0").unwrap_or(&value),
-            UNITS[unit]
-        )
-    }
+    crate::file_size::format_file_size_compact(bytes)
 }
 
 /// Idle mini-preview metadata: the file size.
@@ -1029,23 +1007,36 @@ mod tests {
     use super::*;
 
     #[test]
-    fn file_sizes_match_shipping_compact_decimal_units() {
-        assert_eq!(format_file_size(999), "999 B");
-        assert_eq!(format_file_size(1_200), "1.2 KB");
-        assert_eq!(format_file_size(1_200_000), "1.2 MB");
-        assert_eq!(format_file_size(125_000_000), "125 MB");
+    fn file_sizes_match_shipping_compact_units() {
+        let kb = crate::file_size::FileSizeBase::NATIVE.factor();
+        let mb = kb * kb;
+        let gb = mb * kb;
+        assert_eq!(format_file_size(kb - 1), format!("{} B", kb - 1));
+        assert_eq!(format_file_size((kb * 12) / 10), "1.2 KB");
+        assert_eq!(format_file_size((mb * 12) / 10), "1.2 MB");
+        assert_eq!(format_file_size(125 * mb), "125 MB");
         assert_eq!(format_file_size(0), "0 B");
-        assert_eq!(format_file_size(5_000_000_000_000), "5000 GB");
-        // Just under a unit boundary moves up instead of reading "1000 KB".
-        assert_eq!(format_file_size(999_400), "999 KB");
-        assert_eq!(format_file_size(999_600), "1 MB");
+        assert_eq!(format_file_size(5_000 * gb), "5000 GB");
+        // Just under a unit boundary moves up instead of reading "1000 KB" / "1024 KB".
+        assert_eq!(
+            format_file_size((kb - 1) * kb + (kb * 4) / 10),
+            format!("{} KB", kb - 1)
+        );
+        assert_eq!(format_file_size((kb - 1) * kb + (kb * 6) / 10), "1 MB");
         // Whole values drop ".0", including ones that round to whole.
-        assert_eq!(format_file_size(21_000), "21 KB");
-        assert_eq!(format_file_size(20_960), "21 KB");
-        assert_eq!(format_file_size(21_060), "21.1 KB");
-        assert_eq!(format_file_size(10_000_000), "10 MB");
-        assert_eq!(format_file_size(99_960), "100 KB");
-        assert_eq!(card_metadata(245_760), "246 KB");
+        assert_eq!(format_file_size(21 * kb), "21 KB");
+        assert_eq!(format_file_size(20 * kb + (kb * 96) / 100), "21 KB");
+        assert_eq!(format_file_size(21 * kb + (kb * 6) / 100), "21.1 KB");
+        assert_eq!(format_file_size(10 * mb), "10 MB");
+        assert_eq!(format_file_size(99 * kb + (kb * 96) / 100), "100 KB");
+        assert_eq!(
+            card_metadata(245_760),
+            if cfg!(target_os = "windows") {
+                "240 KB"
+            } else {
+                "246 KB"
+            }
+        );
     }
 
     #[test]

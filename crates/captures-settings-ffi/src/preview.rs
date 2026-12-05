@@ -2063,7 +2063,14 @@ mod tests {
         // SAFETY: The export returns an owned NUL-terminated string that is
         // read, then freed exactly once through the documented free function.
         unsafe {
-            assert_eq!(CStr::from_ptr(value).to_str(), Ok("246 KB"));
+            assert_eq!(
+                CStr::from_ptr(value).to_str(),
+                Ok(if cfg!(target_os = "windows") {
+                    "240 KB"
+                } else {
+                    "246 KB"
+                })
+            );
             crate::captures_settings_free_v1(value);
         }
     }

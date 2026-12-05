@@ -3122,7 +3122,8 @@ mod tests {
                     _ => None,
                 })
             };
-            assert_eq!(text("246 KB").is_some(), !hovered && !focused);
+            let size_label = captures_app::preview::card_metadata(245_760);
+            assert_eq!(text(&size_label).is_some(), !hovered && !focused);
             assert_eq!(text("Copy").is_some(), hovered || focused);
             if hovered || focused {
                 let save = text("Save file").unwrap();
@@ -3396,7 +3397,8 @@ mod tests {
                     matches!(&shape.shape, egui::Shape::Text(text) if text.galley.text() == label)
                 })
             };
-            (focused, painted("Copy"), painted("246 KB"))
+            let size_label = captures_app::preview::card_metadata(245_760);
+            (focused, painted("Copy"), painted(&size_label))
         };
         let (_, copy, size) = frame(vec![]);
         assert!(!copy && size, "idle chrome stays hidden");
@@ -4539,7 +4541,8 @@ mod tests {
                 !locked,
                 "{texts:?}"
             );
-            assert_eq!(texts.iter().any(|text| text == "246 KB"), locked);
+            let size_label = captures_app::preview::card_metadata(245_760);
+            assert_eq!(texts.iter().any(|text| text == &size_label), locked);
             assert_eq!(
                 uses_texture(&output, blurred),
                 !locked && !rejected && !dragging

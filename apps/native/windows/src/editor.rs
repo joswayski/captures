@@ -8143,12 +8143,12 @@ mod tests {
         );
         // Maximum file size: switching the unit keeps the byte limit.
         e.apply_export_choice(Ex::Quality, 2);
-        assert_eq!(e.options.max_size_bytes, Some(10_000_000));
+        assert_eq!(e.options.max_size_bytes, Some(10_485_760));
         e.apply_export_choice(Ex::Unit, 0);
-        assert_eq!(e.field_text(Prop::Number(Num::MaxSize)), "10000");
-        assert_eq!(e.options.max_size_bytes, Some(10_000_000));
+        assert_eq!(e.field_text(Prop::Number(Num::MaxSize)), "10240");
+        assert_eq!(e.options.max_size_bytes, Some(10_485_760));
         e.nudge(Num::MaxSize, true);
-        assert_eq!(e.options.max_size_bytes, Some(10_001_000));
+        assert_eq!(e.options.max_size_bytes, Some(10_486_784));
         // Format and filename.
         e.open_menu(menu::MenuKind::Export(Ex::Format), None);
         e.choose_menu(1);

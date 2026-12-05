@@ -1506,36 +1506,36 @@ mod tests {
         assert!(w.shown(Target::MaximumSize) && w.shown(Target::MaximumUnit));
         assert_eq!(w.output_value(Target::MaximumSize), "10");
         assert_eq!(w.maximum_estimate(), "≤ 10.0 MB");
-        assert_eq!(cap(&w), Some(10_000_000));
+        assert_eq!(cap(&w), Some(10_485_760));
         assert_eq!(
             w.presented.as_ref().unwrap().export.quality,
             QualityPreset::Preserve
         );
 
         // Unit changes convert the exact bytes, not an f64 or 8-digit display.
-        typed(&mut w, "123.456789");
-        for (unit, text) in [(0, "123456.789"), (2, "0.123456789"), (1, "123.456789")] {
+        typed(&mut w, "123.5");
+        for (unit, text) in [(0, "126464"), (2, "0.120605469"), (1, "123.5")] {
             w.choose_output(Target::MaximumUnit, unit);
             assert_eq!(w.output_value(Target::MaximumSize), text);
-            assert_eq!(w.output.values.maximum_bytes, 123_456_789);
+            assert_eq!(w.output.values.maximum_bytes, 129_499_136);
         }
         // Extra digits floor to whole bytes, as shipping's Math.floor.
-        typed(&mut w, "0.1000009");
-        assert_eq!(w.output.values.maximum_bytes, 100_000);
-
-        // 100 KB is the inclusive minimum in every unit.
         w.choose_output(Target::MaximumUnit, 0);
+        typed(&mut w, "100.0009");
+        assert_eq!(w.output.values.maximum_bytes, 102_400);
+
+        // 100 KB (102,400 B on Windows) is the inclusive minimum in every unit.
         typed(&mut w, "99.999");
         assert_eq!(w.maximum_estimate(), "—");
         assert_eq!(
-            w.output.values.maximum_bytes, 100_000,
+            w.output.values.maximum_bytes, 102_400,
             "invalid keeps accepted"
         );
         typed(&mut w, "100");
         assert_eq!(w.maximum_estimate(), "≤ 100 KB");
         w.choose_output(Target::MaximumUnit, 2);
-        assert_eq!(w.output_value(Target::MaximumSize), "0.0001");
-        typed(&mut w, "0.0000999");
+        assert_eq!(w.output_value(Target::MaximumSize), "0.000095368");
+        typed(&mut w, "0.00009");
         assert_eq!(w.maximum_estimate(), "—");
 
         // Steps follow the unit and shipping's toFixed; unreadable text starts
@@ -1562,7 +1562,7 @@ mod tests {
         w.key(VK_UP);
         assert_eq!(w.output_value(Target::MaximumSize), "100");
         accept(&mut w);
-        assert_eq!(cap(&w), Some(100_000));
+        assert_eq!(cap(&w), Some(102_400));
 
         // An invalid draft survives blur and unit changes, never clamps, and
         // cannot save the previously accepted limit.
@@ -1572,12 +1572,12 @@ mod tests {
         w.set_focus(Some(Target::Filename), true);
         assert_eq!(w.output_value(Target::MaximumSize), "50");
         w.choose_output(Target::MaximumUnit, 1);
-        assert_eq!(w.output_value(Target::MaximumSize), "0.05");
+        assert_eq!(w.output_value(Target::MaximumSize), "0.048829");
         accept(&mut w);
         assert!(w.enabled(Target::Save), "Save explains the draft");
         w.activate(Target::Save);
         assert!(!w.saving && w.error && w.status == ui::MAXIMUM_SIZE_ERROR);
-        assert_eq!(cap(&w), Some(100_000));
+        assert_eq!(cap(&w), Some(102_400));
         // No comparison can show a cap the draft no longer states.
         assert!(!w.compare.pending && w.compare.encoded_bytes.is_none());
 
@@ -1586,7 +1586,7 @@ mod tests {
         let stale = w.compare.generation;
         assert!(w.timeline.pending && !w.enabled(Target::Save));
         accept(&mut w);
-        assert_eq!(cap(&w), Some(2_500_000));
+        assert_eq!(cap(&w), Some(2_621_440));
         let p = w.presented.as_ref().unwrap();
         let (revision, position_ms) = (p.revision, p.position_ms);
         let encoded = |bytes| {
@@ -1598,13 +1598,13 @@ mod tests {
                 bytes,
             })
         };
-        w.apply_outcome(Outcome::Comparison(stale, encoded(100_000)));
+        w.apply_outcome(Outcome::Comparison(stale, encoded(102_400)));
         assert!(w.compare.encoded_bytes.is_none());
         w.apply_outcome(Outcome::Comparison(
             w.compare.generation,
-            encoded(2_500_000),
+            encoded(2_621_440),
         ));
-        assert_eq!(w.compare.encoded_bytes, Some(2_500_000));
+        assert_eq!(w.compare.encoded_bytes, Some(2_621_440));
         assert!(w.enabled(Target::Save));
 
         // Leaving Maximum clears the cap; returning restores the kept draft.

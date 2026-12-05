@@ -225,7 +225,7 @@ mod tests {
             false,
         );
         assert_eq!(available.heading, "Version 2026.11.13.2 is available");
-        assert_eq!(available.detail, "104 MB download");
+        assert_eq!(available.detail, "99.2 MB download");
         assert_eq!(
             (available.action, available.step),
             ("Update now", Some(Step::Download))
@@ -240,7 +240,7 @@ mod tests {
             true,
         );
         assert_eq!(downloading.heading, "Updating to version 2026.11.13.2");
-        assert_eq!(downloading.detail, "52.0 MB / 104 MB · 50%");
+        assert_eq!(downloading.detail, "49.6 MB / 99.2 MB · 50%");
         assert_eq!(
             (downloading.action, downloading.step),
             ("Installing…", None)

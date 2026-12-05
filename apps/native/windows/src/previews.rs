@@ -6176,7 +6176,7 @@ mod tests {
                 "Recording preview",
                 "Delete",
                 "Save file",
-                "842 KB",
+                "822 KB",
                 "disk full"
             ]
         );
@@ -6248,7 +6248,7 @@ mod tests {
                 ("Edit", true),
                 ("Copy", true),
                 ("Show in Folder", true),
-                ("842 KB", true),
+                ("822 KB", true),
             ]
         );
         // Unsaved, on the clipboard and busy: no Close or Copy, buttons off,

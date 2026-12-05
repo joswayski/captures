@@ -1487,8 +1487,13 @@ mod tests {
         // One Update downloads, verifies and installs, and the restart note
         // reads the same whether or not captures are open.
         let offered = worker.notice(true, false, false).unwrap();
+        let total_size = crate::update_notice::format_update_size(104_000_000);
+        let partial_size = crate::update_notice::format_update_size(26_000_000);
         assert_eq!(offered.title, "Captures update available");
-        assert_eq!(offered.description, "Version 2026.11.13.2 · 104 MB");
+        assert_eq!(
+            offered.description,
+            format!("Version 2026.11.13.2 · {total_size}")
+        );
         assert_eq!(
             offered.version_link.as_ref().unwrap().text,
             "Version 2026.11.13.2"
@@ -1540,7 +1545,7 @@ mod tests {
         };
         let card = worker.presentation().card.unwrap();
         assert_eq!(card.heading, "Version 2026.11.13.2 is available");
-        assert_eq!(card.detail, "104 MB download");
+        assert_eq!(card.detail, format!("{total_size} download"));
         assert_eq!(
             (card.action, card.step),
             ("Update now", Some(CardStep::Download))
@@ -1552,7 +1557,7 @@ mod tests {
         };
         let card = worker.presentation().card.unwrap();
         assert_eq!(card.heading, "Updating to version 2026.11.13.2");
-        assert_eq!(card.detail, "26.0 MB / 104 MB · 25%");
+        assert_eq!(card.detail, format!("{partial_size} / {total_size} · 25%"));
         assert_eq!((card.action, card.step), ("Installing…", None));
         assert!(card.progress_bar);
         assert_eq!(card.progress, Some(25.));

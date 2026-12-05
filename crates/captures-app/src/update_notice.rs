@@ -647,35 +647,8 @@ fn stacked_platform_notes(
 
 // --------------------------------------------------------------- format ----
 
-fn format_file_size(bytes: u64) -> String {
-    const UNITS: [&str; 4] = ["B", "KB", "MB", "GB"];
-    if bytes == 0 {
-        return "0 B".into();
-    }
-    let mut value = bytes as f64;
-    let mut unit = 0;
-    // 999.5 and up would round to "1000" in the smaller unit.
-    while value >= 999.5 && unit < UNITS.len() - 1 {
-        value /= 1_000.0;
-        unit += 1;
-    }
-    if unit == 0 {
-        return format!("{} {}", value.round(), UNITS[unit]);
-    }
-    if value >= 99.95 {
-        format!("{} {}", value.round(), UNITS[unit])
-    } else {
-        // JavaScript `toFixed(1)` rounds ties up; match it for identical copy.
-        format!("{:.1} {}", (value * 10.0).round() / 10.0, UNITS[unit])
-    }
-}
-
 pub fn format_update_size(bytes: u64) -> String {
-    match bytes {
-        0 => "0 KB".into(),
-        1..1_000 => format!("{:.1} KB", (bytes as f64 / 100.0).round() / 10.0),
-        _ => format_file_size(bytes),
-    }
+    crate::file_size::format_update_size(bytes)
 }
 
 // --------------------------------------------------------- presentation ----
@@ -2069,16 +2042,35 @@ mod tests {
 
     #[test]
     fn formats_update_sizes_like_the_shipping_ui() {
+        let kb = crate::file_size::FileSizeBase::NATIVE.factor();
+        let mb = kb * kb;
         assert_eq!(format_update_size(0), "0 KB");
         assert_eq!(format_update_size(512), "0.5 KB");
-        assert_eq!(format_update_size(7_340_032), "7.3 MB");
-        assert_eq!(format_update_size(12_582_912), "12.6 MB");
-        assert_eq!(format_update_size(1_250_000), "1.3 MB");
-        assert_eq!(format_update_size(250_000_000), "250 MB");
-        // Just under a unit boundary moves up instead of reading "1000 KB".
-        assert_eq!(format_update_size(999_400), "999 KB");
-        assert_eq!(format_update_size(999_600), "1.0 MB");
-        assert_eq!(format_update_size(99_960), "100 KB");
+        assert_eq!(
+            format_update_size(7_340_032),
+            if cfg!(target_os = "windows") {
+                "7.0 MB"
+            } else {
+                "7.3 MB"
+            }
+        );
+        assert_eq!(
+            format_update_size(12_582_912),
+            if cfg!(target_os = "windows") {
+                "12.0 MB"
+            } else {
+                "12.6 MB"
+            }
+        );
+        assert_eq!(format_update_size(mb + mb / 4), "1.3 MB");
+        assert_eq!(format_update_size(250 * mb), "250 MB");
+        // Just under a unit boundary moves up instead of reading "1000 KB" / "1024 KB".
+        assert_eq!(
+            format_update_size((kb - 1) * kb + (kb * 4) / 10),
+            format!("{} KB", kb - 1)
+        );
+        assert_eq!(format_update_size((kb - 1) * kb + (kb * 6) / 10), "1.0 MB");
+        assert_eq!(format_update_size(99 * kb + (kb * 96) / 100), "100 KB");
     }
 
     #[test]
@@ -2087,7 +2079,10 @@ mod tests {
         let p = present(Some(&status), &view(true));
         assert_eq!(p.visual_state, "available");
         assert_eq!(p.title, "Captures update available");
-        assert_eq!(p.description, "Version 2026.08.27.5 · 12.6 MB");
+        assert_eq!(
+            p.description,
+            format!("Version 2026.08.27.5 · {}", format_update_size(12_582_912))
+        );
         assert_eq!(p.icon, Icon::None);
         let notes = p.notes.unwrap();
         assert!(notes.stacked);
@@ -2199,7 +2194,14 @@ mod tests {
         assert_eq!(p.title, "Updating Captures");
         assert_eq!(p.icon, Icon::None);
         let download = p.download.unwrap();
-        assert_eq!(download.detail, "7.3 MB / 12.6 MB");
+        assert_eq!(
+            download.detail,
+            format!(
+                "{} / {}",
+                format_update_size(7_340_032),
+                format_update_size(12_582_912)
+            )
+        );
         assert_eq!(download.percent, Some(58));
         assert_eq!(download.percent_label.as_deref(), Some("58%"));
         assert!(p.footer.is_none());

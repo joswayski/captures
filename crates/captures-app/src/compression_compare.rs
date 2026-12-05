@@ -250,18 +250,23 @@ mod tests {
 
     #[test]
     fn badges_carry_sizes_savings_and_processing() {
+        let kb = crate::file_size::FileSizeBase::NATIVE.factor();
+        let mb = kb * kb;
         assert_eq!(
-            badges(Some(1_240_000), Some(480_000), false),
+            badges(Some(mb + (mb * 24) / 100), Some(480 * kb), false),
             Badges {
                 before: "Before · 1.2 MB".into(),
                 after: "After · 480 KB".into(),
-                savings: Some(" · 61% smaller".into()),
+                savings: Some(format!(
+                    " · {}% smaller",
+                    savings_percent(Some(mb + (mb * 24) / 100), Some(480 * kb)).unwrap()
+                )),
             }
         );
-        let growing = badges(Some(1_000), Some(2_000), false);
+        let growing = badges(Some(kb), Some(2 * kb), false);
         assert_eq!(growing.after, "After · 2.0 KB");
         assert_eq!(growing.savings, None);
-        let processing = badges(Some(1_000), Some(10), true);
+        let processing = badges(Some(kb), Some(10), true);
         assert_eq!(processing.after, "After · Processing…");
         assert_eq!(processing.savings, None);
         let unknown = badges(None, None, false);

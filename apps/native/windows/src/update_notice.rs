@@ -3338,7 +3338,7 @@ mod tests {
         };
         let p = notice::present(Some(&available), &notes);
         assert_eq!(p.title, "Captures update available");
-        assert_eq!(p.description, "Version 2026.11.13.2 · 104 MB");
+        assert_eq!(p.description, "Version 2026.11.13.2 · 99.2 MB");
         let footer = p.footer.unwrap();
         assert_eq!(footer.dismiss.label, "Not now");
         assert_eq!(footer.primary.unwrap().label, "Update");

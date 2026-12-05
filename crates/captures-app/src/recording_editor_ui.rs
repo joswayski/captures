@@ -14,6 +14,8 @@ pub const GIF_AUDIO_NOTE: &str = "GIFs do not include recorded audio.";
 pub const FILENAME_ERROR: &str = "Enter a filename without folders or reserved characters.";
 /// Save with a Maximum file size draft below 100 KB or not a decimal number.
 pub const MAXIMUM_SIZE_ERROR: &str = "Enter a maximum file size of at least 100 KB.";
+/// Host-native 100 KB minimum for the recording Maximum file size field.
+pub const MINIMUM_MAX_SIZE_BYTES: u64 = crate::file_size::MINIMUM_RECORDING_MAX_SIZE_BYTES;
 pub const ESTIMATE_HELP: &str = "Estimated saved file size for the current edits and settings";
 pub const DELTA_HELP: &str = "Change versus the original recording file";
 pub const GIF_FRAME_RATES: [u16; 7] = [8, 10, 12, 15, 20, 24, 30];
@@ -97,49 +99,10 @@ pub fn trim_summary(start_ms: u64, end_ms: u64, duration_ms: u64) -> TrimSummary
     }
 }
 
-/// `formatFileSize`: decimal units, one decimal below 100.
+/// Host-native file size (`1,024` on Windows, `1,000` on macOS/Linux), one
+/// decimal below 100.
 pub fn format_file_size(bytes: u64) -> String {
-    const UNITS: [&str; 4] = ["B", "KB", "MB", "GB"];
-    if bytes == 0 {
-        return "0 B".into();
-    }
-    let mut value = bytes as f64;
-    let mut unit = 0;
-    // 999.5 and up would round to "1000" in the smaller unit.
-    while value >= 999.5 && unit < UNITS.len() - 1 {
-        value /= 1_000.;
-        unit += 1;
-    }
-    if unit == 0 {
-        return format!("{bytes} B");
-    }
-    let precision = if value >= 99.95 { 0 } else { 1 };
-    format!("{} {}", to_fixed(value, precision), UNITS[unit])
-}
-
-/// JavaScript `Number.prototype.toFixed` for small positive values: rounds the
-/// exact binary value half up, where Rust formatting rounds ties to even.
-fn to_fixed(value: f64, precision: usize) -> String {
-    let exact = format!("{value:.40}");
-    let (whole, fraction) = exact.split_once('.').unwrap_or((&exact, ""));
-    let digits = fraction.as_bytes();
-    let mut scaled: u64 = whole.parse().unwrap_or(0);
-    for index in 0..precision {
-        scaled = scaled * 10 + u64::from(digits.get(index).map_or(0, |d| d - b'0'));
-    }
-    if digits.get(precision).is_some_and(|digit| *digit >= b'5') {
-        scaled += 1;
-    }
-    if precision == 0 {
-        return scaled.to_string();
-    }
-    let divisor = 10_u64.pow(precision as u32);
-    format!(
-        "{}.{:0precision$}",
-        scaled / divisor,
-        scaled % divisor,
-        precision = precision
-    )
+    crate::file_size::format_file_size(bytes)
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
@@ -630,22 +593,25 @@ mod tests {
 
     #[test]
     fn file_sizes_and_deltas_match_shipping_rounding() {
+        let kb = crate::file_size::FileSizeBase::NATIVE.factor();
+        let mb = kb * kb;
+        let gb = mb * kb;
         for (bytes, label) in [
             (0, "0 B"),
-            (999, "999 B"),
-            (1_000, "1.0 KB"),
-            (12_345, "12.3 KB"),
-            (123_456, "123 KB"),
-            (10_000_000, "10.0 MB"),
-            (123_456_789_012, "123 GB"),
+            (kb - 1, &format!("{} B", kb - 1)),
+            (kb, "1.0 KB"),
+            (12 * kb + (kb * 345) / 1_000, "12.3 KB"),
+            (123 * kb + (kb * 456) / 1_000, "123 KB"),
+            (10 * mb, "10.0 MB"),
+            (123 * gb + (gb * 456) / 1_000, "123 GB"),
             // toFixed rounds exact ties up; Rust formatting would give 1.2 / 100.
-            (1_250, "1.3 KB"),
-            (100_500, "101 KB"),
-            (99_950, "100 KB"),
-            // Just under a unit boundary moves up instead of reading "1000 KB".
-            (99_960, "100 KB"),
-            (999_400, "999 KB"),
-            (999_600, "1.0 MB"),
+            (kb + kb / 4, "1.3 KB"),
+            (100 * kb + kb / 2, "101 KB"),
+            (99 * kb + (kb * 95) / 100, "100 KB"),
+            // Just under a unit boundary moves up instead of reading "1000 KB" / "1024 KB".
+            (99 * kb + (kb * 96) / 100, "100 KB"),
+            ((kb - 1) * kb + (kb * 4) / 10, &format!("{} KB", kb - 1)),
+            ((kb - 1) * kb + (kb * 6) / 10, "1.0 MB"),
         ] {
             assert_eq!(format_file_size(bytes), label);
         }
@@ -664,10 +630,12 @@ mod tests {
 
     #[test]
     fn estimate_presentation_matches_shipping_placeholders_and_pending_states() {
+        let kb = crate::file_size::FileSizeBase::NATIVE.factor();
+        let mb = kb * kb;
         let base = EstimateInput {
-            estimate_bytes: Some(4_567),
+            estimate_bytes: Some((kb * 4567) / 1_000),
             estimate_exact: true,
-            original_bytes: 9_000,
+            original_bytes: 9 * kb,
             ..Default::default()
         };
         let shown = estimate(&base);
@@ -715,7 +683,7 @@ mod tests {
         }
         let capped = estimate(&EstimateInput {
             maximum: true,
-            maximum_bytes: Some(10_000_000),
+            maximum_bytes: Some(10 * mb),
             webm: true,
             ..base
         });
@@ -760,7 +728,12 @@ mod tests {
             export_stage_label(ExportStage::Verifying),
             "Checking file size…"
         );
-        assert_eq!(saved_message(false, 1_234_567), "Video saved — 1.2 MB.");
+        let kb = crate::file_size::FileSizeBase::NATIVE.factor();
+        let mb = kb * kb;
+        assert_eq!(
+            saved_message(false, (mb * 12) / 10),
+            "Video saved — 1.2 MB."
+        );
         assert_eq!(saved_message(true, 999), "GIF saved — 999 B.");
         for valid in ["Captures_2026-01-01", "clip.v2", "COM0", "console"] {
             assert_eq!(filename_error(valid), None, "{valid}");

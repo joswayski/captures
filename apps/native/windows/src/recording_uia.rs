@@ -553,8 +553,9 @@ impl IValueProvider_Impl for Node_Impl {
                     .parse::<f64>()
                     .is_ok_and(|v| v.is_finite() && v >= min && v <= max)
                     || (t == Target::MaximumSize
-                        && w.output_size_bytes(&value)
-                            .is_none_or(|bytes| bytes < 100_000))
+                        && w.output_size_bytes(&value).is_none_or(|bytes| {
+                            bytes < captures_app::recording_editor_ui::MINIMUM_MAX_SIZE_BYTES
+                        }))
                 {
                     return Err(E_INVALIDARG.into());
                 }

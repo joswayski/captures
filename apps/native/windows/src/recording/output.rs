@@ -304,7 +304,9 @@ impl Recording {
         if target == Target::MaximumSize {
             let unit = self.output.values.maximum_unit;
             return (
-                unit.value(100_000).parse().expect("minimum size"),
+                unit.value(ui::MINIMUM_MAX_SIZE_BYTES)
+                    .parse()
+                    .expect("minimum size"),
                 unit.value(u64::MAX).parse().expect("maximum size"),
             );
         }
@@ -492,7 +494,7 @@ impl Recording {
 
     pub(super) fn maximum_limit(&self) -> Option<u64> {
         self.output_size_bytes(&self.output_value(Target::MaximumSize))
-            .filter(|&bytes| bytes >= 100_000)
+            .filter(|&bytes| bytes >= ui::MINIMUM_MAX_SIZE_BYTES)
     }
 
     pub fn output_size_bytes(&self, text: &str) -> Option<u64> {

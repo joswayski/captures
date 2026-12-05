@@ -9364,18 +9364,28 @@ mod tests {
         let popup = click(&mut view, find(&output, "Compress").unwrap());
         let output = click(&mut view, find(&popup, "Maximum file size").unwrap());
         assert!(!view.compare_dismissed && view.compare_visible());
-        assert_eq!(view.export_options.max_size_bytes, Some(10_000_000));
+        assert_eq!(
+            view.export_options.max_size_bytes,
+            Some(export::DEFAULT_MAX_SIZE_BYTES)
+        );
         assert!(find(&output, "MB").is_some() && find(&output, "10").is_some());
         let popup = click(&mut view, find(&output, "MB").unwrap());
         click(&mut view, find(&popup, "KB").unwrap());
+        let kb_default = FileSizeUnit::Kb.value(export::DEFAULT_MAX_SIZE_BYTES);
         assert_eq!(
             (view.max_size_text.as_str(), view.max_size_unit),
-            ("10000", FileSizeUnit::Kb)
+            (kb_default.as_str(), FileSizeUnit::Kb)
         );
-        assert_eq!(view.export_options.max_size_bytes, Some(10_000_000));
+        assert_eq!(
+            view.export_options.max_size_bytes,
+            Some(export::DEFAULT_MAX_SIZE_BYTES)
+        );
         view.max_size_text = "9.5".into();
         frame(&mut view, vec![]);
-        assert_eq!(view.export_options.max_size_bytes, Some(9_500));
+        assert_eq!(
+            view.export_options.max_size_bytes,
+            FileSizeUnit::Kb.bytes("9.5")
+        );
         assert!(view.export_view().unwrap().error.unwrap().contains("10 KB"));
         view.max_size_text = "ten".into();
         frame(&mut view, vec![]);

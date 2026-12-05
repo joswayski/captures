@@ -511,7 +511,7 @@ impl View {
     fn maximum_bytes(&self) -> Option<u64> {
         self.maximum_unit
             .bytes(&self.maximum_value)
-            .filter(|bytes| *bytes >= 100_000)
+            .filter(|bytes| *bytes >= recording_editor_ui::MINIMUM_MAX_SIZE_BYTES)
     }
 
     fn set_maximum_unit(&mut self, unit: FileSizeUnit) {
@@ -5705,13 +5705,29 @@ mod tests {
 
     #[test]
     fn decimal_size_units_floor_bytes_without_rounding_or_overflow() {
-        assert_eq!(FileSizeUnit::Kb.bytes("100.0199"), Some(100_019));
-        assert_eq!(FileSizeUnit::Mb.bytes(".1000199"), Some(100_019));
-        assert_eq!(FileSizeUnit::Gb.bytes("0.0001000199"), Some(100_019));
-        assert_eq!(FileSizeUnit::Mb.bytes("0.099999999"), Some(99_999));
-        assert_eq!(FileSizeUnit::Mb.bytes(".1"), Some(100_000));
+        use captures_app::file_size::FileSizeBase;
         assert_eq!(
-            FileSizeUnit::Kb.bytes("18446744073709551.615"),
+            FileSizeUnit::Kb.bytes_with_base("100.0199", FileSizeBase::Decimal),
+            Some(100_019)
+        );
+        assert_eq!(
+            FileSizeUnit::Mb.bytes_with_base(".1000199", FileSizeBase::Decimal),
+            Some(100_019)
+        );
+        assert_eq!(
+            FileSizeUnit::Gb.bytes_with_base("0.0001000199", FileSizeBase::Decimal),
+            Some(100_019)
+        );
+        assert_eq!(
+            FileSizeUnit::Mb.bytes_with_base("0.099999999", FileSizeBase::Decimal),
+            Some(99_999)
+        );
+        assert_eq!(
+            FileSizeUnit::Mb.bytes_with_base(".1", FileSizeBase::Decimal),
+            Some(100_000)
+        );
+        assert_eq!(
+            FileSizeUnit::Kb.bytes_with_base("18446744073709551.615", FileSizeBase::Decimal),
             Some(u64::MAX)
         );
         for invalid in [
@@ -5725,7 +5741,11 @@ mod tests {
             "０.1",
             "18446744073709551.616",
         ] {
-            assert_eq!(FileSizeUnit::Kb.bytes(invalid), None, "{invalid}");
+            assert_eq!(
+                FileSizeUnit::Kb.bytes_with_base(invalid, FileSizeBase::Decimal),
+                None,
+                "{invalid}"
+            );
         }
         for unit in [FileSizeUnit::Kb, FileSizeUnit::Mb, FileSizeUnit::Gb] {
             for bytes in [99_999, 100_000, 100_019, 10_123_456, u64::MAX] {
@@ -5741,8 +5761,9 @@ mod tests {
         view.quality = QualityPreset::Tiny;
         view.maximum_size = true;
         view.maximum_value = ".1000199".into();
+        let expected_bytes = FileSizeUnit::Mb.bytes(".1000199").unwrap();
         let export = view.export_spec();
-        assert_eq!(export.max_size_bytes, Some(100_019));
+        assert_eq!(export.max_size_bytes, Some(expected_bytes));
         assert_eq!(export.quality, QualityPreset::Preserve);
         assert!(view.unapplied() && view.dirty());
         let (tx, jobs) = mpsc::channel();
@@ -5758,14 +5779,20 @@ mod tests {
         });
         view.receive(&ctx, Event::Presented(Ok(accepted)));
         assert!(!view.unapplied() && view.dirty());
-        assert_eq!(view.estimate_label(), "≤ 100 KB");
+        assert_eq!(
+            view.estimate_label(),
+            format!(
+                "≤ {}",
+                recording_editor_ui::format_file_size(expected_bytes)
+            )
+        );
         view.request_estimate(&tx);
         assert!(
             jobs.try_recv().is_err(),
             "maximum mode displays its cap without encoding samples"
         );
         view.set_maximum_unit(FileSizeUnit::Kb);
-        assert_eq!(view.maximum_value, "100.019");
+        assert_eq!(view.maximum_value, FileSizeUnit::Kb.value(expected_bytes));
         assert_eq!(view.export_spec(), export);
         assert!(!view.unapplied());
         view.receive(&ctx, Event::Saved(Err("cannot fit".into())));
@@ -7187,7 +7214,9 @@ mod tests {
                 exact: true,
             })),
         );
-        assert_eq!(view.estimate_label(), "12.3 KB · −38%");
+        let formatted = recording_editor_ui::format_file_size(12345);
+        let formatted_delta = format!("{formatted} · −38%");
+        assert_eq!(view.estimate_label(), formatted_delta);
         assert!(!view.dirty() && !view.history_changed);
         let p = view.presented.as_ref().unwrap();
         view.receive(
@@ -7205,20 +7234,20 @@ mod tests {
         );
         assert_eq!(
             view.estimate_label(),
-            "12.3 KB · −38%",
+            formatted_delta,
             "seek cannot change file size"
         );
         view.receive(&ctx, Event::Presented(Err("seek failed".into())));
         assert_eq!(
             view.estimate_label(),
-            "12.3 KB · −38%",
+            formatted_delta,
             "a failed seek leaves the accepted estimate valid"
         );
         let (tx, jobs) = mpsc::channel();
         view.gif = true;
         assert_eq!(
             view.estimate_label(),
-            "12.3 KB · −38%",
+            formatted_delta,
             "shipping keeps the last estimate until a newer one arrives"
         );
         view.request_estimate(&tx);
@@ -7239,7 +7268,7 @@ mod tests {
             })),
         );
         assert!(!view.unapplied());
-        assert_eq!(view.estimate_label(), "12.3 KB · −38%");
+        assert_eq!(view.estimate_label(), formatted_delta);
         // Shipping's debounce, then one background estimate per identity.
         view.drive_estimate(&ctx, &tx);
         assert!(jobs.try_recv().is_err() && view.estimate_due.is_some());
@@ -7247,7 +7276,7 @@ mod tests {
         view.drive_estimate(&ctx, &tx);
         assert!(matches!(jobs.try_recv(), Ok(Job::Estimate(_))));
         assert!(view.busy && view.estimating && view.cancel.is_none() && !view.blocked());
-        assert_eq!(view.estimate_label(), "12.3 KB", "pending keeps the value");
+        assert_eq!(view.estimate_label(), formatted, "pending keeps the value");
         assert!(view.estimate_presentation().muted);
         view.request_estimate(&tx);
         view.drive_estimate(&ctx, &tx);
@@ -8531,7 +8560,12 @@ mod tests {
                     );
                     assert!(probed(&cards, grip).intersects(track.expand(tokens.number("s-6"))));
                 }
-                let label = if pass < 2 { "123 GB" } else { "≈ 123 GB" };
+                let formatted = recording_editor_ui::format_file_size(123_456_789_012);
+                let label = if pass < 2 {
+                    formatted
+                } else {
+                    format!("≈ {formatted}")
+                };
                 assert!(
                     output.shapes.iter().any(|shape| matches!(&shape.shape,
                         egui::Shape::Text(text) if text.galley.job.text == label)),
