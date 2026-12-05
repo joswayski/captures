@@ -85,6 +85,7 @@ pub struct Client {
     http: reqwest::blocking::Client,
     endpoints: Vec<Url>,
     key: PublicKey,
+    mldsa_key: Option<MldsaPublicKey>,
     renderer: Renderer,
     target: Target,
     current: Version,
@@ -156,6 +157,7 @@ pub struct Pending {
     url: Url,
     signature: String,
     key: PublicKey,
+    mldsa_key: Option<MldsaPublicKey>,
     installation: InstallTarget,
     patch: Option<delta::Offer>,
     full_size: u64,
@@ -174,6 +176,8 @@ struct InstallRequest {
     version: String,
     target: Target,
     signature: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    mldsa65_signature: Option<String>,
     installation: InstallTarget,
     executable: PathBuf,
     preferences_visible: bool,
@@ -211,14 +215,18 @@ impl Client {
         }
         let key = crate::preview_channel::public_key()
             .ok_or(Error::Configuration("updater public key is missing"))?;
-        Self::new(
+        let mut client = Self::new(
             endpoints(),
             key,
             renderer,
             Target::current_host().ok_or(Error::Target)?,
             current,
             InstallTarget::current()?,
-        )
+        )?;
+        if let Some(mldsa_key) = crate::preview_channel::mldsa_public_key() {
+            client = client.with_mldsa_public_key(mldsa_key)?;
+        }
+        Ok(client)
     }
 
     fn new(
@@ -250,11 +258,17 @@ impl Client {
             http,
             endpoints,
             key: PublicKey::decode(key).map_err(|_| Error::Signature)?,
+            mldsa_key: None,
             renderer,
             target,
             current: Version::parse(current).map_err(|_| Error::Version)?,
             installation,
         })
+    }
+
+    fn with_mldsa_public_key(mut self, public_key: &str) -> Result<Self, Error> {
+        self.mldsa_key = Some(decode_mldsa_public_key(public_key)?);
+        Ok(self)
     }
 
     pub fn current_version(&self) -> String {
@@ -311,6 +325,7 @@ impl Client {
                 url,
                 signature: asset.signature.clone(),
                 key: self.key.clone(),
+                mldsa_key: self.mldsa_key.clone(),
                 installation: self.installation.clone(),
                 patch,
                 full_size: size,
@@ -368,7 +383,20 @@ impl Pending {
             self.info.target,
             &self.info.version,
         )?;
-        let download = self.download_folder(directory, &bytes, &self.signature, None, cancel)?;
+        let mldsa_signature = self.verify_mldsa_sidecar(
+            &self.url,
+            &bytes,
+            &artifact_name(self.info.target, &self.info.version),
+            cancel,
+        )?;
+        let download = self.download_folder(
+            directory,
+            &bytes,
+            &self.signature,
+            mldsa_signature,
+            None,
+            cancel,
+        )?;
         let mut artifact = fs::File::options()
             .write(true)
             .create_new(true)
@@ -391,19 +419,24 @@ impl Pending {
         verifying: &mut Option<impl FnOnce()>,
     ) -> Result<Download, Error> {
         let base = delta::base(&self.installation)?;
-        let bytes = self.fetch(patch.url()?, patch.size, patch.size, cancel, progress)?;
+        let patch_url = patch.url()?;
+        let bytes = self.fetch(patch_url.clone(), patch.size, patch.size, cancel, progress)?;
         if bytes.len() as u64 != patch.size {
             return Err(Error::Size);
         }
         let from = self.current.to_string();
-        verify_named(
-            &self.key,
-            &patch.signature,
+        let patch_filename = delta::patch_name(self.info.target, &self.info.version, &from);
+        verify_named(&self.key, &patch.signature, &bytes, &patch_filename)?;
+        let mldsa_signature =
+            self.verify_mldsa_sidecar(&patch_url, &bytes, &patch_filename, cancel)?;
+        let download = self.download_folder(
+            directory,
             &bytes,
-            &delta::patch_name(self.info.target, &self.info.version, &from),
+            &patch.signature,
+            mldsa_signature,
+            Some(from),
+            cancel,
         )?;
-        let download =
-            self.download_folder(directory, &bytes, &patch.signature, Some(from), cancel)?;
         let path = download.directory.path().join("patch");
         let mut file = fs::File::options()
             .read(true)
@@ -431,6 +464,23 @@ impl Pending {
             verifying();
         }
         Ok(download)
+    }
+
+    fn verify_mldsa_sidecar(
+        &self,
+        artifact_url: &Url,
+        bytes: &[u8],
+        filename: &str,
+        cancel: &CancelToken,
+    ) -> Result<Option<String>, Error> {
+        let Some(mldsa_key) = &self.mldsa_key else {
+            return Ok(None);
+        };
+        let sidecar = sidecar_url(artifact_url, ".mldsa65.sig")?;
+        let raw = fetch_metadata(&self.http, &sidecar, MAX_SIGNATURE_BYTES, cancel)?;
+        let signature = String::from_utf8(raw).map_err(|_| Error::Signature)?;
+        verify_mldsa_named(mldsa_key, &signature, bytes, filename)?;
+        Ok(Some(signature.trim().to_owned()))
     }
 
     fn fetch(
@@ -471,6 +521,7 @@ impl Pending {
         directory: &Path,
         bytes: &[u8],
         signature: &str,
+        mldsa65_signature: Option<String>,
         patch: Option<String>,
         cancel: &CancelToken,
     ) -> Result<Download, Error> {
@@ -485,6 +536,7 @@ impl Pending {
                 version: self.info.version.clone(),
                 target: self.info.target,
                 signature: signature.to_owned(),
+                mldsa65_signature,
                 installation: self.installation.clone(),
                 executable: std::env::current_exe()?,
                 preferences_visible: false,
@@ -635,12 +687,120 @@ impl Download {
     }
 }
 
+const MLDSA65_SEED_BYTES: usize = 32;
+const MLDSA65_PUBLIC_KEY_BYTES: usize = 1952;
+const MLDSA65_SIGNATURE_BYTES: usize = 3309;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct MldsaPublicKey(Vec<u8>);
+
+fn decode_mldsa_public_key(encoded: &str) -> Result<MldsaPublicKey, Error> {
+    let bytes = decode_envelope(encoded)?;
+    if bytes.len() != MLDSA65_PUBLIC_KEY_BYTES {
+        return Err(Error::Signature);
+    }
+    Ok(MldsaPublicKey(bytes))
+}
+
+fn decode_mldsa_seed(encoded: &str) -> Result<[u8; MLDSA65_SEED_BYTES], Error> {
+    decode_envelope(encoded)?
+        .try_into()
+        .map_err(|_| Error::Signature)
+}
+
+fn mldsa_message(filename: &str, bytes: &[u8]) -> Vec<u8> {
+    let digest = format!("{:x}", Sha256::digest(bytes));
+    format!("captures-update-mldsa65-v1\n{filename}\n{digest}\n").into_bytes()
+}
+
+fn sidecar_url(url: &Url, suffix: &str) -> Result<Url, Error> {
+    let mut sidecar = url.clone();
+    sidecar.set_path(&format!("{}{suffix}", url.path()));
+    validate_url(&sidecar, cfg!(test) && is_loopback(&sidecar))?;
+    Ok(sidecar)
+}
+
+/// Derives the base64 ML-DSA-65 (FIPS 204) public key from a base64 32-byte seed file.
+pub fn mldsa_public_key_from_seed_file(seed_file: &Path) -> Result<String, Error> {
+    let seed = decode_mldsa_seed(&fs::read_to_string(seed_file)?)?;
+    let key_pair = aws_lc_rs::signature::PqdsaKeyPair::from_seed(
+        &aws_lc_rs::signature::ML_DSA_65_SIGNING,
+        &seed,
+    )
+    .map_err(|_| Error::Signature)?;
+    let public = aws_lc_rs::signature::KeyPair::public_key(&key_pair).as_ref();
+    if public.len() != MLDSA65_PUBLIC_KEY_BYTES {
+        return Err(Error::Signature);
+    }
+    Ok(crate::editor_layers::base64(public))
+}
+
+/// Signs `artifact` with FIPS 204 ML-DSA-65, binding both its SHA-256 digest
+/// and its filename, and writes `<artifact>.mldsa65.sig`.
+pub fn sign_mldsa_file(seed_file: &Path, artifact: &Path) -> Result<(), Error> {
+    let filename = artifact
+        .file_name()
+        .and_then(|name| name.to_str())
+        .filter(|name| !name.is_empty())
+        .ok_or(Error::Package)?;
+    if fs::metadata(artifact)?.len() > MAX_ARTIFACT_BYTES {
+        return Err(Error::Size);
+    }
+    let seed = decode_mldsa_seed(&fs::read_to_string(seed_file)?)?;
+    let bytes = fs::read(artifact)?;
+    let signature = sign_mldsa_named(&seed, filename, &bytes)?;
+    let mut path = artifact.as_os_str().to_owned();
+    path.push(".mldsa65.sig");
+    fs::write(PathBuf::from(path), signature)?;
+    Ok(())
+}
+
+fn sign_mldsa_named(
+    seed: &[u8; MLDSA65_SEED_BYTES],
+    filename: &str,
+    bytes: &[u8],
+) -> Result<String, Error> {
+    let key_pair = aws_lc_rs::signature::PqdsaKeyPair::from_seed(
+        &aws_lc_rs::signature::ML_DSA_65_SIGNING,
+        seed,
+    )
+    .map_err(|_| Error::Signature)?;
+    let message = mldsa_message(filename, bytes);
+    let mut signature = vec![0u8; MLDSA65_SIGNATURE_BYTES];
+    let written = key_pair
+        .sign(&message, &mut signature)
+        .map_err(|_| Error::Signature)?;
+    if written != MLDSA65_SIGNATURE_BYTES {
+        return Err(Error::Signature);
+    }
+    Ok(crate::editor_layers::base64(&signature))
+}
+
+fn verify_mldsa_named(
+    key: &MldsaPublicKey,
+    signature: &str,
+    bytes: &[u8],
+    filename: &str,
+) -> Result<(), Error> {
+    let decoded = decode_envelope(signature)?;
+    if decoded.len() != MLDSA65_SIGNATURE_BYTES {
+        return Err(Error::Signature);
+    }
+    let message = mldsa_message(filename, bytes);
+    aws_lc_rs::signature::UnparsedPublicKey::new(&aws_lc_rs::signature::ML_DSA_65, &key.0)
+        .verify(&message, &decoded)
+        .map_err(|_| Error::Signature)
+}
+
 /// Packaging gate: authenticate the final bytes with the compiled shipping key,
 /// using the same filename binding as the installed client, before uploading.
 pub fn verify_package(version: &str, artifact: &Path, signature: &Path) -> Result<(), Error> {
     Version::parse(version).map_err(|_| Error::Version)?;
     let key = PublicKey::decode(crate::preview_channel::public_key().ok_or(Error::Signature)?)
         .map_err(|_| Error::Signature)?;
+    let mldsa_key = crate::preview_channel::mldsa_public_key()
+        .map(decode_mldsa_public_key)
+        .transpose()?;
     if fs::metadata(artifact)?.len() > MAX_ARTIFACT_BYTES
         || fs::metadata(signature)?.len() > MAX_SIGNATURE_BYTES
     {
@@ -667,12 +827,18 @@ pub fn verify_package(version: &str, artifact: &Path, signature: &Path) -> Resul
         }
         name = file.to_owned();
     }
-    verify_named(
-        &key,
-        &fs::read_to_string(signature)?,
-        &fs::read(artifact)?,
-        &name,
-    )
+    let bytes = fs::read(artifact)?;
+    verify_named(&key, &fs::read_to_string(signature)?, &bytes, &name)?;
+    if let Some(mldsa_key) = &mldsa_key {
+        let mut mldsa_path = artifact.as_os_str().to_owned();
+        mldsa_path.push(".mldsa65.sig");
+        let mldsa_path = PathBuf::from(mldsa_path);
+        if fs::metadata(&mldsa_path)?.len() > MAX_SIGNATURE_BYTES {
+            return Err(Error::Size);
+        }
+        verify_mldsa_named(mldsa_key, &fs::read_to_string(&mldsa_path)?, &bytes, &name)?;
+    }
+    Ok(())
 }
 
 /// Entry point for the separately copied helper. Never called by a GUI process.
@@ -681,16 +847,30 @@ pub fn install(request_path: &Path) -> Result<(), Error> {
         .ok_or(Error::Configuration("not a release update helper"))?;
     let key = PublicKey::decode(crate::preview_channel::public_key().ok_or(Error::Signature)?)
         .map_err(|_| Error::Signature)?;
-    install_with(request_path, current, &key, || {
+    let mldsa_key = crate::preview_channel::mldsa_public_key()
+        .map(decode_mldsa_public_key)
+        .transpose()?;
+    install_with_mldsa(request_path, current, &key, mldsa_key.as_ref(), || {
         crate::preview_channel::package_lock()
             .map_err(|_| Error::Installation("could not open package lock"))
     })
 }
 
+#[cfg(test)]
 fn install_with(
     request_path: &Path,
     current: &str,
     key: &PublicKey,
+    package_lock: impl FnOnce() -> Result<fs::File, Error>,
+) -> Result<(), Error> {
+    install_with_mldsa(request_path, current, key, None, package_lock)
+}
+
+fn install_with_mldsa(
+    request_path: &Path,
+    current: &str,
+    key: &PublicKey,
+    mldsa_key: Option<&MldsaPublicKey>,
     package_lock: impl FnOnce() -> Result<fs::File, Error>,
 ) -> Result<(), Error> {
     let mut bytes = Vec::new();
@@ -720,13 +900,15 @@ fn install_with(
     let (payload, patch) = match &request.patch {
         None => {
             let payload = read("artifact")?;
-            verify(
-                key,
-                &request.signature,
-                &payload,
-                request.target,
-                &request.version,
-            )?;
+            let filename = artifact_name(request.target, &request.version);
+            verify_named(key, &request.signature, &payload, &filename)?;
+            if let Some(mldsa_key) = mldsa_key {
+                let mldsa_sig = request
+                    .mldsa65_signature
+                    .as_deref()
+                    .ok_or(Error::Signature)?;
+                verify_mldsa_named(mldsa_key, mldsa_sig, &payload, &filename)?;
+            }
             (Some(payload), None)
         }
         Some(from) => {
@@ -735,12 +917,15 @@ fn install_with(
                 return Err(Error::Version);
             }
             let bytes = read("patch")?;
-            verify_named(
-                key,
-                &request.signature,
-                &bytes,
-                &delta::patch_name(request.target, &request.version, &from.to_string()),
-            )?;
+            let filename = delta::patch_name(request.target, &request.version, &from.to_string());
+            verify_named(key, &request.signature, &bytes, &filename)?;
+            if let Some(mldsa_key) = mldsa_key {
+                let mldsa_sig = request
+                    .mldsa65_signature
+                    .as_deref()
+                    .ok_or(Error::Signature)?;
+                verify_mldsa_named(mldsa_key, mldsa_sig, &bytes, &filename)?;
+            }
             (None, Some(from))
         }
     };
@@ -1724,5 +1909,146 @@ mod tests {
                 assert_eq!(fs::read_dir(stage.path()).unwrap().count(), 0);
             }
         }
+    }
+
+    #[test]
+    fn mldsa65_hybrid_signing_and_sidecar_verification_enforces_both_signatures() {
+        let dir = tempfile::tempdir().unwrap();
+        let seed_bytes = [0x37u8; MLDSA65_SEED_BYTES];
+        let seed_file = dir.path().join("mldsa.seed");
+        fs::write(&seed_file, crate::editor_layers::base64(&seed_bytes)).unwrap();
+
+        let mldsa_pub_b64 = mldsa_public_key_from_seed_file(&seed_file).unwrap();
+        let mldsa_pub = decode_mldsa_public_key(&mldsa_pub_b64).unwrap();
+        assert_eq!(mldsa_pub.0.len(), MLDSA65_PUBLIC_KEY_BYTES);
+
+        let target = Target::LinuxX64;
+        let version = "2026.12.501";
+        let name = artifact_name(target, version);
+        let payload = b"captures hybrid release payload".to_vec();
+        let artifact_path = dir.path().join(&name);
+        fs::write(&artifact_path, &payload).unwrap();
+
+        sign_mldsa_file(&seed_file, &artifact_path).unwrap();
+        let mldsa_sig = fs::read_to_string(dir.path().join(format!("{name}.mldsa65.sig"))).unwrap();
+        assert_eq!(
+            decode_envelope(&mldsa_sig).unwrap().len(),
+            MLDSA65_SIGNATURE_BYTES
+        );
+        verify_mldsa_named(&mldsa_pub, &mldsa_sig, &payload, &name).unwrap();
+        // Wrong filename binding or tampered payload fails even with a real signature.
+        assert!(matches!(
+            verify_mldsa_named(&mldsa_pub, &mldsa_sig, &payload, "other.AppImage"),
+            Err(Error::Signature)
+        ));
+        assert!(matches!(
+            verify_mldsa_named(&mldsa_pub, &mldsa_sig, b"tampered", &name),
+            Err(Error::Signature)
+        ));
+
+        // End-to-end Client + Pending download with minisign + ML-DSA-65 sidecar.
+        let pair = minisign::KeyPair::generate_unencrypted_keypair().unwrap();
+        let comment = format!("timestamp:1\tfile:{name}");
+        let minisig = minisign::sign(
+            None,
+            &pair.sk,
+            std::io::Cursor::new(&payload),
+            Some(&comment),
+            None,
+        )
+        .unwrap();
+        let minisig_b64 = crate::editor_layers::base64(minisig.into_string().as_bytes());
+        let pub_text = pair.pk.to_box().unwrap().to_string();
+
+        // Both signatures valid -> succeeds and populates InstallRequest.mldsa65_signature.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let manifest_bytes = serde_json::to_vec(&serde_json::json!({
+            "version": version,
+            "platforms": {
+                "linux-x86_64": {
+                    "url": format!("{url}/{name}"),
+                    "signature": minisig_b64,
+                    "size": payload.len(),
+                }
+            }
+        }))
+        .unwrap();
+        let server = crate::updater::tests::serve(
+            listener,
+            vec![
+                (200, manifest_bytes.clone()),
+                (200, payload.clone()),
+                (200, mldsa_sig.as_bytes().to_vec()),
+            ],
+        );
+        let client = Client::new(
+            &[&format!("{url}/latest.json")],
+            &pub_text,
+            Renderer::Wgpu,
+            target,
+            "2026.12.500",
+            InstallTarget::Manual,
+        )
+        .unwrap()
+        .with_mldsa_public_key(&mldsa_pub_b64)
+        .unwrap();
+        let pending = client.check(&CancelToken::default()).unwrap().unwrap();
+        let download = pending
+            .download(dir.path(), &CancelToken::default(), |_, _| {})
+            .unwrap();
+        assert_eq!(
+            download.request.mldsa65_signature.as_deref(),
+            Some(mldsa_sig.trim())
+        );
+        assert_eq!(
+            server.join().unwrap(),
+            vec![
+                "/latest.json",
+                &format!("/{name}"),
+                &format!("/{name}.mldsa65.sig"),
+            ]
+        );
+
+        // Missing .mldsa65.sig (404) -> rejected even though minisign is valid.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let manifest_bytes = serde_json::to_vec(&serde_json::json!({
+            "version": version,
+            "platforms": {
+                "linux-x86_64": {
+                    "url": format!("{url}/{name}"),
+                    "signature": minisig_b64,
+                    "size": payload.len(),
+                }
+            }
+        }))
+        .unwrap();
+        let server = crate::updater::tests::serve(
+            listener,
+            vec![
+                (200, manifest_bytes),
+                (200, payload.clone()),
+                (404, Vec::new()),
+            ],
+        );
+        let client = Client::new(
+            &[&format!("{url}/latest.json")],
+            &pub_text,
+            Renderer::Wgpu,
+            target,
+            "2026.12.500",
+            InstallTarget::Manual,
+        )
+        .unwrap()
+        .with_mldsa_public_key(&mldsa_pub_b64)
+        .unwrap();
+        let pending = client.check(&CancelToken::default()).unwrap().unwrap();
+        assert!(
+            pending
+                .download(dir.path(), &CancelToken::default(), |_, _| {})
+                .is_err()
+        );
+        server.join().unwrap();
     }
 }

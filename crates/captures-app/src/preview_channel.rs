@@ -75,6 +75,12 @@ pub fn public_key() -> Option<&'static str> {
     option_env!("CAPTURES_NATIVE_PREVIEW_PUBLIC_KEY")
 }
 
+pub fn mldsa_public_key() -> Option<&'static str> {
+    option_env!("CAPTURES_NATIVE_PREVIEW_MLDSA_PUBLIC_KEY")
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+}
+
 /// Desktop launchers using %U pass local file URIs, not filesystem paths.
 pub fn local_media_path(argument: PathBuf) -> Result<PathBuf, String> {
     if let Some(value) = argument.to_str().filter(|value| value.starts_with("file:")) {

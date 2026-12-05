@@ -15,6 +15,14 @@ fn main() {
             std::path::Path::new(artifact),
             std::path::Path::new(signature),
         ),
+        [flag, seed_file] if flag == "--mldsa-public-key" => {
+            preview::mldsa_public_key_from_seed_file(std::path::Path::new(seed_file))
+                .map(|key| println!("{key}"))
+        }
+        [flag, seed_file, artifact] if flag == "--sign-mldsa" => preview::sign_mldsa_file(
+            std::path::Path::new(seed_file),
+            std::path::Path::new(artifact),
+        ),
         // Release tooling for patch updates (see updater::preview::delta).
         [flag, target, from, base, version, package, output] if flag == "--make-patch" => {
             make_patch(target, from, base, version, package, output)
@@ -25,7 +33,7 @@ fn main() {
                 .and_then(|image| write_new(output, &image))
         }
         _ => Err(Error::Configuration(
-            "usage: native_preview_update_helper --install REQUEST | --watch-startup REQUEST | --verify VERSION ARTIFACT SIGNATURE | --make-patch TARGET FROM_VERSION BASE_FOLDER VERSION PACKAGE_FOLDER OUTPUT | --appimage APPDIR OUTPUT (Linux)",
+            "usage: native_preview_update_helper --install REQUEST | --watch-startup REQUEST | --verify VERSION ARTIFACT SIGNATURE | --mldsa-public-key SEED_FILE | --sign-mldsa SEED_FILE ARTIFACT | --make-patch TARGET FROM_VERSION BASE_FOLDER VERSION PACKAGE_FOLDER OUTPUT | --appimage APPDIR OUTPUT (Linux)",
         )),
     };
     if let Err(error) = result {

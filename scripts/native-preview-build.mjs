@@ -315,6 +315,7 @@ export function build(target, version, unsigned = false, sideBySide = false, sta
   const publicKey = Buffer.from(shipping.plugins.updater.pubkey, "base64").toString("utf8");
   if (!publicKey.startsWith("untrusted comment:") || publicKey.trim().split("\n").length !== 2)
     throw new Error("Invalid shipping updater public key");
+  const mldsaPublicKey = process.env.CAPTURES_NATIVE_PREVIEW_MLDSA_PUBLIC_KEY?.trim() || "";
   const env = {
     ...process.env,
     CARGO_TARGET_DIR: join(ROOT, "target"),
@@ -328,6 +329,8 @@ export function build(target, version, unsigned = false, sideBySide = false, sta
     // window layout, leaving an unarranged window with no install hint.
     TAURI_BUNDLER_DMG_IGNORE_CI: "true",
   };
+  if (mldsaPublicKey) env.CAPTURES_NATIVE_PREVIEW_MLDSA_PUBLIC_KEY = mldsaPublicKey;
+  else delete env.CAPTURES_NATIVE_PREVIEW_MLDSA_PUBLIC_KEY;
   // Cargo creates this directory. Creating `target/<triple>` first stops Cargo
   // marking it with CACHEDIR.TAG, and CI's Rust cache then deletes its
   // `release` directory before every save, so each release recompiled everything.
@@ -446,12 +449,11 @@ export function collect(target, version, output) {
       artifact,
     ]);
     const suffix = target.includes("windows") ? ".exe" : "";
-    run(join(ROOT, "target", target, "release", `native_preview_update_helper${suffix}`), [
-      "--verify",
-      version,
-      artifact,
-      `${artifact}.sig`,
-    ]);
+    const helper = join(ROOT, "target", target, "release", `native_preview_update_helper${suffix}`);
+    if (process.env.CAPTURES_UPDATE_MLDSA_SEED_FILE) {
+      run(helper, ["--sign-mldsa", process.env.CAPTURES_UPDATE_MLDSA_SEED_FILE, artifact]);
+    }
+    run(helper, ["--verify", version, artifact, `${artifact}.sig`]);
   };
   signArtifact(updater, signedName);
   if (specification.renderer === "appkit") {

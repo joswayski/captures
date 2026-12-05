@@ -196,6 +196,9 @@ export function generate(target, version, directory, staging) {
           "sign",
           output,
         ]);
+        if (process.env.CAPTURES_UPDATE_MLDSA_SEED_FILE) {
+          run(helper, ["--sign-mldsa", process.env.CAPTURES_UPDATE_MLDSA_SEED_FILE, output]);
+        }
         run(helper, ["--verify", version, output, `${output}.sig`]);
         console.log(
           `Patch from ${base.version}: ${summary.size} of ${fullSize} bytes ` +
@@ -204,6 +207,7 @@ export function generate(target, version, directory, staging) {
       } catch (error) {
         rmSync(output, { force: true });
         rmSync(`${output}.sig`, { force: true });
+        rmSync(`${output}.mldsa65.sig`, { force: true });
         console.log(`::warning::No ${target} patch from ${base.version}: ${error.message}`);
       } finally {
         rmSync(scratch, { recursive: true, force: true });
