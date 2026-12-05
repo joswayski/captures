@@ -14,6 +14,7 @@ core-foundation = "0.10"
 core-graphics.workspace = true
 cpal = "0.16"
 hound = "3.5"
+ringbuf = "0.4.8"
 screencapturekit = { version = "=8.0.1", features = ["macos_15_0"] }
 
 [dev-dependencies]

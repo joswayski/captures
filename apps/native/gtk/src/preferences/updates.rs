@@ -153,8 +153,16 @@ impl Updates {
             }
             Some(None) if self.pulse.borrow().is_none() => {
                 bar.update_property(&[gtk::accessible::Property::ValueText("Installing")]);
-                *self.pulse.borrow_mut() = Some(bar.add_tick_callback(|bar, _| {
-                    bar.pulse();
+                let last_us = Cell::new(0_i64);
+                *self.pulse.borrow_mut() = Some(bar.add_tick_callback(move |bar, _| {
+                    if !bar.is_mapped() || !bar.settings().is_gtk_enable_animations() {
+                        return glib::ControlFlow::Continue;
+                    }
+                    let now = glib::monotonic_time();
+                    if now - last_us.get() >= 50_000 {
+                        last_us.set(now);
+                        bar.pulse();
+                    }
                     glib::ControlFlow::Continue
                 }));
             }

@@ -555,7 +555,7 @@ impl XcapRecordingSegment {
         let stop_on_disconnect = recorder.is_portal();
         // The portal stream is negotiated at no more than the recording rate.
         let source_matches_frame_rate = recorder.is_portal();
-        let capture_worker = {
+        let capture_worker = if matches!(encoder, VideoEncoder::Software(_)) {
             let stop_requested = stop_requested.clone();
             let warning = warning.clone();
             let latest_frame = latest_frame.clone();
@@ -573,13 +573,16 @@ impl XcapRecordingSegment {
                         source_matches_frame_rate,
                     );
                 }) {
-                Ok(worker) => worker,
+                Ok(worker) => Some(worker),
                 Err(error) => {
                     let _ = recorder.stop();
                     let _ = fs::remove_file(&output_path);
                     return Err(XcapRecordingError::Worker(error.to_string()));
                 }
             }
+        } else {
+            drop(receiver);
+            None
         };
         let video_started_at = Instant::now();
         let encoder_worker = {
@@ -614,7 +617,9 @@ impl XcapRecordingSegment {
                 Err(error) => {
                     let _ = recorder.stop();
                     stop_requested.store(true, Ordering::Release);
-                    let _ = capture_worker.join();
+                    if let Some(worker) = capture_worker {
+                        let _ = worker.join();
+                    }
                     let _ = fs::remove_file(&output_path);
                     return Err(XcapRecordingError::Worker(error.to_string()));
                 }
@@ -628,7 +633,9 @@ impl XcapRecordingSegment {
                 Err(error) => {
                     let _ = recorder.stop();
                     stop_requested.store(true, Ordering::Release);
-                    let _ = capture_worker.join();
+                    if let Some(worker) = capture_worker {
+                        let _ = worker.join();
+                    }
                     let _ = encoder_worker.join();
                     let _ = fs::remove_file(&output_path);
                     return Err(error);
@@ -645,7 +652,9 @@ impl XcapRecordingSegment {
                 Err(error) => {
                     let _ = recorder.stop();
                     stop_requested.store(true, Ordering::Release);
-                    let _ = capture_worker.join();
+                    if let Some(worker) = capture_worker {
+                        let _ = worker.join();
+                    }
                     let _ = encoder_worker.join();
                     if let Some(system_audio) = system_audio {
                         let _ = system_audio.discard();
@@ -659,7 +668,7 @@ impl XcapRecordingSegment {
         Ok(Self {
             recorder: Some(recorder),
             stop_requested,
-            capture_worker: Some(capture_worker),
+            capture_worker,
             encoder_worker: Some(encoder_worker),
             output_path,
             width,

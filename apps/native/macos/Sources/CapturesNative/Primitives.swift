@@ -465,6 +465,10 @@ final class ClosurePopUpButton: NSPopUpButton {
         }
     }
 
+    deinit {
+        if let listboxMonitor { NSEvent.removeMonitor(listboxMonitor) }
+    }
+
     func closeListbox() {
         if let listboxMonitor { NSEvent.removeMonitor(listboxMonitor) }
         listboxMonitor = nil

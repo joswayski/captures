@@ -104,6 +104,14 @@ pub fn resize_for_export(
     if image.width() == 0 || image.height() == 0 {
         return Err("Cannot resize an empty image.".into());
     }
+    if image.as_raw().chunks_exact(4).all(|pixel| pixel[3] == 255) {
+        return Ok(Cow::Owned(image::imageops::resize(
+            image,
+            width,
+            height,
+            image::imageops::FilterType::Lanczos3,
+        )));
+    }
     let premultiplied = image::Rgba32FImage::from_fn(image.width(), image.height(), |x, y| {
         let pixel = image.get_pixel(x, y);
         let alpha = f32::from(pixel[3]) / 255.;
@@ -143,6 +151,43 @@ pub fn encode_export(image: &RgbaImage, options: ExportOptions) -> Result<Vec<u8
         return encode_without_limit(image, options);
     };
 
+    let quality_ceiling = match options.quality {
+        ExportQuality::Compress => options.quality_value,
+        ExportQuality::Preserve | ExportQuality::Maximum => 100,
+    };
+
+    if options.format == ExportFormat::Jpeg {
+        // Composite onto white once and reuse across the preserve check and binary search.
+        let rgb = composite_onto_white(image);
+        let preserve = encode_jpeg(&rgb, 100)?;
+        if encoded_len(&preserve) <= maximum {
+            return Ok(preserve);
+        }
+        let maximum_quality = quality_ceiling.clamp(40, 100);
+        let minimum = encode_jpeg(&rgb, 40)?;
+        if encoded_len(&minimum) > maximum {
+            return Err(
+                "JPEG cannot meet the requested maximum at the supported quality range; reduce the output size or raise the limit"
+                    .to_owned(),
+            );
+        }
+
+        let mut best = minimum;
+        let mut low = 41_u8;
+        let mut high = maximum_quality;
+        while low <= high {
+            let quality = low + (high - low) / 2;
+            let candidate = encode_jpeg(&rgb, quality)?;
+            if encoded_len(&candidate) <= maximum {
+                best = candidate;
+                low = quality.saturating_add(1);
+            } else {
+                high = quality - 1;
+            }
+        }
+        return Ok(best);
+    }
+
     // Highest quality that still fits: start from an uncompressed/preserve
     // encode. A large cap must not keep a previous low-quality encode just
     // because it already fit.
@@ -160,38 +205,8 @@ pub fn encode_export(image: &RgbaImage, options: ExportOptions) -> Result<Vec<u8
         return Ok(preserve);
     }
 
-    let quality_ceiling = match options.quality {
-        ExportQuality::Compress => options.quality_value,
-        ExportQuality::Preserve | ExportQuality::Maximum => 100,
-    };
-
     match options.format {
-        ExportFormat::Jpeg => {
-            let rgb = composite_onto_white(image);
-            let maximum_quality = quality_ceiling.clamp(40, 100);
-            let minimum = encode_jpeg(&rgb, 40)?;
-            if encoded_len(&minimum) > maximum {
-                return Err(
-                    "JPEG cannot meet the requested maximum at the supported quality range; reduce the output size or raise the limit"
-                        .to_owned(),
-                );
-            }
-
-            let mut best = minimum;
-            let mut low = 41_u8;
-            let mut high = maximum_quality;
-            while low <= high {
-                let quality = low + (high - low) / 2;
-                let candidate = encode_jpeg(&rgb, quality)?;
-                if encoded_len(&candidate) <= maximum {
-                    best = candidate;
-                    low = quality.saturating_add(1);
-                } else {
-                    high = quality - 1;
-                }
-            }
-            Ok(best)
-        }
+        ExportFormat::Jpeg => unreachable!("handled above"),
         ExportFormat::Png => {
             let mut best: Option<Vec<u8>> = None;
             let mut cache = PngQuantizeCache::new(&PNG_MAXIMUM_COLOR_STEPS);

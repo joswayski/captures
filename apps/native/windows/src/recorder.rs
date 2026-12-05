@@ -449,10 +449,12 @@ impl Recorder {
         self.hud.error = self
             .errors
             .line(self.snapshot.as_ref().and_then(|s| s.error.as_deref()));
-        let announced = crate::hud_uia::announced(&self.hud);
-        self.ui_events
-            .extend(crate::hud_uia::diff(&self.announced, &announced));
-        self.announced = announced;
+        if self.announced.is_empty() || self.drawn.as_ref() != Some(&drawn(&self.hud)) {
+            let announced = crate::hud_uia::announced(&self.hud);
+            self.ui_events
+                .extend(crate::hud_uia::diff(&self.announced, &announced));
+            self.announced = announced;
+        }
     }
 
     fn render(&mut self) -> Result<()> {

@@ -183,13 +183,17 @@ fn segmented_indicator(buttons: &[&gtk::ToggleButton], tokens: &Rc<Tokens>) -> S
                 return;
             }
             slide.from.set(slide.shown.get());
-            slide.since_us.set(glib::monotonic_time());
+            let since = glib::monotonic_time().max(slide.since_us.get() + 1);
+            slide.since_us.set(since);
             area.queue_draw();
             let Some(tween) = tween else { return };
             let (slide, end) = (slide.clone(), tween.duration_ms);
             area.add_tick_callback(move |area, _| {
+                if slide.since_us.get() != since {
+                    return glib::ControlFlow::Break;
+                }
                 area.queue_draw();
-                let elapsed = (glib::monotonic_time() - slide.since_us.get()) as f64 / 1000.;
+                let elapsed = (glib::monotonic_time() - since) as f64 / 1000.;
                 if elapsed < end {
                     glib::ControlFlow::Continue
                 } else {

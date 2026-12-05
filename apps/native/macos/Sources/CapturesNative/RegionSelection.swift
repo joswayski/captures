@@ -317,21 +317,35 @@ final class RegionSelectionView: NSView {
     }
 
     private func update() {
-        window?.invalidateCursorRects(for: self)
+        let dragging = selection.mode != nil
+        if !dragging {
+            window?.invalidateCursorRects(for: self)
+        }
         marquee.update(selection.capturable ? selection.nsRect : nil, radius: 0, tokens: tokens,
             in: canvas.bounds)
         shade.update()
-        guidance.setSuppressed(selection.mode != nil)
-        captureButton.isEnabled = selection.capturable && selection.mode == nil
-        for (index, button) in aspectButtons.enumerated() {
-            button.selected = selection.aspect == RegionSelection.presets[index].1
-            button.setAccessibilityValue(button.selected ? 1 : 0)
-            button.needsDisplay = true
+        guidance.setSuppressed(dragging)
+        let canCapture = selection.capturable && !dragging
+        if captureButton.isEnabled != canCapture {
+            captureButton.isEnabled = canCapture
+            captureButton.needsDisplay = true
+        }
+        if !toolbar.isHidden {
+            for (index, button) in aspectButtons.enumerated() {
+                let selected = selection.aspect == RegionSelection.presets[index].1
+                if button.selected != selected {
+                    button.selected = selected
+                    button.setAccessibilityValue(selected ? 1 : 0)
+                    button.needsDisplay = true
+                }
+            }
         }
         dimensions.isHidden = !selection.capturable
         let text = "\(Int(selection.rect.width.rounded())) × \(Int(selection.rect.height.rounded()))"
-        dimensions.stringValue = text
-        dimensions.setAccessibilityLabel("Selected region \(text) logical pixels")
+        if dimensions.stringValue != text {
+            dimensions.stringValue = text
+            dimensions.setAccessibilityLabel("Selected region \(text) logical pixels")
+        }
         let labelWidth = dimensions.intrinsicContentSize.width + tokens.number("s-4") * 2
         // Shipping `.selection-dimensions`: left-aligned inside the 1.5 pt border,
         // 30 pt above the box, or `--s-3` inside it near the top of the screen.
@@ -339,7 +353,6 @@ final class RegionSelectionView: NSView {
         dimensions.frame = NSRect(x: min(max(0, selection.rect.x + border), bounds.width - labelWidth),
             y: selection.rect.y + border + (selection.rect.y < 30 ? tokens.number("s-3") : -30),
             width: labelWidth, height: tokens.number("h-xs"))
-        captureButton.needsDisplay = true
     }
 
     private var shadeShape: CaptureShadeView.Shape {

@@ -217,31 +217,38 @@ fn wrap(
                 }
                 continue;
             }
-            let mut pieces = Vec::new();
+            let mut pieces: Vec<String> = Vec::new();
             if advance(token, measure)? <= width {
-                pieces.push(token.to_owned());
-            } else {
-                let mut piece = String::new();
-                // The shipping implementation breaks oversized tokens by Unicode
-                // scalars, not bytes, UTF-16 code units or grapheme clusters.
-                for c in token.chars() {
-                    let next = format!("{piece}{c}");
-                    if !piece.is_empty() && advance(&next, measure)? > width {
-                        pieces.push(piece);
-                        piece = c.to_string();
-                    } else {
-                        piece = next;
-                    }
+                let prev_len = current.len();
+                current.push_str(token);
+                if prev_len > 0 && advance(&current, measure)? > width {
+                    current.truncate(prev_len);
+                    lines.push(current.trim_end_matches(whitespace).to_owned());
+                    current.clear();
+                    current.push_str(token);
                 }
-                pieces.push(piece);
+                continue;
             }
+            let mut piece = String::new();
+            // The shipping implementation breaks oversized tokens by Unicode
+            // scalars, not bytes, UTF-16 code units or grapheme clusters.
+            for c in token.chars() {
+                let prev_len = piece.len();
+                piece.push(c);
+                if prev_len > 0 && advance(&piece, measure)? > width {
+                    piece.truncate(prev_len);
+                    pieces.push(std::mem::take(&mut piece));
+                    piece.push(c);
+                }
+            }
+            pieces.push(piece);
             for piece in pieces {
-                let candidate = format!("{current}{piece}");
-                if !current.is_empty() && advance(&candidate, measure)? > width {
+                let prev_len = current.len();
+                current.push_str(&piece);
+                if prev_len > 0 && advance(&current, measure)? > width {
+                    current.truncate(prev_len);
                     lines.push(current.trim_end_matches(whitespace).to_owned());
                     current = piece;
-                } else {
-                    current = candidate;
                 }
             }
         }

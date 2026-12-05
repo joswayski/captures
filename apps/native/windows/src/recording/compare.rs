@@ -22,7 +22,7 @@ pub(super) struct Compare {
     pub dismissed: bool,
     pub split: f64,
     pub dragging: bool,
-    pub encoded: Option<Encoded>,
+    pub encoded_bytes: Option<u64>,
     bitmaps: Option<(ID2D1Bitmap1, ID2D1Bitmap1)>,
     error: Option<String>,
 }
@@ -36,7 +36,7 @@ impl Default for Compare {
             dismissed: false,
             split: ui_compare::DEFAULT_SPLIT,
             dragging: false,
-            encoded: None,
+            encoded_bytes: None,
             bitmaps: None,
             error: None,
         }
@@ -75,7 +75,7 @@ impl Recording {
         self.compare.due = None;
         self.compare.pending = false;
         self.compare.dragging = false;
-        self.compare.encoded = None;
+        self.compare.encoded_bytes = None;
         self.compare.bitmaps = None;
         self.compare.error = None;
         if !self.hwnd.is_invalid() {
@@ -171,7 +171,7 @@ impl Recording {
                 .bitmap(&self.g.dc)
                 .map_err(|e| e.to_string())?;
             self.compare.bitmaps = Some((before, after));
-            self.compare.encoded = Some(encoded);
+            self.compare.encoded_bytes = Some(encoded.bytes);
             Ok(())
         });
         if let Err(error) = result {
@@ -345,7 +345,7 @@ impl Recording {
             }
             let badges = ui_compare::badges(
                 self.presented.as_ref().map(|p| p.size_bytes),
-                self.compare.encoded.as_ref().map(|e| e.bytes),
+                self.compare.encoded_bytes,
                 self.compare.pending,
             );
             let pad = self.t.n("s-4");

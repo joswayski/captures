@@ -1491,7 +1491,7 @@ mod tests {
         assert!(!w.saving && w.error && w.status == ui::MAXIMUM_SIZE_ERROR);
         assert_eq!(cap(&w), Some(100_000));
         // No comparison can show a cap the draft no longer states.
-        assert!(!w.compare.pending && w.compare.encoded.is_none());
+        assert!(!w.compare.pending && w.compare.encoded_bytes.is_none());
 
         // A valid edit supersedes older comparisons; only the accepted cap shows.
         typed(&mut w, "2.5");
@@ -1511,12 +1511,12 @@ mod tests {
             })
         };
         w.apply_outcome(Outcome::Comparison(stale, encoded(100_000)));
-        assert!(w.compare.encoded.is_none());
+        assert!(w.compare.encoded_bytes.is_none());
         w.apply_outcome(Outcome::Comparison(
             w.compare.generation,
             encoded(2_500_000),
         ));
-        assert_eq!(w.compare.encoded.as_ref().map(|e| e.bytes), Some(2_500_000));
+        assert_eq!(w.compare.encoded_bytes, Some(2_500_000));
         assert!(w.enabled(Target::Save));
 
         // Leaving Maximum clears the cap; returning restores the kept draft.

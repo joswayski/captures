@@ -420,11 +420,10 @@ pub fn live_thumbnail(image: &RgbaImage) -> RgbaImage {
 pub fn encode_thumbnail_png(image: &RgbaImage) -> Result<Vec<u8>, Error> {
     if image.width() > 568 || image.height() > 320 {
         let scale = (568.0 / f64::from(image.width())).min(320.0 / f64::from(image.height()));
-        let output = image::imageops::resize(
+        let output = image::imageops::thumbnail(
             image,
             (f64::from(image.width()) * scale).round().max(1.0) as u32,
             (f64::from(image.height()) * scale).round().max(1.0) as u32,
-            image::imageops::FilterType::Triangle,
         );
         return encode_png(&output);
     }

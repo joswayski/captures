@@ -54,6 +54,10 @@ pub(crate) fn capture_display(x: i32, y: i32, width: u32, height: u32) -> Captur
             return Err(failed("GetDC"));
         }
         let memory = CreateCompatibleDC(Some(screen));
+        if memory.is_invalid() {
+            let _ = ReleaseDC(None, screen);
+            return Err(failed("CreateCompatibleDC"));
+        }
         let info = BITMAPINFO {
             bmiHeader: BITMAPINFOHEADER {
                 biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,

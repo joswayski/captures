@@ -17,6 +17,7 @@ thiserror.workspace = true
 captures-capture = { path = "../captures-capture" }
 cpal = "0.16"
 hound = "3.5"
+ringbuf = "0.4.8"
 xcap = { version = "0.9.6", features = ["wgc"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]

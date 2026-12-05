@@ -942,10 +942,13 @@ final class EditorCtaHalo: NSView {
 
     private func startPulseIfNeeded() {
         guard pulsing, haloTimer == nil, window != nil, !reducedMotion() else { return }
-        let timer = Timer(timeInterval: 1.0 / 60, repeats: true) { [weak self] _ in
-            guard let self, self.pulsing, self.window != nil, !self.reducedMotion() else {
-                self?.haloTimer?.invalidate(); self?.haloTimer = nil; return
+        let timer = Timer(timeInterval: 1.0 / 60, repeats: true) { [weak self] timer in
+            guard let self, self.pulsing, let window = self.window, !self.reducedMotion() else {
+                timer.invalidate()
+                self?.haloTimer = nil
+                return
             }
+            guard window.occlusionState.contains(.visible), !self.isHiddenOrHasHiddenAncestor else { return }
             self.needsDisplay = true
         }
         RunLoop.main.add(timer, forMode: .common)

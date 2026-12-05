@@ -825,9 +825,19 @@ struct EditorDecodedImage: Equatable {
 /// (shipping `prepared_drag_artifact_id`), so a capture dropped into an editor
 /// keeps its "In editor" presence. Main thread only.
 enum PreparedDrags {
+    private static let maxEntries = 256
     private static var artifacts: [String: String] = [:]
+    private static var order: [String] = []
     static func record(path: String, artifactID: String) {
-        artifacts[URL(fileURLWithPath: path).resolvingSymlinksInPath().path] = artifactID
+        let key = URL(fileURLWithPath: path).resolvingSymlinksInPath().path
+        if artifacts[key] == nil {
+            order.append(key)
+        }
+        artifacts[key] = artifactID
+        while order.count > maxEntries {
+            let evicted = order.removeFirst()
+            artifacts.removeValue(forKey: evicted)
+        }
     }
     static func artifactID(for url: URL) -> String? {
         artifacts[url.resolvingSymlinksInPath().path]

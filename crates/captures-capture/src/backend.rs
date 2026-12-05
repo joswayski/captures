@@ -69,16 +69,20 @@ impl XcapBackend {
             .collect()
     }
 
+    fn monitor_refresh_rate_hz(monitor: &Monitor) -> Option<f64> {
+        let rate = monitor.frequency().ok().map(f64::from);
+        #[cfg(target_os = "macos")]
+        if rate.is_none_or(|hz| hz < 1.0) {
+            return crate::macos::nominal_refresh_rate(monitor.id().ok()?);
+        }
+        rate.filter(|hz| *hz >= 1.0)
+    }
+
     /// The display's current refresh rate in Hz, or `None` when the platform
     /// reports none. Some macOS built-in panels report 0 Hz through the
     /// display mode; Core Video's nominal period covers those.
     pub fn refresh_rate_hz(&self, id: &str) -> Option<f64> {
-        let rate = Self::find_monitor(id).ok()?.frequency().ok().map(f64::from);
-        #[cfg(target_os = "macos")]
-        if rate.is_none_or(|hz| hz < 1.0) {
-            return crate::macos::nominal_refresh_rate(id.parse().ok()?);
-        }
-        rate.filter(|hz| *hz >= 1.0)
+        Self::monitor_refresh_rate_hz(&Self::find_monitor(id).ok()?)
     }
 
     /// The fastest refresh rate among the displays, for sources such as a
@@ -87,8 +91,7 @@ impl XcapBackend {
         Monitor::all()
             .ok()?
             .iter()
-            .filter_map(|monitor| monitor.id().ok())
-            .filter_map(|id| self.refresh_rate_hz(&id.to_string()))
+            .filter_map(Self::monitor_refresh_rate_hz)
             .reduce(f64::max)
     }
 
@@ -133,6 +136,23 @@ impl XcapBackend {
             .filter_map(crate::x11::MonitorRecord::read)
             .collect();
 
+        #[cfg(not(target_os = "linux"))]
+        let monitor_bounds: Vec<(u32, i32, i32, i32, i32)> = Monitor::all()
+            .ok()
+            .map(|list| {
+                list.iter()
+                    .filter_map(|monitor| {
+                        let id = monitor.id().ok()?;
+                        let mx = monitor.x().ok()?;
+                        let my = monitor.y().ok()?;
+                        let mw = i32::try_from(monitor.width().ok()?).ok()?;
+                        let mh = i32::try_from(monitor.height().ok()?).ok()?;
+                        Some((id, mx, my, mx.saturating_add(mw), my.saturating_add(mh)))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+
         #[cfg(target_os = "macos")]
         let native_windows = crate::macos::windows();
         #[cfg(target_os = "linux")]
@@ -172,17 +192,29 @@ impl XcapBackend {
                         i32::try_from(height).unwrap_or(i32::MAX),
                     );
                     let (right, bottom) = (x.saturating_add(w - 1), y.saturating_add(h - 1));
-                    [
+                    let probes = [
                         (x, y),
                         (x.saturating_add(w / 2), y.saturating_add(h / 2)),
                         (right, y),
                         (x, bottom),
                         (right, bottom),
-                    ]
-                    .into_iter()
-                    .find_map(|(px, py)| Monitor::from_point(px, py).ok())?
-                    .id()
-                    .ok()?
+                    ];
+                    if !monitor_bounds.is_empty() {
+                        probes.into_iter().find_map(|(px, py)| {
+                            monitor_bounds
+                                .iter()
+                                .find(|(_, mx, my, mr, mb)| {
+                                    px >= *mx && px < *mr && py >= *my && py < *mb
+                                })
+                                .map(|(id, ..)| *id)
+                        })?
+                    } else {
+                        probes
+                            .into_iter()
+                            .find_map(|(px, py)| Monitor::from_point(px, py).ok())?
+                            .id()
+                            .ok()?
+                    }
                 };
 
                 let fallback_z =

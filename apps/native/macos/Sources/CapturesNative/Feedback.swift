@@ -785,13 +785,24 @@ final class FeedbackController: NSObject, NSTextViewDelegate, NSTextFieldDelegat
         reviewExplanation.frame = NSRect(x: pad, y: y, width: inner, height: height(reviewExplanation, width: inner))
         y = reviewExplanation.frame.maxY + s("s-4")
         reviewSummaryScroll.frame = NSRect(x: pad, y: y, width: inner, height: Self.reviewSummaryMax)
-        let summaryWidth = reviewSummaryScroll.contentSize.width
+        reviewSummaryScroll.tile()
+        let contentWidth = reviewSummaryScroll.contentSize.width
+        let summaryWidth = contentWidth > 1 ? contentWidth : inner
         reviewSummary.frame = NSRect(x: 0, y: 0, width: summaryWidth, height: reviewSummary.frame.height)
         var summaryHeight: CGFloat = 0
         if let manager = reviewSummary.layoutManager, let container = reviewSummary.textContainer {
             container.containerSize = NSSize(width: summaryWidth, height: .greatestFiniteMagnitude)
             manager.ensureLayout(for: container)
             summaryHeight = ceil(manager.usedRect(for: container).height)
+        }
+        if summaryHeight <= 0, !reviewSummary.string.isEmpty {
+            let summaryFont = reviewSummary.font ?? .capturesMono(ofSize: s("text-sm"), weight: .regular)
+            let measureWidth = max(1, summaryWidth - 4)
+            let rect = (reviewSummary.string as NSString).boundingRect(
+                with: NSSize(width: measureWidth, height: .greatestFiniteMagnitude),
+                options: [.usesLineFragmentOrigin, .usesFontLeading],
+                attributes: [.font: summaryFont])
+            summaryHeight = ceil(rect.height)
         }
         let shown = min(summaryHeight, Self.reviewSummaryMax)
         reviewSummaryScroll.frame.size.height = shown

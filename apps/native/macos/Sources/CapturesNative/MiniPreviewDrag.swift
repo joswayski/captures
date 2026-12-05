@@ -186,11 +186,14 @@ final class MiniPreviewDragDemoView: NSView {
     private let metrics = captures_preview_drag_style_metrics_v1()
     private var cards: [CALayer] = []
     private var media = CALayer()
+    private var lastBlur: Double = 0
+    private var hasBlurFilter = false
     private let overlay: MiniPreviewDragOverlay
     private let ghost = CALayer()
     private var timer: Timer?
     /// Every tile loops in step.
     private static let epoch = CACurrentMediaTime()
+    private static let cachedScreenshots: [NSImage] = screenshots()
     var animates = true { didSet { updateTimer() } }
 
     init(frame: NSRect, style: UInt32, tokens: Tokens) {
@@ -201,7 +204,7 @@ final class MiniPreviewDragDemoView: NSView {
         wantsLayer = true
         layerUsesCoreImageFilters = true
         layer?.masksToBounds = true
-        let shots = Self.screenshots()
+        let shots = Self.cachedScreenshots
         for index in 0..<3 {
             let layer = CALayer()
             layer.bounds = card
@@ -211,10 +214,6 @@ final class MiniPreviewDragDemoView: NSView {
             let content = CALayer()
             content.frame = card; content.contents = shots[index]; content.contentsGravity = .resize
             if index == 1 {
-                if let blur = CIFilter(name: "CIGaussianBlur") {
-                    blur.setDefaults(); blur.setValue(0, forKey: kCIInputRadiusKey); blur.name = "blur"
-                    content.filters = [blur]
-                }
                 media = content
             }
             layer.addSublayer(content)
@@ -246,10 +245,11 @@ final class MiniPreviewDragDemoView: NSView {
         guard run != (timer != nil) else { return }
         timer?.invalidate(); timer = nil
         if run {
-            let timer = Timer(timeInterval: 1.0 / 60, repeats: true) { [weak self] _ in
+            let timer = Timer(timeInterval: 1.0 / 60, repeats: true) { [weak self] timer in
+                guard let self else { timer.invalidate(); return }
                 // Skip covered windows and tiles scrolled out of view; the
                 // shared epoch puts the next visible frame at the right pose.
-                guard let self, self.window?.occlusionState.contains(.visible) == true,
+                guard self.window?.occlusionState.contains(.visible) == true,
                       !self.isHiddenOrHasHiddenAncestor, !self.visibleRect.isEmpty else { return }
                 self.render()
             }
@@ -278,7 +278,16 @@ final class MiniPreviewDragDemoView: NSView {
         middle.borderWidth = 0.5 * CGFloat(p.chrome_opacity)
         media.opacity = Float(p.media_opacity)
         media.transform = CATransform3DMakeScale(CGFloat(p.media_scale), CGFloat(p.media_scale), 1)
-        media.setValue(p.media_blur, forKeyPath: "filters.blur.inputRadius")
+        if p.media_blur != lastBlur {
+            if p.media_blur > 0, !hasBlurFilter, let blur = CIFilter(name: "CIGaussianBlur") {
+                blur.setDefaults(); blur.setValue(p.media_blur, forKey: kCIInputRadiusKey); blur.name = "blur"
+                media.filters = [blur]
+                hasBlurFilter = true
+            } else if hasBlurFilter {
+                media.setValue(p.media_blur, forKeyPath: "filters.blur.inputRadius")
+            }
+            lastBlur = p.media_blur
+        }
         overlay.apply(p)
         // The glyph keeps a legible size on the small card.
         overlay.sublayers?.last?.transform = CATransform3DMakeScale(0.4 * CGFloat(p.glyph_scale),

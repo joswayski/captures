@@ -162,7 +162,7 @@ pub fn save_with_fonts(
         for (id, bytes) in &fonts.files {
             total_bytes += bytes.len();
             let path = fonts_dir.join(format!("{id}.font"));
-            if path.exists() && read_font(&path, MAX_TOTAL_BYTES)?.as_slice() != bytes.as_ref() {
+            if path.exists() && !file_matches_bytes(&path, bytes.as_ref())? {
                 return Err(Error::Invalid(
                     "A draft font ID cannot change its bytes.".into(),
                 ));
@@ -309,6 +309,26 @@ pub fn load(
         updated_at_ms: manifest.updated_at_ms,
         fonts,
     }))
+}
+
+fn file_matches_bytes(path: &Path, expected: &[u8]) -> Result<bool, Error> {
+    let mut file = fs::File::open(path)?;
+    if file.metadata()?.len() != expected.len() as u64 {
+        return Ok(false);
+    }
+    let mut chunk = [0_u8; 8192];
+    let mut offset = 0;
+    loop {
+        let read = file.read(&mut chunk)?;
+        if read == 0 {
+            return Ok(offset == expected.len());
+        }
+        let end = offset + read;
+        if end > expected.len() || chunk[..read] != expected[offset..end] {
+            return Ok(false);
+        }
+        offset = end;
+    }
 }
 
 fn read_font(path: &Path, budget: usize) -> Result<Vec<u8>, Error> {

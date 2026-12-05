@@ -290,12 +290,7 @@ fn direct_image_thumbnail(
     let scale = (f64::from(THUMBNAIL_SIZE) / f64::from(width.max(height))).min(1.);
     let target = |side: u32| ((f64::from(side) * scale).round() as u32).max(1);
     Some(if scale < 1. {
-        image::imageops::resize(
-            oriented.as_ref(),
-            target(width),
-            target(height),
-            image::imageops::FilterType::Triangle,
-        )
+        image::imageops::thumbnail(oriented.as_ref(), target(width), target(height))
     } else {
         (*oriented).clone()
     })
@@ -364,12 +359,7 @@ fn render_thumbnail(
     let scale = (f64::from(THUMBNAIL_SIZE) / f64::from(width.max(height))).min(1.);
     let target = |side: u32| ((f64::from(side) * scale).round() as u32).max(1);
     Some(if scale < 1. {
-        image::imageops::resize(
-            &frame,
-            target(width),
-            target(height),
-            image::imageops::FilterType::Triangle,
-        )
+        image::imageops::thumbnail(&frame, target(width), target(height))
     } else {
         frame
     })

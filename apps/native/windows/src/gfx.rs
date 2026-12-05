@@ -1372,6 +1372,15 @@ pub fn shadow(
     for layer in layers.iter().rev() {
         let steps = (layer.blur.ceil() as usize).clamp(1, 8);
         let [cr, cg, cb, ca] = layer.color;
+        let b = brush(
+            dc,
+            D2D1_COLOR_F {
+                r: cr,
+                g: cg,
+                b: cb,
+                a: ca / steps as f32,
+            },
+        )?;
         for step in 0..steps {
             // Outsets from -blur/2 to +blur/2 accumulate a linear falloff.
             let d = layer.spread + layer.blur * ((step as f32 + 0.5) / steps as f32 - 0.5);
@@ -1381,17 +1390,7 @@ pub fn shadow(
                 r.right + layer.x + d,
                 r.bottom + layer.y + d,
             );
-            fill_round(
-                dc,
-                band,
-                (radius + d).max(0.),
-                D2D1_COLOR_F {
-                    r: cr,
-                    g: cg,
-                    b: cb,
-                    a: ca / steps as f32,
-                },
-            )?;
+            unsafe { dc.FillRoundedRectangle(&rounded(band, (radius + d).max(0.)), &b) };
         }
     }
     Ok(())
@@ -1586,17 +1585,30 @@ pub fn text_shadow(
     blur: f32,
     alpha: f32,
 ) -> Result<()> {
-    let color = D2D1_COLOR_F {
-        r: 0.,
-        g: 0.,
-        b: 0.,
-        a: alpha / 8.,
-    };
+    let b = brush(
+        dc,
+        D2D1_COLOR_F {
+            r: 0.,
+            g: 0.,
+            b: 0.,
+            a: alpha / 8.,
+        },
+    )?;
     for radius in [blur / 6., blur / 3.] {
         for step in 0..8 {
             let angle = step as f32 * std::f32::consts::FRAC_PI_4;
             let (dx, dy) = (radius * angle.cos(), radius * angle.sin());
-            text(dc, layout, x + dx, y + dy, color)?;
+            unsafe {
+                dc.DrawTextLayout(
+                    Vector2 {
+                        X: x + dx,
+                        Y: y + dy,
+                    },
+                    &layout.layout,
+                    &b,
+                    D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
+                )
+            };
         }
     }
     Ok(())

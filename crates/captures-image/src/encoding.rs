@@ -47,13 +47,19 @@ pub fn encode_webp(image: &RgbaImage, quality: Option<u8>) -> Result<Vec<u8>, St
 pub fn composite_onto_white(image: &RgbaImage) -> RgbImage {
     let mut output = RgbImage::new(image.width(), image.height());
     for (pixel, destination) in image.pixels().zip(output.pixels_mut()) {
-        let alpha = u16::from(pixel[3]);
-        let inverse = 255 - alpha;
-        *destination = Rgb([
-            ((u16::from(pixel[0]) * alpha + 255 * inverse) / 255) as u8,
-            ((u16::from(pixel[1]) * alpha + 255 * inverse) / 255) as u8,
-            ((u16::from(pixel[2]) * alpha + 255 * inverse) / 255) as u8,
-        ]);
+        *destination = match pixel[3] {
+            255 => Rgb([pixel[0], pixel[1], pixel[2]]),
+            0 => Rgb([255, 255, 255]),
+            a => {
+                let alpha = u16::from(a);
+                let inverse = 255 - alpha;
+                Rgb([
+                    ((u16::from(pixel[0]) * alpha + 255 * inverse) / 255) as u8,
+                    ((u16::from(pixel[1]) * alpha + 255 * inverse) / 255) as u8,
+                    ((u16::from(pixel[2]) * alpha + 255 * inverse) / 255) as u8,
+                ])
+            }
+        };
     }
     output
 }

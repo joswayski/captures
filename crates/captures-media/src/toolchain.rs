@@ -2953,10 +2953,8 @@ fn run_command(
             ));
         }
     };
-    let stderr_reader = thread::spawn(move || {
-        let mut bytes = Vec::new();
-        stderr.read_to_end(&mut bytes).map(|_| bytes)
-    });
+    let stderr_reader =
+        thread::spawn(move || read_bounded_diagnostics(&mut stderr, PLAYBACK_MAX_DIAGNOSTIC_BYTES));
     let mut exit_poll = ExitPoll::default();
     loop {
         if cancel.is_cancelled() {

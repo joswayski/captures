@@ -2139,7 +2139,9 @@ final class UnifiedCaptureSelectionView: NSView {
         }
         selectionLabel.setAccessibilityLabel(label)
         updateSelectionLayers(); shade.update()
-        canvas.discardCursorRects(); canvas.resetCursorRects()
+        if !(target == .region && region.mode != nil) {
+            canvas.discardCursorRects(); canvas.resetCursorRects()
+        }
     }
 
     /// Shipping Full screen identity: display name, then W × H and Record FPS.

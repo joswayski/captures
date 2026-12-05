@@ -145,7 +145,10 @@ final class SharingModel {
             uploading = command.string("operation") == "upload"
             applyingSettings = uploading || (command.string("operation") == "configure" && command["enabled"] as? Bool == true)
             timer?.invalidate()
-            let timer = Timer(timeInterval: 0.1, repeats: true) { [weak self] _ in self?.poll() }
+            let timer = Timer(timeInterval: 0.1, repeats: true) { [weak self] timer in
+                guard let self else { timer.invalidate(); return }
+                self.poll()
+            }
             self.timer = timer
             RunLoop.main.add(timer, forMode: .common)
             didChange?()

@@ -322,6 +322,9 @@ impl Drop for FfmpegH264Writer {
             let _ = self.child.kill();
             let _ = writer.join();
             let _ = self.child.wait();
+            if let Some(stderr) = self.stderr.take() {
+                let _ = stderr.join();
+            }
             let _ = fs::remove_file(&self.output_path);
         }
     }

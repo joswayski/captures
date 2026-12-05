@@ -442,19 +442,24 @@ pub fn gif_export_attempts(
     initial_fps: u16,
     initial_width: u32,
 ) -> Vec<GifExportAttempt> {
-    let colors = [initial_colors.clamp(64, 256), 128, 96, 64];
-    let frames = [initial_fps.clamp(8, 30), 12, 10, 8];
-    let widths = [initial_width.max(320), 640, 480, 320];
+    let clamped_colors = initial_colors.clamp(64, 256);
+    let clamped_fps = initial_fps.clamp(8, 30);
+    let clamped_width = initial_width.max(320);
+    let colors = [clamped_colors, 128, 96, 64];
+    let frames = [clamped_fps, 12, 10, 8];
+    let widths = [clamped_width, 640, 480, 320];
     let mut attempts = Vec::new();
     for max_colors in colors {
+        let max_colors = max_colors.min(clamped_colors);
         for frames_per_second in frames {
+            let frames_per_second = frames_per_second.min(clamped_fps);
             for max_width in widths {
                 let attempt = GifExportAttempt {
                     max_colors,
                     frames_per_second,
-                    max_width: max_width.min(initial_width.max(320)),
+                    max_width: max_width.min(clamped_width),
                 };
-                if attempts.last() != Some(&attempt) {
+                if !attempts.contains(&attempt) {
                     attempts.push(attempt);
                 }
             }
@@ -720,6 +725,22 @@ mod tests {
                 max_width: 320,
             })
         );
+    }
+
+    #[test]
+    fn gif_attempts_deduplicate_and_never_exceed_initial_limits() {
+        for (colors, fps, width) in [(128, 12, 640), (96, 10, 480), (64, 8, 320)] {
+            let attempts = gif_export_attempts(colors, fps, width);
+            for (index, attempt) in attempts.iter().enumerate() {
+                assert!(attempt.max_colors <= colors);
+                assert!(attempt.frames_per_second <= fps);
+                assert!(attempt.max_width <= width);
+                assert!(
+                    !attempts[..index].contains(attempt),
+                    "duplicate attempt {attempt:?}"
+                );
+            }
+        }
     }
 
     #[test]

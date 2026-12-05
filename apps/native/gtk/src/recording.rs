@@ -1469,7 +1469,7 @@ impl State {
                 self.notify(&error, true);
             }
             Outcome::SourceFrame(revision, frame) => {
-                *self.source_frame.borrow_mut() = Some((revision, texture_of(&frame)));
+                *self.source_frame.borrow_mut() = Some((revision, shared_texture_of(frame)));
                 self.sync_crop_handles();
                 self.w.preview.queue_draw();
             }
@@ -1496,8 +1496,8 @@ impl State {
                     let current = self.presented.borrow().as_ref().map(|p| p.revision);
                     match result {
                         Ok((revision, before, after)) if Some(revision) == current => {
-                            *self.compare_before.borrow_mut() = Some(texture_of(&before));
-                            *self.compare.texture.borrow_mut() = Some(texture_of(&after));
+                            *self.compare_before.borrow_mut() = Some(shared_texture_of(before));
+                            *self.compare.texture.borrow_mut() = Some(shared_texture_of(after));
                             self.compare_revision.set(Some(revision));
                         }
                         Ok(_) => {}
@@ -1572,7 +1572,7 @@ impl State {
             .as_ref()
             .is_none_or(|old| old.revision != presented.revision);
         if changed && self.playing.borrow().is_none() {
-            *self.frame.borrow_mut() = Some(texture_of(&presented.frame));
+            *self.frame.borrow_mut() = Some(shared_texture_of(Arc::clone(&presented.frame)));
             self.w.preview.queue_draw();
             self.fit_preview();
         }

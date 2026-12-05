@@ -75,14 +75,16 @@ pub struct TextRenderer {
     platform: PlatformFonts,
     /// Supplied plus platform faces, built the first time a line needs it.
     platform_fonts: Option<FontSystem>,
-    /// [`TextRenderer::measure_line`] results. Wrapping measures every word
-    /// and candidate line of every text layer on each editor frame, and the
-    /// faces never change after construction, so an advance never changes.
-    measured: HashMap<MeasureKey, f32>,
+    /// [`TextRenderer::measure_line`] results grouped by style so cache hits
+    /// look up `&str` without allocating. Wrapping measures every word and
+    /// candidate line of every text layer on each editor frame, and the faces
+    /// never change after construction, so an advance never changes.
+    measured: Vec<(MeasureStyleKey, HashMap<String, f32>)>,
+    measured_count: usize,
 }
 
-/// Text, family, size bits, bold, italic: everything an advance depends on.
-type MeasureKey = (String, String, u32, bool, bool);
+/// Family, size bits, bold, italic: everything besides the text an advance depends on.
+type MeasureStyleKey = (String, u32, bool, bool);
 
 /// Bounds the measurement cache; it is cleared, not evicted, when full.
 const MAX_MEASURED: usize = 8192;
@@ -178,7 +180,8 @@ impl TextRenderer {
             raster: SwashCache::new(),
             platform,
             platform_fonts: None,
-            measured: HashMap::new(),
+            measured: Vec::new(),
+            measured_count: 0,
         })
     }
 
@@ -250,22 +253,46 @@ impl TextRenderer {
     /// Shape without allocating glyph bitmaps; wrapping measures many candidate lines.
     /// Advances may exceed the raster extent limit so callers can break long tokens.
     pub fn measure_line(&mut self, text: &str, style: &TextStyle<'_>) -> Result<f32, String> {
-        let key = (
-            text.to_owned(),
-            style.family.to_owned(),
-            style.size.to_bits(),
-            style.bold,
-            style.italic,
-        );
-        if let Some(advance) = self.measured.get(&key) {
-            return Ok(*advance);
+        let size_bits = style.size.to_bits();
+        if let Some((_, bucket)) = self
+            .measured
+            .iter()
+            .find(|((family, bits, bold, italic), _)| {
+                family == style.family
+                    && *bits == size_bits
+                    && *bold == style.bold
+                    && *italic == style.italic
+            })
+            && let Some(&advance) = bucket.get(text)
+        {
+            return Ok(advance);
         }
         let (buffer, _) = self.shape_line(text, style)?;
         let advance = buffer.layout_runs().next().expect("validated line").line_w;
-        if self.measured.len() >= MAX_MEASURED {
+        if self.measured_count >= MAX_MEASURED {
             self.measured.clear();
+            self.measured_count = 0;
         }
-        self.measured.insert(key, advance);
+        let bucket = if let Some((_, bucket)) =
+            self.measured
+                .iter_mut()
+                .find(|((family, bits, bold, italic), _)| {
+                    family == style.family
+                        && *bits == size_bits
+                        && *bold == style.bold
+                        && *italic == style.italic
+                }) {
+            bucket
+        } else {
+            self.measured.push((
+                (style.family.to_owned(), size_bits, style.bold, style.italic),
+                HashMap::new(),
+            ));
+            &mut self.measured.last_mut().expect("just pushed").1
+        };
+        if bucket.insert(text.to_owned(), advance).is_none() {
+            self.measured_count += 1;
+        }
         Ok(advance)
     }
 
@@ -463,15 +490,22 @@ impl TextRenderer {
                 for column in 0..image.placement.width {
                     let index = (row * image.placement.width + column) as usize;
                     let mut rgba = match image.content {
-                        SwashContent::Mask => [
-                            style.color[0],
-                            style.color[1],
-                            style.color[2],
-                            image.data[index],
-                        ],
-                        SwashContent::Color => image.data[index * 4..index * 4 + 4]
-                            .try_into()
-                            .expect("RGBA glyph"),
+                        SwashContent::Mask => {
+                            let coverage = image.data[index];
+                            if coverage == 0 {
+                                continue;
+                            }
+                            [style.color[0], style.color[1], style.color[2], coverage]
+                        }
+                        SwashContent::Color => {
+                            let color: [u8; 4] = image.data[index * 4..index * 4 + 4]
+                                .try_into()
+                                .expect("RGBA glyph");
+                            if color[3] == 0 {
+                                continue;
+                            }
+                            color
+                        }
                         SwashContent::SubpixelMask => unreachable!("rejected above"),
                     };
                     // Swash COLR layers are flattened into premultiplied color;

@@ -1614,10 +1614,11 @@ impl Pile {
             self.queue_draw();
             return;
         }
-        imp.sparkle_since.set(Some(self.now_ms()));
-        self.add_tick_callback(|pile, _| {
-            pile.queue_draw();
-            if pile.imp().sparkle_since.get().is_some() {
+        let started = self.now_ms();
+        imp.sparkle_since.set(Some(started));
+        self.add_tick_callback(move |pile, _| {
+            if pile.imp().sparkle_since.get() == Some(started) {
+                pile.queue_draw();
                 glib::ControlFlow::Continue
             } else {
                 glib::ControlFlow::Break

@@ -1038,11 +1038,16 @@ impl UpdateNotice {
                             id.remove();
                         }
                     } else if live.pulse.is_none() {
-                        live.pulse = Some(bar.add_tick_callback(|bar, _| {
+                        let last_us = Cell::new(0_i64);
+                        live.pulse = Some(bar.add_tick_callback(move |bar, _| {
                             if !bar.is_mapped() || !bar.settings().is_gtk_enable_animations() {
                                 return glib::ControlFlow::Continue;
                             }
-                            bar.pulse();
+                            let now = glib::monotonic_time();
+                            if now - last_us.get() >= 50_000 {
+                                last_us.set(now);
+                                bar.pulse();
+                            }
                             glib::ControlFlow::Continue
                         }));
                     }
@@ -1260,11 +1265,16 @@ impl UpdateNotice {
             bar.update_property(&[gtk::accessible::Property::Label("Downloading update")]);
             set_progress(&bar, download);
             if download.percent.is_none() && bar.settings().is_gtk_enable_animations() {
-                live.pulse = Some(bar.add_tick_callback(|bar, _| {
+                let last_us = Cell::new(0_i64);
+                live.pulse = Some(bar.add_tick_callback(move |bar, _| {
                     if !bar.is_mapped() || !bar.settings().is_gtk_enable_animations() {
                         return glib::ControlFlow::Continue;
                     }
-                    bar.pulse();
+                    let now = glib::monotonic_time();
+                    if now - last_us.get() >= 50_000 {
+                        last_us.set(now);
+                        bar.pulse();
+                    }
                     glib::ControlFlow::Continue
                 }));
             }

@@ -506,6 +506,17 @@ final class LiveCaptureController: NSObject {
             name: NSApplication.didChangeScreenParametersNotification, object: nil)
     }
 
+    deinit {
+        NotificationCenter.default.removeObserver(self)
+        recoveryDiscardTimer?.invalidate()
+        countdownTimer?.invalidate()
+        recordingHiddenNoticeTimer?.invalidate()
+        recordingPollTimer?.invalidate()
+        recordingScreenshotTimer?.invalidate()
+        confirmDeleteTimer?.invalidate()
+        confirmDeleteAllTimer?.invalidate()
+    }
+
     /// The History error card's message, when it is showing one.
     var historyError: String? { statusAlert ? status.stringValue : nil }
 
@@ -1748,7 +1759,11 @@ final class LiveCaptureController: NSObject {
                 }
                 let tick: () -> Void = { [weak self] in self?.tickCountdown(display: display, preferences: preferences, generation: generation.uint64Value) }
                 // Cancellation must still poll while AppKit tracks a drag/control.
-                let timer = Timer(timeInterval: 0.1, repeats: true) { _ in tick() }
+                self.countdownTimer?.invalidate()
+                let timer = Timer(timeInterval: 0.1, repeats: true) { [weak self] timer in
+                    guard self != nil else { timer.invalidate(); return }
+                    tick()
+                }
                 self.countdownTimer = timer; RunLoop.main.add(timer, forMode: .common)
                 tick()
                 if kind == .region {
@@ -1827,7 +1842,11 @@ final class LiveCaptureController: NSObject {
                     self.tickCountdown(display: display, preferences: preferences,
                         generation: generation.uint64Value)
                 }
-                let timer = Timer(timeInterval: 0.1, repeats: true) { _ in tick() }
+                self.countdownTimer?.invalidate()
+                let timer = Timer(timeInterval: 0.1, repeats: true) { [weak self] timer in
+                    guard self != nil else { timer.invalidate(); return }
+                    tick()
+                }
                 self.countdownTimer = timer
                 RunLoop.main.add(timer, forMode: .common)
                 self.prepareUnified(display: display, preferences: preferences,
@@ -2588,8 +2607,10 @@ final class LiveCaptureController: NSObject {
 
     /// Polls the child flow so Escape cancels while AppKit tracks a drag.
     private func startRecordingSelectorTimer(_ shot: RecordingSelectorShot, generation: UInt64) {
-        let timer = Timer(timeInterval: 0.1, repeats: true) { [weak self] _ in
-            self?.tickRecordingScreenshot(display: shot.display, preferences: shot.preferences,
+        recordingScreenshotTimer?.invalidate()
+        let timer = Timer(timeInterval: 0.1, repeats: true) { [weak self] timer in
+            guard let self else { timer.invalidate(); return }
+            self.tickRecordingScreenshot(display: shot.display, preferences: shot.preferences,
                 generation: generation)
         }
         recordingScreenshotTimer = timer
@@ -2853,8 +2874,10 @@ final class LiveCaptureController: NSObject {
                 countdown.orderFrontRegardless()
             }
             // Cancellation must still poll while AppKit tracks a drag/control.
-            let timer = Timer(timeInterval: 0.1, repeats: true) { [weak self] _ in
-                self?.tickRecordingDisplayScreenshot(generation: generation)
+            recordingScreenshotTimer?.invalidate()
+            let timer = Timer(timeInterval: 0.1, repeats: true) { [weak self] timer in
+                guard let self else { timer.invalidate(); return }
+                self.tickRecordingDisplayScreenshot(generation: generation)
             }
             recordingScreenshotTimer = timer
             RunLoop.main.add(timer, forMode: .common)
@@ -3234,7 +3257,11 @@ final class LiveCaptureController: NSObject {
                     self?.tickCountdown(display: display, preferences: preferences,
                         generation: generation)
                 }
-                let timer = Timer(timeInterval: 0.1, repeats: true) { _ in tick() }
+                self.countdownTimer?.invalidate()
+                let timer = Timer(timeInterval: 0.1, repeats: true) { [weak self] timer in
+                    guard self != nil else { timer.invalidate(); return }
+                    tick()
+                }
                 self.countdownTimer = timer; RunLoop.main.add(timer, forMode: .common)
                 self.recordingLifecycle.end()
                 self.status.stringValue = snapshot.warning

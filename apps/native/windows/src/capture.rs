@@ -3054,6 +3054,7 @@ struct Overlay {
     surface: IDCompositionSurface,
     /// Microphones enumerating off the UI thread.
     microphones: Option<Receiver<Vec<(String, String)>>>,
+    frame_timer: bool,
 }
 
 /// Enumerate microphones once the menu first shows Record (shipping
@@ -3539,6 +3540,7 @@ impl Capture {
                 _visual: visual,
                 surface,
                 microphones,
+                frame_timer: false,
             };
             load_microphones(&mut overlay, &self.wake);
             overlay.render(&self.tokens)?;
@@ -4068,11 +4070,15 @@ impl Overlay {
             menu.paint(dc, g, t, frozen.as_ref())
         })?;
         // Repaint at about 60 fps only while a motion runs.
+        let animating = menu.animating(t);
         unsafe {
-            if menu.animating(t) {
-                SetTimer(Some(self.hwnd), FRAME_TIMER, 16, None);
-            } else {
-                let _ = KillTimer(Some(self.hwnd), FRAME_TIMER);
+            if animating != self.frame_timer {
+                if animating {
+                    SetTimer(Some(self.hwnd), FRAME_TIMER, 16, None);
+                } else {
+                    let _ = KillTimer(Some(self.hwnd), FRAME_TIMER);
+                }
+                self.frame_timer = animating;
             }
             g.dcomp.as_ref().ok_or_else(Error::empty)?.Commit()
         }

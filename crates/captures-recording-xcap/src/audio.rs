@@ -5,7 +5,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicU32, Ordering},
+        atomic::{AtomicBool, AtomicU32, Ordering},
         mpsc,
     },
     thread,
@@ -17,6 +17,10 @@ use cpal::{
     FromSample, I24, Sample, SampleFormat, SizedSample, Stream,
     traits::{DeviceTrait, HostTrait, StreamTrait},
 };
+use ringbuf::{
+    HeapCons, HeapProd, HeapRb,
+    traits::{Consumer, Producer, Split},
+};
 
 use crate::{XcapRecordingError, XcapRecordingResult};
 
@@ -25,6 +29,8 @@ use crate::system_audio_linux::PipeWireSystemAudioSegment;
 
 const DEVICE_ID_PREFIX: &str = "microphone:";
 const AUDIO_READY_TIMEOUT: Duration = Duration::from_secs(5);
+const AUDIO_DRAIN_INTERVAL: Duration = Duration::from_millis(20);
+const AUDIO_WRITER_BUFFER_BYTES: usize = 64 * 1024;
 
 type Writer = hound::WavWriter<BufWriter<File>>;
 pub(crate) type WriterHandle = Arc<Mutex<Option<Writer>>>;
@@ -155,6 +161,7 @@ struct CpalAudioSegment {
     path: PathBuf,
     offset_ms: i64,
     failure: Arc<Mutex<Option<String>>>,
+    has_failure: Arc<AtomicBool>,
     level_bits: Arc<AtomicU32>,
 }
 
@@ -170,6 +177,8 @@ impl CpalAudioSegment {
         let thread_path = path.clone();
         let failure = Arc::new(Mutex::new(None));
         let thread_failure = failure.clone();
+        let has_failure = Arc::new(AtomicBool::new(false));
+        let thread_has_failure = has_failure.clone();
         let level_bits = Arc::new(AtomicU32::new(0));
         let thread_level = level_bits.clone();
         let (control, control_receiver) = mpsc::channel();
@@ -181,6 +190,7 @@ impl CpalAudioSegment {
                     source,
                     &thread_path,
                     thread_failure,
+                    thread_has_failure,
                     thread_level,
                     control_receiver,
                     ready_sender,
@@ -194,6 +204,7 @@ impl CpalAudioSegment {
                 path,
                 offset_ms: elapsed_milliseconds(video_started_at),
                 failure,
+                has_failure,
                 level_bits,
             }),
             Ok(Err(message)) => {
@@ -218,7 +229,7 @@ impl CpalAudioSegment {
     }
 
     fn level(&self) -> f32 {
-        if self.warning().is_some() {
+        if self.has_failure.load(Ordering::Acquire) {
             0.0
         } else {
             f32::from_bits(self.level_bits.load(Ordering::Acquire))
@@ -267,12 +278,13 @@ fn run_cpal_audio(
     source: CpalSource,
     path: &Path,
     failure: Arc<Mutex<Option<String>>>,
+    has_failure: Arc<AtomicBool>,
     level_bits: Arc<AtomicU32>,
     control: mpsc::Receiver<()>,
     ready: mpsc::SyncSender<Result<(), String>>,
 ) -> XcapRecordingResult<()> {
-    let initialized = initialize_cpal_stream(&source, path, &failure, &level_bits);
-    let (stream, writer) = match initialized {
+    let initialized = initialize_cpal_stream(&source, path, &failure, &has_failure, &level_bits);
+    let (stream, mut writer, mut consumer) = match initialized {
         Ok(initialized) => {
             let _ = ready.send(Ok(()));
             initialized
@@ -282,18 +294,95 @@ fn run_cpal_audio(
             return Err(error);
         }
     };
-    let _ = control.recv();
+    let label = source.label();
+    let other_audio = source.other_audio();
+    let mut last_checkpoint = Instant::now();
+    let mut batch = [0.0_f32; 4096];
+    let mut write_failed = false;
+    loop {
+        match control.recv_timeout(AUDIO_DRAIN_INTERVAL) {
+            Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+        }
+        drain_samples(
+            &mut consumer,
+            &mut writer,
+            &mut batch,
+            &mut write_failed,
+            &failure,
+            &has_failure,
+            label,
+            other_audio,
+        );
+        if !write_failed && last_checkpoint.elapsed() >= Duration::from_secs(1) {
+            if let Err(error) = writer.flush() {
+                record_failure(
+                    &failure,
+                    &has_failure,
+                    format!(
+                        "{label} recovery data could not be checkpointed. {other_audio} ({error})."
+                    ),
+                );
+                write_failed = true;
+            }
+            last_checkpoint = Instant::now();
+        }
+    }
     drop(stream);
     level_bits.store(0, Ordering::Release);
-    finalize_writer(&writer)
+    drain_samples(
+        &mut consumer,
+        &mut writer,
+        &mut batch,
+        &mut write_failed,
+        &failure,
+        &has_failure,
+        label,
+        other_audio,
+    );
+    writer.finalize().map_err(audio_error)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn drain_samples(
+    consumer: &mut HeapCons<f32>,
+    writer: &mut Writer,
+    batch: &mut [f32],
+    write_failed: &mut bool,
+    failure: &Arc<Mutex<Option<String>>>,
+    has_failure: &Arc<AtomicBool>,
+    label: &str,
+    other_audio: &str,
+) {
+    loop {
+        let count = consumer.pop_slice(batch);
+        if count == 0 {
+            break;
+        }
+        if *write_failed {
+            continue;
+        }
+        for &sample in &batch[..count] {
+            if let Err(error) = writer.write_sample(sample) {
+                record_failure(
+                    failure,
+                    has_failure,
+                    format!("{label} could not be written. {other_audio} ({error})."),
+                );
+                *write_failed = true;
+                break;
+            }
+        }
+    }
 }
 
 fn initialize_cpal_stream(
     source: &CpalSource,
     path: &Path,
     failure: &Arc<Mutex<Option<String>>>,
+    has_failure: &Arc<AtomicBool>,
     level_bits: &Arc<AtomicU32>,
-) -> XcapRecordingResult<(Stream, WriterHandle)> {
+) -> XcapRecordingResult<(Stream, Writer, HeapCons<f32>)> {
     let host = cpal::default_host();
     let device = match source {
         CpalSource::Microphone(Some(expected_name)) => host
@@ -313,66 +402,137 @@ fn initialize_cpal_stream(
         CpalSource::SystemAudio => device.default_output_config(),
     }
     .map_err(audio_error)?;
-    let writer = Arc::new(Mutex::new(Some(
-        hound::WavWriter::create(
-            path,
-            hound::WavSpec {
-                channels: config.channels(),
-                sample_rate: config.sample_rate().0,
-                bits_per_sample: 32,
-                sample_format: hound::SampleFormat::Float,
-            },
-        )
-        .map_err(audio_error)?,
-    )));
+    let file = File::create(path).map_err(audio_error)?;
+    let writer = hound::WavWriter::new(
+        BufWriter::with_capacity(AUDIO_WRITER_BUFFER_BYTES, file),
+        hound::WavSpec {
+            channels: config.channels(),
+            sample_rate: config.sample_rate().0,
+            bits_per_sample: 32,
+            sample_format: hound::SampleFormat::Float,
+        },
+    )
+    .map_err(audio_error)?;
+    let ring_capacity = (usize::try_from(config.sample_rate().0).unwrap_or(48_000)
+        * usize::from(config.channels())
+        * 2)
+    .max(65_536);
+    let (producer, consumer) = HeapRb::<f32>::new(ring_capacity).split();
     let stream = match config.sample_format() {
-        SampleFormat::I8 => {
-            build_cpal_stream::<i8>(&device, &config, &writer, failure, level_bits, source)
-        }
-        SampleFormat::I16 => {
-            build_cpal_stream::<i16>(&device, &config, &writer, failure, level_bits, source)
-        }
-        SampleFormat::I24 => {
-            build_cpal_stream::<I24>(&device, &config, &writer, failure, level_bits, source)
-        }
-        SampleFormat::I32 => {
-            build_cpal_stream::<i32>(&device, &config, &writer, failure, level_bits, source)
-        }
-        SampleFormat::I64 => {
-            build_cpal_stream::<i64>(&device, &config, &writer, failure, level_bits, source)
-        }
-        SampleFormat::U8 => {
-            build_cpal_stream::<u8>(&device, &config, &writer, failure, level_bits, source)
-        }
-        SampleFormat::U16 => {
-            build_cpal_stream::<u16>(&device, &config, &writer, failure, level_bits, source)
-        }
-        SampleFormat::U32 => {
-            build_cpal_stream::<u32>(&device, &config, &writer, failure, level_bits, source)
-        }
-        SampleFormat::U64 => {
-            build_cpal_stream::<u64>(&device, &config, &writer, failure, level_bits, source)
-        }
-        SampleFormat::F32 => {
-            build_cpal_stream::<f32>(&device, &config, &writer, failure, level_bits, source)
-        }
-        SampleFormat::F64 => {
-            build_cpal_stream::<f64>(&device, &config, &writer, failure, level_bits, source)
-        }
+        SampleFormat::I8 => build_cpal_stream::<i8>(
+            &device,
+            &config,
+            producer,
+            failure,
+            has_failure,
+            level_bits,
+            source,
+        ),
+        SampleFormat::I16 => build_cpal_stream::<i16>(
+            &device,
+            &config,
+            producer,
+            failure,
+            has_failure,
+            level_bits,
+            source,
+        ),
+        SampleFormat::I24 => build_cpal_stream::<I24>(
+            &device,
+            &config,
+            producer,
+            failure,
+            has_failure,
+            level_bits,
+            source,
+        ),
+        SampleFormat::I32 => build_cpal_stream::<i32>(
+            &device,
+            &config,
+            producer,
+            failure,
+            has_failure,
+            level_bits,
+            source,
+        ),
+        SampleFormat::I64 => build_cpal_stream::<i64>(
+            &device,
+            &config,
+            producer,
+            failure,
+            has_failure,
+            level_bits,
+            source,
+        ),
+        SampleFormat::U8 => build_cpal_stream::<u8>(
+            &device,
+            &config,
+            producer,
+            failure,
+            has_failure,
+            level_bits,
+            source,
+        ),
+        SampleFormat::U16 => build_cpal_stream::<u16>(
+            &device,
+            &config,
+            producer,
+            failure,
+            has_failure,
+            level_bits,
+            source,
+        ),
+        SampleFormat::U32 => build_cpal_stream::<u32>(
+            &device,
+            &config,
+            producer,
+            failure,
+            has_failure,
+            level_bits,
+            source,
+        ),
+        SampleFormat::U64 => build_cpal_stream::<u64>(
+            &device,
+            &config,
+            producer,
+            failure,
+            has_failure,
+            level_bits,
+            source,
+        ),
+        SampleFormat::F32 => build_cpal_stream::<f32>(
+            &device,
+            &config,
+            producer,
+            failure,
+            has_failure,
+            level_bits,
+            source,
+        ),
+        SampleFormat::F64 => build_cpal_stream::<f64>(
+            &device,
+            &config,
+            producer,
+            failure,
+            has_failure,
+            level_bits,
+            source,
+        ),
         format => Err(XcapRecordingError::Audio(format!(
             "the selected {} device uses unsupported {format} samples",
             source.label()
         ))),
     }?;
     stream.play().map_err(audio_error)?;
-    Ok((stream, writer))
+    Ok((stream, writer, consumer))
 }
 
 fn build_cpal_stream<T>(
     device: &cpal::Device,
     config: &cpal::SupportedStreamConfig,
-    writer: &WriterHandle,
+    mut producer: HeapProd<f32>,
     failure: &Arc<Mutex<Option<String>>>,
+    has_failure: &Arc<AtomicBool>,
     level_bits: &Arc<AtomicU32>,
     source: &CpalSource,
 ) -> XcapRecordingResult<Stream>
@@ -380,36 +540,23 @@ where
     T: Sample + SizedSample,
     f32: FromSample<T>,
 {
-    let writer = writer.clone();
     let callback_level = level_bits.clone();
-    let write_failure = failure.clone();
     let stream_failure = failure.clone();
+    let stream_has_failure = has_failure.clone();
     let stream_level = level_bits.clone();
     let label = source.label();
     let other_audio = source.other_audio();
-    let mut last_checkpoint = Instant::now();
     device
         .build_input_stream(
             &config.clone().into(),
             move |samples: &[T], _| {
-                let checkpoint = last_checkpoint.elapsed() >= Duration::from_secs(1);
-                write_samples(
-                    samples,
-                    &writer,
-                    &callback_level,
-                    &write_failure,
-                    checkpoint,
-                    label,
-                    other_audio,
-                );
-                if checkpoint {
-                    last_checkpoint = Instant::now();
-                }
+                push_samples(samples, &mut producer, &callback_level);
             },
             move |error| {
                 stream_level.store(0, Ordering::Release);
-                set_failure(
+                record_failure(
                     &stream_failure,
+                    &stream_has_failure,
                     format!("The {label} device disconnected. {other_audio} ({error})."),
                 );
             },
@@ -418,43 +565,23 @@ where
         .map_err(audio_error)
 }
 
-fn write_samples<T>(
-    samples: &[T],
-    writer: &WriterHandle,
-    level_bits: &AtomicU32,
-    failure: &Arc<Mutex<Option<String>>>,
-    checkpoint: bool,
-    label: &str,
-    other_audio: &str,
-) where
+fn push_samples<T>(samples: &[T], producer: &mut HeapProd<f32>, level_bits: &AtomicU32)
+where
     T: Sample,
     f32: FromSample<T>,
 {
     let mut peak = 0.0_f32;
-    if let Ok(mut guard) = writer.try_lock()
-        && let Some(writer) = guard.as_mut()
-    {
-        for &sample in samples {
-            let sample = f32::from_sample(sample);
-            peak = peak.max(sample.abs().min(1.0));
-            if let Err(error) = writer.write_sample(sample) {
-                set_failure(
-                    failure,
-                    format!("{label} could not be written. {other_audio} ({error})."),
-                );
-                break;
-            }
-        }
-        if checkpoint && let Err(error) = writer.flush() {
-            set_failure(
-                failure,
-                format!(
-                    "{label} recovery data could not be checkpointed. {other_audio} ({error})."
-                ),
-            );
-        }
+    for &sample in samples {
+        let sample = f32::from_sample(sample);
+        peak = peak.max(sample.abs().min(1.0));
+        let _ = producer.try_push(sample);
     }
     level_bits.store(peak.to_bits(), Ordering::Release);
+}
+
+fn record_failure(failure: &Arc<Mutex<Option<String>>>, has_failure: &AtomicBool, message: String) {
+    has_failure.store(true, Ordering::Release);
+    set_failure(failure, message);
 }
 
 pub fn microphone_devices() -> Vec<AudioDevice> {
@@ -569,19 +696,20 @@ mod tests {
     fn microphone_peak_tracks_asymmetric_samples_and_clears_on_failure() {
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("microphone.wav");
-        let writer = Arc::new(Mutex::new(Some(
-            hound::WavWriter::create(
-                &path,
-                hound::WavSpec {
-                    channels: 1,
-                    sample_rate: 48_000,
-                    bits_per_sample: 32,
-                    sample_format: hound::SampleFormat::Float,
-                },
-            )
-            .unwrap(),
-        )));
+        let file = File::create(&path).unwrap();
+        let mut writer = hound::WavWriter::new(
+            BufWriter::with_capacity(AUDIO_WRITER_BUFFER_BYTES, file),
+            hound::WavSpec {
+                channels: 1,
+                sample_rate: 48_000,
+                bits_per_sample: 32,
+                sample_format: hound::SampleFormat::Float,
+            },
+        )
+        .unwrap();
+        let (mut producer, mut consumer) = HeapRb::<f32>::new(64).split();
         let failure = Arc::new(Mutex::new(None));
+        let has_failure = Arc::new(AtomicBool::new(false));
         let level_bits = Arc::new(AtomicU32::new(0));
         let (control, _) = mpsc::channel();
         let segment = CpalAudioSegment {
@@ -590,32 +718,30 @@ mod tests {
             path,
             offset_ms: 0,
             failure: failure.clone(),
+            has_failure: has_failure.clone(),
             level_bits: level_bits.clone(),
         };
-        write_samples(
-            &[-0.75_f32, 0.25],
-            &writer,
-            &level_bits,
+        push_samples(&[-0.75_f32, 0.25], &mut producer, &level_bits);
+        let mut batch = [0.0_f32; 16];
+        let mut write_failed = false;
+        drain_samples(
+            &mut consumer,
+            &mut writer,
+            &mut batch,
+            &mut write_failed,
             &failure,
-            false,
+            &has_failure,
             "microphone",
             "video",
         );
+        assert!(!write_failed);
         assert_eq!(segment.level(), 0.75);
-        set_failure(&failure, "device disconnected".into());
+        record_failure(&failure, &has_failure, "device disconnected".into());
         assert_eq!(segment.level(), 0.0);
         // Even an in-flight callback publishing after the error cannot revive the meter.
-        write_samples(
-            &[0.5_f32],
-            &writer,
-            &level_bits,
-            &failure,
-            false,
-            "microphone",
-            "video",
-        );
+        push_samples(&[0.5_f32], &mut producer, &level_bits);
         assert_eq!(segment.level(), 0.0);
         drop(segment);
-        finalize_writer(&writer).unwrap();
+        writer.finalize().unwrap();
     }
 }

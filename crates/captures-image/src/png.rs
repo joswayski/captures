@@ -491,18 +491,19 @@ fn median_cut_palettes(image: &RgbaImage, sizes: &[u16]) -> Vec<Vec<[u8; 4]>> {
         .collect();
     let target = targets.iter().copied().max().unwrap_or(1);
     let mut palettes: Vec<Option<Vec<[u8; 4]>>> = vec![None; sizes.len()];
+    let mut storage = pixels.to_vec();
     let mut boxes = vec![ColorBox {
-        members: pixels.to_vec(),
+        range: 0..storage.len(),
         bounds: None,
         representative: None,
     }];
-    let snapshot = |boxes: &mut [ColorBox]| {
+    let snapshot = |storage: &[[u8; 4]], boxes: &mut [ColorBox]| {
         let mut palette: Vec<_> = boxes
             .iter_mut()
             .map(|color_box| {
                 *color_box
                     .representative
-                    .get_or_insert_with(|| box_representative(&color_box.members))
+                    .get_or_insert_with(|| box_representative(&storage[color_box.range.clone()]))
             })
             .collect();
         if palette.is_empty() {
@@ -514,28 +515,28 @@ fn median_cut_palettes(image: &RgbaImage, sizes: &[u16]) -> Vec<Vec<[u8; 4]>> {
     loop {
         for (palette, &size) in palettes.iter_mut().zip(&targets) {
             if palette.is_none() && boxes.len() >= size {
-                *palette = Some(snapshot(&mut boxes));
+                *palette = Some(snapshot(&storage, &mut boxes));
             }
         }
         if boxes.len() >= target {
             break;
         }
-        let Some((split_at, channel)) = next_split(&mut boxes) else {
+        let Some((split_at, channel)) = next_split(&storage, &mut boxes) else {
             break;
         };
-        let mut members = std::mem::take(&mut boxes[split_at].members);
-        members.sort_unstable_by_key(|pixel| pixel[channel]);
-        let mid = members.len() / 2;
-        if mid == 0 || mid == members.len() {
-            boxes[split_at].members = members;
+        let range = boxes[split_at].range.clone();
+        let len = range.len();
+        let mid = len / 2;
+        if mid == 0 || mid == len {
             break;
         }
-        let right = members.split_off(mid);
-        boxes[split_at].members = members;
+        storage[range.clone()].sort_unstable_by_key(|pixel| pixel[channel]);
+        let split_point = range.start + mid;
+        boxes[split_at].range = range.start..split_point;
         boxes[split_at].bounds = None;
         boxes[split_at].representative = None;
         boxes.push(ColorBox {
-            members: right,
+            range: split_point..range.end,
             bounds: None,
             representative: None,
         });
@@ -543,29 +544,29 @@ fn median_cut_palettes(image: &RgbaImage, sizes: &[u16]) -> Vec<Vec<[u8; 4]>> {
     // Sizes the boxes never reached (no box left to split) get the final cut.
     palettes
         .into_iter()
-        .map(|palette| palette.unwrap_or_else(|| snapshot(&mut boxes)))
+        .map(|palette| palette.unwrap_or_else(|| snapshot(&storage, &mut boxes)))
         .collect()
 }
 
 struct ColorBox {
-    /// Packed RGBA pixels stored directly so sorts and scans run sequentially
-    /// in cache instead of chasing random indices into a 33 MB source buffer.
-    members: Vec<[u8; 4]>,
+    /// Range into the shared packed RGBA pixel buffer so splits partition in
+    /// place without allocating or retaining excess Vec capacities.
+    range: std::ops::Range<usize>,
     // Only a split changes these bounds/representative. Compute lazily so the
     // final split and unchanged boxes across checkpoints avoid redundant scans.
     bounds: Option<([u8; 4], [u8; 4])>,
     representative: Option<[u8; 4]>,
 }
 
-fn next_split(boxes: &mut [ColorBox]) -> Option<(usize, usize)> {
+fn next_split(storage: &[[u8; 4]], boxes: &mut [ColorBox]) -> Option<(usize, usize)> {
     let mut best: Option<(usize, usize, u8)> = None;
     for (box_index, color_box) in boxes.iter_mut().enumerate() {
-        if color_box.members.len() < 2 {
+        if color_box.range.len() < 2 {
             continue;
         }
         let (min, max) = *color_box
             .bounds
-            .get_or_insert_with(|| box_bounds(&color_box.members));
+            .get_or_insert_with(|| box_bounds(&storage[color_box.range.clone()]));
         let channel = (0..4)
             .max_by_key(|&channel| max[channel].saturating_sub(min[channel]))
             .unwrap_or(0);
