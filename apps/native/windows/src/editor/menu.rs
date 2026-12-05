@@ -59,7 +59,7 @@ const STYLE_GAP: f32 = 2.;
 const STYLE_MENU_GAP: f32 = 5.;
 const VIEWPORT_PADDING: f32 = 8.;
 /// Room for `--shadow-lg` around the panel.
-pub const MENU_BLEED: f32 = 36.;
+pub const MENU_BLEED: f32 = 72.;
 
 impl MenuKind {
     /// A `.custom-select-listbox` (`role="listbox"`), not a menu.

@@ -29,7 +29,7 @@ const HALF: f32 = 100.;
 /// `.screenshot-tool-rail span { left: calc(100% + 10px) }`.
 const RAIL_GAP: f32 = 10.;
 /// Room for the rail label's `shadow-md`.
-pub(super) const TIP_BLEED: f32 = 24.;
+pub(super) const TIP_BLEED: f32 = 39.;
 
 /// What a tooltip belongs to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -767,12 +767,12 @@ impl History {
     fn add_slot(&mut self) -> usize {
         let index = self.slots.len();
         let group = self.add(Some(self.grid_node), Kind::Slot(index), 0.);
-        let shadow = self.add(Some(group), Kind::Shadow(index), 16.);
-        let base = self.add(Some(group), Kind::CardBase(index), 4.);
+        let shadow = self.add(Some(group), Kind::Shadow(index), 39.);
+        let base = self.add(Some(group), Kind::CardBase(index), 6.);
         let outline = self.add(Some(group), Kind::Outline(index), 0.);
         let image = self.add(Some(group), Kind::Image(index), 0.);
-        let delete = self.layered(group, Ctl::Delete(index), 4.);
-        let actions = std::array::from_fn(|i| self.layered(group, Ctl::Action(index, i), 2.));
+        let delete = self.layered(group, Ctl::Delete(index), 6.);
+        let actions = std::array::from_fn(|i| self.layered(group, Ctl::Action(index, i), 13.));
         self.nodes[shadow].opacity = 0.;
         self.nodes[outline].opacity = 0.;
         self.slots.push(Slot {

@@ -123,7 +123,7 @@ const QUICK: (f32, f32) = (25., 28.);
 /// `.screenshot-make-copy` switch.
 const SWITCH: (f32, f32) = (28., 16.);
 /// `--shadow-lg` reach around the page.
-const PAGE_BLEED: f32 = 48.;
+const PAGE_BLEED: f32 = 72.;
 /// The checkerboard's 16 px period (`background-size: 16px 16px`).
 const CHECKER: f32 = 16.;
 const KEYBOARD_ZOOM: f64 = 1.25;
@@ -1764,13 +1764,13 @@ impl Editor {
         self.bar_caret = self.add(Some(self.bar), Kind::FieldCaret, 0.);
         self.nodes[self.bar_caret].visible = false;
         // The flyout floats above the canvas and the sidebar.
-        self.flyout_node = self.add(Some(root), Kind::Flyout, 16.);
+        self.flyout_node = self.add(Some(root), Kind::Flyout, menu::MENU_BLEED);
         self.nodes[self.flyout_node].visible = false;
         for i in 0..SHAPE_TOOLS.len() {
             self.control(self.flyout_node, Target::Shape(i), 0.);
         }
         // The Background color card, portalled after the page content.
-        self.bg_menu = self.add(Some(root), Kind::BgMenu, 24.);
+        self.bg_menu = self.add(Some(root), Kind::BgMenu, menu::MENU_BLEED);
         self.nodes[self.bg_menu].visible = false;
         for prop in Self::bg_menu_props() {
             let bleed = if matches!(prop, Prop::Swatch(..)) {

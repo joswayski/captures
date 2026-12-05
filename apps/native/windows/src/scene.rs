@@ -46,8 +46,8 @@ const CHEVRON: f32 = 14.;
 const CHEVRON_PATH: &str = "m4 6 4 4 4-4";
 /// `.shortcut-row` control column: `minmax(180px, 260px)`.
 const RECORDER: (f32, f32) = (180., 260.);
-/// Room for `--shadow-lg` (0 16px 40px) around the listbox.
-const LISTBOX_BLEED: f32 = 36.;
+/// Room for `--shadow-lg` around the listbox.
+const LISTBOX_BLEED: f32 = 72.;
 /// Type-ahead keeps extending its prefix while keys come this close together.
 const TYPE_AHEAD_SECONDS: f32 = 1.;
 const SWITCH: (f32, f32) = (32., 19.);

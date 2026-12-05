@@ -1360,10 +1360,204 @@ pub fn ring(
     Ok(())
 }
 
-/// A CSS `box-shadow` stack behind a rounded box. The blur is approximated by
-/// stacked translucent outsets (no Gaussian blur effect) so it stays cheap and
-/// identical between composition surfaces and screenshots.
+/// Margin in DIPs around a box that keeps [`shadow`]'s Gaussian tail inside a
+/// retained composition surface (`2.5 * sigma = 1.25 * blur`, where alpha drops
+/// below 0.6% of peak — under 1/255 in 8-bit).
+pub fn shadow_bleed(layers: &[Shadow]) -> f32 {
+    layers
+        .iter()
+        .filter(|s| s.color[3] > 0.)
+        .map(|s| s.x.abs().max(s.y.abs()) + s.spread.max(0.) + s.blur * 1.25 + 1.)
+        .fold(0., f32::max)
+        .ceil()
+}
+
+/// A CSS `box-shadow` stack behind a rounded box, blurred with Direct2D's
+/// Gaussian shadow effect (`CLSID_D2D1Shadow`, standard deviation `blur / 2`).
+/// Falls back to stacked translucent outsets where the effect is unavailable
+/// (such as Wine).
 pub fn shadow(
+    dc: &ID2D1DeviceContext,
+    r: D2D_RECT_F,
+    radius: f32,
+    layers: &[Shadow],
+) -> Result<()> {
+    if layers.is_empty() {
+        return Ok(());
+    }
+    let has_blur = layers
+        .iter()
+        .any(|layer| layer.color[3] > 0. && layer.blur > 0.);
+    if !has_blur {
+        for layer in layers.iter().rev() {
+            let [cr, cg, cb, ca] = layer.color;
+            if ca <= 0. {
+                continue;
+            }
+            if let Some((band, rr)) = shadow_shape(r, radius, *layer) {
+                fill_round(
+                    dc,
+                    band,
+                    rr,
+                    D2D1_COLOR_F {
+                        r: cr,
+                        g: cg,
+                        b: cb,
+                        a: ca,
+                    },
+                )?;
+            }
+        }
+        return Ok(());
+    }
+    if shadow_blur(dc, r, radius, layers).is_ok() {
+        return Ok(());
+    }
+    shadow_stepped(dc, r, radius, layers)
+}
+
+fn shadow_shape(r: D2D_RECT_F, radius: f32, layer: Shadow) -> Option<(D2D_RECT_F, f32)> {
+    let band = rect(
+        r.left + layer.x - layer.spread,
+        r.top + layer.y - layer.spread,
+        r.right + layer.x + layer.spread,
+        r.bottom + layer.y + layer.spread,
+    );
+    if band.right <= band.left || band.bottom <= band.top {
+        return None;
+    }
+    let rr = if radius <= 0. {
+        0.
+    } else {
+        (radius + layer.spread).max(0.)
+    };
+    Some((band, rr))
+}
+
+fn shadow_blur(
+    dc: &ID2D1DeviceContext,
+    r: D2D_RECT_F,
+    radius: f32,
+    layers: &[Shadow],
+) -> Result<()> {
+    enum Draw {
+        Solid(D2D_RECT_F, f32, D2D1_COLOR_F),
+        Blurred(ID2D1Image),
+    }
+
+    let mut transform = Matrix3x2::identity();
+    let (mut dpi_x, mut dpi_y) = (96., 96.);
+    unsafe {
+        dc.GetTransform(&mut transform);
+        dc.GetDpi(&mut dpi_x, &mut dpi_y);
+    }
+    let scale = (transform.M11.hypot(transform.M12) + transform.M21.hypot(transform.M22)) * 0.5;
+    if scale <= 1e-4 {
+        return Ok(());
+    }
+
+    // Record each blurred caster on a scratch context of our own, since `dc`
+    // may have active clips or layers (`draw_surface`, `faded`, `outside`).
+    let ctx = unsafe {
+        let ctx = dc
+            .GetDevice()?
+            .CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE)?;
+        ctx.SetDpi(dpi_x, dpi_y);
+        ctx
+    };
+    let opaque = brush(
+        &ctx,
+        D2D1_COLOR_F {
+            r: 0.,
+            g: 0.,
+            b: 0.,
+            a: 1.,
+        },
+    )?;
+
+    // Build all effect outputs before painting onto `dc`, so any failure falls
+    // back cleanly without partial double-draws.
+    let mut draws = Vec::with_capacity(layers.len());
+    for layer in layers.iter().rev() {
+        let [cr, cg, cb, ca] = layer.color;
+        if ca <= 0. {
+            continue;
+        }
+        let Some((band, rr)) = shadow_shape(r, radius, *layer) else {
+            continue;
+        };
+        if layer.blur <= 0. {
+            draws.push(Draw::Solid(
+                band,
+                rr,
+                D2D1_COLOR_F {
+                    r: cr,
+                    g: cg,
+                    b: cb,
+                    a: ca,
+                },
+            ));
+            continue;
+        }
+        unsafe {
+            let list = ctx.CreateCommandList()?;
+            ctx.SetTarget(&list);
+            ctx.BeginDraw();
+            ctx.SetTransform(&transform);
+            ctx.FillRoundedRectangle(&rounded(band, rr), &opaque);
+            let ended = ctx.EndDraw(None, None);
+            ctx.SetTarget(None);
+            ended?;
+            list.Close()?;
+
+            // Each layer owns its own effect instance so deferred command-list
+            // playback never observes a later layer's overwritten properties.
+            let effect = dc.CreateEffect(&CLSID_D2D1Shadow)?;
+            effect.SetInput(0, &list, true);
+            let sigma = ((layer.blur / 2.) * scale).clamp(0., 250.);
+            effect.SetValue(
+                D2D1_SHADOW_PROP_BLUR_STANDARD_DEVIATION.0 as u32,
+                D2D1_PROPERTY_TYPE_FLOAT,
+                &sigma.to_le_bytes(),
+            )?;
+            let mut color = [0u8; 16];
+            color[0..4].copy_from_slice(&cr.to_le_bytes());
+            color[4..8].copy_from_slice(&cg.to_le_bytes());
+            color[8..12].copy_from_slice(&cb.to_le_bytes());
+            color[12..16].copy_from_slice(&ca.to_le_bytes());
+            effect.SetValue(
+                D2D1_SHADOW_PROP_COLOR.0 as u32,
+                D2D1_PROPERTY_TYPE_VECTOR4,
+                &color,
+            )?;
+            draws.push(Draw::Blurred(effect.GetOutput()?));
+        }
+    }
+
+    for draw in draws {
+        match draw {
+            Draw::Solid(band, rr, color) => {
+                unsafe { dc.SetTransform(&transform) };
+                fill_round(dc, band, rr, color)?;
+            }
+            Draw::Blurred(image) => unsafe {
+                dc.SetTransform(&Matrix3x2::identity());
+                dc.DrawImage(
+                    &image,
+                    None,
+                    None,
+                    D2D1_INTERPOLATION_MODE_LINEAR,
+                    D2D1_COMPOSITE_MODE_SOURCE_OVER,
+                );
+            },
+        }
+    }
+    unsafe { dc.SetTransform(&transform) };
+    Ok(())
+}
+
+/// Fallback when `CLSID_D2D1Shadow` is unavailable (Wine).
+fn shadow_stepped(
     dc: &ID2D1DeviceContext,
     r: D2D_RECT_F,
     radius: f32,
@@ -2116,5 +2310,148 @@ mod tests {
         // device released by a thread-local destructor blocks the exit.
         drop((first, again, replaced));
         SHARED.with(|s| s.borrow_mut().take());
+    }
+
+    #[test]
+    fn shadow_bleed_covers_gaussian_tail() {
+        let tokens = crate::appearance::tokens(Some("dark"), &Default::default());
+        assert_eq!(shadow_bleed(&[]), 0.);
+        assert!(shadow_bleed(tokens.shadow("shadow-sm")) >= 6.);
+        assert!(shadow_bleed(tokens.shadow("shadow-md")) >= 38.);
+        assert!(shadow_bleed(tokens.shadow("shadow-lg")) >= 78.);
+        assert!(shadow_bleed(tokens.shadow("thumbnail-card-shadow")) >= 34.);
+        let invisible = Shadow {
+            x: 10.,
+            y: 20.,
+            blur: 50.,
+            spread: 10.,
+            color: [0., 0., 0., 0.],
+        };
+        assert_eq!(shadow_bleed(&[invisible]), 0.);
+    }
+
+    #[test]
+    fn shadow_renders_smooth_gaussian_falloff_without_banding() {
+        let tokens = crate::appearance::tokens(Some("dark"), &Default::default());
+        let g = Gfx::new(&tokens, false).unwrap();
+        let (w, h) = (360u32, 260u32);
+        let props = |options| D2D1_BITMAP_PROPERTIES1 {
+            pixelFormat: D2D1_PIXEL_FORMAT {
+                format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+            },
+            dpiX: 96.,
+            dpiY: 96.,
+            bitmapOptions: options,
+            colorContext: std::mem::ManuallyDrop::new(None),
+        };
+        let render = |scale: f32| -> Vec<u8> {
+            unsafe {
+                let size = D2D_SIZE_U {
+                    width: w,
+                    height: h,
+                };
+                let target =
+                    g.dc.CreateBitmap(size, None, 0, &props(D2D1_BITMAP_OPTIONS_TARGET))
+                        .unwrap();
+                g.dc.SetTarget(&target);
+                g.dc.SetDpi(96., 96.);
+                g.dc.BeginDraw();
+                g.dc.Clear(Some(&D2D1_COLOR_F::default()));
+                g.dc.SetTransform(&Matrix3x2::identity());
+                // Exercise active clip + layer + scale transform, as in
+                // `draw_surface` + `faded`.
+                g.dc.PushAxisAlignedClip(
+                    &rect(0., 0., w as f32, h as f32),
+                    D2D1_ANTIALIAS_MODE_ALIASED,
+                );
+                let layer = D2D1_LAYER_PARAMETERS1 {
+                    contentBounds: rect(0., 0., w as f32, h as f32),
+                    opacity: 1.,
+                    ..Default::default()
+                };
+                g.dc.PushLayer(&layer, None::<&ID2D1Layer>);
+                g.dc.SetTransform(&Matrix3x2 {
+                    M11: scale,
+                    M12: 0.,
+                    M21: 0.,
+                    M22: scale,
+                    M31: 12.,
+                    M32: 12.,
+                });
+                let card = rect(28., 28., 228., 128.);
+                shadow(
+                    &g.dc,
+                    card,
+                    tokens.n("thumbnail-card-radius"),
+                    tokens.shadow("thumbnail-card-shadow"),
+                )
+                .unwrap();
+                // Verify the transform was restored by `shadow`.
+                let mut after = Matrix3x2::identity();
+                g.dc.GetTransform(&mut after);
+                assert!((after.M11 - scale).abs() < 1e-4);
+                assert!((after.M31 - 12.).abs() < 1e-4);
+                g.dc.PopLayer();
+                g.dc.PopAxisAlignedClip();
+                g.dc.EndDraw(None, None).unwrap();
+                g.dc.SetTarget(None);
+
+                let read =
+                    g.dc.CreateBitmap(
+                        size,
+                        None,
+                        0,
+                        &props(D2D1_BITMAP_OPTIONS_CPU_READ | D2D1_BITMAP_OPTIONS_CANNOT_DRAW),
+                    )
+                    .unwrap();
+                read.CopyFromBitmap(None, &target, None).unwrap();
+                let mapped = read.Map(D2D1_MAP_OPTIONS_READ).unwrap();
+                let x = (12. + 128. * scale).round() as usize;
+                let top = (12. + 128. * scale).round() as usize;
+                let mut column = Vec::new();
+                for y in top..h as usize {
+                    let row = std::slice::from_raw_parts(
+                        mapped.bits.add(y * mapped.pitch as usize),
+                        w as usize * 4,
+                    );
+                    column.push(row[x * 4 + 3]);
+                }
+                read.Unmap().unwrap();
+                column
+            }
+        };
+
+        for scale in [1.0f32, 1.5f32] {
+            let alphas = render(scale);
+            let peak = *alphas.iter().max().unwrap();
+            assert!(peak > 60, "expected visible shadow below card at {scale}x");
+            assert!(
+                *alphas.last().unwrap() < 4,
+                "shadow should fade out by the far edge at {scale}x"
+            );
+            // Smooth falloff: after the offset peak, no stair-step jumps and
+            // many distinct gradient levels (the old 8-step box stack produced
+            // only ~4 plateaus with sudden ~14-level jumps).
+            let peak_idx = alphas.iter().position(|&a| a == peak).unwrap();
+            let tail = &alphas[peak_idx..];
+            let mut distinct = tail.to_vec();
+            distinct.dedup();
+            assert!(
+                distinct.len() >= 15,
+                "expected smooth Gaussian gradient (>=15 levels), got {} at {scale}x",
+                distinct.len()
+            );
+            for pair in tail.windows(2) {
+                assert!(
+                    pair[1] <= pair[0] + 1,
+                    "shadow tail should decrease smoothly: {pair:?} at {scale}x"
+                );
+                assert!(
+                    pair[0].saturating_sub(pair[1]) <= 12,
+                    "unexpected banding jump {pair:?} at {scale}x"
+                );
+            }
+        }
     }
 }

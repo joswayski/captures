@@ -2395,9 +2395,8 @@ impl Stack {
             unsafe { dc.SetTransform(&posed) };
             let result = faded(dc, arrive, || {
                 let radius = t.n("r-lg");
-                // `--glass-shadow`'s 44 px blur bands visibly through the
-                // stepped `gfx::shadow` on a tab this small; the main
-                // actions' shadow reads the same without the rings.
+                // `--shadow-md` keeps the small edge tab's shadow inside the
+                // stack window's padding.
                 gfx::shadow(dc, r, radius, t.shadow("shadow-md"))?;
                 // Square on the window edge: draw the rounded shape past it
                 // and clip it there, then close the flat side's border.

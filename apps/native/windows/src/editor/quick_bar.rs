@@ -74,7 +74,7 @@ enum Kind {
 }
 
 /// Room for `--shadow-md` around the card.
-pub const BLEED: f32 = 24.;
+pub const BLEED: f32 = 39.;
 
 /// What sits in the bar's row.
 #[derive(Clone, Copy, PartialEq)]

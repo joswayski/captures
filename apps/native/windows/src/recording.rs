@@ -1488,14 +1488,7 @@ impl Recording {
             None
         };
         if let Some(shadow) = shadow {
-            // gfx::shadow paints out to half the blur plus spread and offset.
-            // Keep that ink (and its antialiasing) inside the retained surface.
-            self.t
-                .shadow(shadow)
-                .iter()
-                .map(|s| s.x.abs().max(s.y.abs()) + s.spread + s.blur / 2. + 1.)
-                .fold(4., f32::max)
-                .ceil()
+            gfx::shadow_bleed(self.t.shadow(shadow)).max(4.)
         } else if index >= CONTROL_START {
             4.
         } else {
