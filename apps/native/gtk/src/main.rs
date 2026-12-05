@@ -557,7 +557,7 @@ impl Host {
     /// Shipping shows "Recording ready" as a recording editor closes, when
     /// the take is still in History; a later one replaces it. Only the
     /// resident app has it, as shipping.
-    fn show_recording_ready(&self, id: &str) {
+    fn show_recording_ready(self: &Rc<Self>, id: &str) {
         if self.instance.borrow().is_none() {
             return;
         }
@@ -577,6 +577,16 @@ impl Host {
             self.settings_file.clone(),
             &entry,
         );
+        let host = Rc::downgrade(self);
+        window.connect_close_request(move |window| {
+            if let Some(host) = host.upgrade() {
+                let mut slot = host.recording_ready.borrow_mut();
+                if slot.as_ref() == Some(window) {
+                    slot.take();
+                }
+            }
+            glib::Propagation::Proceed
+        });
         window.set_visible(true);
         emit("recording-ready", serde_json::json!({"artifact": id}));
         *self.recording_ready.borrow_mut() = Some(window);

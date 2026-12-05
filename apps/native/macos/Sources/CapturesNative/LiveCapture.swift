@@ -1484,6 +1484,7 @@ final class LiveCaptureController: NSObject {
             .sorted { abs((rows[$0] ?? Int.max / 2) - center) > abs((rows[$1] ?? Int.max / 2) - center) }
         for cached in candidates.prefix(thumbnails.count - Self.thumbnailCacheLimit) {
             thumbnails[cached] = nil; thumbnailKeys[cached] = nil
+            grid?.clearThumbnail(for: cached)
         }
     }
 
@@ -1494,6 +1495,7 @@ final class LiveCaptureController: NSObject {
         let shown = Set(grid.visibleCards.map(\.artifactID))
         for id in thumbnails.keys where !shown.contains(id) {
             thumbnails[id] = nil; thumbnailKeys[id] = nil
+            grid.clearThumbnail(for: id)
         }
         grid.suspended = true
         refreshGrid(busy: historyBusy)

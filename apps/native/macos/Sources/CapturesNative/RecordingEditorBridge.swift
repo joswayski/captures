@@ -787,6 +787,11 @@ final class RecordingEditorWorker: RecordingEditorWorking {
     private final class Storage { var session: NativeRecordingEditorSession? }
     private let storage = Storage()
 
+    deinit {
+        let storage = storage
+        Self.queue.async { storage.session = nil }
+    }
+
     func open(historyRoot: String, artifactID: String,
               completion: @escaping (Result<RecordingEditorPresentation, Error>) -> Void) {
         let storage = storage

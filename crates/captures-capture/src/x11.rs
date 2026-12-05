@@ -297,9 +297,12 @@ impl MonitorRecord {
 /// function pointer with bounds checks (about 14 ms at 1080p and 54 ms at
 /// 4K under Xvfb); this reads the same `GetMonitors` rectangle and
 /// `GetImage` and converts the reply in place.
+type CachedMonitorRect = (u32, (i16, i16, u16, u16), std::time::Instant);
+
 pub struct X11OutputGrabber {
     conn: RustConnection,
     root: Window,
+    cached_monitor: std::sync::Mutex<Option<CachedMonitorRect>>,
 }
 
 impl X11OutputGrabber {
@@ -316,14 +319,26 @@ impl X11OutputGrabber {
         }
         let (conn, screen) = x11rb::connect(None).ok()?;
         let root = conn.setup().roots.get(screen)?.root;
-        Some(Self { conn, root })
+        Some(Self {
+            conn,
+            root,
+            cached_monitor: std::sync::Mutex::new(None),
+        })
     }
 
-    /// The output xcap identifies by `output` (its `Monitor::id`), or `None`
-    /// for formats other than 32 bits per pixel and on any error.
-    pub fn grab(&self, output: u32) -> Option<RgbaImage> {
-        let conn = &self.conn;
-        let monitor = conn
+    fn monitor_rect(&self, output: u32, force_refresh: bool) -> Option<(i16, i16, u16, u16)> {
+        const MONITOR_CACHE_TTL: std::time::Duration = std::time::Duration::from_millis(500);
+        let now = std::time::Instant::now();
+        if !force_refresh
+            && let Ok(guard) = self.cached_monitor.lock()
+            && let Some((cached_output, rect, cached_at)) = *guard
+            && cached_output == output
+            && now.saturating_duration_since(cached_at) < MONITOR_CACHE_TTL
+        {
+            return Some(rect);
+        }
+        let monitor = self
+            .conn
             .randr_get_monitors(self.root, true)
             .ok()?
             .reply()
@@ -331,19 +346,48 @@ impl X11OutputGrabber {
             .monitors
             .into_iter()
             .find(|monitor| monitor.outputs.contains(&output))?;
-        let reply = conn
+        let rect = (monitor.x, monitor.y, monitor.width, monitor.height);
+        if let Ok(mut guard) = self.cached_monitor.lock() {
+            *guard = Some((output, rect, now));
+        }
+        Some(rect)
+    }
+
+    /// The output xcap identifies by `output` (its `Monitor::id`), or `None`
+    /// for formats other than 32 bits per pixel and on any error.
+    pub fn grab(&self, output: u32) -> Option<RgbaImage> {
+        let conn = &self.conn;
+        let mut rect = self.monitor_rect(output, false)?;
+        let reply = match conn
             .get_image(
                 ImageFormat::Z_PIXMAP,
                 self.root,
-                monitor.x,
-                monitor.y,
-                monitor.width,
-                monitor.height,
+                rect.0,
+                rect.1,
+                rect.2,
+                rect.3,
                 u32::MAX,
             )
-            .ok()?
-            .reply()
-            .ok()?;
+            .ok()
+            .and_then(|cookie| cookie.reply().ok())
+        {
+            Some(reply) => reply,
+            None => {
+                rect = self.monitor_rect(output, true)?;
+                conn.get_image(
+                    ImageFormat::Z_PIXMAP,
+                    self.root,
+                    rect.0,
+                    rect.1,
+                    rect.2,
+                    rect.3,
+                    u32::MAX,
+                )
+                .ok()?
+                .reply()
+                .ok()?
+            }
+        };
         let setup = conn.setup();
         let bits_per_pixel = setup
             .pixmap_formats
@@ -366,6 +410,6 @@ impl X11OutputGrabber {
                 pixel[3] = 255;
             }
         }
-        RgbaImage::from_raw(monitor.width.into(), monitor.height.into(), pixels)
+        RgbaImage::from_raw(rect.2.into(), rect.3.into(), pixels)
     }
 }

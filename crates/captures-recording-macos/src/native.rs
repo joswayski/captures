@@ -356,7 +356,7 @@ impl NativeRecordingSegment {
                 .stream
                 .remove_output_handler(audio_output_id, SCStreamOutputType::Audio);
         }
-        let _ = self.writer.finish();
+        self.writer.cancel();
         match fs::remove_file(path) {
             Ok(()) => Ok(()),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),

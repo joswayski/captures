@@ -259,10 +259,16 @@ fn thumbnail_key_matches(cached: &Element, current: &Element) -> bool {
 
 fn normalized(element: &Element) -> Element {
     let mut element = element.clone();
-    let base = element.base_mut();
-    base.visible = true;
-    base.locked = false;
-    "source-over".clone_into(&mut base.blend_mode);
+    let (dx, dy) = {
+        let base = element.base_mut();
+        base.visible = true;
+        base.locked = false;
+        "source-over".clone_into(&mut base.blend_mode);
+        (-base.x, -base.y)
+    };
+    if dx.is_finite() && dy.is_finite() && (dx != 0. || dy != 0.) {
+        element.translate(dx, dy);
+    }
     if let Element::Image(image) = &mut element {
         image.base.opacity = 100.;
         image.name.clear();
@@ -337,10 +343,11 @@ fn render_thumbnail(
         return Some(direct);
     }
     let mut element = normalized(element);
+    let normalized_bounds = element.painted_bounds().ok()?;
     if !matches!(element, Element::Image(_)) {
         let (width, height) = ANNOTATION_PREVIEW_SIZE;
-        let scale = ((f64::from(width) - 6.) / bounds.width.max(1.))
-            .min((f64::from(height) - 6.) / bounds.height.max(1.));
+        let scale = ((f64::from(width) - 6.) / normalized_bounds.width.max(1.))
+            .min((f64::from(height) - 6.) / normalized_bounds.height.max(1.));
         // Compute the transform from authored bounds BEFORE widening strokes,
         // exactly as previewTransformForBounds + withPreviewStrokeFloor do.
         let style = match &mut element {
@@ -353,8 +360,8 @@ fn render_thumbnail(
         }
         element
             .translate_layer(
-                (f64::from(width) / scale - bounds.width) / 2. - bounds.x,
-                (f64::from(height) / scale - bounds.height) / 2. - bounds.y,
+                (f64::from(width) / scale - normalized_bounds.width) / 2. - normalized_bounds.x,
+                (f64::from(height) / scale - normalized_bounds.height) / 2. - normalized_bounds.y,
             )
             .ok()?;
         return render(
@@ -369,19 +376,27 @@ fn render_thumbnail(
         )
         .ok();
     }
-    element.translate_layer(-bounds.x, -bounds.y).ok()?;
+    element
+        .translate_layer(-normalized_bounds.x, -normalized_bounds.y)
+        .ok()?;
+    let full_width = normalized_bounds.width.ceil().max(1.);
+    let full_height = normalized_bounds.height.ceil().max(1.);
+    let scale = (f64::from(THUMBNAIL_SIZE) / full_width.max(full_height)).min(1.);
     let document = Document {
-        width: bounds.width.ceil().max(1.),
-        height: bounds.height.ceil().max(1.),
+        width: (full_width * scale).round().max(1.),
+        height: (full_height * scale).round().max(1.),
         background: None,
         elements: vec![element],
         extra: serde_json::Map::new(),
     };
-    let frame = render(&document, 1.).ok()?;
+    let frame = render(&document, scale).ok()?;
     let (width, height) = frame.dimensions();
-    let scale = (f64::from(THUMBNAIL_SIZE) / f64::from(width.max(height))).min(1.);
-    let target = |side: u32| ((f64::from(side) * scale).round() as u32).max(1);
-    Some(if scale < 1. {
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let post_scale = (f64::from(THUMBNAIL_SIZE) / f64::from(width.max(height))).min(1.);
+    let target = |side: u32| ((f64::from(side) * post_scale).round() as u32).max(1);
+    Some(if post_scale < 1. {
         captures_history::thumbnail(&frame, target(width), target(height))
     } else {
         frame
@@ -560,13 +575,16 @@ mod tests {
         let thumbnail = cache.get("a").unwrap();
         assert_eq!(thumbnail.image.dimensions(), (64, 32));
         assert!(thumbnail.data_url().starts_with("data:image/png;base64,"));
-        // Visibility and opacity do not change the preview.
+        // Visibility, opacity and position do not change the preview.
         doc.elements[0].base_mut().visible = false;
         doc.elements[0].base_mut().opacity = 10.;
+        doc.elements[1].base_mut().x = 30.;
         renders.borrow_mut().clear();
         cache.refresh(&doc, render);
         assert!(renders.borrow().is_empty());
-        doc.elements[1].base_mut().x = 30.;
+        if let Element::Image(image) = &mut doc.elements[1] {
+            image.width = 50.;
+        }
         doc.elements.remove(0);
         cache.refresh(&doc, render);
         assert_eq!(renders.borrow().len(), 1);

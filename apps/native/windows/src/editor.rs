@@ -1105,8 +1105,9 @@ fn union(a: (u32, u32, u32, u32), b: (u32, u32, u32, u32)) -> (u32, u32, u32, u3
 fn present(session: &mut EditorSession, artifact_id: &str, published: &mut Published) -> Presented {
     // Only layers whose preview changed re-render (at most 64 px).
     session.refresh_layer_thumbnails();
+    let snapshot = session.snapshot_without_thumbnail_urls();
     let mut thumbs = BTreeMap::new();
-    for element in &session.snapshot().document.elements {
+    for element in &snapshot.document.elements {
         let id = &element.base().id;
         let Some(image) = session.layer_thumbnail(id) else {
             continue;
@@ -1118,7 +1119,6 @@ fn present(session: &mut EditorSession, artifact_id: &str, published: &mut Publi
         thumbs.insert(id.clone(), (image, thumb));
     }
     published.thumbs = thumbs;
-    let snapshot = session.snapshot();
     let layers = snapshot
         .document
         .elements
@@ -6161,7 +6161,7 @@ impl Editor {
                 self.set_pointer(None);
                 self.hover_props_thumb(None);
                 self.compare_pointer_moved();
-                if self.tool == "b" {
+                if self.brush_mode().is_some() {
                     self.ring_changed();
                 }
             }

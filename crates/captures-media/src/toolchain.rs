@@ -52,6 +52,7 @@ const PREVIEW_PNG_COMPRESSION_LEVEL: u8 = 1;
 const EXPORT_COMPARISON_SAMPLE_MS: u64 = 1_500;
 const EXPORT_COMPARISON_FRAME_LEAD_MS: u64 = 1_000;
 const EXPORT_COMPARISON_MAX_PNG_BYTES: u64 = 128 * 1024 * 1024;
+const PREVIEW_MAX_RGBA_BYTES: u64 = 256 * 1024 * 1024;
 
 /// One decoded silent-playback frame with a source-relative timestamp.
 pub struct MediaPlaybackFrame {
@@ -163,6 +164,34 @@ impl MediaPlayback {
         }
     }
 
+    /// Cheap, cloneable handle for returning consumed RGBA playback buffers
+    /// from UI or texture-drop callbacks without borrowing `MediaPlayback`.
+    #[must_use]
+    pub fn recycler(&self) -> PlaybackBufferRecycler {
+        PlaybackBufferRecycler {
+            shared: self.shared.clone(),
+        }
+    }
+}
+
+/// Cloneable handle that returns consumed playback frame buffers to their
+/// `MediaPlayback` reader pool.
+#[derive(Clone)]
+pub struct PlaybackBufferRecycler {
+    shared: Arc<PlaybackShared>,
+}
+
+impl PlaybackBufferRecycler {
+    pub fn recycle(&self, buffer: Vec<u8>) {
+        if let Ok(mut state) = self.shared.state.lock()
+            && state.spare.len() < MAX_PLAYBACK_SPARE
+        {
+            state.spare.push(buffer);
+        }
+    }
+}
+
+impl MediaPlayback {
     /// Return the next clock-paced frame, or `None` after the exclusive trim
     /// end. A lagging consumer skips stale pending frames instead of building a
     /// queue.
@@ -1254,6 +1283,156 @@ impl MediaToolchain {
     ) -> Result<(), MediaToolError> {
         let level = Some(PREVIEW_PNG_COMPRESSION_LEVEL);
         self.extract_edited_still(input, probe, edit, spec, at_ms, destination, level, cancel)
+    }
+
+    /// Pipe one raw RGBA source frame directly from FFmpeg stdout, avoiding
+    /// PNG encode, temp-file disk I/O, and PNG decode on every timeline seek.
+    pub fn extract_source_frame_rgba(
+        &self,
+        input: &Path,
+        width: u32,
+        height: u32,
+        at_ms: u64,
+        cancel: &CancelToken,
+    ) -> Result<Vec<u8>, MediaToolError> {
+        let expected_bytes = rgba_frame_byte_len(width, height)?;
+        self.extract_still_rgba(
+            input,
+            at_ms,
+            None,
+            expected_bytes,
+            Some(expected_bytes),
+            cancel,
+        )
+    }
+
+    /// Pipe one raw RGBA edited preview frame directly from FFmpeg stdout,
+    /// avoiding PNG encode, temp-file disk I/O, and PNG decode on every seek.
+    #[allow(clippy::too_many_arguments)]
+    pub fn extract_preview_frame_rgba(
+        &self,
+        input: &Path,
+        probe: &ProbeResult,
+        edit: &EditSpec,
+        spec: &ExportSpec,
+        at_ms: u64,
+        cancel: &CancelToken,
+    ) -> Result<(u32, u32, Vec<u8>), MediaToolError> {
+        validate_edit_spec(probe, edit)?;
+        let attempts = export_attempts(probe, edit, spec)?;
+        let attempt = attempts.first().ok_or(MediaToolError::IncompleteMetadata)?;
+        let filter = preview_video_filter(probe, edit, spec, attempt)?;
+        let (width, height) = preview_dimensions(probe, edit, spec, attempt);
+        let dynamic_gif_height =
+            spec.format == ExportFormat::Gif && edit.output_width.zip(edit.output_height).is_none();
+        if dynamic_gif_height {
+            let row_bytes = usize::try_from(width)
+                .ok()
+                .and_then(|w| w.checked_mul(4))
+                .filter(|&bytes| bytes > 0)
+                .ok_or(MediaToolError::IncompleteMetadata)?;
+            let max_bytes = usize::try_from(PREVIEW_MAX_RGBA_BYTES).unwrap_or(usize::MAX);
+            let bytes =
+                self.extract_still_rgba(input, at_ms, Some(&filter), max_bytes, None, cancel)?;
+            if bytes.len() % row_bytes != 0 {
+                return Err(MediaToolError::Process(
+                    "decoded preview frame dimensions do not match the recording metadata".into(),
+                ));
+            }
+            let actual_height = u32::try_from(bytes.len() / row_bytes)
+                .ok()
+                .filter(|&h| h > 0)
+                .ok_or(MediaToolError::IncompleteMetadata)?;
+            Ok((width, actual_height, bytes))
+        } else {
+            let expected_bytes = rgba_frame_byte_len(width, height)?;
+            let bytes = self.extract_still_rgba(
+                input,
+                at_ms,
+                Some(&filter),
+                expected_bytes,
+                Some(expected_bytes),
+                cancel,
+            )?;
+            Ok((width, height, bytes))
+        }
+    }
+
+    fn extract_still_rgba(
+        &self,
+        input: &Path,
+        at_ms: u64,
+        filter: Option<&str>,
+        max_bytes: usize,
+        exact_bytes: Option<usize>,
+        cancel: &CancelToken,
+    ) -> Result<Vec<u8>, MediaToolError> {
+        let mut backoff_ms = 0;
+        loop {
+            if cancel.is_cancelled() {
+                return Err(MediaToolError::Cancelled);
+            }
+            let seek_ms = at_ms.saturating_sub(backoff_ms);
+            let hold_ms = at_ms - seek_ms;
+            let mut command = media_command(&self.ffmpeg);
+            command
+                .args([
+                    "-hide_banner",
+                    "-loglevel",
+                    "error",
+                    "-ss",
+                    &seconds(seek_ms),
+                    "-i",
+                ])
+                .arg(input);
+            let mut filters = Vec::new();
+            if hold_ms > 0 {
+                filters.push(format!(
+                    "tpad=stop_mode=clone:stop_duration={}",
+                    seconds(hold_ms)
+                ));
+                command.args(["-ss", &seconds(hold_ms)]);
+            }
+            if let Some(filter) = filter {
+                filters.push(filter.to_owned());
+            }
+            if !filters.is_empty() {
+                command.args(["-vf", &filters.join(",")]);
+            }
+            command.args([
+                "-frames:v",
+                "1",
+                "-pix_fmt",
+                "rgba",
+                "-f",
+                "rawvideo",
+                "pipe:1",
+            ]);
+            let bytes = run_command_stdout_bounded(&mut command, max_bytes, cancel, "FFmpeg")?;
+            if let Some(expected) = exact_bytes {
+                if bytes.len() == expected {
+                    return Ok(bytes);
+                }
+                if !bytes.is_empty() {
+                    return Err(MediaToolError::Process(
+                        "decoded preview frame dimensions do not match the recording metadata"
+                            .into(),
+                    ));
+                }
+            } else if !bytes.is_empty() {
+                return Ok(bytes);
+            }
+            if seek_ms == 0 {
+                return Err(MediaToolError::Process(
+                    "source contains no decodable preview frame".into(),
+                ));
+            }
+            backoff_ms = if backoff_ms == 0 {
+                100
+            } else {
+                backoff_ms.saturating_mul(2)
+            };
+        }
     }
 
     /// Encode a short sample and return matching source-filtered and encoded
@@ -3095,6 +3274,90 @@ fn run_command(
                 return Err(error.into());
             }
         }
+    }
+}
+
+fn rgba_frame_byte_len(width: u32, height: u32) -> Result<usize, MediaToolError> {
+    let bytes = usize::try_from(width)
+        .ok()
+        .and_then(|width| {
+            usize::try_from(height)
+                .ok()
+                .and_then(|height| width.checked_mul(height))
+        })
+        .and_then(|pixels| pixels.checked_mul(4))
+        .ok_or(MediaToolError::IncompleteMetadata)?;
+    if bytes == 0 || bytes as u64 > PREVIEW_MAX_RGBA_BYTES {
+        return Err(MediaToolError::Process(
+            "decoded preview frame exceeds the byte limit".to_owned(),
+        ));
+    }
+    Ok(bytes)
+}
+
+fn run_command_stdout_bounded(
+    command: &mut Command,
+    max_stdout_bytes: usize,
+    cancel: &CancelToken,
+    tool: &'static str,
+) -> Result<Vec<u8>, MediaToolError> {
+    if cancel.is_cancelled() {
+        return Err(MediaToolError::Cancelled);
+    }
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|error| map_spawn_error(error, tool))?;
+    let Some(stdout) = child.stdout.take() else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(MediaToolError::Process(
+            "failed to read media tool output".to_owned(),
+        ));
+    };
+    let Some(mut stderr) = child.stderr.take() else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(MediaToolError::Process(
+            "failed to capture media tool errors".to_owned(),
+        ));
+    };
+    let stdout_reader = thread::spawn(move || -> io::Result<Vec<u8>> {
+        let mut bytes = Vec::with_capacity(max_stdout_bytes.min(16 * 1024 * 1024));
+        stdout
+            .take(max_stdout_bytes as u64 + 1)
+            .read_to_end(&mut bytes)?;
+        Ok(bytes)
+    });
+    let stderr_reader =
+        thread::spawn(move || read_bounded_diagnostics(&mut stderr, PLAYBACK_MAX_DIAGNOSTIC_BYTES));
+    let mut exit_poll = ExitPoll::default();
+    loop {
+        if cancel.is_cancelled() {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = stdout_reader.join();
+            let _ = stderr_reader.join();
+            return Err(MediaToolError::Cancelled);
+        }
+        if let Some(status) = child.try_wait()? {
+            let stdout = stdout_reader.join().map_err(|_| {
+                MediaToolError::Process("media tool output reader panicked".to_owned())
+            })??;
+            let stderr = stderr_reader.join().map_err(|_| {
+                MediaToolError::Process("media tool error reader panicked".to_owned())
+            })??;
+            complete_child(status, &stderr)?;
+            if stdout.len() > max_stdout_bytes {
+                return Err(MediaToolError::Process(
+                    "decoded preview frame exceeds the byte limit".to_owned(),
+                ));
+            }
+            return Ok(stdout);
+        }
+        exit_poll.wait();
     }
 }
 

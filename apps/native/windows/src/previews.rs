@@ -5670,6 +5670,7 @@ const FRAME_FALLBACK: Duration = Duration::from_micros(16_667);
 
 impl FrameClock {
     fn new(hwnd: HWND) -> Self {
+        FRAME_POSTED.store(false, Ordering::Release);
         let shared = Arc::new((Mutex::new(Clock::default()), Condvar::new()));
         let (thread, hwnd) = (shared.clone(), hwnd.0 as isize);
         let spawned = std::thread::Builder::new()
@@ -5749,6 +5750,7 @@ impl Drop for FrameClock {
         let (state, wake) = &*self.shared;
         state.lock().unwrap_or_else(|e| e.into_inner()).quit = true;
         wake.notify_one();
+        FRAME_POSTED.store(false, Ordering::Release);
     }
 }
 

@@ -1019,16 +1019,16 @@ pub unsafe extern "C" fn captures_editor_open_v1(
         EditorSession::open_with_fonts(request, Some(captures_app::editor_fonts::bundled()))
     }))
     .unwrap_or_else(|_| Err("internal panic".into()));
-    let (handle, value) = match result {
+    let (handle, json_ptr) = match result {
         Ok(mut session) => {
             session.refresh_layer_thumbnails();
-            let value = json!({"ok":true,"result":session.snapshot()});
-            (Box::into_raw(Box::new(session)), value)
+            let json_ptr = crate::region::ok_response(&session.snapshot());
+            (Box::into_raw(Box::new(session)), json_ptr)
         }
-        Err(error) => (ptr::null_mut(), json!({"ok":false,"error":error})),
+        Err(error) => (ptr::null_mut(), crate::region::err_response(&error)),
     };
     // SAFETY: caller supplies aligned writable pointer storage.
-    unsafe { output.write(response(value)) };
+    unsafe { output.write(json_ptr) };
     handle
 }
 
@@ -1288,13 +1288,13 @@ pub unsafe extern "C" fn captures_editor_request_v1(
         let session = unsafe { handle.as_mut() }.ok_or("editor handle is null")?;
         session.execute(request)?;
         session.refresh_layer_thumbnails();
-        Ok::<_, String>(json!(session.snapshot()))
+        Ok::<_, String>(crate::region::ok_response(&session.snapshot()))
     }))
     .unwrap_or_else(|_| Err("internal panic".into()));
-    response(match result {
-        Ok(snapshot) => json!({"ok":true,"result":snapshot}),
-        Err(error) => json!({"ok":false,"error":error}),
-    })
+    match result {
+        Ok(ptr) => ptr,
+        Err(error) => crate::region::err_response(&error),
+    }
 }
 
 /// Retain the current copied contents independently of subsequent Copy commands.
@@ -1362,13 +1362,13 @@ pub unsafe extern "C" fn captures_editor_paste_layer_v1(
             after_id: request.after_id,
         })?;
         session.refresh_layer_thumbnails();
-        Ok::<_, String>(json!(session.snapshot()))
+        Ok::<_, String>(crate::region::ok_response(&session.snapshot()))
     }))
     .unwrap_or_else(|_| Err("internal panic".into()));
-    response(match result {
-        Ok(snapshot) => json!({"ok":true,"result":snapshot}),
-        Err(error) => json!({"ok":false,"error":error}),
-    })
+    match result {
+        Ok(ptr) => ptr,
+        Err(error) => crate::region::err_response(&error),
+    }
 }
 
 /// Encode on the session worker without changing editor state or doing I/O.

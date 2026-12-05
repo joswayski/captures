@@ -421,12 +421,17 @@ impl Worker {
                                 )?;
                                 while let Some(frame) = playback.next_frame()? {
                                     if cancel.is_cancelled() {
+                                        playback.recycle(frame.into_pixels());
                                         break;
                                     }
+                                    let position_ms = frame.position_ms;
+                                    let pixels = frame.into_pixels();
+                                    let converted = Arc::new(Frame::new(&pixels));
+                                    playback.recycle(pixels);
                                     let frame = PlaybackFrame {
                                         generation,
-                                        position_ms: frame.position_ms,
-                                        frame: Arc::new(Frame::new(&frame.pixels())),
+                                        position_ms,
+                                        frame: converted,
                                     };
                                     let wake = frames
                                         .lock()

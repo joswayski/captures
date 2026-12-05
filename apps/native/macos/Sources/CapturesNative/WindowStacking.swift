@@ -66,10 +66,15 @@ struct WindowStacking: Equatable {
 /// every reopened window topmost first: one that sat behind another of ours
 /// finds it once both are back.
 final class UpdateReopen {
+    private final class WeakWindow {
+        weak var value: NSWindow?
+        init(_ value: NSWindow) { self.value = value }
+    }
+
     /// The key for Preferences; editors use their artifact ID.
     static let preferences = "preferences"
     private let stacking: [String: WindowStacking]
-    private var reopened: [String: NSWindow] = [:]
+    private var reopened: [String: WeakWindow] = [:]
     var anchorOnScreen: (Int) -> Bool = WindowStacking.isOnScreen
     var activate: () -> Void = { NSApp.activate(ignoringOtherApps: true) }
 
@@ -90,15 +95,21 @@ final class UpdateReopen {
 
     /// Show `window`, reopened for `key`.
     func show(_ window: NSWindow, for key: String) {
-        reopened[key] = window
+        reopened[key] = WeakWindow(window)
         if opensInFront(key) {
             window.makeKeyAndOrderFront(nil)
             // Activation can raise every Captures window once it lands:
-            // put the ones that sat behind back again then.
+            // put the ones that sat behind back again once, then stop observing
+            // so future app activations behave normally.
             if activation == nil {
                 activation = NotificationCenter.default.addObserver(
                     forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
-                    self?.restack()
+                    guard let self else { return }
+                    if let observer = self.activation {
+                        NotificationCenter.default.removeObserver(observer)
+                        self.activation = nil
+                    }
+                    self.restack()
                 }
             }
             activate()
@@ -107,8 +118,11 @@ final class UpdateReopen {
     }
 
     func restack() {
+        let live: [(String, NSWindow)] = reopened.compactMap { key, box in
+            box.value.map { (key, $0) }
+        }
         let ours = Dictionary(stacking.values.map { ($0.window, $0) }, uniquingKeysWith: { first, _ in first })
-        let current = Dictionary(reopened.compactMap { key, window in
+        let current = Dictionary(live.compactMap { key, window in
             stacking[key].map { ($0.window, window) }
         }, uniquingKeysWith: { first, _ in first })
         // How many of our windows sit above this one.
@@ -116,7 +130,7 @@ final class UpdateReopen {
             guard seen < ours.count, let below = entry.below, let anchor = ours[below] else { return 0 }
             return depth(anchor, seen + 1) + 1
         }
-        let behind = reopened.compactMap { key, window in
+        let behind = live.compactMap { key, window in
             stacking[key].flatMap { $0.below == nil ? nil : ($0, window) }
         }.sorted { depth($0.0) < depth($1.0) }
         for (entry, window) in behind {

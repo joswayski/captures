@@ -24,6 +24,32 @@ pub(super) fn response(value: Value) -> *mut c_char {
         .into_raw()
 }
 
+pub(super) fn ok_response<T: serde::Serialize>(result: &T) -> *mut c_char {
+    #[derive(serde::Serialize)]
+    struct Envelope<'a, T: serde::Serialize> {
+        ok: bool,
+        result: &'a T,
+    }
+    let bytes = serde_json::to_vec(&Envelope { ok: true, result })
+        .expect("typed FFI response serialization should not fail");
+    CString::new(bytes)
+        .expect("JSON contains no NUL bytes")
+        .into_raw()
+}
+
+pub(super) fn err_response(error: &str) -> *mut c_char {
+    #[derive(serde::Serialize)]
+    struct Envelope<'a> {
+        ok: bool,
+        error: &'a str,
+    }
+    let bytes = serde_json::to_vec(&Envelope { ok: false, error })
+        .expect("typed FFI error serialization should not fail");
+    CString::new(bytes)
+        .expect("JSON contains no NUL bytes")
+        .into_raw()
+}
+
 // Callers establish C-string validity before entering this helper.
 pub(super) unsafe fn text<'a>(input: *const c_char) -> Result<&'a str, String> {
     if input.is_null() {

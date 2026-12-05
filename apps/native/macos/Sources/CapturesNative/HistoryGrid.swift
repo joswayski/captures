@@ -1044,6 +1044,14 @@ final class HistoryGridView: NSView {
         cards[id]?.thumbnail.image = image
     }
 
+    /// Release an evicted off-screen thumbnail from the grid's backing items.
+    func clearThumbnail(for id: String) {
+        if let row = row(for: id) {
+            items[row].image = nil
+        }
+        cards[id]?.thumbnail.image = nil
+    }
+
     func scrollRowToVisible(_ row: Int) {
         guard let layout = currentLayout(), items.indices.contains(row) else { return }
         scrollToVisible(layout.frame(row, extras: rowExtras(layout)))

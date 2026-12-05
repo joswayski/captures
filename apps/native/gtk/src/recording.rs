@@ -131,9 +131,30 @@ enum Outcome {
     Compare(u64, Result<(u64, Arc<RgbaImage>, Arc<RgbaImage>), String>),
 }
 
-/// The newest playback frame (position, pixels); the UI takes it at 60 Hz
-/// and older frames are dropped.
-type LatestFrame = Arc<Mutex<Option<(u64, Arc<RgbaImage>)>>>;
+struct RecycledPixels {
+    pixels: Option<Arc<RgbaImage>>,
+    recycler: captures_media::PlaybackBufferRecycler,
+}
+
+impl AsRef<[u8]> for RecycledPixels {
+    fn as_ref(&self) -> &[u8] {
+        self.pixels.as_ref().map_or(&[], |image| image.as_raw())
+    }
+}
+
+impl Drop for RecycledPixels {
+    fn drop(&mut self) {
+        if let Some(pixels) = self.pixels.take()
+            && let Ok(image) = Arc::try_unwrap(pixels)
+        {
+            self.recycler.recycle(image.into_raw());
+        }
+    }
+}
+
+/// The newest playback frame (position, recycled pixels); the UI takes it at
+/// 60 Hz and older frames return their backing buffer to the decoder pool.
+type LatestFrame = Arc<Mutex<Option<(u64, RecycledPixels)>>>;
 
 pub(crate) fn toolchain() -> MediaToolchain {
     let (ffmpeg, ffprobe) = media_tools();
@@ -201,6 +222,22 @@ fn shared_texture_of(pixels: Arc<RgbaImage>) -> gdk::Texture {
     .upcast()
 }
 
+fn recycled_texture_of(pixels: RecycledPixels) -> gdk::Texture {
+    let (width, height) = pixels
+        .pixels
+        .as_ref()
+        .expect("recycled pixels present")
+        .dimensions();
+    gdk::MemoryTexture::new(
+        width as i32,
+        height as i32,
+        gdk::MemoryFormat::R8g8b8a8,
+        &glib::Bytes::from_owned(pixels),
+        width as usize * 4,
+    )
+    .upcast()
+}
+
 fn worker(
     options: &Options,
     jobs: mpsc::Receiver<Job>,
@@ -245,7 +282,25 @@ fn worker(
                     progress.completed_per_mille,
                 ));
             };
-            while let Ok(job) = jobs.recv() {
+            let mut pending_job: Option<Job> = None;
+            loop {
+                let mut job = match pending_job.take() {
+                    Some(job) => job,
+                    None => match jobs.recv() {
+                        Ok(job) => job,
+                        Err(_) => break,
+                    },
+                };
+                if matches!(job, Job::Apply(RecordingEditorRequestV2::Seek { .. })) {
+                    while let Ok(next) = jobs.try_recv() {
+                        if matches!(next, Job::Apply(RecordingEditorRequestV2::Seek { .. })) {
+                            job = next;
+                        } else {
+                            pending_job = Some(next);
+                            break;
+                        }
+                    }
+                }
                 let outcome = match job {
                     Job::Apply(request) => Outcome::Presented(
                         session
@@ -283,12 +338,19 @@ fn worker(
                                 looping.clone(),
                                 &cancel,
                             )?;
+                            let recycler = playback.recycler();
                             while let Some(frame) = playback.next_frame()? {
                                 if cancel.is_cancelled() {
                                     break;
                                 }
-                                *latest.lock().expect("frame") =
-                                    Some((frame.position_ms, frame.pixels()));
+                                let position_ms = frame.position_ms;
+                                *latest.lock().expect("frame") = Some((
+                                    position_ms,
+                                    RecycledPixels {
+                                        pixels: Some(frame.into_pixels()),
+                                        recycler: recycler.clone(),
+                                    },
+                                ));
                                 out.wake();
                             }
                             Ok(())
@@ -1656,11 +1718,10 @@ impl State {
             }
         }
         if change == Change::CropShown {
-            if let Some(revision) = self.presented.borrow().as_ref().map(|p| p.revision) {
-                self.request_source_frame(revision);
-            }
             if self.output.crop_shown().is_none() {
                 self.source_frame.borrow_mut().take();
+            } else if let Some(revision) = self.presented.borrow().as_ref().map(|p| p.revision) {
+                self.request_source_frame(revision);
             }
         }
         self.output.sync(self.estimate.get());
@@ -1843,7 +1904,7 @@ impl State {
             return;
         };
         self.playhead.set(position);
-        *self.frame.borrow_mut() = Some(shared_texture_of(pixels));
+        *self.frame.borrow_mut() = Some(recycled_texture_of(pixels));
         self.w.preview.queue_draw();
         self.w.track.queue_draw();
     }

@@ -809,14 +809,49 @@ fn render_frame_region(
     let mut moved = image.clone();
     moved.base.x -= area.x;
     moved.base.y -= area.y;
+    let mut cropped_assets = BTreeMap::new();
+    let render_assets = if is_exact_region_image(document, index)
+        && let Some(source) = assets.get(&image.src)
+        && f64::from(source.width()) == image.natural_width
+        && f64::from(source.height()) == image.natural_height
+    {
+        let (nat_w, nat_h) = source.dimensions();
+        let ix = image.base.x as i64;
+        let iy = image.base.y as i64;
+        let src_x0 = (i64::from(left) - ix).clamp(0, i64::from(nat_w)) as u32;
+        let src_y0 = (i64::from(top) - iy).clamp(0, i64::from(nat_h)) as u32;
+        let src_x1 = (i64::from(right) - ix).clamp(0, i64::from(nat_w)) as u32;
+        let src_y1 = (i64::from(bottom) - iy).clamp(0, i64::from(nat_h)) as u32;
+        if src_x1 > src_x0 && src_y1 > src_y0 {
+            let crop_w = src_x1 - src_x0;
+            let crop_h = src_y1 - src_y0;
+            let patch = image::imageops::crop_imm(source.as_ref(), src_x0, src_y0, crop_w, crop_h)
+                .to_image();
+            moved.base.x = (ix + i64::from(src_x0)) as f64 - area.x;
+            moved.base.y = (iy + i64::from(src_y0)) as f64 - area.y;
+            moved.width = f64::from(crop_w);
+            moved.height = f64::from(crop_h);
+            moved.natural_width = f64::from(crop_w);
+            moved.natural_height = f64::from(crop_h);
+            cropped_assets.insert(image.src.clone(), Arc::new(patch));
+        }
+        &cropped_assets
+    } else {
+        assets
+    };
+    let elements = if std::ptr::eq(render_assets, &cropped_assets) && cropped_assets.is_empty() {
+        Vec::new()
+    } else {
+        vec![Element::Image(moved)]
+    };
     let sub = Document {
         width: area.width,
         height: area.height,
         background: document.background.clone(),
-        elements: vec![Element::Image(moved)],
+        elements,
         extra: document.extra.clone(),
     };
-    let rendered = render_frame(&sub, assets, fonts)?;
+    let rendered = render_frame(&sub, render_assets, fonts)?;
     // Always a new allocation, so a host's `Weak` to `previous` never
     // matches the changed frame.
     let mut pixels = Arc::try_unwrap(previous).unwrap_or_else(|shared| (*shared).clone());
@@ -1121,6 +1156,15 @@ impl EditorSession {
 
     #[must_use]
     pub fn snapshot(&self) -> Snapshot<'_> {
+        self.snapshot_with_thumbnails(true)
+    }
+
+    #[must_use]
+    pub fn snapshot_without_thumbnail_urls(&self) -> Snapshot<'_> {
+        self.snapshot_with_thumbnails(false)
+    }
+
+    fn snapshot_with_thumbnails(&self, include_thumbnail_urls: bool) -> Snapshot<'_> {
         let document = self.visible_document();
         let merge_down_ids = document
             .elements
@@ -1223,14 +1267,17 @@ impl EditorSession {
                 .can_trim_to_content_with(&mut |text| self.frame.text_bounds.bounds(text)),
             trim_preview: document
                 .trim_preview_with(&mut |text| self.frame.text_bounds.bounds(text)),
-            layer_thumbnails: self
-                .thumbnails
-                .iter()
-                .filter_map(|(id, entry)| {
-                    let url = entry.data_url();
-                    (!url.is_empty()).then_some((id, url))
-                })
-                .collect(),
+            layer_thumbnails: if include_thumbnail_urls {
+                self.thumbnails
+                    .iter()
+                    .filter_map(|(id, entry)| {
+                        let url = entry.data_url();
+                        (!url.is_empty()).then_some((id, url))
+                    })
+                    .collect()
+            } else {
+                BTreeMap::new()
+            },
             layer_rows: self
                 .visible_document()
                 .elements

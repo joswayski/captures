@@ -25,6 +25,7 @@ unsafe extern "C" {
         kind: i32,
     ) -> bool;
     fn captures_media_writer_finish(handle: *mut std::ffi::c_void) -> bool;
+    fn captures_media_writer_cancel(handle: *mut std::ffi::c_void);
     fn captures_media_writer_has_video_frame(handle: *mut std::ffi::c_void) -> bool;
     fn captures_media_writer_duration_ms(handle: *mut std::ffi::c_void) -> u64;
     fn captures_media_writer_dropped_frames(handle: *mut std::ffi::c_void) -> u64;
@@ -137,6 +138,11 @@ impl MediaWriter {
         } else {
             Err(MacRecordingError::RecordingFailed(self.error_message()))
         }
+    }
+
+    pub fn cancel(&self) {
+        // SAFETY: the handle remains retained by self for the whole call.
+        unsafe { captures_media_writer_cancel(self.handle()) };
     }
 
     pub fn has_video_frame(&self) -> bool {

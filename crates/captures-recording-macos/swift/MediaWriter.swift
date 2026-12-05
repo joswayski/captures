@@ -157,7 +157,7 @@ private final class CapturesMediaWriter {
             if Thread.isMainThread {
                 NSEvent.removeMonitor(clickMonitor)
             } else {
-                DispatchQueue.main.sync {
+                DispatchQueue.main.async {
                     NSEvent.removeMonitor(clickMonitor)
                 }
             }
@@ -656,6 +656,8 @@ private final class CapturesMediaWriter {
         }
         videoInput.markAsFinished()
         audioInput?.markAsFinished()
+        latestVideoBuffer = nil
+        latestVideoBufferIsCaptureSurface = false
         lock.unlock()
 
         let completion = DispatchSemaphore(value: 0)
@@ -669,6 +671,24 @@ private final class CapturesMediaWriter {
             return false
         }
         return true
+    }
+
+    func cancel() {
+        lock.lock()
+        defer { lock.unlock() }
+        if finished { return }
+        finished = true
+        videoDrainTimer?.cancel()
+        videoDrainTimer = nil
+        latestVideoBuffer = nil
+        latestVideoBufferIsCaptureSurface = false
+        writer.cancelWriting()
+    }
+
+    var droppedFrameCount: UInt64 {
+        lock.lock()
+        defer { lock.unlock() }
+        return droppedFrames
     }
 
     var durationMilliseconds: UInt64 {
@@ -747,6 +767,11 @@ public func capturesMediaWriterFinish(_ handle: UnsafeMutableRawPointer) -> Bool
     Unmanaged<CapturesMediaWriter>.fromOpaque(handle).takeUnretainedValue().finish()
 }
 
+@_cdecl("captures_media_writer_cancel")
+public func capturesMediaWriterCancel(_ handle: UnsafeMutableRawPointer) {
+    Unmanaged<CapturesMediaWriter>.fromOpaque(handle).takeUnretainedValue().cancel()
+}
+
 @_cdecl("captures_media_writer_has_video_frame")
 public func capturesMediaWriterHasVideoFrame(_ handle: UnsafeMutableRawPointer) -> Bool {
     Unmanaged<CapturesMediaWriter>.fromOpaque(handle).takeUnretainedValue().hasVideoFrame
@@ -759,7 +784,7 @@ public func capturesMediaWriterDuration(_ handle: UnsafeMutableRawPointer) -> UI
 
 @_cdecl("captures_media_writer_dropped_frames")
 public func capturesMediaWriterDroppedFrames(_ handle: UnsafeMutableRawPointer) -> UInt64 {
-    Unmanaged<CapturesMediaWriter>.fromOpaque(handle).takeUnretainedValue().droppedFrames
+    Unmanaged<CapturesMediaWriter>.fromOpaque(handle).takeUnretainedValue().droppedFrameCount
 }
 
 @_cdecl("captures_media_writer_error")

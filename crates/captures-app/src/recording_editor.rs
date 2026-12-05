@@ -170,6 +170,11 @@ impl RecordingPlaybackFrame {
     pub fn pixels(&self) -> Arc<RgbaImage> {
         self.pixels.clone()
     }
+
+    #[must_use]
+    pub fn into_pixels(self) -> Arc<RgbaImage> {
+        self.pixels
+    }
 }
 
 /// Clock-paced playback of the accepted edit and preview export.
@@ -201,6 +206,17 @@ impl RecordingPlayback {
     #[must_use]
     pub fn audio_enabled(&self) -> bool {
         self.inner.audio_enabled()
+    }
+
+    pub fn recycle(&self, pixels: Arc<RgbaImage>) {
+        if let Ok(image) = Arc::try_unwrap(pixels) {
+            self.inner.recycle_buffer(image.into_raw());
+        }
+    }
+
+    #[must_use]
+    pub fn recycler(&self) -> captures_media::PlaybackBufferRecycler {
+        self.inner.recycler()
     }
 
     pub fn next_frame(&mut self) -> Result<Option<RecordingPlaybackFrame>, String> {
@@ -1501,24 +1517,22 @@ fn extract_preview(
     edit: &EditSpec,
     export: &ExportSpec,
     position_ms: u64,
-    scratch: &Path,
+    _scratch: &Path,
 ) -> Result<RgbaImage, String> {
     validate_position(probe, position_ms)?;
-    let path = scratch.join(format!("frame-{}.png", uuid::Uuid::new_v4()));
-    let result = tools
-        .extract_preview_frame(
+    let (width, height, bytes) = tools
+        .extract_preview_frame_rgba(
             source,
             probe,
             edit,
             export,
             position_ms,
-            &path,
             &CancelToken::default(),
         )
-        .map_err(|error| error.to_string())
-        .and_then(|()| decode_frame(&path));
-    let _ = fs::remove_file(path);
-    result
+        .map_err(|error| error.to_string())?;
+    validate_dimensions(width, height)?;
+    RgbaImage::from_raw(width, height, bytes)
+        .ok_or_else(|| "Decoded preview pixels do not match the planned dimensions.".into())
 }
 
 fn extract_source_frame(
@@ -1526,24 +1540,18 @@ fn extract_source_frame(
     source: &Path,
     probe: &ProbeResult,
     position_ms: u64,
-    scratch: &Path,
+    _scratch: &Path,
     cancel: &CancelToken,
 ) -> Result<RgbaImage, String> {
     validate_position(probe, position_ms)?;
-    let path = scratch.join(format!("source-frame-{}.png", uuid::Uuid::new_v4()));
-    let result = tools
-        .extract_source_frame(source, position_ms, &path, cancel)
-        .map_err(|error| error.to_string())
-        .and_then(|()| decode_frame(&path))
-        .and_then(|frame| {
-            if frame.dimensions() == (probe.metadata.width, probe.metadata.height) {
-                Ok(frame)
-            } else {
-                Err("Decoded source frame dimensions do not match the recording metadata.".into())
-            }
-        });
-    let _ = fs::remove_file(path);
-    result
+    let (width, height) = (probe.metadata.width, probe.metadata.height);
+    validate_dimensions(width, height)?;
+    let bytes = tools
+        .extract_source_frame_rgba(source, width, height, position_ms, cancel)
+        .map_err(|error| error.to_string())?;
+    RgbaImage::from_raw(width, height, bytes).ok_or_else(|| {
+        "Decoded source frame dimensions do not match the recording metadata.".into()
+    })
 }
 
 fn extract_timeline_thumbnails(

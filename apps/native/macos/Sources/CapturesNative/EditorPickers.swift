@@ -471,6 +471,10 @@ final class ColorPickerView: NSView {
         let wheel = wheelRect, radius = wheel.width / 2
         wheelImage(side: wheel.width).draw(in: wheel, from: .zero, operation: .sourceOver, fraction: 1,
                                            respectFlipped: true, hints: nil)
+        if brightness < 1 {
+            NSColor.black.withAlphaComponent(1 - brightness).setFill()
+            NSBezierPath(ovalIn: wheel).fill()
+        }
         let rim = NSBezierPath(ovalIn: wheel.insetBy(dx: 0.5, dy: 0.5))
         tokens.color("border").setStroke(); rim.lineWidth = 1; rim.stroke()
         let angle = hue * 2 * .pi, marker = Self.metric("marker")
@@ -539,11 +543,11 @@ final class ColorPickerView: NSView {
         }
     }
 
-    /// The wheel at the current brightness, antialiased at the rim; rebuilt
-    /// only when the brightness or backing scale changes.
+    /// The wheel at full brightness, antialiased at the rim; rebuilt only when
+    /// the size or backing scale changes (`draw(_:)` applies `brightness`).
     private func wheelImage(side: CGFloat) -> NSImage {
         let scale = window?.backingScaleFactor ?? 2
-        let key = [side, scale, brightness]
+        let key = [side, scale]
         if let cache = wheelCache, cache.key == key { return cache.image }
         let pixels = max(1, Int((side * scale).rounded()))
         guard let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: pixels, pixelsHigh: pixels,
@@ -563,7 +567,7 @@ final class ColorPickerView: NSView {
                     continue
                 }
                 let turn = atan2(-dy, dx) / (2 * .pi)
-                let rgb = Self.rgb(turn < 0 ? turn + 1 : turn, min(distance / radius, 1), brightness)
+                let rgb = Self.rgb(turn < 0 ? turn + 1 : turn, min(distance / radius, 1), 1)
                 // Premultiplied, as the bitmap format expects.
                 data[index] = UInt8((rgb.r * coverage * 255).rounded())
                 data[index + 1] = UInt8((rgb.g * coverage * 255).rounded())

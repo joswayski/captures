@@ -180,7 +180,7 @@ fn now_ms() -> u64 {
 fn present(session: &mut EditorSession, artifact_id: &str) -> Presented {
     session.refresh_layer_thumbnails();
     let session = &*session;
-    let snapshot = session.snapshot();
+    let snapshot = session.snapshot_without_thumbnail_urls();
     let layers = snapshot
         .document
         .elements
