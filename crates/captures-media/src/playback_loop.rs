@@ -17,8 +17,6 @@ use std::{
 
 use crate::{CancelToken, MediaToolError, toolchain::process_message};
 
-const PROCESS_POLL_INTERVAL: Duration = Duration::from_millis(10);
-
 /// Source-relative lap ranges and their offsets on the continuous playback
 /// timeline. Lap zero starts at the requested position; every later lap
 /// replays the accepted `[loop_start, end)` trim.
@@ -282,6 +280,7 @@ impl DecoderProcess {
     ) -> Result<(), MediaToolError> {
         self.stdout = None;
         let mut result = Ok(());
+        let mut poll = crate::toolchain::ExitPoll::default();
         let status = loop {
             let Ok(mut child) = self.child.lock() else {
                 break None;
@@ -295,7 +294,7 @@ impl DecoderProcess {
                 }
                 Ok(None) => {
                     drop(child);
-                    thread::sleep(PROCESS_POLL_INTERVAL);
+                    poll.wait();
                 }
                 Err(error) => {
                     let _ = child.kill();

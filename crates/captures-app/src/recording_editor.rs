@@ -1030,14 +1030,15 @@ impl RecordingEditorSession {
         }
         let mut original_recovery = regular_file(&recovery).map_err(unchanged)?;
         let original_permanent = regular_file(&permanent).map_err(unchanged)?;
-        if !matches_original(&mut original_recovery, &permanent).map_err(unchanged)? {
+        let Some(old_digest) =
+            matches_original_and_digest(&mut original_recovery, &permanent).map_err(unchanged)?
+        else {
             return Err(unchanged(
                 "The permanent save differs from its History recovery copy.".into(),
             ));
-        }
+        };
         let recovery_identity = file_identity(&recovery).map_err(unchanged)?;
         let permanent_identity = file_identity(&permanent).map_err(unchanged)?;
-        let old_digest = file_digest(&recovery).map_err(unchanged)?;
         let metadata_path = directory.join(captures_history::HISTORY_METADATA_FILE);
         if !unchanged_file_at_path(&self.metadata_identity, &metadata_path).map_err(unchanged)? {
             return Err(unchanged(
@@ -1177,7 +1178,11 @@ impl RecordingEditorSession {
         drop(original_recovery);
         drop(original_permanent);
         let staged_identity = file_identity(&stage).map_err(unchanged)?;
-        let staged_digest = file_digest(&stage).map_err(unchanged)?;
+        let staged_digest = if replacing {
+            None
+        } else {
+            Some(file_digest(&stage).map_err(unchanged)?)
+        };
         if cancel.is_cancelled() {
             return Err(unchanged(MediaToolError::Cancelled.to_string()));
         }
@@ -1223,7 +1228,9 @@ impl RecordingEditorSession {
                     // Remove only our unchanged publication, never a file
                     // another process replaced/edited after it became visible.
                     if same_file_at_path(&staged_identity, &output).unwrap_or(false)
-                        && file_digest(&output).is_ok_and(|digest| digest == staged_digest)
+                        && staged_digest.is_some_and(|expected| {
+                            file_digest(&output).is_ok_and(|digest| digest == expected)
+                        })
                         && fs::remove_file(&output).is_ok()
                         && unchanged_file_at_path(accepted_permanent, &permanent).unwrap_or(false)
                     {
@@ -1707,7 +1714,10 @@ fn file_digest(path: &Path) -> Result<[u8; 32], String> {
     Ok(hash.finalize().into())
 }
 
-fn matches_original(original: &mut fs::File, path: &Path) -> Result<bool, String> {
+fn matches_original_and_digest(
+    original: &mut fs::File,
+    path: &Path,
+) -> Result<Option<[u8; 32]>, String> {
     let mut current = regular_file(path)?;
     if original
         .metadata()
@@ -1715,24 +1725,31 @@ fn matches_original(original: &mut fs::File, path: &Path) -> Result<bool, String
         .len()
         != current.metadata().map_err(|error| error.to_string())?.len()
     {
-        return Ok(false);
+        return Ok(None);
     }
     original
         .seek(SeekFrom::Start(0))
         .map_err(|error| error.to_string())?;
+    let mut hash = Sha256::new();
     let mut old = [0_u8; 64 * 1024];
     let mut new = [0_u8; 64 * 1024];
     loop {
         let count = original.read(&mut old).map_err(|error| error.to_string())?;
-        current
-            .read_exact(&mut new[..count])
-            .map_err(|error| error.to_string())?;
-        if old[..count] != new[..count] {
-            return Ok(false);
-        }
         if count == 0 {
-            return Ok(true);
+            let extra = current
+                .read(&mut new[..1])
+                .map_err(|error| error.to_string())?;
+            return Ok((extra == 0).then(|| hash.finalize().into()));
         }
+        match current.read_exact(&mut new[..count]) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
+            Err(error) => return Err(error.to_string()),
+        }
+        if old[..count] != new[..count] {
+            return Ok(None);
+        }
+        hash.update(&old[..count]);
     }
 }
 

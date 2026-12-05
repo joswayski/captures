@@ -313,6 +313,8 @@ mod imp {
         pub max_scroll: Cell<f64>,
         /// `.thumbnail-overflow-cue-older` and `-newer`.
         pub cues: RefCell<Vec<gtk::Button>>,
+        /// Last applied `(above, below, top)` overflow-cue state.
+        pub cue_state: Cell<Option<(bool, bool, bool)>>,
         /// File drags out of the stack, until their ends have played.
         pub drags: RefCell<Vec<super::FileDrag>>,
         /// A card carried up or down the stack.
@@ -2001,6 +2003,8 @@ impl Pile {
         } else {
             preview::stack_overflow(scroll_top, content, f64::from(height))
         };
+        let cue_state = (overflow.above, overflow.below, top);
+        let cues_changed = imp.cue_state.replace(Some(cue_state)) != Some(cue_state);
         for (cue, shown) in imp
             .cues
             .borrow()
@@ -2008,13 +2012,15 @@ impl Pile {
             .zip([overflow.above, overflow.below])
         {
             let older = cue.has_css_class("older");
-            cue.set_opacity(if shown { 1. } else { 0. });
-            cue.set_can_target(shown);
-            cue.set_focusable(shown);
-            cue.update_state(&[gtk::accessible::State::Hidden(!shown)]);
-            let label = preview::overflow_cue_label(older, top);
-            cue.set_tooltip_text(Some(label));
-            cue.update_property(&[gtk::accessible::Property::Label(label)]);
+            if cues_changed {
+                cue.set_opacity(if shown { 1. } else { 0. });
+                cue.set_can_target(shown);
+                cue.set_focusable(shown);
+                cue.update_state(&[gtk::accessible::State::Hidden(!shown)]);
+                let label = preview::overflow_cue_label(older, top);
+                cue.set_tooltip_text(Some(label));
+                cue.update_property(&[gtk::accessible::Property::Label(label)]);
+            }
             let (w, h) = (46., 22.);
             let y = if older { 6. } else { height - 6. - h };
             let transform =

@@ -184,6 +184,12 @@ pub fn stop(host: &Host) {
         .borrow()
         .iter()
         .map(|(_, editor)| editor.window.clone())
+        .chain(
+            host.recordings
+                .borrow()
+                .iter()
+                .map(|(_, editor)| editor.window.clone()),
+        )
         .collect();
     for window in editors {
         window.close();

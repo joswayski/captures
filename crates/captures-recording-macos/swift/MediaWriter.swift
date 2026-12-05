@@ -39,9 +39,10 @@ private final class CapturesMediaWriter {
     private var videoDrainTimer: DispatchSourceTimer?
     private let videoDrainInterval: DispatchTimeInterval
     private var clickMonitor: Any?
+    private var clickMonitorCancelled = false
     private var clickRipples: [CapturesClickRipple] = []
     private let activity: NSObjectProtocol
-    private(set) var droppedFrames: UInt64 = 0
+    private var droppedFramesCount: UInt64 = 0
     private(set) var failure: String?
 
     private static let clickRippleDuration: TimeInterval = 0.62
@@ -153,15 +154,7 @@ private final class CapturesMediaWriter {
 
     deinit {
         videoDrainTimer?.cancel()
-        if let clickMonitor {
-            if Thread.isMainThread {
-                NSEvent.removeMonitor(clickMonitor)
-            } else {
-                DispatchQueue.main.async {
-                    NSEvent.removeMonitor(clickMonitor)
-                }
-            }
-        }
+        removeClickMonitor()
         ProcessInfo.processInfo.endActivity(activity)
     }
 
@@ -169,7 +162,11 @@ private final class CapturesMediaWriter {
         guard highlightClicks else { return }
         let install = { [weak self] in
             guard let self else { return }
-            self.clickMonitor = NSEvent.addGlobalMonitorForEvents(
+            self.clickLock.lock()
+            let cancelled = self.clickMonitorCancelled
+            self.clickLock.unlock()
+            guard !cancelled else { return }
+            let monitor = NSEvent.addGlobalMonitorForEvents(
                 matching: [.leftMouseDown, .rightMouseDown, .otherMouseDown]
             ) { [weak self] event in
                 guard
@@ -187,11 +184,35 @@ private final class CapturesMediaWriter {
                 ))
                 self.clickLock.unlock()
             }
+            self.clickLock.lock()
+            if self.clickMonitorCancelled {
+                self.clickLock.unlock()
+                if let monitor { NSEvent.removeMonitor(monitor) }
+            } else {
+                self.clickMonitor = monitor
+                self.clickLock.unlock()
+            }
         }
         if Thread.isMainThread {
             install()
         } else {
-            DispatchQueue.main.sync(execute: install)
+            DispatchQueue.main.async(execute: install)
+        }
+    }
+
+    private func removeClickMonitor() {
+        clickLock.lock()
+        clickMonitorCancelled = true
+        let monitor = clickMonitor
+        clickMonitor = nil
+        clickLock.unlock()
+        guard let monitor else { return }
+        if Thread.isMainThread {
+            NSEvent.removeMonitor(monitor)
+        } else {
+            DispatchQueue.main.async {
+                NSEvent.removeMonitor(monitor)
+            }
         }
     }
 
@@ -421,9 +442,19 @@ private final class CapturesMediaWriter {
             let centerFade = max(0, 1 - progress / 0.24)
             let antialiasWidth = max(1, 0.8 * visualScale)
             let centerRadius = 9 * visualScale
+            let ringSupport = thickness / 2 + max(antialiasWidth, haloWidth)
+            let outerRadius = max(radius + ringSupport, centerFade > 0 ? centerRadius : 0)
+            let outerRadiusSq = outerRadius * outerRadius
+            let innerZeroRadius = max(0, radius - ringSupport)
+            let innerZeroRadiusSq = innerZeroRadius * innerZeroRadius
 
             func alpha(_ x: Int, _ y: Int) -> Double {
-                let distance = hypot((Double(x) + 0.5) - centerX, (Double(y) + 0.5) - centerY)
+                let dx = (Double(x) + 0.5) - centerX
+                let dy = (Double(y) + 0.5) - centerY
+                let distSq = dx * dx + dy * dy
+                if distSq >= outerRadiusSq { return 0 }
+                if centerFade == 0 && distSq <= innerZeroRadiusSq { return 0 }
+                let distance = distSq.squareRoot()
                 let distanceFromRing = abs(distance - radius)
                 let ringCoverage = min(
                     1,
@@ -449,25 +480,45 @@ private final class CapturesMediaWriter {
                 UInt8(min(255, (Double(value) * (1 - alpha) + target * alpha).rounded()))
             }
 
-            for y in minimumY...maximumY {
-                let row = luma.base.advanced(by: y * luma.bytesPerRow)
-                    .assumingMemoryBound(to: UInt8.self)
-                for x in minimumX...maximumX {
-                    let a = alpha(x, y)
-                    guard a > 0.002 else { continue }
-                    row[x] = blend(row[x], rippleY, a)
-                }
-            }
-            // Each chroma sample covers a 2×2 block of luma pixels.
+            // Process 2×2 luma blocks together with their shared chroma sample so
+            // `alpha(x, y)` is evaluated once per pixel instead of twice.
             for chromaY in (minimumY / 2)...(maximumY / 2) {
-                let row = chroma.base.advanced(by: chromaY * chroma.bytesPerRow)
+                let y0 = chromaY * 2
+                let y1 = y0 + 1
+                let row0 = luma.base.advanced(by: y0 * luma.bytesPerRow)
+                    .assumingMemoryBound(to: UInt8.self)
+                let row1 = y1 < outputHeight
+                    ? luma.base.advanced(by: y1 * luma.bytesPerRow)
+                        .assumingMemoryBound(to: UInt8.self)
+                    : nil
+                let chromaRow = chroma.base.advanced(by: chromaY * chroma.bytesPerRow)
                     .assumingMemoryBound(to: UInt8.self)
                 for chromaX in (minimumX / 2)...(maximumX / 2) {
-                    let x = chromaX * 2, y = chromaY * 2
-                    let a = (alpha(x, y) + alpha(x + 1, y) + alpha(x, y + 1) + alpha(x + 1, y + 1)) / 4
-                    guard a > 0.002 else { continue }
-                    row[chromaX * 2] = blend(row[chromaX * 2], rippleCb, a)
-                    row[chromaX * 2 + 1] = blend(row[chromaX * 2 + 1], rippleCr, a)
+                    let x0 = chromaX * 2
+                    let x1 = x0 + 1
+                    let a00 = alpha(x0, y0)
+                    let a10 = alpha(x1, y0)
+                    let a01 = alpha(x0, y1)
+                    let a11 = alpha(x1, y1)
+                    if a00 > 0.002 && x0 >= minimumX && x0 <= maximumX && y0 >= minimumY && y0 <= maximumY {
+                        row0[x0] = blend(row0[x0], rippleY, a00)
+                    }
+                    if a10 > 0.002 && x1 >= minimumX && x1 <= maximumX && y0 >= minimumY && y0 <= maximumY {
+                        row0[x1] = blend(row0[x1], rippleY, a10)
+                    }
+                    if let row1 {
+                        if a01 > 0.002 && x0 >= minimumX && x0 <= maximumX && y1 >= minimumY && y1 <= maximumY {
+                            row1[x0] = blend(row1[x0], rippleY, a01)
+                        }
+                        if a11 > 0.002 && x1 >= minimumX && x1 <= maximumX && y1 >= minimumY && y1 <= maximumY {
+                            row1[x1] = blend(row1[x1], rippleY, a11)
+                        }
+                    }
+                    let chromaAlpha = (a00 + a10 + a01 + a11) * 0.25
+                    if chromaAlpha > 0.002 {
+                        chromaRow[chromaX * 2] = blend(chromaRow[chromaX * 2], rippleCb, chromaAlpha)
+                        chromaRow[chromaX * 2 + 1] = blend(chromaRow[chromaX * 2 + 1], rippleCr, chromaAlpha)
+                    }
                 }
             }
         }
@@ -506,7 +557,7 @@ private final class CapturesMediaWriter {
             }
             if !isIdleFrame {
                 if latestVideoGeneration > appendedVideoGeneration {
-                    droppedFrames += 1
+                    droppedFramesCount += 1
                 }
                 latestVideoGeneration &+= 1
             }
@@ -613,6 +664,7 @@ private final class CapturesMediaWriter {
     }
 
     func finish() -> Bool {
+        removeClickMonitor()
         lock.lock()
         guard !finished else {
             let successful = failure == nil
@@ -699,6 +751,12 @@ private final class CapturesMediaWriter {
         let seconds = CMTimeGetSeconds(duration)
         guard seconds.isFinite, seconds > 0 else { return 0 }
         return UInt64((seconds * 1_000).rounded())
+    }
+
+    var droppedFrames: UInt64 {
+        lock.lock()
+        defer { lock.unlock() }
+        return droppedFramesCount
     }
 
     var hasVideoFrame: Bool {

@@ -1698,12 +1698,16 @@ impl State {
 
     /// The crop box needs the uncropped frame at the accepted position.
     fn request_source_frame(&self, revision: u64) {
+        if self.output.crop_shown().is_none() {
+            self.source_frame.borrow_mut().take();
+            return;
+        }
         let current = self
             .source_frame
             .borrow()
             .as_ref()
             .is_some_and(|(shown, _)| *shown == revision);
-        if self.output.crop_shown().is_some() && self.playing.borrow().is_none() && !current {
+        if self.playing.borrow().is_none() && !current {
             let _ = self.jobs.send(Job::SourceFrame(revision));
         }
     }

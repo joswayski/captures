@@ -6,19 +6,38 @@ use std::sync::{Arc, atomic::Ordering};
 use image::RgbaImage;
 use windows::Win32::Graphics::Direct2D::Common::*;
 use windows::Win32::Graphics::Direct2D::*;
-use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
+use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM;
 use windows::core::Result;
 use windows_numerics::Matrix3x2;
 
 use super::*;
 
+enum FramePixels {
+    Opaque(Arc<RgbaImage>),
+    PremultipliedRgba(Vec<u8>),
+}
+
 pub(super) struct Frame {
     width: u32,
     height: u32,
-    bgra: Vec<u8>,
+    pixels: FramePixels,
 }
 
 impl Frame {
+    fn bytes(&self) -> &[u8] {
+        match &self.pixels {
+            FramePixels::Opaque(image) => image.as_raw(),
+            FramePixels::PremultipliedRgba(bytes) => bytes,
+        }
+    }
+
+    fn alpha_mode(&self) -> D2D1_ALPHA_MODE {
+        match &self.pixels {
+            FramePixels::Opaque(_) => D2D1_ALPHA_MODE_IGNORE,
+            FramePixels::PremultipliedRgba(_) => D2D1_ALPHA_MODE_PREMULTIPLIED,
+        }
+    }
+
     pub fn bitmap(&self, dc: &ID2D1DeviceContext) -> Result<ID2D1Bitmap1> {
         unsafe {
             dc.CreateBitmap(
@@ -26,12 +45,12 @@ impl Frame {
                     width: self.width,
                     height: self.height,
                 },
-                Some(self.bgra.as_ptr().cast()),
+                Some(self.bytes().as_ptr().cast()),
                 self.width * 4,
                 &D2D1_BITMAP_PROPERTIES1 {
                     pixelFormat: D2D1_PIXEL_FORMAT {
-                        format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                        alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                        format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                        alphaMode: self.alpha_mode(),
                     },
                     dpiX: 96.,
                     dpiY: 96.,
@@ -41,32 +60,44 @@ impl Frame {
         }
     }
 
+    /// Zero-copy for opaque decoded video frames; premultiplies translucent
+    /// frames (e.g. GIFs with transparency) on the media worker without
+    /// swizzling RGBA to BGRA.
+    pub fn from_arc(image: Arc<RgbaImage>) -> Self {
+        let (width, height) = image.dimensions();
+        let opaque = image.as_raw().chunks_exact(4).all(|px| px[3] == u8::MAX);
+        let pixels = if opaque {
+            FramePixels::Opaque(image)
+        } else {
+            let mut rgba = Vec::with_capacity(image.as_raw().len());
+            for px in image.as_raw().chunks_exact(4) {
+                let a = u16::from(px[3]);
+                if a == u16::from(u8::MAX) {
+                    rgba.extend_from_slice(px);
+                } else {
+                    let premul = |c: u8| ((u16::from(c) * a + 127) / 255) as u8;
+                    rgba.extend_from_slice(&[premul(px[0]), premul(px[1]), premul(px[2]), px[3]]);
+                }
+            }
+            FramePixels::PremultipliedRgba(rgba)
+        };
+        Self {
+            width,
+            height,
+            pixels,
+        }
+    }
+
     /// Convert on the media worker, never while painting a native control.
     pub fn new(image: &RgbaImage) -> Self {
-        let raw = image.as_raw();
-        let mut bgra = vec![0_u8; raw.len()];
-        for (dst, src) in bgra.chunks_exact_mut(4).zip(raw.chunks_exact(4)) {
-            let [r, g, b, a] = [src[0], src[1], src[2], src[3]];
-            // Decoded video is opaque, and premultiplying by 255 is a no-op.
-            if a == u8::MAX {
-                dst.copy_from_slice(&[b, g, r, a]);
-            } else if a != 0 {
-                let premultiply = |c: u8| ((u16::from(c) * u16::from(a) + 127) / 255) as u8;
-                dst.copy_from_slice(&[premultiply(b), premultiply(g), premultiply(r), a]);
-            }
-        }
-        Self {
-            width: image.width(),
-            height: image.height(),
-            bgra,
-        }
+        Self::from_arc(Arc::new(image.clone()))
     }
 }
 
 #[derive(Default)]
 pub(super) struct Preview {
     pub frame: Option<Arc<Frame>>,
-    bitmap: RefCell<Option<ID2D1Bitmap1>>,
+    bitmap: RefCell<Option<(ID2D1Bitmap1, D2D1_ALPHA_MODE)>>,
     /// `bitmap` still holds an earlier frame's pixels; the next paint copies
     /// the new frame into it instead of allocating a texture per frame.
     stale: Cell<bool>,
@@ -381,21 +412,23 @@ impl Recording {
         };
         let mut cache = self.preview.bitmap.borrow_mut();
         unsafe {
+            let mode = frame.alpha_mode();
             if self.preview.stale.replace(false)
-                && !cache.as_ref().is_some_and(|bitmap| {
+                && !cache.as_ref().is_some_and(|(bitmap, cached_mode)| {
                     let size = bitmap.GetPixelSize();
-                    (size.width, size.height) == (frame.width, frame.height)
+                    *cached_mode == mode
+                        && (size.width, size.height) == (frame.width, frame.height)
                         && bitmap
-                            .CopyFromMemory(None, frame.bgra.as_ptr().cast(), frame.width * 4)
+                            .CopyFromMemory(None, frame.bytes().as_ptr().cast(), frame.width * 4)
                             .is_ok()
                 })
             {
                 cache.take();
             }
             if cache.is_none() {
-                *cache = Some(frame.bitmap(dc)?);
+                *cache = Some((frame.bitmap(dc)?, mode));
             }
-            let bitmap = cache.as_ref().expect("created bitmap");
+            let (bitmap, _) = cache.as_ref().expect("created bitmap");
             let media = self.preview_media();
             let media = gfx::rect(
                 media.x - r.x,

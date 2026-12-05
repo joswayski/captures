@@ -445,16 +445,32 @@ impl Document {
     }
 
     pub fn trim_preview_with(&self, measure: &mut TextMeasurer<'_>) -> Option<CanvasTrimPreview> {
-        if !self.can_trim_to_content_with(measure) {
-            return None;
+        self.trim_state_with(measure).1
+    }
+
+    /// Computes `(can_trim_to_content, trim_preview)` from a single
+    /// `visible_content_bounds_with` scan instead of three.
+    pub fn trim_state_with(
+        &self,
+        measure: &mut TextMeasurer<'_>,
+    ) -> (bool, Option<CanvasTrimPreview>) {
+        let Ok(Some(bounds)) = self.visible_content_bounds_with(measure) else {
+            return (false, None);
+        };
+        let frame = trim_frame(bounds);
+        let can_trim = frame.x != 0.
+            || frame.y != 0.
+            || frame.width != self.width
+            || frame.height != self.height;
+        if !can_trim {
+            return (false, None);
         }
-        let frame = trim_frame(self.visible_content_bounds_with(measure).ok()??);
         let left = frame.x.max(0.);
         let top = frame.y.max(0.);
         let right = (frame.x + frame.width).min(self.width);
         let bottom = (frame.y + frame.height).min(self.height);
         if right <= left || bottom <= top {
-            return None;
+            return (true, None);
         }
         let margins = TrimMargins {
             top,
@@ -513,19 +529,22 @@ impl Document {
             }
         }
         if edges.is_empty() {
-            return None;
+            return (true, None);
         }
-        Some(CanvasTrimPreview {
-            keep: Rect {
-                x: left,
-                y: top,
-                width: right - left,
-                height: bottom - top,
-            },
-            margins,
-            edges,
-            regions,
-        })
+        (
+            true,
+            Some(CanvasTrimPreview {
+                keep: Rect {
+                    x: left,
+                    y: top,
+                    width: right - left,
+                    height: bottom - top,
+                },
+                margins,
+                edges,
+                regions,
+            }),
+        )
     }
 }
 

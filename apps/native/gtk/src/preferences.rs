@@ -82,6 +82,12 @@ struct Prefs {
     conflict_notes: RefCell<Vec<ConflictMark>>,
     /// The paths whose chord another app holds.
     conflicts: RefCell<Vec<String>>,
+    /// The open capture-folder chooser; GtkNativeDialog does not keep itself alive.
+    #[allow(deprecated)]
+    chooser: RefCell<Option<gtk::FileChooserNative>>,
+    /// Pending debounced theme edits (for live color-picker drags).
+    deferred_updates: RefCell<Vec<(String, Value)>>,
+    deferred_timer: RefCell<Option<glib::SourceId>>,
 }
 
 /// A setting's value at a dotted path, as JSON.
@@ -119,6 +125,80 @@ impl Prefs {
             Some("appearance" | "theme" | "custom_theme")
         ) {
             let tokens = (self.on_look)(&saved, path == "appearance");
+            self.restyle(tokens);
+        }
+        for listener in self.listeners.borrow().iter() {
+            listener(&saved);
+        }
+    }
+
+    /// Coalesce rapid updates (e.g. custom-theme color-picker drags) into one
+    /// settings save and CSS reload after a short quiet window.
+    fn set_debounced(self: &Rc<Self>, path: &str, value: Value) {
+        {
+            let mut updates = self.deferred_updates.borrow_mut();
+            if let Some((_, slot)) = updates.iter_mut().find(|(known, _)| known == path) {
+                *slot = value;
+            } else {
+                updates.push((path.to_owned(), value));
+            }
+        }
+        if let Some(timer) = self.deferred_timer.borrow_mut().take() {
+            timer.remove();
+        }
+        let weak = Rc::downgrade(self);
+        let timer = glib::timeout_add_local_once(std::time::Duration::from_millis(60), move || {
+            let Some(prefs) = weak.upgrade() else { return };
+            prefs.deferred_timer.borrow_mut().take();
+            prefs.flush_deferred();
+        });
+        *self.deferred_timer.borrow_mut() = Some(timer);
+    }
+
+    /// Persist any coalesced debounced setting updates now.
+    fn flush_deferred(&self) {
+        if let Some(timer) = self.deferred_timer.borrow_mut().take() {
+            timer.remove();
+        }
+        let updates = std::mem::take(&mut *self.deferred_updates.borrow_mut());
+        if updates.is_empty() {
+            return;
+        }
+        let mut next = self.settings.borrow().clone();
+        let mut changed = false;
+        let mut look_changed = false;
+        let mut appearance_changed = false;
+        for (path, value) in updates {
+            if let Some(updated) = with_setting(&next, &path, value) {
+                next = updated;
+                changed = true;
+                if matches!(
+                    path.split('.').next(),
+                    Some("appearance" | "theme" | "custom_theme")
+                ) {
+                    look_changed = true;
+                    if path == "appearance" {
+                        appearance_changed = true;
+                    }
+                }
+            }
+        }
+        if !changed {
+            return;
+        }
+        let saved = match captures_settings::save(&self.settings_file, &next) {
+            Ok(saved) => {
+                self.show_error(None);
+                saved
+            }
+            Err(error) => {
+                self.show_error(Some(&preferences::save_error(&error.to_string())));
+                self.settings.borrow().clone()
+            }
+        };
+        *self.settings.borrow_mut() = saved.clone();
+        if look_changed {
+            let tokens = (self.on_look)(&saved, appearance_changed);
             self.restyle(tokens);
         }
         for listener in self.listeners.borrow().iter() {
@@ -448,8 +528,20 @@ pub fn build(
         rows: RefCell::default(),
         conflict_notes: RefCell::default(),
         conflicts: RefCell::default(),
+        chooser: RefCell::default(),
+        deferred_updates: RefCell::default(),
+        deferred_timer: RefCell::default(),
     });
     OPEN.with(|open| *open.borrow_mut() = Rc::downgrade(&prefs));
+    {
+        let weak = Rc::downgrade(&prefs);
+        window.connect_close_request(move |_| {
+            if let Some(prefs) = weak.upgrade() {
+                prefs.flush_deferred();
+            }
+            glib::Propagation::Proceed
+        });
+    }
 
     let root = gtk::Box::new(gtk::Orientation::Horizontal, 0);
     // Shipping's `@media (max-width: 720px)` layout, applied after allocation.
@@ -1395,7 +1487,7 @@ fn custom_theme_editor(prefs: &Rc<Prefs>) -> gtk::Box {
             redraw.queue_draw();
             let Some(prefs) = weak.upgrade() else { return };
             if let Ok(hex) = captures_settings::theme::normalize_hex_color(entry.text().as_str()) {
-                prefs.set(path, Value::String(hex));
+                prefs.set_debounced(path, Value::String(hex));
             }
         });
         let target = entry.clone();
@@ -1471,9 +1563,12 @@ fn capture_card(prefs: &Rc<Prefs>, window: &gtk::ApplicationWindow) -> gtk::Box 
     field.append(&entry);
     let choose = gtk::Button::with_label("Choose…");
     choose.add_css_class("ui-btn");
-    let (target, window) = (entry.clone(), window.downgrade());
+    let (target, window, prefs_weak) = (entry.clone(), window.downgrade(), Rc::downgrade(prefs));
     #[allow(deprecated)] // `GtkFileDialog` needs GTK 4.10.
     choose.connect_clicked(move |_| {
+        let Some(prefs) = prefs_weak.upgrade() else {
+            return;
+        };
         let window = window.upgrade();
         let chooser = gtk::FileChooserNative::new(
             Some("Choose capture folder"),
@@ -1483,7 +1578,7 @@ fn capture_card(prefs: &Rc<Prefs>, window: &gtk::ApplicationWindow) -> gtk::Box 
             Some("Cancel"),
         );
         let _ = chooser.set_current_folder(Some(&gio::File::for_path(target.text().as_str())));
-        let target = target.clone();
+        let (target, prefs_weak) = (target.clone(), Rc::downgrade(&prefs));
         chooser.connect_response(move |chooser, response| {
             if response == gtk::ResponseType::Accept
                 && let Some(path) = chooser.file().and_then(|file| file.path())
@@ -1491,8 +1586,12 @@ fn capture_card(prefs: &Rc<Prefs>, window: &gtk::ApplicationWindow) -> gtk::Box 
                 target.set_text(&path.to_string_lossy());
             }
             chooser.destroy();
+            if let Some(prefs) = prefs_weak.upgrade() {
+                prefs.chooser.borrow_mut().take();
+            }
         });
         chooser.show();
+        *prefs.chooser.borrow_mut() = Some(chooser);
     });
     field.append(&choose);
     add(&card, &stack_row(title, "", &field));

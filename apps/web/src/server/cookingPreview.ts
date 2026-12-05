@@ -125,45 +125,48 @@ export async function resolveCookingPreviewShas(
 
   const cacheKey = changes.map((change) => change.sha).join(",");
   const now = Date.now();
-  if (
-    cookingPreviewCache &&
-    cookingPreviewCache.key === cacheKey &&
-    now < cookingPreviewCache.expiresAt
-  ) {
-    return [...cookingPreviewCache.value];
+  const cached = cookingPreviewCache?.key === cacheKey ? cookingPreviewCache : null;
+  if (cached && now < cached.expiresAt) {
+    return [...cached.value];
   }
 
-  if (cookingPreviewInflight && cookingPreviewInflight.key === cacheKey) {
-    return cookingPreviewInflight.promise;
+  let inflight = cookingPreviewInflight?.key === cacheKey ? cookingPreviewInflight.promise : null;
+  if (!inflight) {
+    const promise = loadCookingPreviewShas(changes)
+      .then((value) => {
+        cookingPreviewCache = {
+          key: cacheKey,
+          expiresAt: Date.now() + COOKING_STATUS_CACHE_MS,
+          value,
+        };
+        return value;
+      })
+      .catch((error: unknown) => {
+        // Back off instead of retrying GitHub on every request during an
+        // outage. Serve the last known value (possibly expired) meanwhile.
+        const fallback = cookingPreviewCache?.key === cacheKey ? cookingPreviewCache.value : [];
+        cookingPreviewCache = {
+          key: cacheKey,
+          expiresAt: Date.now() + FAILURE_RETRY_MS,
+          value: fallback,
+        };
+        console.error("cooking preview lookup failed", error);
+        return [...fallback];
+      })
+      .finally(() => {
+        if (cookingPreviewInflight?.promise === promise) {
+          cookingPreviewInflight = null;
+        }
+      });
+
+    cookingPreviewInflight = { key: cacheKey, promise };
+    inflight = promise;
   }
 
-  const promise = loadCookingPreviewShas(changes)
-    .then((value) => {
-      cookingPreviewCache = {
-        key: cacheKey,
-        expiresAt: Date.now() + COOKING_STATUS_CACHE_MS,
-        value,
-      };
-      return value;
-    })
-    .catch((error: unknown) => {
-      // Back off instead of retrying GitHub on every request during an
-      // outage. Serve the last known value (possibly expired) meanwhile.
-      const fallback = cookingPreviewCache?.key === cacheKey ? cookingPreviewCache.value : [];
-      cookingPreviewCache = {
-        key: cacheKey,
-        expiresAt: Date.now() + FAILURE_RETRY_MS,
-        value: fallback,
-      };
-      console.error("cooking preview lookup failed", error);
-      return [...fallback];
-    })
-    .finally(() => {
-      if (cookingPreviewInflight?.promise === promise) {
-        cookingPreviewInflight = null;
-      }
-    });
+  if (cached) {
+    // Serve the last known status immediately while refreshing in the background.
+    return [...cached.value];
+  }
 
-  cookingPreviewInflight = { key: cacheKey, promise };
-  return promise;
+  return inflight;
 }

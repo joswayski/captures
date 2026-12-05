@@ -13,6 +13,7 @@ serde.workspace = true
 jpeg-encoder = "0.6"
 png = "0.17"
 quantette = { version = "0.6", default-features = false, features = ["image", "std", "threads"] }
+rayon = "1"
 webp = { version = "0.3", default-features = false }
 tiny-skia = { version = "0.11", default-features = false, features = ["std", "simd"] }
 fontdue = "0.9"

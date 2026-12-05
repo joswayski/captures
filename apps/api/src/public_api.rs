@@ -17,12 +17,14 @@ use tokio::sync::Mutex;
 const MANIFEST_URL: &str =
     "https://github.com/joswayski/captures/releases/download/preview/latest.json";
 const MAX_BODY_BYTES: usize = 32 * 1024;
+const MAX_FEEDBACK_CLIENTS: usize = 10_000;
 
 #[derive(Clone)]
 pub struct ApiState {
     client: reqwest::Client,
     webhook: Option<String>,
     manifest: Arc<Mutex<Option<CachedManifest>>>,
+    manifest_refresh: Arc<Mutex<()>>,
     feedback_clients: Arc<Mutex<HashMap<String, Instant>>>,
 }
 
@@ -38,12 +40,19 @@ impl ApiState {
             client: reqwest::Client::new(),
             webhook,
             manifest: Arc::new(Mutex::new(None)),
+            manifest_refresh: Arc::new(Mutex::new(())),
             feedback_clients: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 }
 
 pub async fn preview(State(state): State<ApiState>) -> Response {
+    if let Some(response) = cached_manifest(&state, false).await {
+        return response;
+    }
+    // Single-flight refresh so concurrent requests after cache expiry don't
+    // stampede GitHub; waiters re-check the freshly populated cache.
+    let _refresh_guard = state.manifest_refresh.lock().await;
     if let Some(response) = cached_manifest(&state, false).await {
         return response;
     }
@@ -166,6 +175,14 @@ pub async fn feedback(State(state): State<ApiState>, headers: HeaderMap, body: B
             json!({"error":"please wait a minute before sending more feedback"}),
             origin,
         );
+    }
+    if limits.len() >= MAX_FEEDBACK_CLIENTS
+        && let Some(oldest) = limits
+            .iter()
+            .min_by_key(|(_, time)| *time)
+            .map(|(key, _)| key.clone())
+    {
+        limits.remove(&oldest);
     }
     limits.insert(client.clone(), Instant::now());
     drop(limits);

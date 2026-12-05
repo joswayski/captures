@@ -148,7 +148,11 @@ enum Job {
 
 enum ImportSource {
     Files(Vec<PathBuf>),
-    Pasted(Vec<u8>),
+    PastedBgra {
+        width: u32,
+        height: u32,
+        bytes: Vec<u8>,
+    },
 }
 
 enum Outcome {
@@ -323,6 +327,7 @@ pub struct Editor {
 }
 
 type PresenceChanged = Box<dyn Fn()>;
+type CompareSyncKey = (bool, Option<u64>, Option<u64>, bool, bool);
 
 struct State {
     tokens: LiveTokens,
@@ -409,6 +414,8 @@ struct State {
     compare: Rc<compare::Compare>,
     /// Whether the last canvas frame suppressed it (a gesture or inline text).
     compare_suppressed: Cell<bool>,
+    /// Last synced comparison parameters so redundant refreshes skip relayout/redraw.
+    compare_last: Cell<Option<CompareSyncKey>>,
     /// Set while the zoom readouts follow the viewport, so the slider's
     /// change handler ignores it.
     zoom_syncing: Cell<bool>,
@@ -610,12 +617,28 @@ pub fn build(
                                     },
                                 )
                             }
-                            ImportSource::Pasted(bytes) => {
-                                captures_app::editor_image_decode::decode_import_bytes(
-                                    &bytes,
-                                    "Pasted image",
-                                )
-                                .map(|image| vec![("Pasted image".to_owned(), image, None)])
+                            ImportSource::PastedBgra {
+                                width,
+                                height,
+                                mut bytes,
+                            } => {
+                                // `gdk::Texture::download` produces Cairo native-endian
+                                // premultiplied ARGB32 (BGRA on little-endian); unpremultiply
+                                // and swap R/B directly on the worker thread.
+                                for px in bytes.chunks_exact_mut(4) {
+                                    let a = u32::from(px[3]);
+                                    px.swap(0, 2);
+                                    if a > 0 && a < 255 {
+                                        for c in &mut px[..3] {
+                                            *c = ((u32::from(*c) * 255 + a / 2) / a).min(255) as u8;
+                                        }
+                                    }
+                                }
+                                RgbaImage::from_raw(width, height, bytes)
+                                    .ok_or_else(|| {
+                                        "pasted image dimensions did not match pixels".to_owned()
+                                    })
+                                    .map(|image| vec![("Pasted image".to_owned(), image, None)])
                             }
                         }
                         .and_then(|images| {
@@ -1226,6 +1249,7 @@ pub fn build(
         layer_rows: RefCell::default(),
         compare,
         compare_suppressed: Cell::default(),
+        compare_last: Cell::default(),
         zoom_syncing: Cell::default(),
         zoom_synced: Cell::default(),
         preview_dirty: Cell::default(),
@@ -1968,9 +1992,16 @@ impl State {
         }
     }
 
-    /// Import a pasted image as a new layer.
-    fn import_png(&self, bytes: Vec<u8>) {
-        self.import(ImportSource::Pasted(bytes), None);
+    /// Import pasted BGRA pixels as a new layer (converted off the UI thread).
+    fn import_pasted_bgra(&self, width: u32, height: u32, bytes: Vec<u8>) {
+        self.import(
+            ImportSource::PastedBgra {
+                width,
+                height,
+                bytes,
+            },
+            None,
+        );
     }
 
     fn import(&self, source: ImportSource, point: Option<Point>) {
@@ -3154,13 +3185,18 @@ impl State {
         let suppressed = self.compare_suppressed_now();
         self.compare_suppressed.set(suppressed);
         let drawing = !matches!(self.tool.borrow().as_str(), "v" | "h");
-        self.compare.sync(
+        let params = (
             visible && !suppressed,
             estimate.baseline_bytes,
             estimate.bytes,
             estimate.pending,
             drawing,
         );
+        if self.compare_last.replace(Some(params)) == Some(params) {
+            return;
+        }
+        self.compare
+            .sync(params.0, params.1, params.2, params.3, params.4);
         self.text_overlay.queue_allocate();
         self.canvas.queue_draw();
     }
@@ -3393,7 +3429,15 @@ impl State {
                 let (Some(state), Ok(Some(texture))) = (weak.upgrade(), result) else {
                     return;
                 };
-                state.import_png(texture.save_to_png_bytes().to_vec());
+                let (width, height) = (texture.width(), texture.height());
+                if width <= 0 || height <= 0 {
+                    return;
+                }
+                let (width, height) = (width as u32, height as u32);
+                let stride = width as usize * 4;
+                let mut bytes = vec![0u8; stride * height as usize];
+                texture.download(&mut bytes, stride);
+                state.import_pasted_bgra(width, height, bytes);
             });
         }
     }
@@ -4171,10 +4215,12 @@ impl State {
             None => return,
         }
         drop(gesture);
+        let moving = matches!(*self.gesture.borrow(), Some(Gesture::Move { .. }));
         if drawing {
             self.preview_brush();
+        } else if moving {
+            self.preview_card();
         }
-        self.preview_card();
         self.canvas.queue_draw();
     }
 

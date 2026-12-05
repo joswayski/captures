@@ -55,9 +55,7 @@ pub use captures_session::instance;
 
 use captures_capture::{CaptureError, CaptureMode, DisplayDescriptor, XcapBackend};
 use captures_history::{ArtifactKind, HistoryEntry};
-use captures_media::{
-    CancelToken, EditSpec, ExportFormat, ExportSpec, MediaKind, MediaToolchain, QualityPreset,
-};
+use captures_media::{CancelToken, MediaKind, MediaToolchain};
 use captures_recording::RecordingTarget;
 use captures_settings::ScreenshotFormat;
 use chrono::{Local, Utc};
@@ -384,9 +382,6 @@ fn open_image(root: &Path, path: &Path, open_artifact_ids: &[String]) -> Result<
     if !source.is_file() {
         return Err(Error::Missing);
     }
-    let source_path = source
-        .to_str()
-        .ok_or_else(|| Error::Image("The image path is not valid UTF-8.".into()))?;
     let previous = captures_history::load(root, Utc::now())?
         .into_iter()
         .find(|entry| {
@@ -397,6 +392,18 @@ fn open_image(root: &Path, path: &Path, open_artifact_ids: &[String]) -> Result<
                     .and_then(|saved| Path::new(saved).canonicalize().ok())
                     .is_some_and(|saved| saved == source)
         });
+    open_image_with_previous(root, &source, previous, open_artifact_ids)
+}
+
+fn open_image_with_previous(
+    root: &Path,
+    source: &Path,
+    previous: Option<HistoryEntry>,
+    open_artifact_ids: &[String],
+) -> Result<Response, Error> {
+    let source_path = source
+        .to_str()
+        .ok_or_else(|| Error::Image("The image path is not valid UTF-8.".into()))?;
     if let Some(entry) = previous.as_ref()
         && open_artifact_ids.contains(&entry.id)
     {
@@ -405,7 +412,7 @@ fn open_image(root: &Path, path: &Path, open_artifact_ids: &[String]) -> Result<
             already_open: true,
         });
     }
-    let pixels = editor_image_decode::decode_opened_image(&source).map_err(|error| {
+    let pixels = editor_image_decode::decode_opened_image(source).map_err(|error| {
         if error == editor_image_decode::UNSUPPORTED_OPEN_MESSAGE {
             Error::Unsupported(error)
         } else {
@@ -484,7 +491,13 @@ fn open_media(
         || header.starts_with(&[0x1a, 0x45, 0xdf, 0xa3])
         || (size >= 12 && &header[4..8] == b"ftyp");
     if !recording {
-        return match open_image(root, &source, open_artifact_ids)? {
+        let previous_screenshot = previous.filter(|entry| entry.kind == ArtifactKind::Screenshot);
+        return match open_image_with_previous(
+            root,
+            &source,
+            previous_screenshot,
+            open_artifact_ids,
+        )? {
             Response::OpenedImage {
                 artifact,
                 already_open,
@@ -514,32 +527,12 @@ fn open_media(
     recording_editor::validate_opened_source(&probe).map_err(Error::Media)?;
     let scratch = tempfile::tempdir()?;
     let poster = scratch.path().join("poster.png");
-    let frame = scratch.path().join("editor-frame.png");
     let cancel = CancelToken::default();
-    let mut edit = EditSpec::default();
-    edit.audio.source_has_system_audio = probe.has_audio;
-    tools
-        .extract_edited_frame(
-            &source,
-            &edit,
-            &ExportSpec {
-                format: ExportFormat::Mp4,
-                quality: QualityPreset::Preserve,
-                max_size_bytes: None,
-                frames_per_second: None,
-                gif_max_colors: None,
-            },
-            0,
-            &frame,
-            &cancel,
-        )
-        .map_err(|error| Error::Media(error.to_string()))?;
-    editor_image_decode::decode_opened_image(&frame).map_err(Error::Media)?;
     tools
         .create_poster(&source, &poster, &cancel)
         .map_err(|error| Error::Media(error.to_string()))?;
-    editor_image_decode::decode_opened_image(&poster).map_err(Error::Media)?;
     let preview = fs::read(&poster)?;
+    image::load_from_memory(&preview).map_err(|error| Error::Media(error.to_string()))?;
     let source_path = source
         .to_str()
         .ok_or_else(|| Error::Media("The media path is not valid UTF-8.".into()))?;

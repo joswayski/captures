@@ -157,12 +157,27 @@ fn image_to_srgb(source: &CGImage) -> CaptureResult<RgbaImage> {
         )));
     }
     // image::RgbaImage uses straight alpha; the conversion above produces
-    // premultiplied alpha. Full display composites are normally opaque.
-    for pixel in pixels.chunks_exact_mut(4) {
-        let alpha = u32::from(pixel[3]);
-        if alpha > 0 && alpha < 255 {
-            for channel in &mut pixel[..3] {
-                *channel = ((u32::from(*channel) * 255 + alpha / 2) / alpha).min(255) as u8;
+    // premultiplied alpha. Skip the full-frame scan when the source CGImage
+    // carries no alpha channel (the normal full display composite case).
+    #[link(name = "CoreGraphics", kind = "framework")]
+    unsafe extern "C" {
+        fn CGImageGetAlphaInfo(image: *const c_void) -> u32;
+    }
+    const K_CG_IMAGE_ALPHA_NONE: u32 = 0;
+    const K_CG_IMAGE_ALPHA_NONE_SKIP_LAST: u32 = 5;
+    const K_CG_IMAGE_ALPHA_NONE_SKIP_FIRST: u32 = 6;
+    // SAFETY: `source` is a valid CGImageRef for the duration of this call.
+    let alpha_info = unsafe { CGImageGetAlphaInfo(source.as_ptr().cast()) };
+    if !matches!(
+        alpha_info,
+        K_CG_IMAGE_ALPHA_NONE | K_CG_IMAGE_ALPHA_NONE_SKIP_LAST | K_CG_IMAGE_ALPHA_NONE_SKIP_FIRST
+    ) {
+        for pixel in pixels.chunks_exact_mut(4) {
+            let alpha = u32::from(pixel[3]);
+            if alpha > 0 && alpha < 255 {
+                for channel in &mut pixel[..3] {
+                    *channel = ((u32::from(*channel) * 255 + alpha / 2) / alpha).min(255) as u8;
+                }
             }
         }
     }

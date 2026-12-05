@@ -819,9 +819,31 @@ fn intersection(a: Bounds, b: Bounds) -> Option<Bounds> {
     })
 }
 
+#[inline]
+fn blend_premultiplied_src_over(
+    dst: tiny_skia::PremultipliedColorU8,
+    src: tiny_skia::PremultipliedColorU8,
+) -> tiny_skia::PremultipliedColorU8 {
+    let sa = src.alpha();
+    if sa == 255 || dst.alpha() == 0 {
+        return src;
+    }
+    let inv_a = u16::from(255 - sa);
+    let mul_div255 = |c: u8| -> u8 {
+        let prod = u16::from(c) * inv_a + 128;
+        ((prod + (prod >> 8)) >> 8) as u8
+    };
+    let r = src.red().saturating_add(mul_div255(dst.red()));
+    let g = src.green().saturating_add(mul_div255(dst.green()));
+    let b = src.blue().saturating_add(mul_div255(dst.blue()));
+    let a = sa.saturating_add(mul_div255(dst.alpha()));
+    tiny_skia::PremultipliedColorU8::from_rgba(r.min(a), g.min(a), b.min(a), a).unwrap_or(src)
+}
+
 fn draw_shadow(
     canvas: &mut Pixmap,
     layer: &Layer,
+    source_bounds: Bounds,
     transform: Transform,
     operation: ShadowPaint<'_>,
     source_alpha: u8,
@@ -831,7 +853,6 @@ fn draw_shadow(
         return Ok(());
     }
     shadow.validate(layer.id)?;
-    let source_bounds = layer.bounds().ok_or("Invalid shadow source bounds")?;
     // Chromium interprets Canvas shadowBlur as a Gaussian with sigma blur / 2.
     // Twice the authored blur exceeds the finite three-sigma support used here,
     // and matches the shipping editor's conservative painted-bounds policy.
@@ -861,17 +882,22 @@ fn draw_shadow(
         return Err("Drop shadow raster is too large".into());
     }
     let (width, height) = (width as u32, height as u32);
-    let mut mask = Mask::new(width, height).ok_or("Drop shadow raster is too large")?;
     let local_transform = transform.post_translate(-left, -top);
+    let mut coverage_vec: Option<Vec<u8>> = None;
+    let mut mask_slot: Option<Mask> = None;
     match operation {
         ShadowPaint::Fill(path) => {
+            let mut mask = Mask::new(width, height).ok_or("Drop shadow raster is too large")?;
             mask.fill_path(path, FillRule::Winding, true, local_transform);
+            mask_slot = Some(mask);
         }
         ShadowPaint::Stroke(path, stroke) => {
+            let mut mask = Mask::new(width, height).ok_or("Drop shadow raster is too large")?;
             let outline = path
                 .stroke(stroke, 1.0)
                 .ok_or("Drop shadow stroke is too large")?;
             mask.fill_path(&outline, FillRule::Winding, true, local_transform);
+            mask_slot = Some(mask);
         }
         ShadowPaint::Bitmap(source) => {
             let mut raster = Pixmap::new(width, height).ok_or("Drop shadow raster is too large")?;
@@ -886,39 +912,114 @@ fn draw_shadow(
                 local_transform,
                 None,
             );
-            for (coverage, pixel) in mask.data_mut().iter_mut().zip(raster.pixels()) {
-                *coverage = pixel.alpha();
-            }
+            coverage_vec = Some(
+                raster
+                    .pixels()
+                    .iter()
+                    .map(|pixel| pixel.alpha())
+                    .collect::<Vec<u8>>(),
+            );
         }
     }
     if source_alpha < 255 {
-        for coverage in mask.data_mut() {
+        let bytes = if let Some(vec) = coverage_vec.as_mut() {
+            vec.as_mut_slice()
+        } else {
+            mask_slot.as_mut().expect("mask present").data_mut()
+        };
+        for coverage in bytes {
             *coverage = ((u16::from(*coverage) * u16::from(source_alpha) + 127) / 255) as u8;
         }
     }
-    let mut mask_slot = Some(mask);
     let blurred = if shadow.blur > 0.0 {
-        let mask = mask_slot.take().expect("mask present");
-        let coverage = GrayImage::from_raw(width, height, mask.data().to_vec())
-            .ok_or("Invalid drop shadow raster")?;
-        drop(mask);
+        let raw = if let Some(vec) = coverage_vec.take() {
+            vec
+        } else {
+            let mask = mask_slot.take().expect("mask present");
+            mask.data().to_vec()
+        };
+        let coverage =
+            GrayImage::from_raw(width, height, raw).ok_or("Invalid drop shadow raster")?;
         Some(image::imageops::fast_blur(&coverage, shadow.blur / 2.0))
     } else {
         None
     };
-    let coverage_bytes: &[u8] = blurred.as_ref().map_or_else(
-        || mask_slot.as_ref().expect("mask present").data(),
-        |img| img.as_raw().as_slice(),
-    );
+    let coverage_bytes: &[u8] = if let Some(img) = blurred.as_ref() {
+        img.as_raw().as_slice()
+    } else if let Some(vec) = coverage_vec.as_ref() {
+        vec.as_slice()
+    } else {
+        mask_slot.as_ref().expect("mask present").data()
+    };
     let lut: [tiny_skia::PremultipliedColorU8; 256] = std::array::from_fn(|coverage| {
         let alpha = ((coverage as u16 * u16::from(shadow.color[3]) + 127) / 255) as u8;
         tiny_skia::ColorU8::from_rgba(shadow.color[0], shadow.color[1], shadow.color[2], alpha)
             .premultiply()
     });
-    let mut pixels = Pixmap::new(width, height).ok_or("Drop shadow raster is too large")?;
-    for (pixel, &coverage) in pixels.pixels_mut().iter_mut().zip(coverage_bytes) {
-        if coverage != 0 {
-            *pixel = lut[usize::from(coverage)];
+    let translate_x = left + shadow.offset_x;
+    let translate_y = top + shadow.offset_y;
+    let domain_w = width as usize;
+    let domain_h = height as usize;
+    if translate_x.fract() == 0.0
+        && translate_y.fract() == 0.0
+        && layer.blend_mode == BlendMode::Normal
+    {
+        let tx = translate_x as i64;
+        let ty = translate_y as i64;
+        let canvas_w = i64::from(canvas.width());
+        let canvas_h = i64::from(canvas.height());
+        let x0 = (target.x.floor() as i64 + shadow.offset_x as i64).clamp(0, canvas_w);
+        let y0 = (target.y.floor() as i64 + shadow.offset_y as i64).clamp(0, canvas_h);
+        let x1 =
+            ((target.x + target.width).ceil() as i64 + shadow.offset_x as i64).clamp(x0, canvas_w);
+        let y1 =
+            ((target.y + target.height).ceil() as i64 + shadow.offset_y as i64).clamp(y0, canvas_h);
+        let src_x0 = (x0 - tx).clamp(0, domain_w as i64) as usize;
+        let src_y0 = (y0 - ty).clamp(0, domain_h as i64) as usize;
+        let src_x1 = (x1 - tx).clamp(src_x0 as i64, domain_w as i64) as usize;
+        let src_y1 = (y1 - ty).clamp(src_y0 as i64, domain_h as i64) as usize;
+        let dst_x0 = (src_x0 as i64 + tx) as usize;
+        let dst_y0 = (src_y0 as i64 + ty) as usize;
+        let copy_w = src_x1 - src_x0;
+        let copy_h = src_y1 - src_y0;
+        let cw = canvas.width() as usize;
+        let canvas_pixels = canvas.pixels_mut();
+        for row in 0..copy_h {
+            let src_row = &coverage_bytes[(src_y0 + row) * domain_w + src_x0..][..copy_w];
+            let dst_row = &mut canvas_pixels[(dst_y0 + row) * cw + dst_x0..][..copy_w];
+            for (dst, &coverage) in dst_row.iter_mut().zip(src_row) {
+                if coverage != 0 {
+                    let src = lut[usize::from(coverage)];
+                    if src.alpha() != 0 {
+                        *dst = blend_premultiplied_src_over(*dst, src);
+                    }
+                }
+            }
+        }
+        return Ok(());
+    }
+    // Non-integer offset or non-Normal blend mode: slice to the clipped target
+    // sub-rect (+1 px border for bilinear filtering) rather than allocating
+    // the full `domain` including `support + 1` off-canvas padding.
+    let sub_x0 = ((target.x.floor() - 1.0 - left).max(0.0) as usize).min(domain_w);
+    let sub_y0 = ((target.y.floor() - 1.0 - top).max(0.0) as usize).min(domain_h);
+    let sub_x1 =
+        (((target.x + target.width).ceil() + 1.0 - left).max(0.0) as usize).clamp(sub_x0, domain_w);
+    let sub_y1 =
+        (((target.y + target.height).ceil() + 1.0 - top).max(0.0) as usize).clamp(sub_y0, domain_h);
+    let sub_w = (sub_x1 - sub_x0) as u32;
+    let sub_h = (sub_y1 - sub_y0) as u32;
+    if sub_w == 0 || sub_h == 0 {
+        return Ok(());
+    }
+    let mut pixels = Pixmap::new(sub_w, sub_h).ok_or("Drop shadow raster is too large")?;
+    let sub_w_u = sub_w as usize;
+    for (row, dst_row) in pixels.pixels_mut().chunks_exact_mut(sub_w_u).enumerate() {
+        let src_row = &coverage_bytes[(sub_y0 + row) * domain_w + sub_x0..][..sub_w_u];
+        for (pixel, &coverage) in dst_row.iter_mut().zip(src_row) {
+            if coverage != 0 {
+                *pixel = lut[usize::from(coverage)];
+            }
         }
     }
     canvas.draw_pixmap(
@@ -930,7 +1031,7 @@ fn draw_shadow(
             blend_mode: layer.blend_mode.raster(),
             ..Default::default()
         },
-        Transform::from_translate(left + shadow.offset_x, top + shadow.offset_y),
+        Transform::from_translate(translate_x + sub_x0 as f32, translate_y + sub_y0 as f32),
         None,
     );
     Ok(())
@@ -1005,12 +1106,19 @@ fn draw_layer(
     let Some(bounds) = layer.geometry_bounds()? else {
         return Ok(());
     };
-    if let Some(shadow) = shadow {
+    let shadow_bounds = if let Some(shadow) = shadow {
         shadow.validate(layer.id)?;
         if matches!(layer.shape, Shape::Text { .. }) {
             return Err(format!("Layer {} cannot render a drop shadow", layer.id));
         }
-    }
+        if shadow.is_visible() {
+            Some(layer.bounds().ok_or("Invalid shadow source bounds")?)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
     let center = layer.rotation_origin.unwrap_or_else(|| bounds.center());
     let transform = Transform::from_rotate_at(layer.rotation_degrees, center.x, center.y);
     if let Shape::Image {
@@ -1027,10 +1135,11 @@ fn draw_layer(
         )
         .post_translate(origin.x, origin.y)
         .post_concat(transform);
-        if let Some(shadow) = shadow.copied() {
+        if let (Some(shadow), Some(source_bounds)) = (shadow.copied(), shadow_bounds) {
             draw_shadow(
                 canvas,
                 layer,
+                source_bounds,
                 transform,
                 ShadowPaint::Bitmap(&bitmap),
                 layer.color[3],
@@ -1192,14 +1301,17 @@ fn draw_layer(
     };
     if point_dot {
         if let Some(shadow) = shadow.copied() {
-            draw_shadow(
-                canvas,
-                layer,
-                transform,
-                ShadowPaint::Fill(&path),
-                layer.color[3],
-                shadow,
-            )?;
+            if let Some(source_bounds) = shadow_bounds {
+                draw_shadow(
+                    canvas,
+                    layer,
+                    source_bounds,
+                    transform,
+                    ShadowPaint::Fill(&path),
+                    layer.color[3],
+                    shadow,
+                )?;
+            }
             fill_path(canvas, layer, &path, transform, layer.color);
         }
         fill_path(canvas, layer, &path, transform, layer.color);
@@ -1219,25 +1331,31 @@ fn draw_layer(
     });
     if let Some(shadow) = shadow.copied() {
         if closed && let Some(color) = layer.fill {
-            draw_shadow(
-                canvas,
-                layer,
-                transform,
-                ShadowPaint::Fill(&path),
-                color[3],
-                shadow,
-            )?;
+            if let Some(source_bounds) = shadow_bounds {
+                draw_shadow(
+                    canvas,
+                    layer,
+                    source_bounds,
+                    transform,
+                    ShadowPaint::Fill(&path),
+                    color[3],
+                    shadow,
+                )?;
+            }
             fill_path(canvas, layer, &path, transform, color);
         }
         if let Some(stroke) = stroke.as_ref() {
-            draw_shadow(
-                canvas,
-                layer,
-                transform,
-                ShadowPaint::Stroke(&path, stroke),
-                layer.color[3],
-                shadow,
-            )?;
+            if let Some(source_bounds) = shadow_bounds {
+                draw_shadow(
+                    canvas,
+                    layer,
+                    source_bounds,
+                    transform,
+                    ShadowPaint::Stroke(&path, stroke),
+                    layer.color[3],
+                    shadow,
+                )?;
+            }
             stroke_path(canvas, layer, &path, transform, stroke);
         }
     }
@@ -1268,17 +1386,10 @@ pub fn render_with_shadows(
     shadows: &BTreeMap<u64, DropShadow>,
 ) -> Result<RgbaImage, String> {
     validate_render(document, shadows)?;
-    if document.layers.is_empty()
-        && let Some(crop) = document.crop
+    if let Some(fast) =
+        render_without_source_clone(&document.source, document.crop, &document.layers, shadows)?
     {
-        return Ok(image::imageops::crop_imm(
-            document.source.as_ref(),
-            crop.x,
-            crop.y,
-            crop.width,
-            crop.height,
-        )
-        .to_image());
+        return Ok(fast);
     }
     render_validated(
         (*document.source).clone(),
@@ -1296,24 +1407,101 @@ pub fn render_with_shadows_owned(
     shadows: &BTreeMap<u64, DropShadow>,
 ) -> Result<RgbaImage, String> {
     validate_render(&document, shadows)?;
-    if document.layers.is_empty()
-        && let Some(crop) = document.crop
-    {
-        return Ok(image::imageops::crop_imm(
-            document.source.as_ref(),
-            crop.x,
-            crop.y,
-            crop.width,
-            crop.height,
-        )
-        .to_image());
+    let output = match Arc::try_unwrap(document.source) {
+        Ok(unique) => unique,
+        Err(shared) => {
+            if let Some(fast) =
+                render_without_source_clone(&shared, document.crop, &document.layers, shadows)?
+            {
+                return Ok(fast);
+            }
+            (*shared).clone()
+        }
+    };
+    render_validated(output, document.crop, &document.layers, shadows)
+}
+
+/// Fast paths that never read `source` pixels, avoiding a 33 MB 4K clone when
+/// `source` is borrowed or shared:
+/// 1. Empty layer list with a crop: crop directly from `&source`.
+/// 2. Full-canvas opaque 1:1 `Shape::Image` first layer (and exact-sized
+///    source): start directly from a copy of that first layer's pixels.
+fn render_without_source_clone(
+    source: &RgbaImage,
+    crop: Option<PixelRect>,
+    layers: &[Layer],
+    shadows: &BTreeMap<u64, DropShadow>,
+) -> Result<Option<RgbaImage>, String> {
+    if layers.is_empty() {
+        if let Some(crop) = crop {
+            return Ok(Some(
+                image::imageops::crop_imm(source, crop.x, crop.y, crop.width, crop.height)
+                    .to_image(),
+            ));
+        }
+        return Ok(None);
     }
-    render_validated(
-        Arc::unwrap_or_clone(document.source),
-        document.crop,
-        &document.layers,
-        shadows,
-    )
+    let (width, height) = source.dimensions();
+    let byte_len = width as usize * height as usize * 4;
+    if source.as_raw().len() != byte_len {
+        return Ok(None);
+    }
+    let blend_source = layers
+        .iter()
+        .any(|layer| layer.blend_mode != BlendMode::Normal);
+    if blend_source {
+        return Ok(None);
+    }
+    let Some(pixels) = first_opaque_full_canvas_bitmap(layers, width, height, shadows) else {
+        return Ok(None);
+    };
+    let raw = pixels.as_raw()[..byte_len].to_vec();
+    let mut output = if layers.len() > 1 {
+        let size = tiny_skia::IntSize::from_wh(width, height).ok_or("Source image is too large")?;
+        let mut canvas = Pixmap::from_vec(raw, size).ok_or("Source image is too large")?;
+        for layer in &layers[1..] {
+            draw_layer(&mut canvas, layer, shadows.get(&layer.id))?;
+        }
+        RgbaImage::from_raw(width, height, canvas.take()).ok_or("Source image is too large")?
+    } else {
+        RgbaImage::from_raw(width, height, raw).ok_or("Source image is too large")?
+    };
+    if let Some(crop) = crop {
+        output =
+            image::imageops::crop_imm(&output, crop.x, crop.y, crop.width, crop.height).to_image();
+    }
+    Ok(Some(output))
+}
+
+fn first_opaque_full_canvas_bitmap<'a>(
+    layers: &'a [Layer],
+    width: u32,
+    height: u32,
+    shadows: &BTreeMap<u64, DropShadow>,
+) -> Option<&'a Arc<RgbaImage>> {
+    let byte_len = width as usize * height as usize * 4;
+    layers.first().and_then(|layer| match &layer.shape {
+        Shape::Image {
+            origin,
+            width: w,
+            height: h,
+            pixels,
+        } if origin.x == 0.
+            && origin.y == 0.
+            && *w == width as f32
+            && *h == height as f32
+            && pixels.dimensions() == (width, height)
+            && layer.rotation_degrees == 0.
+            && layer.color[3] == 255
+            && !shadows.contains_key(&layer.id)
+            && pixels.as_raw()[..byte_len]
+                .chunks_exact(4)
+                .all(|pixel| pixel[3] == 255) =>
+        {
+            Some(pixels)
+        }
+        _ => None,
+    })
 }
 
 fn validate_render(document: &Document, shadows: &BTreeMap<u64, DropShadow>) -> Result<(), String> {
@@ -1447,7 +1635,7 @@ fn composite_normal(output: &mut RgbaImage, canvas: &Pixmap) {
                             *source = backdrop.pixel(*rendered);
                         } else {
                             custom_hits += 1;
-                            if custom_hits >= 256 {
+                            if custom_hits >= 16_384 {
                                 let backdrop = custom_backdrop
                                     .insert(BackdropCompositor::new(first_bg, channels));
                                 *source = backdrop.pixel(*rendered);
@@ -1524,31 +1712,35 @@ fn render_validated(
         } else {
             let mut canvas = if let Some(pixels) = first_bitmap {
                 image_pixmap(pixels)
+            } else if blend_source {
+                // Non-normal blending needs the source image as its backdrop,
+                // not a transparent annotation plane composed over it afterward.
+                image_pixmap(&output)
             } else {
                 Pixmap::new(width, height)
             }
             .ok_or("Source image is too large")?;
-            if blend_source {
-                // Non-normal blending needs the source image as its backdrop,
-                // not a transparent annotation plane composed over it afterward.
-                for (pixel, source) in canvas.pixels_mut().iter_mut().zip(output.pixels()) {
-                    *pixel =
-                        tiny_skia::ColorU8::from_rgba(source[0], source[1], source[2], source[3])
-                            .premultiply();
-                }
-            }
             for layer in layers.iter().skip(usize::from(first_bitmap.is_some())) {
                 draw_layer(&mut canvas, layer, shadows.get(&layer.id))?;
             }
             let channels = &*DEMULTIPLY_CHANNELS;
             if blend_source {
                 for (source, rendered) in output.pixels_mut().zip(canvas.pixels()) {
-                    let original =
-                        tiny_skia::ColorU8::from_rgba(source[0], source[1], source[2], source[3])
-                            .premultiply();
+                    let unchanged = if source[3] == 255 {
+                        rendered.alpha() == 255
+                            && rendered.red() == source[0]
+                            && rendered.green() == source[1]
+                            && rendered.blue() == source[2]
+                    } else {
+                        let original = tiny_skia::ColorU8::from_rgba(
+                            source[0], source[1], source[2], source[3],
+                        )
+                        .premultiply();
+                        original == *rendered
+                    };
                     // Keep untouched source pixels, including hidden RGB and low
                     // alpha, exact rather than round-tripping them through skia.
-                    if original != *rendered {
+                    if !unchanged {
                         *source = demultiply_cached(*rendered, channels);
                     }
                 }

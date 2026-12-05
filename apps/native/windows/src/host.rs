@@ -832,8 +832,9 @@ impl Host {
     fn set_pointer(&mut self, pointer: Option<(f32, f32)>) {
         self.pointer = pointer;
         let hit = pointer.and_then(|(x, y)| self.scene.hit(x, y));
-        self.scene.set_hover(hit);
-        self.need = true;
+        if self.scene.set_hover(hit) {
+            self.need = true;
+        }
     }
 
     fn handle(&mut self, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {

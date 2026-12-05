@@ -1143,7 +1143,10 @@ impl Mux {
         if let Some(parent) = self.path.parent() {
             fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         }
-        let file = BufWriter::new(File::create(&self.path).map_err(|e| e.to_string())?);
+        let file = BufWriter::with_capacity(
+            64 * 1024,
+            File::create(&self.path).map_err(|e| e.to_string())?,
+        );
         let config = Mp4Config {
             major_brand: FourCC::from(*b"isom"),
             minor_version: 512,
@@ -1214,33 +1217,36 @@ impl Mux {
 
 /// The NAL units of an Annex B byte stream, without start codes.
 fn nal_units(stream: &[u8]) -> impl Iterator<Item = &[u8]> {
-    let mut starts = Vec::new();
-    let mut index = 0;
-    while index + 3 <= stream.len() {
-        if stream[index] == 0 && stream[index + 1] == 0 && stream[index + 2] == 1 {
-            starts.push(index + 3);
-            index += 3;
-        } else {
-            index += 1;
+    fn find_start_code(bytes: &[u8], from: usize) -> Option<usize> {
+        let mut i = from;
+        while i + 3 <= bytes.len() {
+            if bytes[i] == 0 && bytes[i + 1] == 0 && bytes[i + 2] == 1 {
+                return Some(i);
+            }
+            i += 1;
         }
+        None
     }
-    let ends: Vec<usize> = starts
-        .iter()
-        .skip(1)
-        .map(|start| start - 3)
-        .chain(std::iter::once(stream.len()))
-        .collect();
-    starts
-        .into_iter()
-        .zip(ends)
-        .filter_map(move |(start, end)| {
+
+    let mut next_start = find_start_code(stream, 0).map(|pos| pos + 3);
+    std::iter::from_fn(move || {
+        while let Some(start) = next_start {
+            let (raw_end, after) = match find_start_code(stream, start) {
+                Some(pos) => (pos, Some(pos + 3)),
+                None => (stream.len(), None),
+            };
+            next_start = after;
             // A four-byte start code leaves its leading zero on the previous unit.
-            let mut end = end;
+            let mut end = raw_end;
             while end > start && stream[end - 1] == 0 {
                 end -= 1;
             }
-            (end > start).then(|| &stream[start..end])
-        })
+            if end > start {
+                return Some(&stream[start..end]);
+            }
+        }
+        None
+    })
 }
 
 #[cfg(test)]

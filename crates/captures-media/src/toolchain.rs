@@ -238,28 +238,33 @@ impl MediaPlayback {
                 }
             }
             if let Some(frame) = state.frame.as_ref() {
-                let due = if let Some(audio) = self.audio.as_ref() {
-                    audio
-                        .output
-                        .position_ms(0)
-                        .is_some_and(|elapsed| elapsed >= frame.timeline_ms)
-                } else {
-                    frame
-                        .present_at
-                        .is_some_and(|present_at| Instant::now() >= present_at)
-                };
-                if due {
+                let wait = if let Some(audio) = self.audio.as_ref() {
+                    match audio.output.position_ms(0) {
+                        Some(elapsed) if elapsed >= frame.timeline_ms => {
+                            let frame = state.frame.take().expect("checked pending playback frame");
+                            self.shared.changed.notify_all();
+                            return Ok(Some(frame.frame));
+                        }
+                        Some(elapsed) => Duration::from_millis(frame.timeline_ms - elapsed)
+                            .min(PLAYBACK_POLL_INTERVAL),
+                        None => PLAYBACK_POLL_INTERVAL,
+                    }
+                } else if frame
+                    .present_at
+                    .is_some_and(|present_at| Instant::now() >= present_at)
+                {
                     let frame = state.frame.take().expect("checked pending playback frame");
                     self.shared.changed.notify_all();
                     return Ok(Some(frame.frame));
-                }
-                let wait = frame
-                    .present_at
-                    .map_or(PLAYBACK_POLL_INTERVAL, |present_at| {
-                        present_at
-                            .saturating_duration_since(Instant::now())
-                            .min(PLAYBACK_POLL_INTERVAL)
-                    });
+                } else {
+                    frame
+                        .present_at
+                        .map_or(PLAYBACK_POLL_INTERVAL, |present_at| {
+                            present_at
+                                .saturating_duration_since(Instant::now())
+                                .min(PLAYBACK_POLL_INTERVAL)
+                        })
+                };
                 drop(self.shared.changed.wait_timeout(state, wait).map_err(|_| {
                     MediaToolError::Process("playback frame buffer was poisoned".to_owned())
                 })?);
@@ -854,7 +859,7 @@ impl MediaToolchain {
         cached_has_audio: Option<bool>,
         cancel: &CancelToken,
     ) -> Result<(), MediaToolError> {
-        let embedded_system_audio = if audio.system_audio {
+        let embedded_system_audio = if audio.system_audio && segment.system_audio_path.is_none() {
             match cached_has_audio {
                 Some(has_audio) => has_audio,
                 None => {
@@ -978,8 +983,21 @@ impl MediaToolchain {
             for index in 0..spec.frame_count {
                 let sample_ms =
                     spec.duration_ms.saturating_mul(u64::from(index) * 2 + 1) / (count * 2);
+                // Each input only decodes one keyframe: cap to 1 decoder thread
+                // and skip audio/subtitle/data streams so 12 concurrent inputs
+                // don't spawn ~100+ threads or multi-frame DPB pools.
                 command
-                    .args(["-noaccurate_seek", "-ss", &seconds(sample_ms), "-i"])
+                    .args([
+                        "-threads",
+                        "1",
+                        "-an",
+                        "-sn",
+                        "-dn",
+                        "-noaccurate_seek",
+                        "-ss",
+                        &seconds(sample_ms),
+                        "-i",
+                    ])
                     .arg(input);
                 graph.push(format!(
                     "[{index}:v]trim=end_frame=1,scale={}:{}:force_original_aspect_ratio=increase,crop={}:{},setsar=1[t{index}]",
@@ -1224,7 +1242,7 @@ impl MediaToolchain {
         destination: &Path,
         cancel: &CancelToken,
     ) -> Result<(), MediaToolError> {
-        let probe = self.probe(input)?;
+        let probe = self.probe_with_cancel(input, cancel)?;
         self.extract_edited_frame_with_probe(input, &probe, edit, spec, at_ms, destination, cancel)
     }
 
@@ -1659,16 +1677,24 @@ impl MediaToolchain {
         validate_edit_spec(probe, edit)?;
         let attempts = export_attempts(probe, edit, spec)?;
         let attempt = attempts.first().ok_or(MediaToolError::IncompleteMetadata)?;
-        let mut filter = preview_video_filter(probe, edit, spec, attempt)?;
+        if spec.format == ExportFormat::WebM {
+            return Err(MediaToolError::Process(
+                "WebM export is not available in the bundled media tools".to_owned(),
+            ));
+        }
         let (planned_width, planned_height) = preview_dimensions(probe, edit, spec, attempt);
         let (width, height) = fit_playback_dimensions(planned_width, planned_height);
-        if (width, height) != (planned_width, planned_height) {
-            filter.push_str(&format!(",scale={width}:{height}:flags=lanczos"));
-        }
         let frames_per_second = attempt
             .frames_per_second
             .clamp(1, PLAYBACK_MAX_FRAMES_PER_SECOND);
-        filter.push_str(&format!(",fps={frames_per_second}"));
+        // Drop excess frames before cropping/scaling so 60–240 FPS recordings
+        // don't Lanczos-scale frames that `fps=30` immediately discards, and
+        // scale straight to the playback dimensions in one pass.
+        let mut filter = format!("fps={frames_per_second},");
+        filter.push_str(&spatial_video_filter(
+            edit,
+            &format!("{width}:{height}:flags=lanczos"),
+        ));
 
         let duration_ms = probe
             .metadata
@@ -1821,7 +1847,7 @@ impl MediaToolchain {
         if cancel.is_cancelled() {
             return Err(MediaToolError::Cancelled);
         }
-        let probe = self.probe(input)?;
+        let probe = self.probe_with_cancel(input, cancel)?;
         validate_edit_spec(&probe, edit)?;
         let extension = match spec.format {
             ExportFormat::Mp4 => "mp4",
@@ -1960,7 +1986,7 @@ impl MediaToolchain {
         F: FnMut(ExportProgress),
     {
         on_progress(progress(ExportStage::Preparing, 0, 0, None));
-        let probe = self.probe(input)?;
+        let probe = self.probe_with_cancel(input, cancel)?;
         self.export_with_probe(input, destination, &probe, edit, spec, cancel, on_progress)
     }
 
@@ -2270,8 +2296,14 @@ impl MediaToolchain {
             ]);
         }
         let video_filter = format!(
-            "{},scale=out_color_matrix=bt601:out_range=tv,format=yuv420p",
-            video_filter(edit, width, height, attempt.frames_per_second)
+            "{},format=yuv420p",
+            video_filter_with_scale(
+                edit,
+                &format!(
+                    "scale={width}:{height}:flags=lanczos:out_color_matrix=bt601:out_range=tv"
+                ),
+                attempt.frames_per_second,
+            )
         );
         command
             .args(["-vf", &video_filter, "-map", "0:v:0", "-an"])
@@ -3112,16 +3144,16 @@ fn recording_segment_audio_graph(
     (filters, audio_labels)
 }
 
-fn video_filter(edit: &EditSpec, width: u32, height: u32, fps: u16) -> String {
-    let mut filters = Vec::new();
+fn video_filter_with_scale(edit: &EditSpec, scale: &str, fps: u16) -> String {
+    let mut filters = Vec::with_capacity(3);
+    filters.push(format!("fps={fps}"));
     if let Some(crop) = edit.crop {
         filters.push(format!(
             "crop={}:{}:{}:{}",
             crop.width, crop.height, crop.x, crop.y
         ));
     }
-    filters.push(format!("scale={width}:{height}:flags=lanczos"));
-    filters.push(format!("fps={fps}"));
+    filters.push(scale.to_owned());
     filters.join(",")
 }
 
@@ -3365,12 +3397,12 @@ fn run_command_stdout_bounded(
 /// muxes and stream copies finish in a few milliseconds, so the wait starts
 /// short and doubles up to the 50 ms that bounds cancellation latency for long
 /// encodes.
-struct ExitPoll(Duration);
+pub(crate) struct ExitPoll(Duration);
 
 impl ExitPoll {
     const LONGEST: Duration = Duration::from_millis(50);
 
-    fn wait(&mut self) {
+    pub(crate) fn wait(&mut self) {
         thread::sleep(self.0);
         self.0 = (self.0 * 2).min(Self::LONGEST);
     }
@@ -3657,21 +3689,23 @@ impl PlaybackVideoReader {
             if self.stopped() {
                 return false;
             }
-            let stale = if let Some(audio_clock) = self.audio_clock.as_ref() {
-                audio_clock
-                    .position_ms(0)
-                    .is_some_and(|elapsed| elapsed >= timeline_ms)
-            } else {
-                present_at.is_some_and(|present_at| Instant::now() >= present_at)
-            };
-            if stale {
+            let wait = if let Some(audio_clock) = self.audio_clock.as_ref() {
+                match audio_clock.position_ms(0) {
+                    Some(elapsed) if elapsed >= timeline_ms => break,
+                    Some(elapsed) => {
+                        Duration::from_millis(timeline_ms - elapsed).min(PLAYBACK_POLL_INTERVAL)
+                    }
+                    None => PLAYBACK_POLL_INTERVAL,
+                }
+            } else if present_at.is_some_and(|present_at| Instant::now() >= present_at) {
                 break;
-            }
-            let wait = present_at.map_or(PLAYBACK_POLL_INTERVAL, |present_at| {
-                present_at
-                    .saturating_duration_since(Instant::now())
-                    .min(PLAYBACK_POLL_INTERVAL)
-            });
+            } else {
+                present_at.map_or(PLAYBACK_POLL_INTERVAL, |present_at| {
+                    present_at
+                        .saturating_duration_since(Instant::now())
+                        .min(PLAYBACK_POLL_INTERVAL)
+                })
+            };
             let Ok((next, _)) = self.shared.changed.wait_timeout(state, wait) else {
                 return false;
             };

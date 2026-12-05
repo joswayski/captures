@@ -270,6 +270,8 @@ fn normalized(element: &Element) -> Element {
         element.translate(dx, dy);
     }
     if let Element::Image(image) = &mut element {
+        image.base.x = 0.;
+        image.base.y = 0.;
         image.base.opacity = 100.;
         image.name.clear();
     }
@@ -286,6 +288,9 @@ fn direct_image_thumbnail(
     let asset = assets.get(&image.src)?;
     let orientation = image.resolved_orientation();
     let (raw_w, raw_h) = asset.dimensions();
+    if raw_w == 0 || raw_h == 0 || !(image.width.is_finite() && image.height.is_finite()) {
+        return None;
+    }
     let swaps_axes = matches!(
         orientation,
         crate::editor::ImageOrientation::Rotate90
@@ -293,24 +298,20 @@ fn direct_image_thumbnail(
             | crate::editor::ImageOrientation::Transpose
             | crate::editor::ImageOrientation::Transverse
     );
-    let (width, height) = if swaps_axes {
-        (raw_h, raw_w)
+    let draw_w = image.width.ceil().max(1.) as u32;
+    let draw_h = image.height.ceil().max(1.) as u32;
+    let scale = (f64::from(THUMBNAIL_SIZE) / f64::from(draw_w.max(draw_h))).min(1.);
+    let target_w = ((f64::from(draw_w) * scale).round() as u32).max(1);
+    let target_h = ((f64::from(draw_h) * scale).round() as u32).max(1);
+    let (raw_target_w, raw_target_h) = if swaps_axes {
+        (target_h, target_w)
     } else {
-        (raw_w, raw_h)
+        (target_w, target_h)
     };
-    if width == 0
-        || height == 0
-        || image.width != f64::from(width)
-        || image.height != f64::from(height)
-    {
-        return None;
-    }
-    let scale = (f64::from(THUMBNAIL_SIZE) / f64::from(width.max(height))).min(1.);
-    let target = |side: u32| ((f64::from(side) * scale).round() as u32).max(1);
-    if scale < 1. {
+    if (raw_target_w, raw_target_h) != (raw_w, raw_h) {
         // Downscale the raw asset first so rotated/flipped 4K layers never
         // allocate a full 33 MB oriented copy just to produce a 64 px thumb.
-        let small = captures_history::thumbnail(asset.as_ref(), target(raw_w), target(raw_h));
+        let small = captures_history::fast_thumbnail(asset.as_ref(), raw_target_w, raw_target_h);
         if orientation == crate::editor::ImageOrientation::Normal {
             Some(small)
         } else {
@@ -330,13 +331,6 @@ fn render_thumbnail(
     assets: Option<&BTreeMap<String, Arc<RgbaImage>>>,
     render: &mut impl FnMut(&Document, f64) -> Result<RgbaImage, String>,
 ) -> Option<RgbaImage> {
-    let bounds = element.painted_bounds().ok()?;
-    if !(bounds.width.is_finite() && bounds.height.is_finite())
-        || bounds.width <= 0.
-        || bounds.height <= 0.
-    {
-        return None;
-    }
     if let (Element::Image(image), Some(assets)) = (element, assets)
         && let Some(direct) = direct_image_thumbnail(image, assets)
     {
@@ -344,6 +338,12 @@ fn render_thumbnail(
     }
     let mut element = normalized(element);
     let normalized_bounds = element.painted_bounds().ok()?;
+    if !(normalized_bounds.width.is_finite() && normalized_bounds.height.is_finite())
+        || normalized_bounds.width <= 0.
+        || normalized_bounds.height <= 0.
+    {
+        return None;
+    }
     if !matches!(element, Element::Image(_)) {
         let (width, height) = ANNOTATION_PREVIEW_SIZE;
         let scale = ((f64::from(width) - 6.) / normalized_bounds.width.max(1.))
@@ -397,7 +397,7 @@ fn render_thumbnail(
     let post_scale = (f64::from(THUMBNAIL_SIZE) / f64::from(width.max(height))).min(1.);
     let target = |side: u32| ((f64::from(side) * post_scale).round() as u32).max(1);
     Some(if post_scale < 1. {
-        captures_history::thumbnail(&frame, target(width), target(height))
+        captures_history::fast_thumbnail(&frame, target(width), target(height))
     } else {
         frame
     })

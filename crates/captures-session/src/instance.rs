@@ -137,7 +137,7 @@ impl Instance {
             .create(true)
             .truncate(false)
             .open(lock_path)?;
-        let runtime = runtime()?;
+        let mut client_runtime = None;
         let started = Instant::now();
         loop {
             match lock.try_lock() {
@@ -145,6 +145,10 @@ impl Instance {
                 Err(TryLockError::WouldBlock) => {}
                 Err(TryLockError::Error(error)) => return Err(error),
             }
+            let runtime = match client_runtime.as_ref() {
+                Some(rt) => rt,
+                None => client_runtime.insert(runtime()?),
+            };
             // Retries are only before ANY request bytes are sent; no duplicate
             // opens on a lost acknowledgement or late primary shutdown.
             if let Ok(Ok(stream)) = runtime.block_on(timeout_connect(name.clone())) {

@@ -2902,9 +2902,9 @@ impl Scene {
         }
     }
 
-    pub fn set_hover(&mut self, hover: Option<Target>) {
+    pub fn set_hover(&mut self, hover: Option<Target>) -> bool {
         if hover == self.hover {
-            return;
+            return false;
         }
         let old = std::mem::replace(&mut self.hover, hover);
         // `onPointerEnter` makes the option active.
@@ -2928,6 +2928,7 @@ impl Scene {
             }
         }
         self.refresh(true);
+        true
     }
 
     pub fn set_focus(&mut self, focus: Option<Target>, visible: bool) {

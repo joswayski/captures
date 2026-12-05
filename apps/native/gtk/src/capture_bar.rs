@@ -187,6 +187,9 @@ fn segmented_indicator(buttons: &[&gtk::ToggleButton], tokens: &Rc<Tokens>) -> S
             let since = glib::monotonic_time().max(slide.since_us.get() + 1);
             slide.since_us.set(since);
             area.queue_draw();
+            if !area.settings().is_gtk_enable_animations() {
+                return;
+            }
             let Some(tween) = tween else { return };
             if !area.settings().is_gtk_enable_animations() {
                 return;

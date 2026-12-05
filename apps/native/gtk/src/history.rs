@@ -127,6 +127,8 @@ struct State {
     discard_armed: RefCell<Option<(String, glib::SourceId)>>,
     /// The last Recover/Discard error and the draft it came from.
     recovery_error: RefCell<Option<(String, String)>>,
+    /// Generation counter so stale async reloads do not overwrite newer results.
+    reload_generation: Cell<u64>,
 }
 
 pub fn build(
@@ -180,6 +182,7 @@ pub fn build(
         recovery_busy: RefCell::default(),
         discard_armed: RefCell::default(),
         recovery_error: RefCell::default(),
+        reload_generation: Cell::new(0),
     });
     state.connect_chrome();
 
@@ -308,6 +311,8 @@ impl History {
 
 impl State {
     fn reload(self: &Rc<Self>) {
+        let generation = self.reload_generation.get().wrapping_add(1);
+        self.reload_generation.set(generation);
         let root = self.root.clone();
         let weak = Rc::downgrade(self);
         glib::spawn_future_local(async move {
@@ -329,6 +334,9 @@ impl State {
             })
             .await;
             let Some(state) = weak.upgrade() else { return };
+            if state.reload_generation.get() != generation {
+                return;
+            }
             state.loading.set(false);
             let loaded = loaded.map(|loaded| {
                 loaded.map(|(entries, drafts)| {

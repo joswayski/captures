@@ -234,6 +234,7 @@ pub(crate) fn encode_png_quantized_shared(
     max_colors: u16,
     dither: bool,
     cache: &PngQuantizeCache<'_>,
+    workers: usize,
 ) -> Result<Vec<u8>, String> {
     let width = image.width();
     let height = image.height();
@@ -242,7 +243,7 @@ pub(crate) fn encode_png_quantized_shared(
     }
 
     let colors = max_colors.clamp(2, 256);
-    let (palette, indices) = match index_image_shared(image, colors, dither, cache) {
+    let (palette, indices) = match index_image_shared(image, colors, dither, cache, workers) {
         Ok(indexed) => indexed,
         Err(_) => {
             return encode_png_with_quality(image, CompressionType::Best, FilterType::Adaptive);
@@ -277,7 +278,7 @@ fn index_image(
         }
         AlphaKind::PartialAlpha => {
             let palette = cache.palette_mut(image, max_colors);
-            Ok(remap_rgba(image, palette, dither))
+            Ok(remap_rgba(image, palette, dither, default_remap_workers()))
         }
         AlphaKind::BinaryAlpha => {
             if cache.rgb_image.is_none() {
@@ -294,6 +295,7 @@ fn index_image_shared(
     max_colors: u16,
     dither: bool,
     cache: &PngQuantizeCache<'_>,
+    workers: usize,
 ) -> Result<(Vec<[u8; 4]>, Vec<u8>), String> {
     if max_colors > cache.exact_failed_at
         && let Some(exact) = exact_indexed_rgba(image, max_colors)
@@ -312,7 +314,7 @@ fn index_image_shared(
         },
         AlphaKind::PartialAlpha => {
             let palette = cache.palette_ref(image, max_colors);
-            Ok(remap_rgba(image, palette, dither))
+            Ok(remap_rgba(image, palette, dither, workers))
         }
         AlphaKind::BinaryAlpha => match &cache.rgb_image {
             Some(rgb) => quantette_rgb_binary_alpha_from(image, rgb, max_colors, dither),
@@ -469,14 +471,19 @@ fn rgba_pixel_count(image: &RgbaImage) -> usize {
 #[cfg(test)]
 fn median_cut_rgba(image: &RgbaImage, max_colors: u16, dither: bool) -> (Vec<[u8; 4]>, Vec<u8>) {
     let palette = PngQuantizeCache::new(&[]).palette_mut(image, max_colors);
-    remap_rgba(image, palette, dither)
+    remap_rgba(image, palette, dither, default_remap_workers())
 }
 
-fn remap_rgba(image: &RgbaImage, palette: Vec<[u8; 4]>, dither: bool) -> (Vec<[u8; 4]>, Vec<u8>) {
+fn remap_rgba(
+    image: &RgbaImage,
+    palette: Vec<[u8; 4]>,
+    dither: bool,
+    workers: usize,
+) -> (Vec<[u8; 4]>, Vec<u8>) {
     let indices = if dither {
         dither_rgba_indices(image, &palette)
     } else {
-        nearest_rgba_indices(image, &palette)
+        nearest_rgba_indices(image, &palette, workers)
     };
     (palette, indices)
 }
@@ -811,12 +818,19 @@ fn search_kd(
     }
 }
 
-fn nearest_rgba_indices(image: &RgbaImage, palette: &[[u8; 4]]) -> Vec<u8> {
+fn default_remap_workers() -> usize {
+    static WORKERS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *WORKERS.get_or_init(|| {
+        std::thread::available_parallelism().map_or(1, |threads| threads.get().min(8))
+    })
+}
+
+fn nearest_rgba_indices(image: &RgbaImage, palette: &[[u8; 4]], max_workers: usize) -> Vec<u8> {
     let lookup = PaletteIndex::new(palette);
     let (pixels, _) = image.as_raw().as_chunks::<4>();
     let mut indices = vec![0_u8; pixels.len()];
     let workers = if pixels.len() >= 65_536 {
-        std::thread::available_parallelism().map_or(1, |threads| threads.get().min(8))
+        max_workers.max(1)
     } else {
         1
     };
@@ -1168,7 +1182,7 @@ mod tests {
         let indices = if dither {
             dither_rgba_indices(image, &palette)
         } else {
-            nearest_rgba_indices(image, &palette)
+            nearest_rgba_indices(image, &palette, 1)
         };
         (palette, indices)
     }

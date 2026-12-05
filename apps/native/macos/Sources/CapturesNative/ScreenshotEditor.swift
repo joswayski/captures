@@ -1051,6 +1051,33 @@ final class EditorSelectionOverlay: EditorViewportGestureView {
         // Never hand an owned transform to the drawing view mid-gesture.
         return startPoint != nil || isViewportPanning || ownsSelectedPoint(local) ? self : nil
     }
+    private static func pointsContain(_ points: [CGPoint], point: CGPoint, margin: CGFloat) -> Bool {
+        guard let first = points.first else { return true }
+        var minX = first.x, maxX = first.x, minY = first.y, maxY = first.y
+        for p in points.dropFirst() {
+            if p.x < minX { minX = p.x }
+            if p.x > maxX { maxX = p.x }
+            if p.y < minY { minY = p.y }
+            if p.y > maxY { maxY = p.y }
+        }
+        return point.x >= minX - margin && point.x <= maxX + margin
+            && point.y >= minY - margin && point.y <= maxY + margin
+    }
+
+    private func nearSelectedOutline(_ point: CGPoint, margin: CGFloat) -> Bool {
+        guard let outline = displayedOutline, !outline.isEmpty else { return true }
+        return Self.pointsContain(outline, point: point, margin: margin)
+    }
+
+    private func nearCurveHandles(_ point: CGPoint, margin: CGFloat) -> Bool {
+        guard let handles = curveHandles else { return false }
+        var pts = [handles.start, handles.end]
+        pts.append(contentsOf: handles.controls)
+        pts.append(contentsOf: handles.starters)
+        pts.append(contentsOf: handles.path)
+        return Self.pointsContain(pts, point: point, margin: margin)
+    }
+
     func ownsSelectedPoint(_ point: CGPoint) -> Bool {
         // Grips and layers hanging past the canvas edge stay interactive.
         guard selectionEnabled, canvasSize.width > 0, presentedImageRect.width > 0 else { return false }
@@ -1060,10 +1087,13 @@ final class EditorSelectionOverlay: EditorViewportGestureView {
            hypot(documentPoint.x - geometry.handle.x, documentPoint.y - geometry.handle.y) <= geometry.hitRadius {
             return true
         }
+        let gripMargin = CGFloat(24 / scale)
         if resizeEnabled, let id = selectedLayerID, let documentJSON,
+           nearSelectedOutline(documentPoint, margin: gripMargin),
            let result = try? NativeEditorResizeDrag.begin(documentJSON: documentJSON, textBoundsJSON: textBoundsJSON, layerID: id,
                 point: documentPoint, displayScale: scale), result.1 != nil { return true }
         if curveHandles != nil, let id = selectedLayerID,
+           nearCurveHandles(documentPoint, margin: gripMargin),
            curveHitTest?(id, documentPoint, 10 / scale)?.handle != nil { return true }
         return (try? hitTestLayer?(documentPoint, 8 / scale)) != nil
     }
@@ -1104,13 +1134,16 @@ final class EditorSelectionOverlay: EditorViewportGestureView {
            hypot(documentPoint.x - geometry.handle.x, documentPoint.y - geometry.handle.y) <= geometry.hitRadius {
             return .openHand
         }
+        let gripMargin = CGFloat(24 / scale)
         var handle: Int?
-        if resizeEnabled, let id = selectedLayerID, let documentJSON {
+        if resizeEnabled, let id = selectedLayerID, let documentJSON,
+           nearSelectedOutline(documentPoint, margin: gripMargin) {
             handle = (try? NativeEditorResizeDrag.begin(documentJSON: documentJSON, textBoundsJSON: textBoundsJSON,
                 layerID: id, point: documentPoint, displayScale: scale))?.1
         }
         let corner = handle?.isMultiple(of: 2) ?? false
         if !corner, curveHandles != nil, let id = selectedLayerID,
+           nearCurveHandles(documentPoint, margin: gripMargin),
            curveHitTest?(id, documentPoint, 10 / scale)?.handle != nil { return .openHand }
         if let handle { return Self.resizeCursor(handle: handle, radians: selectedRotation) }
         if hoverHint != nil { return .pointingHand }
@@ -3279,14 +3312,27 @@ final class ScreenshotEditorController: NSObject, NSWindowDelegate, NSTableViewD
         // Help, not a tooltip: a hover tooltip covered the canvas and its Expand canvas action.
         selectionOverlay.setAccessibilityHelp("Drag a layer to move, its border to resize, or its round grip to rotate. Shift constrains corner resize and rotation. Escape cancels.")
         selectionOverlay.hitTestLayer = { [weak self] point, tolerance in
-            guard let self, let json = self.state.snapshot?.documentJSON else { return nil }
+            guard let self, let snapshot = self.state.snapshot else { return nil }
+            let json = snapshot.documentJSON
+            let margin = CGFloat(max(tolerance * 10 / 8, 12) + 16)
             if self.sectionControl.selectedSegment == Section.draw {
-                guard let id = self.selectedLayerID,
-                      try NativeEditorCanvas.shapeBodyHit(documentJSON: json, layerID: id,
+                guard let id = self.selectedLayerID else { return nil }
+                if let outline = snapshot.layers.first(where: { $0.id == id })?.selectionOutline,
+                   !outline.isEmpty,
+                   !Self.outlinePointsContain(outline, point: point, margin: margin) {
+                    return nil
+                }
+                guard try NativeEditorCanvas.shapeBodyHit(documentJSON: json, layerID: id,
                           shape: self.drawShape.rawValue, point: point, radius: tolerance * 10 / 8) else { return nil }
                 return id
             }
-            return try NativeEditorHitTesting.hit(documentJSON: json, textBoundsJSON: self.state.snapshot?.textBoundsJSON,
+            let anyCandidate = snapshot.layers.contains { layer in
+                guard layer.visible, !layer.locked else { return false }
+                guard let outline = layer.selectionOutline, !outline.isEmpty else { return true }
+                return Self.outlinePointsContain(outline, point: point, margin: margin)
+            }
+            guard anyCandidate else { return nil }
+            return try NativeEditorHitTesting.hit(documentJSON: json, textBoundsJSON: snapshot.textBoundsJSON,
                                                  point: point, tolerance: tolerance)
         }
         selectionOverlay.outlineForLayer = { [weak self] id in
@@ -7375,20 +7421,47 @@ final class ScreenshotEditorController: NSObject, NSWindowDelegate, NSTableViewD
         return true
     }
 
+    private static func outlinePointsContain(_ points: [CGPoint], point: CGPoint, margin: CGFloat) -> Bool {
+        guard let first = points.first else { return true }
+        var minX = first.x, maxX = first.x, minY = first.y, maxY = first.y
+        for p in points.dropFirst() {
+            if p.x < minX { minX = p.x }
+            if p.x > maxX { maxX = p.x }
+            if p.y < minY { minY = p.y }
+            if p.y > maxY { maxY = p.y }
+        }
+        return point.x >= minX - margin && point.x <= maxX + margin
+            && point.y >= minY - margin && point.y <= maxY + margin
+    }
+
+    private static func curveHandlesContain(_ handles: NativeCurveHandles, point: CGPoint, margin: CGFloat) -> Bool {
+        var pts = [handles.start, handles.end]
+        pts.append(contentsOf: handles.controls)
+        pts.append(contentsOf: handles.starters)
+        pts.append(contentsOf: handles.path)
+        return outlinePointsContain(pts, point: point, margin: margin)
+    }
+
     private func curveHoverHint(at point: CGPoint, radius: Double) -> String? {
-        guard !state.busy, let json = state.snapshot?.documentJSON else { return nil }
-        if let layer = selectedLayer, layer.visible, !layer.locked, state.snapshot?.curveHandles[layer.id] != nil,
+        guard !state.busy, let snapshot = state.snapshot else { return nil }
+        let json = snapshot.documentJSON
+        let margin = CGFloat(radius + 16)
+        if let layer = selectedLayer, layer.visible, !layer.locked,
+           let handles = snapshot.curveHandles[layer.id],
+           Self.curveHandlesContain(handles, point: point, margin: margin),
            let hint = (try? NativeEditorCanvas.curveHit(documentJSON: json, layerID: layer.id,
                                                         point: point, radius: radius))?.hint {
             return hint
         }
         // This runs on every mouse move, and the hit test parses the whole
-        // document; only an unselected curve layer can produce the hint.
+        // document; only an unselected curve layer near the pointer can produce the hint.
         let selectedID = selectedLayer?.id
         guard sectionControl.selectedSegment == Section.layers,
-              state.snapshot?.curveHandles.keys.contains(where: { $0 != selectedID }) == true,
-              let id = try? NativeEditorHitTesting.hit(documentJSON: json, textBoundsJSON: state.snapshot?.textBoundsJSON, point: point, tolerance: radius),
-              id != selectedID, state.snapshot?.curveHandles[id] != nil,
+              snapshot.curveHandles.contains(where: { id, handles in
+                  id != selectedID && Self.curveHandlesContain(handles, point: point, margin: margin)
+              }),
+              let id = try? NativeEditorHitTesting.hit(documentJSON: json, textBoundsJSON: snapshot.textBoundsJSON, point: point, tolerance: radius),
+              id != selectedID, snapshot.curveHandles[id] != nil,
               let hit = try? NativeEditorCanvas.curveHit(documentJSON: json, layerID: id, point: point, radius: radius),
               hit.onPath else { return nil }
         return "Click to select · double-click path to add curve points"

@@ -11,6 +11,7 @@ captures-video = { path = "../captures-video" }
 fast_image_resize = "6.1"
 image.workspace = true
 parking_lot.workspace = true
+rayon = "1"
 thiserror.workspace = true
 
 [target.'cfg(any(target_os = "windows", target_os = "linux"))'.dependencies]

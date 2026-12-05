@@ -72,6 +72,13 @@ export default function ProductLightbox({
   useEffect(() => {
     const dialog = dialogRef.current;
     if (!dialog) return;
+    let frame1 = 0;
+    let frame2 = 0;
+    pointersRef.current.clear();
+    pinchRef.current = null;
+    panRef.current = null;
+    gestureStartRef.current = null;
+    movedRef.current = false;
     if (open) {
       if (!dialog.open) dialog.showModal();
       zoomRef.current = FIT_TRANSFORM;
@@ -82,10 +89,14 @@ export default function ProductLightbox({
       // Closing a modal restores focus as if it were keyboard navigation, which
       // leaves a blue :focus-visible ring on the gallery after a tap.
       clearRestoredDialogFocus(suppressFocusRing);
-      requestAnimationFrame(() => {
-        requestAnimationFrame(() => clearRestoredDialogFocus(suppressFocusRing));
+      frame1 = requestAnimationFrame(() => {
+        frame2 = requestAnimationFrame(() => clearRestoredDialogFocus(suppressFocusRing));
       });
     }
+    return () => {
+      if (frame1) cancelAnimationFrame(frame1);
+      if (frame2) cancelAnimationFrame(frame2);
+    };
   }, [open, suppressFocusRing]);
 
   useEffect(() => {
@@ -118,7 +129,11 @@ export default function ProductLightbox({
     function updateSize() {
       fittedRef.current = { width: imageEl.offsetWidth, height: imageEl.offsetHeight };
       viewportSizeRef.current = { width: viewportEl.clientWidth, height: viewportEl.clientHeight };
-      const clamped = clampPan(zoomRef.current, viewportSizeRef.current, fittedRef.current);
+      const current = zoomRef.current;
+      const clamped = clampPan(current, viewportSizeRef.current, fittedRef.current);
+      if (clamped.scale === current.scale && clamped.x === current.x && clamped.y === current.y) {
+        return;
+      }
       zoomRef.current = clamped;
       setZoom(clamped);
     }
@@ -161,6 +176,11 @@ export default function ProductLightbox({
 
   function handlePointerDown(event: ReactPointerEvent<HTMLDivElement>) {
     if (event.pointerType === "mouse" && event.button !== 0) return;
+    try {
+      event.currentTarget.setPointerCapture(event.pointerId);
+    } catch {
+      // Synthetic or unsupported pointer events may reject capture.
+    }
     pointersRef.current.set(event.pointerId, { x: event.clientX, y: event.clientY });
     movedRef.current = false;
     const onImage = event.target === imageRef.current;
@@ -223,7 +243,7 @@ export default function ProductLightbox({
   }
 
   function handlePointerUp(event: ReactPointerEvent<HTMLDivElement>) {
-    pointersRef.current.delete(event.pointerId);
+    if (!pointersRef.current.delete(event.pointerId)) return;
     if (pointersRef.current.size < 2) pinchRef.current = null;
     if (pointersRef.current.size > 0) return;
 
@@ -317,6 +337,7 @@ export default function ProductLightbox({
         onPointerMove={handlePointerMove}
         onPointerUp={handlePointerUp}
         onPointerCancel={handlePointerCancel}
+        onLostPointerCapture={handlePointerCancel}
       >
         <img
           ref={imageRef}

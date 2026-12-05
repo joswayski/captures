@@ -74,14 +74,7 @@ export default function Home({
   previewDownloadId,
   cookingShas,
 }: HomeProps) {
-  const [now, setNow] = useState(initialNow);
   const detectedDownload = previewDownloadById(previewDownloadId);
-
-  useEffect(() => {
-    setNow(Date.now());
-    const interval = window.setInterval(() => setNow(Date.now()), 60_000);
-    return () => window.clearInterval(interval);
-  }, []);
 
   return (
     <div className="@container flex min-h-dvh flex-col overflow-x-clip">
@@ -144,62 +137,80 @@ export default function Home({
 
         <ProductGallery />
 
-        <section
-          aria-labelledby="latest-changes-heading"
-          className="mt-14 border-t border-border pt-10"
-        >
-          <h2
-            id="latest-changes-heading"
-            className="text-[0.6875rem] font-medium uppercase tracking-[0.14em] text-accent-readable"
-          >
-            Development updates
-          </h2>
-
-          <ol className="mt-6 space-y-5">
-            {latestChanges.map((change) => {
-              const cooking =
-                cookingShas.includes(change.sha) && isWithinCookingWindow(change.committedAt, now);
-              const cookingTipId = `cooking-tip-${change.sha.slice(0, 12)}`;
-              return (
-                <li key={change.sha}>
-                  <a
-                    href={change.url}
-                    target="_blank"
-                    rel="noreferrer"
-                    className="text-sm font-medium leading-snug text-ink no-underline underline-offset-4 transition-colors duration-200 ease-out hover:underline"
-                  >
-                    {change.title}
-                  </a>
-                  <p className="mt-1.5 text-xs text-ink-soft">
-                    <time dateTime={change.committedAt}>
-                      {formatRelativeTime(change.committedAt, now)}
-                    </time>
-                    {cooking ? (
-                      <>
-                        <span aria-hidden="true"> · </span>
-                        <span
-                          className="cooking-status"
-                          tabIndex={0}
-                          aria-describedby={cookingTipId}
-                        >
-                          <span className="cooking-emoji" aria-hidden="true">
-                            🍳
-                          </span>{" "}
-                          still cooking
-                          <span id={cookingTipId} role="tooltip" className="cooking-tooltip">
-                            {COOKING_TOOLTIP}
-                          </span>
-                        </span>
-                      </>
-                    ) : null}
-                  </p>
-                </li>
-              );
-            })}
-          </ol>
-        </section>
+        <LatestChangesList
+          initialNow={initialNow}
+          latestChanges={latestChanges}
+          cookingShas={cookingShas}
+        />
       </main>
     </div>
+  );
+}
+
+function LatestChangesList({
+  initialNow,
+  latestChanges,
+  cookingShas,
+}: Pick<HomeProps, "initialNow" | "latestChanges" | "cookingShas">) {
+  const [now, setNow] = useState(initialNow);
+
+  useEffect(() => {
+    setNow(Date.now());
+    const interval = window.setInterval(() => setNow(Date.now()), 60_000);
+    return () => window.clearInterval(interval);
+  }, []);
+
+  return (
+    <section
+      aria-labelledby="latest-changes-heading"
+      className="mt-14 border-t border-border pt-10"
+    >
+      <h2
+        id="latest-changes-heading"
+        className="text-[0.6875rem] font-medium uppercase tracking-[0.14em] text-accent-readable"
+      >
+        Development updates
+      </h2>
+
+      <ol className="mt-6 space-y-5">
+        {latestChanges.map((change) => {
+          const cooking =
+            cookingShas.includes(change.sha) && isWithinCookingWindow(change.committedAt, now);
+          const cookingTipId = `cooking-tip-${change.sha.slice(0, 12)}`;
+          return (
+            <li key={change.sha}>
+              <a
+                href={change.url}
+                target="_blank"
+                rel="noreferrer"
+                className="text-sm font-medium leading-snug text-ink no-underline underline-offset-4 transition-colors duration-200 ease-out hover:underline"
+              >
+                {change.title}
+              </a>
+              <p className="mt-1.5 text-xs text-ink-soft">
+                <time dateTime={change.committedAt}>
+                  {formatRelativeTime(change.committedAt, now)}
+                </time>
+                {cooking ? (
+                  <>
+                    <span aria-hidden="true"> · </span>
+                    <span className="cooking-status" tabIndex={0} aria-describedby={cookingTipId}>
+                      <span className="cooking-emoji" aria-hidden="true">
+                        🍳
+                      </span>{" "}
+                      still cooking
+                      <span id={cookingTipId} role="tooltip" className="cooking-tooltip">
+                        {COOKING_TOOLTIP}
+                      </span>
+                    </span>
+                  </>
+                ) : null}
+              </p>
+            </li>
+          );
+        })}
+      </ol>
+    </section>
   );
 }
 

@@ -1,4 +1,4 @@
-import { useId, useState, type MouseEvent } from "react";
+import { useCallback, useId, useState, type MouseEvent } from "react";
 
 import captureSelection from "../../../docs/images/capture-selection.jpg";
 import collapsedMiniPreviews from "../../../docs/images/collapsed-mini-previews.jpg";
@@ -31,6 +31,8 @@ export default function ProductGallery() {
     setOpenedByPointer(event.detail > 0);
     setOpenIndex(index);
   }
+
+  const handleClose = useCallback(() => setOpenIndex(null), []);
 
   const openShot = openIndex === null ? PRODUCT_SHOTS[0] : PRODUCT_SHOTS[openIndex];
   const [hero, ...rest] = PRODUCT_SHOTS.map((shot, index) => ({ shot, index }));
@@ -86,7 +88,7 @@ export default function ProductGallery() {
         open={openIndex !== null}
         src={SHOT_SRC[openShot.file]}
         shot={openShot}
-        onClose={() => setOpenIndex(null)}
+        onClose={handleClose}
         suppressFocusRing={openedByPointer}
       />
     </section>

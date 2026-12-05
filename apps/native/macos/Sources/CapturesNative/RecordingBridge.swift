@@ -131,12 +131,15 @@ final class RecordingMicrophoneSampler {
         guard active, !pending, useful() else { return }
         pending = true
         let generation = generation
-        queue.async { [self] in
+        let gate = gate
+        let read = read
+        queue.async { [weak self] in
             let level = gate.accepts(generation) ? (try? read()) ?? 0 : 0
-            DispatchQueue.main.async { [self] in
-                pending = false
-                guard active, gate.accepts(generation), useful() else { return }
-                deliver(level)
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                self.pending = false
+                guard self.active, gate.accepts(generation), self.useful() else { return }
+                self.deliver(level)
             }
         }
     }

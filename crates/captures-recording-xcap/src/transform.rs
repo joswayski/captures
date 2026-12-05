@@ -146,42 +146,86 @@ impl FrameTransform {
 }
 
 /// The RGB channels of `rgb.len() / (width * 3)` rows of RGBA pixels that
-/// start `stride` bytes apart, split into row bands across up to four
-/// threads: at 4K one thread took about 11 ms per frame, a third of the
-/// encoder's time.
+/// start `stride` bytes apart, split across a persistent capped thread pool
+/// with 4-pixel unrolled packing so 4K recordings neither stall on one thread
+/// nor spawn OS threads on every frame.
 fn copy_rgb(rgba: &[u8], stride: usize, width: usize, rgb: &mut [u8]) {
+    use rayon::prelude::*;
+
     let row_len = width * 3;
     if row_len == 0 {
         return;
     }
     let rows = rgb.len() / row_len;
-    // Read once: on Linux each call reads cgroup files, and this runs per frame.
-    static THREADS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    let threads = *THREADS.get_or_init(|| {
-        std::thread::available_parallelism().map_or(1, |threads| threads.get().min(4))
+    static POOL: std::sync::OnceLock<Option<rayon::ThreadPool>> = std::sync::OnceLock::new();
+    let pool = POOL.get_or_init(|| {
+        let threads =
+            std::thread::available_parallelism().map_or(1, |threads| threads.get().min(4));
+        (threads > 1).then(|| {
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(threads)
+                .thread_name(|index| format!("captures-rgb-copy-{index}"))
+                .build()
+                .ok()
+        })?
     });
-    let per_band = rows.div_ceil(threads.min(rows / 64).max(1)).max(1);
-    let copy = |band: usize, rgb: &mut [u8]| {
-        for (row, output) in rgb.chunks_exact_mut(row_len).enumerate() {
+
+    let threads = pool
+        .as_ref()
+        .map_or(1, rayon::ThreadPool::current_num_threads);
+    let band_count = threads.min(rows / 64).max(1);
+    let per_band = rows.div_ceil(band_count).max(1);
+
+    let copy_band = |band: usize, band_rgb: &mut [u8]| {
+        for (row, output) in band_rgb.chunks_exact_mut(row_len).enumerate() {
             let start = (band * per_band + row) * stride;
             let Some(pixels) = rgba.get(start..start + width * 4) else {
                 return;
             };
-            for (output, pixel) in output.chunks_exact_mut(3).zip(pixels.chunks_exact(4)) {
-                output.copy_from_slice(&pixel[..3]);
-            }
+            copy_rgb_row(pixels, output);
         }
     };
-    std::thread::scope(|scope| {
-        let mut bands = rgb.chunks_mut(per_band * row_len).enumerate();
-        let first = bands.next();
-        for (band, rgb) in bands {
-            scope.spawn(move || copy(band, rgb));
-        }
-        if let Some((band, rgb)) = first {
-            copy(band, rgb);
-        }
-    });
+
+    if band_count > 1
+        && let Some(pool) = pool.as_ref()
+    {
+        pool.install(|| {
+            rgb.par_chunks_mut(per_band * row_len)
+                .enumerate()
+                .for_each(|(band, band_rgb)| copy_band(band, band_rgb));
+        });
+    } else {
+        copy_band(0, rgb);
+    }
+}
+
+#[inline]
+fn copy_rgb_row(pixels: &[u8], output: &mut [u8]) {
+    let mut src_chunks = pixels.chunks_exact(16);
+    let mut dst_chunks = output.chunks_exact_mut(12);
+    for (src, dst) in src_chunks.by_ref().zip(dst_chunks.by_ref()) {
+        dst[0] = src[0];
+        dst[1] = src[1];
+        dst[2] = src[2];
+        dst[3] = src[4];
+        dst[4] = src[5];
+        dst[5] = src[6];
+        dst[6] = src[8];
+        dst[7] = src[9];
+        dst[8] = src[10];
+        dst[9] = src[12];
+        dst[10] = src[13];
+        dst[11] = src[14];
+    }
+    for (src, dst) in src_chunks
+        .remainder()
+        .chunks_exact(4)
+        .zip(dst_chunks.into_remainder().chunks_exact_mut(3))
+    {
+        dst[0] = src[0];
+        dst[1] = src[1];
+        dst[2] = src[2];
+    }
 }
 
 #[cfg(test)]

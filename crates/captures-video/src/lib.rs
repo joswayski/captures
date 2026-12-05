@@ -69,9 +69,8 @@ pub struct H264Mp4Writer {
     height: u32,
     frame_rate: u16,
     encoder: Encoder,
-    /// I420 planes, reused for every frame.
-    yuv: [Vec<u8>; 3],
-    has_yuv: bool,
+    /// I420 planes, lazily allocated and reused when encoding RGB frames.
+    yuv: Option<[Vec<u8>; 3]>,
     /// Buffered: at stop, mp4 writes the sample tables one integer at a
     /// time, about three syscalls per frame on an unbuffered file.
     writer: Option<Mp4Writer<BufWriter<File>>>,
@@ -131,8 +130,6 @@ impl H264Mp4Writer {
             .vui(VuiConfig::bt601());
         let encoder = Encoder::with_api_config(openh264::OpenH264API::from_source(), config)
             .map_err(|error| H264Mp4Error::Encoder(error.to_string()))?;
-        let pixels = width as usize * height as usize;
-        let yuv = [vec![0; pixels], vec![0; pixels / 4], vec![0; pixels / 4]];
 
         Ok(Self {
             output_path: output_path.to_path_buf(),
@@ -140,8 +137,7 @@ impl H264Mp4Writer {
             height,
             frame_rate,
             encoder,
-            yuv,
-            has_yuv: false,
+            yuv: None,
             writer: None,
             pending: None,
             encoded_frames: 0,
@@ -164,9 +160,11 @@ impl H264Mp4Writer {
         }
 
         let (width, height) = (self.width as usize, self.height as usize);
-        let [y, u, v] = &mut self.yuv;
+        let pixels = width * height;
+        let [y, u, v] = self
+            .yuv
+            .get_or_insert_with(|| [vec![0; pixels], vec![0; pixels / 4], vec![0; pixels / 4]]);
         rgb_to_i420(rgb, width, y, u, v);
-        self.has_yuv = true;
         let yuv = YUVSlices::new((y, u, v), (width, height), (width, width / 2, width / 2));
         let bitstream = self
             .encoder
@@ -180,11 +178,10 @@ impl H264Mp4Writer {
     /// Re-encode the most recently converted I420 frame without repeating
     /// `rgb_to_i420` when neither the captured image nor pointer overlay changed.
     pub fn encode_last_yuv(&mut self, timestamp_ms: u64) -> Result<bool, H264Mp4Error> {
-        if !self.has_yuv {
+        let Some([y, u, v]) = &self.yuv else {
             return Err(H264Mp4Error::InvalidFrame);
-        }
+        };
         let (width, height) = (self.width as usize, self.height as usize);
-        let [y, u, v] = &self.yuv;
         let yuv = YUVSlices::new((y, u, v), (width, height), (width, width / 2, width / 2));
         let bitstream = self
             .encoder
@@ -423,7 +420,24 @@ fn worker_threads() -> usize {
     })
 }
 
+fn i420_pool() -> Option<&'static rayon::ThreadPool> {
+    static POOL: std::sync::OnceLock<Option<rayon::ThreadPool>> = std::sync::OnceLock::new();
+    POOL.get_or_init(|| {
+        let threads = worker_threads();
+        (threads > 1).then(|| {
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(threads)
+                .thread_name(|index| format!("captures-i420-{index}"))
+                .build()
+                .ok()
+        })?
+    })
+    .as_ref()
+}
+
 fn i420_bands(rgb: &[u8], width: usize, bands: usize, y: &mut [u8], u: &mut [u8], v: &mut [u8]) {
+    use rayon::prelude::*;
+
     if bands <= 1 {
         i420_rows(rgb, width, y, u, v);
         return;
@@ -431,20 +445,19 @@ fn i420_bands(rgb: &[u8], width: usize, bands: usize, y: &mut [u8], u: &mut [u8]
     let pairs = y.len() / width.max(1) / 2;
     let per_band = pairs.div_ceil(bands).max(1);
     let half = width / 2;
-    std::thread::scope(|scope| {
-        let mut work = rgb
-            .chunks(per_band * width * 6)
-            .zip(y.chunks_mut(per_band * width * 2))
-            .zip(u.chunks_mut(per_band * half))
-            .zip(v.chunks_mut(per_band * half));
-        let first = work.next();
-        for (((rgb, y), u), v) in work {
-            scope.spawn(move || i420_rows(rgb, width, y, u, v));
-        }
-        if let Some((((rgb, y), u), v)) = first {
-            i420_rows(rgb, width, y, u, v);
-        }
-    });
+    if bands > 1
+        && let Some(pool) = i420_pool()
+    {
+        pool.install(|| {
+            rgb.par_chunks(per_band * width * 6)
+                .zip(y.par_chunks_mut(per_band * width * 2))
+                .zip(u.par_chunks_mut(per_band * half))
+                .zip(v.par_chunks_mut(per_band * half))
+                .for_each(|(((rgb, y), u), v)| i420_rows(rgb, width, y, u, v));
+        });
+    } else {
+        i420_rows(rgb, width, y, u, v);
+    }
 }
 
 #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]

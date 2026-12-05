@@ -8,6 +8,7 @@ rust-version.workspace = true
 [dependencies]
 mp4 = "0.14.0"
 openh264 = "0.9.7"
+rayon = "1"
 thiserror.workspace = true
 
 [dev-dependencies]

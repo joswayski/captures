@@ -5640,9 +5640,13 @@ impl Previews {
     }
 }
 
-/// A [`WM_APP_PREVIEW_FRAME`] waits in the queue: refreshes that pass
-/// before it runs post no more, so a busy frame never queues a backlog.
-static FRAME_POSTED: AtomicBool = AtomicBool::new(false);
+thread_local! {
+    /// The active [`FrameClock`]'s in-flight message flag on the UI thread:
+    /// refreshes that pass before `WM_APP_PREVIEW_FRAME` runs post no more,
+    /// while closing and reopening previews gets a fresh flag so animations
+    /// can never stall.
+    static FRAME_POSTED: RefCell<Option<Arc<AtomicBool>>> = const { RefCell::new(None) };
+}
 
 /// Paces the stack's motion to its display. A 16 ms `SetTimer` rounds up to
 /// the 15.6 ms system tick, so it fired every ~31 ms (32 fps) and never in
@@ -5653,6 +5657,7 @@ static FRAME_POSTED: AtomicBool = AtomicBool::new(false);
 /// loop dispatches like any window message.
 struct FrameClock {
     shared: Arc<(Mutex<Clock>, Condvar)>,
+    posted: Arc<AtomicBool>,
 }
 
 #[derive(Default)]
@@ -5670,16 +5675,17 @@ const FRAME_FALLBACK: Duration = Duration::from_micros(16_667);
 
 impl FrameClock {
     fn new(hwnd: HWND) -> Self {
-        FRAME_POSTED.store(false, Ordering::Release);
         let shared = Arc::new((Mutex::new(Clock::default()), Condvar::new()));
-        let (thread, hwnd) = (shared.clone(), hwnd.0 as isize);
+        let posted = Arc::new(AtomicBool::new(false));
+        FRAME_POSTED.with(|slot| *slot.borrow_mut() = Some(posted.clone()));
+        let (thread, posted_thread, hwnd) = (shared.clone(), posted.clone(), hwnd.0 as isize);
         let spawned = std::thread::Builder::new()
             .name("previews-frame-clock".into())
-            .spawn(move || Self::run(&thread, hwnd));
+            .spawn(move || Self::run(&thread, &posted_thread, hwnd));
         if let Err(error) = spawned {
             eprintln!("mini preview frame clock: {error}");
         }
-        Self { shared }
+        Self { shared, posted }
     }
 
     fn start(&self, monitor: windows::Win32::Graphics::Gdi::HMONITOR) {
@@ -5697,7 +5703,7 @@ impl FrameClock {
         state.lock().unwrap_or_else(|e| e.into_inner()).running = false;
     }
 
-    fn run(shared: &(Mutex<Clock>, Condvar), hwnd: isize) {
+    fn run(shared: &(Mutex<Clock>, Condvar), posted: &AtomicBool, hwnd: isize) {
         let (state, wake) = shared;
         let mut output: Option<(isize, Option<windows::Win32::Graphics::Dxgi::IDXGIOutput>)> = None;
         let mut last = Instant::now();
@@ -5728,8 +5734,17 @@ impl FrameClock {
                 std::thread::sleep(rest);
             }
             last = Instant::now();
-            if !FRAME_POSTED.swap(true, Ordering::AcqRel) {
-                let posted = unsafe {
+            {
+                let state = state.lock().unwrap_or_else(|e| e.into_inner());
+                if state.quit {
+                    return;
+                }
+                if !state.running {
+                    continue;
+                }
+            }
+            if !posted.swap(true, Ordering::AcqRel) {
+                let sent = unsafe {
                     PostMessageW(
                         Some(HWND(hwnd as *mut _)),
                         WM_APP_PREVIEW_FRAME,
@@ -5737,8 +5752,8 @@ impl FrameClock {
                         LPARAM(0),
                     )
                 };
-                if posted.is_err() {
-                    FRAME_POSTED.store(false, Ordering::Release);
+                if sent.is_err() {
+                    posted.store(false, Ordering::Release);
                 }
             }
         }
@@ -5748,9 +5763,21 @@ impl FrameClock {
 impl Drop for FrameClock {
     fn drop(&mut self) {
         let (state, wake) = &*self.shared;
-        state.lock().unwrap_or_else(|e| e.into_inner()).quit = true;
+        {
+            let mut state = state.lock().unwrap_or_else(|e| e.into_inner());
+            state.running = false;
+            state.quit = true;
+        }
         wake.notify_one();
-        FRAME_POSTED.store(false, Ordering::Release);
+        FRAME_POSTED.with(|slot| {
+            let mut slot = slot.borrow_mut();
+            if slot
+                .as_ref()
+                .is_some_and(|current| Arc::ptr_eq(current, &self.posted))
+            {
+                *slot = None;
+            }
+        });
     }
 }
 
@@ -5795,7 +5822,11 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
     if msg == WM_APP_PREVIEW_FRAME {
         // The next refresh may post again, even if this one finds the stack
         // borrowed.
-        FRAME_POSTED.store(false, Ordering::Release);
+        FRAME_POSTED.with(|slot| {
+            if let Some(posted) = slot.borrow().as_ref() {
+                posted.store(false, Ordering::Release);
+            }
+        });
     }
     let before = panel_uia::watch(panel_uia::Window::Previews);
     // The OLE drag loop dispatches this window's messages, so it runs

@@ -112,47 +112,148 @@ pub fn resize_for_export(
             image::imageops::FilterType::Lanczos3,
         )));
     }
-    let src = image.as_raw();
-    let mut premultiplied_raw = vec![0.0_f32; src.len()];
-    const INV_255: f32 = 1.0 / 255.0;
-    for (pixel, out) in src
-        .chunks_exact(4)
-        .zip(premultiplied_raw.chunks_exact_mut(4))
-    {
-        let alpha = f32::from(pixel[3]) * INV_255;
-        let factor = INV_255 * alpha;
-        out[0] = f32::from(pixel[0]) * factor;
-        out[1] = f32::from(pixel[1]) * factor;
-        out[2] = f32::from(pixel[2]) * factor;
-        out[3] = alpha;
+    Ok(Cow::Owned(resize_premultiplied_lanczos3(
+        image, width, height,
+    )))
+}
+
+struct AxisKernel {
+    starts: Vec<usize>,
+    offsets: Vec<usize>,
+    weights: Vec<f32>,
+}
+
+fn lanczos3_weight(x: f32) -> f32 {
+    let ax = x.abs();
+    if ax < 1e-6 {
+        1.0
+    } else if ax < 3.0 {
+        let pi_x = std::f32::consts::PI * ax;
+        let pi_x_3 = pi_x / 3.0;
+        (pi_x.sin() / pi_x) * (pi_x_3.sin() / pi_x_3)
+    } else {
+        0.0
     }
-    let premultiplied =
-        image::Rgba32FImage::from_raw(image.width(), image.height(), premultiplied_raw)
-            .expect("premultiplied buffer matches source dimensions");
-    let resized = image::imageops::resize(
-        &premultiplied,
-        width,
-        height,
-        image::imageops::FilterType::Lanczos3,
-    );
-    let resized_raw = resized.as_raw();
-    let mut out_raw = vec![0_u8; resized_raw.len()];
-    for (pixel, out) in resized_raw.chunks_exact(4).zip(out_raw.chunks_exact_mut(4)) {
-        let alpha = pixel[3].clamp(0., 1.);
-        let alpha_byte = (alpha * 255.).round() as u8;
-        if alpha_byte == 0 {
-            continue;
+}
+
+fn build_lanczos3_kernel(src_len: usize, dst_len: usize) -> AxisKernel {
+    let ratio = src_len as f32 / dst_len as f32;
+    let filter_scale = ratio.max(1.0);
+    let support = 3.0 * filter_scale;
+    let inv_scale = 1.0 / filter_scale;
+
+    let mut starts = Vec::with_capacity(dst_len);
+    let mut offsets = Vec::with_capacity(dst_len + 1);
+    let mut weights = Vec::with_capacity(dst_len * ((support.ceil() as usize) * 2 + 2));
+    offsets.push(0);
+
+    for out in 0..dst_len {
+        let center = (out as f32 + 0.5) * ratio;
+        let left = (center - support).floor().max(0.0) as usize;
+        let right = (center + support)
+            .ceil()
+            .min(src_len as f32)
+            .max((left + 1) as f32) as usize;
+        starts.push(left);
+        let base = weights.len();
+        let mut sum = 0.0_f32;
+        for src in left..right {
+            let w = lanczos3_weight(((src as f32 + 0.5) - center) * inv_scale);
+            weights.push(w);
+            sum += w;
         }
-        let inv_alpha = 255. / alpha;
-        out[0] = (pixel[0].clamp(0., alpha) * inv_alpha).round() as u8;
-        out[1] = (pixel[1].clamp(0., alpha) * inv_alpha).round() as u8;
-        out[2] = (pixel[2].clamp(0., alpha) * inv_alpha).round() as u8;
-        out[3] = alpha_byte;
+        if sum != 0.0 {
+            let inv_sum = 1.0 / sum;
+            for w in &mut weights[base..] {
+                *w *= inv_sum;
+            }
+        }
+        offsets.push(weights.len());
     }
-    Ok(Cow::Owned(
-        RgbaImage::from_raw(width, height, out_raw)
-            .expect("resized buffer matches output dimensions"),
-    ))
+    AxisKernel {
+        starts,
+        offsets,
+        weights,
+    }
+}
+
+/// Two-pass separable premultiplied sRGB Lanczos3 resizer directly from `&[u8]`
+/// into `RgbaImage`, avoiding the full-size input and output `Rgba32FImage`
+/// allocations (~260 MB saved at 4K) while running both passes across rows.
+fn resize_premultiplied_lanczos3(image: &RgbaImage, dst_w: u32, dst_h: u32) -> RgbaImage {
+    use rayon::prelude::*;
+
+    let src_w = image.width() as usize;
+    let src_h = image.height() as usize;
+    let dst_w_u = dst_w as usize;
+    let dst_h_u = dst_h as usize;
+    let h_kernel = build_lanczos3_kernel(src_w, dst_w_u);
+    let v_kernel = build_lanczos3_kernel(src_h, dst_h_u);
+    let src_raw = image.as_raw();
+    let src_stride = src_w * 4;
+    let inv_255 = 1.0_f32 / 255.0;
+
+    let mut horiz = vec![[0.0_f32; 4]; src_h * dst_w_u];
+    horiz
+        .par_chunks_exact_mut(dst_w_u)
+        .enumerate()
+        .for_each(|(y, out_row)| {
+            let src_row = &src_raw[y * src_stride..(y + 1) * src_stride];
+            for (x, out_px) in out_row.iter_mut().enumerate() {
+                let start = h_kernel.starts[x];
+                let ws = &h_kernel.weights[h_kernel.offsets[x]..h_kernel.offsets[x + 1]];
+                let mut r = 0.0_f32;
+                let mut g = 0.0_f32;
+                let mut b = 0.0_f32;
+                let mut a = 0.0_f32;
+                for (i, &w) in ws.iter().enumerate() {
+                    let idx = (start + i) * 4;
+                    let alpha = f32::from(src_row[idx + 3]) * inv_255;
+                    let wa = w * alpha;
+                    r += f32::from(src_row[idx]) * inv_255 * wa;
+                    g += f32::from(src_row[idx + 1]) * inv_255 * wa;
+                    b += f32::from(src_row[idx + 2]) * inv_255 * wa;
+                    a += wa;
+                }
+                *out_px = [r, g, b, a];
+            }
+        });
+
+    let mut output = vec![0_u8; dst_w_u * dst_h_u * 4];
+    let dst_stride = dst_w_u * 4;
+    output
+        .par_chunks_exact_mut(dst_stride)
+        .enumerate()
+        .for_each(|(y, out_row)| {
+            let start = v_kernel.starts[y];
+            let ws = &v_kernel.weights[v_kernel.offsets[y]..v_kernel.offsets[y + 1]];
+            for (x, out_px) in out_row.chunks_exact_mut(4).enumerate() {
+                let mut r = 0.0_f32;
+                let mut g = 0.0_f32;
+                let mut b = 0.0_f32;
+                let mut a = 0.0_f32;
+                for (i, &w) in ws.iter().enumerate() {
+                    let px = horiz[(start + i) * dst_w_u + x];
+                    r += px[0] * w;
+                    g += px[1] * w;
+                    b += px[2] * w;
+                    a += px[3] * w;
+                }
+                let alpha = a.clamp(0.0, 1.0);
+                let alpha_byte = (alpha * 255.0).round() as u8;
+                if alpha_byte == 0 {
+                    out_px.copy_from_slice(&[0, 0, 0, 0]);
+                } else {
+                    let inv_alpha_255 = 255.0 / alpha;
+                    out_px[0] = (r.clamp(0.0, alpha) * inv_alpha_255).round() as u8;
+                    out_px[1] = (g.clamp(0.0, alpha) * inv_alpha_255).round() as u8;
+                    out_px[2] = (b.clamp(0.0, alpha) * inv_alpha_255).round() as u8;
+                    out_px[3] = alpha_byte;
+                }
+            }
+        });
+
+    RgbaImage::from_raw(dst_w, dst_h, output).expect("exact output dimensions")
 }
 
 pub fn encode_export(image: &RgbaImage, options: ExportOptions) -> Result<Vec<u8>, String> {
@@ -228,8 +329,11 @@ pub fn encode_export(image: &RgbaImage, options: ExportOptions) -> Result<Vec<u8
                 .into_iter()
                 .flat_map(|colors| [(colors, true), (colors, false)])
                 .collect();
+            static MAX_BATCH_THREADS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
             let max_batch = if cache.is_partial_alpha() {
-                std::thread::available_parallelism().map_or(1, |threads| threads.get().min(4))
+                *MAX_BATCH_THREADS.get_or_init(|| {
+                    std::thread::available_parallelism().map_or(1, |threads| threads.get().min(4))
+                })
             } else {
                 // quantette already uses rayon internally; pair dither=true/false
                 // so deflate runs in parallel without oversubscribing workers.
@@ -248,7 +352,9 @@ pub fn encode_export(image: &RgbaImage, options: ExportOptions) -> Result<Vec<u8
                 cursor += batch_len;
                 let results: Vec<Result<Vec<u8>, String>> = if batch.len() == 1 {
                     let (colors, dither) = batch[0];
-                    vec![encode_png_quantized_shared(image, colors, dither, &cache)]
+                    vec![encode_png_quantized_shared(
+                        image, colors, dither, &cache, max_batch,
+                    )]
                 } else {
                     let cache_ref = &cache;
                     std::thread::scope(|scope| {
@@ -256,7 +362,7 @@ pub fn encode_export(image: &RgbaImage, options: ExportOptions) -> Result<Vec<u8
                             .iter()
                             .map(|&(colors, dither)| {
                                 scope.spawn(move || {
-                                    encode_png_quantized_shared(image, colors, dither, cache_ref)
+                                    encode_png_quantized_shared(image, colors, dither, cache_ref, 1)
                                 })
                             })
                             .collect();

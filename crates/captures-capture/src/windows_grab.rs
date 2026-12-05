@@ -202,25 +202,30 @@ fn wgc_window(
     };
     let winrt: IDirect3DDevice =
         unsafe { CreateDirect3D11DeviceFromDXGIDevice(&device.cast::<IDXGIDevice>()?)?.cast()? };
-    let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(
-        &winrt,
-        DirectXPixelFormat::B8G8R8A8UIntNormalized,
-        1,
-        item.Size()?,
-    )?;
+    let mut pool = None;
+    let mut session = None;
     let (sender, receiver) = channel();
-    pool.FrameArrived(
-        &TypedEventHandler::<Direct3D11CaptureFramePool, IInspectable>::new(move |pool, _| {
-            if let Some(frame) = pool.as_ref().and_then(|pool| pool.TryGetNextFrame().ok()) {
-                let _ = sender.send(frame);
-            }
-            Ok(())
-        }),
-    )?;
-    let session = pool.CreateCaptureSession(&item)?;
-    let _ = session.SetIsBorderRequired(false);
-    let _ = session.SetIsCursorCaptureEnabled(false);
-    let image = session.StartCapture().and_then(|()| {
+    let image = (|| -> windows::core::Result<RgbaImage> {
+        let created_pool = Direct3D11CaptureFramePool::CreateFreeThreaded(
+            &winrt,
+            DirectXPixelFormat::B8G8R8A8UIntNormalized,
+            1,
+            item.Size()?,
+        )?;
+        let pool_ref = pool.insert(created_pool);
+        pool_ref.FrameArrived(
+            &TypedEventHandler::<Direct3D11CaptureFramePool, IInspectable>::new(move |pool, _| {
+                if let Some(frame) = pool.as_ref().and_then(|pool| pool.TryGetNextFrame().ok()) {
+                    let _ = sender.send(frame);
+                }
+                Ok(())
+            }),
+        )?;
+        let created_session = pool_ref.CreateCaptureSession(&item)?;
+        let session_ref = session.insert(created_session);
+        let _ = session_ref.SetIsBorderRequired(false);
+        let _ = session_ref.SetIsCursorCaptureEnabled(false);
+        session_ref.StartCapture()?;
         let frame = receiver
             .recv_timeout(Duration::from_secs(3))
             .map_err(|_| Error::empty())?;
@@ -285,10 +290,19 @@ fn wgc_window(
         let image = read();
         let _ = frame.Close();
         image
-    });
-    // Release everything the grab made, so the driver frees its surfaces.
-    let _ = session.Close();
-    let _ = pool.Close();
+    })();
+    // Release everything the grab made in order on every exit path, so the
+    // driver frees its surfaces before `Flush()` runs.
+    if let Some(session) = session {
+        let _ = session.Close();
+    }
+    if let Some(pool) = pool {
+        let _ = pool.Close();
+    }
+    while let Ok(extra) = receiver.try_recv() {
+        let _ = extra.Close();
+    }
+    drop(receiver);
     let _ = winrt.Close();
     unsafe {
         // The lender's renderer keeps its own pipeline state on a lent device.

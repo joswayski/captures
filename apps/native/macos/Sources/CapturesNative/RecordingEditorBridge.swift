@@ -299,7 +299,7 @@ final class NativeRecordingEditorFrame {
     init(handle: OpaquePointer) { self.handle = handle }
     deinit { captures_recording_editor_frame_free_v1(handle) }
 
-    func image() throws -> CGImage {
+    func image(opaque: Bool = false) throws -> CGImage {
         var pixels = CapturesRegionPixels()
         guard captures_recording_editor_frame_pixels_v1(handle, &pixels),
               let data = pixels.data, pixels.width > 0, pixels.height > 0 else {
@@ -312,10 +312,11 @@ final class NativeRecordingEditorFrame {
             }) else {
             retained.release(); throw AppBridgeError.invalidResponse
         }
+        let alphaInfo: CGImageAlphaInfo = opaque ? .noneSkipLast : .last
         guard let image = CGImage(width: Int(pixels.width), height: Int(pixels.height),
             bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: pixels.bytes_per_row,
             space: CGColorSpace(name: CGColorSpace.sRGB)!,
-            bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.last.rawValue),
+            bitmapInfo: CGBitmapInfo(rawValue: alphaInfo.rawValue),
             provider: provider, decode: nil, shouldInterpolate: true, intent: .defaultIntent)
         else { throw AppBridgeError.invalidResponse }
         return image
@@ -324,15 +325,17 @@ final class NativeRecordingEditorFrame {
 
 final class NativeRecordingEditorPlayback {
     private let handle: OpaquePointer
+    private let isOpaque: Bool
     let metadata: RecordingPlaybackMetadata
 
-    init?(handle: OpaquePointer, metadata: [String: Any], audioEnabled: Bool) {
+    init?(handle: OpaquePointer, metadata: [String: Any], audioEnabled: Bool, isOpaque: Bool = false) {
         guard let start = (metadata["start_position_ms"] as? NSNumber)?.uint64Value,
               let width = (metadata["width"] as? NSNumber)?.uint32Value,
               let height = (metadata["height"] as? NSNumber)?.uint32Value,
               let framesPerSecond = (metadata["frames_per_second"] as? NSNumber)?.uint16Value,
               width > 0, height > 0, framesPerSecond > 0, framesPerSecond <= 30 else { return nil }
         self.handle = handle
+        self.isOpaque = isOpaque
         self.metadata = RecordingPlaybackMetadata(startPositionMilliseconds: start,
                                                   width: width, height: height,
                                                   framesPerSecond: framesPerSecond,
@@ -370,7 +373,7 @@ final class NativeRecordingEditorPlayback {
             throw AppBridgeError.invalidResponse
         }
         let frame = NativeRecordingEditorFrame(handle: handle)
-        let image = try frame.image()
+        let image = try frame.image(opaque: isOpaque)
         guard image.width == Int(metadata.width), image.height == Int(metadata.height) else {
             throw AppBridgeError.invalidResponse
         }
@@ -380,13 +383,14 @@ final class NativeRecordingEditorPlayback {
 
 final class NativeRecordingEditorThumbnails {
     private let handle: OpaquePointer
+    private let isOpaque: Bool
     let frameCount: UInt32
     let frameWidth: UInt32
     let frameHeight: UInt32
     let spriteWidth: UInt32
     let spriteHeight: UInt32
 
-    init?(handle: OpaquePointer, metadata: [String: Any]) {
+    init?(handle: OpaquePointer, metadata: [String: Any], isOpaque: Bool = false) {
         guard let frameCount = (metadata["frame_count"] as? NSNumber)?.uint32Value,
               let frameWidth = (metadata["frame_width"] as? NSNumber)?.uint32Value,
               let frameHeight = (metadata["frame_height"] as? NSNumber)?.uint32Value,
@@ -394,14 +398,14 @@ final class NativeRecordingEditorThumbnails {
               let spriteHeight = (metadata["sprite_height"] as? NSNumber)?.uint32Value,
               frameCount > 0, frameWidth > 0, frameHeight > 0,
               spriteWidth == frameCount * frameWidth, spriteHeight == frameHeight else { return nil }
-        self.handle = handle; self.frameCount = frameCount
+        self.handle = handle; self.isOpaque = isOpaque; self.frameCount = frameCount
         self.frameWidth = frameWidth; self.frameHeight = frameHeight
         self.spriteWidth = spriteWidth; self.spriteHeight = spriteHeight
     }
 
     deinit { captures_recording_editor_thumbnails_free_v1(handle) }
 
-    func image() throws -> CGImage {
+    func image(opaque: Bool? = nil) throws -> CGImage {
         var pixels = CapturesRegionPixels()
         guard captures_recording_editor_thumbnails_pixels_v1(handle, &pixels),
               let data = pixels.data,
@@ -417,10 +421,11 @@ final class NativeRecordingEditorThumbnails {
             }) else {
             retained.release(); throw AppBridgeError.invalidResponse
         }
+        let alphaInfo: CGImageAlphaInfo = (opaque ?? isOpaque) ? .noneSkipLast : .last
         guard let image = CGImage(width: Int(spriteWidth), height: Int(spriteHeight),
             bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: pixels.bytes_per_row,
             space: CGColorSpace(name: CGColorSpace.sRGB)!,
-            bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.last.rawValue),
+            bitmapInfo: CGBitmapInfo(rawValue: alphaInfo.rawValue),
             provider: provider, decode: nil, shouldInterpolate: true, intent: .defaultIntent)
         else { throw AppBridgeError.invalidResponse }
         return image
@@ -463,7 +468,11 @@ private func recordingEditorProgressCallback(_ context: UnsafeMutableRawPointer?
 
 final class NativeRecordingEditorSession {
     private let handle: OpaquePointer
-    private init(handle: OpaquePointer) { self.handle = handle }
+    private let isOpaque: Bool
+    private init(handle: OpaquePointer, isOpaque: Bool) {
+        self.handle = handle
+        self.isOpaque = isOpaque
+    }
     deinit { captures_recording_editor_free_v1(handle) }
 
     static func open(historyRoot: String, artifactID: String,
@@ -487,7 +496,8 @@ final class NativeRecordingEditorSession {
             captures_recording_editor_free_v1(handle)
             throw AppBridgeError.invalidResponse
         }
-        let session = NativeRecordingEditorSession(handle: handle)
+        let isOpaque = (snapshot.source["mime_type"] as? String) != "image/gif"
+        let session = NativeRecordingEditorSession(handle: handle, isOpaque: isOpaque)
         let frame = try session.presentation(snapshot)
         return (session, RecordingEditorPresentation(snapshot: frame.snapshot,
             image: frame.image, originalSavePath: try session.originalSavePath()))
@@ -555,7 +565,9 @@ final class NativeRecordingEditorSession {
             throw AppBridgeError.invalidResponse
         }
         let after = NativeRecordingEditorFrame(handle: afterOwner)
-        let beforeImage = try before.image(), afterImage = try after.image()
+        let afterOpaque = (export["format"] as? String) != "gif"
+        let beforeImage = try before.image(opaque: isOpaque)
+        let afterImage = try after.image(opaque: afterOpaque)
         guard beforeImage.width == width, beforeImage.height == height,
               afterImage.width == width, afterImage.height == height else {
             throw AppBridgeError.invalidResponse
@@ -613,7 +625,8 @@ final class NativeRecordingEditorSession {
         }
         guard let handle,
               let playback = NativeRecordingEditorPlayback(handle: handle, metadata: metadata,
-                                                            audioEnabled: audioEnabled) else {
+                                                            audioEnabled: audioEnabled,
+                                                            isOpaque: isOpaque) else {
             captures_recording_editor_playback_free_v1(handle)
             throw AppBridgeError.invalidResponse
         }
@@ -644,7 +657,7 @@ final class NativeRecordingEditorSession {
             throw AppBridgeError.invalidResponse
         }
         let frame = NativeRecordingEditorFrame(handle: handle)
-        let image = try frame.image()
+        let image = try frame.image(opaque: isOpaque)
         guard image.width == width, image.height == height else {
             throw AppBridgeError.invalidResponse
         }
@@ -666,7 +679,8 @@ final class NativeRecordingEditorSession {
             throw error
         }
         guard let handle,
-              let thumbnails = NativeRecordingEditorThumbnails(handle: handle, metadata: metadata) else {
+              let thumbnails = NativeRecordingEditorThumbnails(handle: handle, metadata: metadata,
+                                                                isOpaque: isOpaque) else {
             captures_recording_editor_thumbnails_free_v1(handle)
             throw AppBridgeError.invalidResponse
         }
@@ -749,7 +763,7 @@ final class NativeRecordingEditorSession {
             throw AppBridgeError.invalidResponse
         }
         let frame = NativeRecordingEditorFrame(handle: handle)
-        return RecordingEditorPresentation(snapshot: snapshot, image: try frame.image())
+        return RecordingEditorPresentation(snapshot: snapshot, image: try frame.image(opaque: isOpaque))
     }
 }
 
@@ -782,20 +796,30 @@ protocol RecordingEditorWorking: AnyObject {
 }
 
 final class RecordingEditorWorker: RecordingEditorWorking {
-    private static let queue = DispatchQueue(label: "es.captures.native.recording-editor",
-                                             qos: .userInitiated)
+    private static let inFlight = DispatchGroup()
+    private let queue = DispatchQueue(label: "es.captures.native.recording-editor",
+                                      qos: .userInitiated)
     private final class Storage { var session: NativeRecordingEditorSession? }
     private let storage = Storage()
 
     deinit {
         let storage = storage
-        Self.queue.async { storage.session = nil }
+        let queue = queue
+        queue.async { storage.session = nil }
+    }
+
+    private func enqueue(_ work: @escaping () -> Void) {
+        Self.inFlight.enter()
+        queue.async {
+            defer { Self.inFlight.leave() }
+            work()
+        }
     }
 
     func open(historyRoot: String, artifactID: String,
               completion: @escaping (Result<RecordingEditorPresentation, Error>) -> Void) {
         let storage = storage
-        Self.queue.async {
+        enqueue {
             let result = Result { () throws -> RecordingEditorPresentation in
                 storage.session = nil
                 let opened = try NativeRecordingEditorSession.open(historyRoot: historyRoot,
@@ -809,7 +833,7 @@ final class RecordingEditorWorker: RecordingEditorWorking {
     func request(_ object: [String: Any],
                  completion: @escaping (Result<RecordingEditorPresentation, Error>) -> Void) {
         let storage = storage
-        Self.queue.async {
+        enqueue {
             let result = Result {
                 guard let session = storage.session else {
                     throw AppBridgeError.backend("The recording editor is closed.")
@@ -823,7 +847,7 @@ final class RecordingEditorWorker: RecordingEditorWorking {
     func estimate(cancel: NativeRecordingEditorCancel,
                   completion: @escaping (Result<RecordingEditorEstimate, Error>) -> Void) {
         let storage = storage
-        Self.queue.async {
+        enqueue {
             let result = Result {
                 guard let session = storage.session else {
                     throw AppBridgeError.backend("The recording editor is closed.")
@@ -837,7 +861,7 @@ final class RecordingEditorWorker: RecordingEditorWorking {
     func comparison(cancel: NativeRecordingEditorCancel,
                     completion: @escaping (Result<RecordingEditorComparison, Error>) -> Void) {
         let storage = storage
-        Self.queue.async {
+        enqueue {
             let result = Result {
                 guard let session = storage.session else {
                     throw AppBridgeError.backend("The recording editor is closed.")
@@ -859,7 +883,7 @@ final class RecordingEditorWorker: RecordingEditorWorking {
                 completion(cancel.isCancelled ? .success(.cancelled) : result)
             }
         let storage = storage
-        Self.queue.async {
+        enqueue {
             let result: Result<RecordingPlaybackCompletion, Error>
             do {
                 guard let session = storage.session else {
@@ -896,7 +920,7 @@ final class RecordingEditorWorker: RecordingEditorWorking {
     func sourceFrame(cancel: NativeRecordingEditorCancel,
                      completion: @escaping (Result<RecordingSourceImage, Error>) -> Void) {
         let storage = storage
-        Self.queue.async {
+        enqueue {
             let result = Result {
                 guard let session = storage.session else {
                     throw AppBridgeError.backend("The recording editor is closed.")
@@ -910,7 +934,7 @@ final class RecordingEditorWorker: RecordingEditorWorking {
     func thumbnails(cancel: NativeRecordingEditorCancel,
                     completion: @escaping (Result<CGImage, Error>) -> Void) {
         let storage = storage
-        Self.queue.async {
+        enqueue {
             let result = Result {
                 guard let session = storage.session else {
                     throw AppBridgeError.backend("The recording editor is closed.")
@@ -925,7 +949,7 @@ final class RecordingEditorWorker: RecordingEditorWorking {
               progress: @escaping (RecordingEditorProgress) -> Void,
               completion: @escaping (Result<RecordingEditorSaveResult, Error>) -> Void) {
         let storage = storage
-        Self.queue.async {
+        enqueue {
             let result = Result {
                 guard let session = storage.session else {
                     throw AppBridgeError.backend("The recording editor is closed.")
@@ -941,7 +965,7 @@ final class RecordingEditorWorker: RecordingEditorWorking {
                          progress: @escaping (RecordingEditorProgress) -> Void,
                          completion: @escaping (Result<RecordingReplaceResult, Error>) -> Void) {
         let storage = storage
-        Self.queue.async {
+        enqueue {
             let result = Result {
                 guard let session = storage.session else {
                     throw RecordingReplaceError(message: "The recording editor is closed.",
@@ -955,9 +979,9 @@ final class RecordingEditorWorker: RecordingEditorWorking {
 
     func close() {
         let storage = storage
-        Self.queue.async { storage.session = nil }
+        enqueue { storage.session = nil }
     }
-    static func flush() { queue.sync {} }
+    static func flush() { inFlight.wait() }
 }
 
 final class RecordingPlaybackDelivery: @unchecked Sendable {

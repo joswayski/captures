@@ -414,8 +414,9 @@ pub struct Snapshot<'a> {
     pub layer_rows: BTreeMap<&'a str, LayerRow>,
     /// Live row previews (`data:image/png;base64,…`) per layer ID, current as
     /// of the last [`EditorSession::refresh_layer_thumbnails`]. A missing
-    /// entry means hosts show the row's kind icon.
-    pub layer_thumbnails: BTreeMap<&'a str, &'a str>,
+    /// entry means hosts show the row's kind icon. Encoded lazily on serialize
+    /// so Win32/GTK hosts that read RGBA bitmaps directly never PNG-encode them.
+    pub layer_thumbnails: LayerThumbnailsMap<'a>,
     /// Capabilities for committed document history. Transient text previews do
     /// not add or clear undo/redo entries.
     pub can_undo: bool,
@@ -428,6 +429,27 @@ pub struct Snapshot<'a> {
     /// transient text previews and not changes since capture.
     pub unsaved_changes: bool,
     pub has_draft: bool,
+}
+
+/// Borrowed view over `ThumbnailCache` that encodes PNG data URLs only when
+/// serialized to JSON (e.g. for the macOS FFI bridge).
+#[derive(Debug)]
+pub struct LayerThumbnailsMap<'a>(Option<&'a crate::editor_layers::ThumbnailCache>);
+
+impl Serialize for LayerThumbnailsMap<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        let mut map = serializer.serialize_map(None)?;
+        if let Some(cache) = self.0 {
+            for (id, entry) in cache.iter() {
+                let url = entry.data_url();
+                if !url.is_empty() {
+                    map.serialize_entry(id, url)?;
+                }
+            }
+        }
+        map.end()
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -487,6 +509,9 @@ pub struct EditorSession {
     /// Image sources whose PNG the saved draft already holds. Sources are
     /// immutable, so later autosaves only write new images and the manifest.
     persisted_assets: BTreeSet<String>,
+    /// Last rendered frame persisted to the draft's `render.png`, avoiding
+    /// redundant 4K PNG re-encoding on metadata-only autosaves.
+    persisted_render: Option<std::sync::Weak<RgbaImage>>,
     layer_clipboard: Option<Arc<CopiedLayer>>,
     clipboard_scope: Arc<()>,
     text_input: Option<TransientTextInput>,
@@ -1072,6 +1097,7 @@ impl EditorSession {
             frame,
             has_draft,
             persisted_assets,
+            persisted_render: None,
             layer_clipboard: None,
             clipboard_scope: Arc::new(()),
             text_input: None,
@@ -1177,6 +1203,8 @@ impl EditorSession {
             .iter()
             .filter(|element| element.base().visible)
             .count();
+        let (can_trim, trim_preview) =
+            document.trim_state_with(&mut |text| self.frame.text_bounds.bounds(text));
         Snapshot {
             artifact_id: &self.artifact_id,
             source_artifact_id: self.source_artifact_id.as_deref(),
@@ -1263,21 +1291,11 @@ impl EditorSession {
                     .map(|preview| (element.base().id.as_str(), preview))
                 })
                 .collect(),
-            can_trim: document
-                .can_trim_to_content_with(&mut |text| self.frame.text_bounds.bounds(text)),
-            trim_preview: document
-                .trim_preview_with(&mut |text| self.frame.text_bounds.bounds(text)),
-            layer_thumbnails: if include_thumbnail_urls {
-                self.thumbnails
-                    .iter()
-                    .filter_map(|(id, entry)| {
-                        let url = entry.data_url();
-                        (!url.is_empty()).then_some((id, url))
-                    })
-                    .collect()
-            } else {
-                BTreeMap::new()
-            },
+            can_trim,
+            trim_preview,
+            layer_thumbnails: LayerThumbnailsMap(
+                include_thumbnail_urls.then_some(&self.thumbnails),
+            ),
             layer_rows: self
                 .visible_document()
                 .elements
@@ -2618,6 +2636,7 @@ impl EditorSession {
                 .map_err(|error| error.to_string())?;
             self.persisted = document.clone();
             self.persisted_assets.clear();
+            self.persisted_render = None;
             self.has_draft = false;
             self.prune_unreferenced_assets();
             return Ok(());
@@ -2630,6 +2649,7 @@ impl EditorSession {
             // The draft folder changed underneath us: resend every image.
             Err(error) if error.contains(editor_draft::ASSET_MISSING) => {
                 self.persisted_assets.clear();
+                self.persisted_render = None;
                 self.write_draft(updated_at_ms)
             }
             result => result,
@@ -2677,9 +2697,20 @@ impl EditorSession {
         )
         .map_err(|error| error.to_string())?;
         // Mini preview and History drags export the edited image from here.
-        captures_history::encode_png(&self.frame.pixels)
-            .and_then(|png| editor_draft::save_render(&self.drafts_root, &self.artifact_id, &png))
-            .map_err(|error| error.to_string())?;
+        let render_current = self
+            .persisted_render
+            .as_ref()
+            .and_then(std::sync::Weak::upgrade)
+            .is_some_and(|saved| Arc::ptr_eq(&saved, &self.frame.pixels))
+            && editor_draft::render_path(&self.drafts_root, &self.artifact_id).is_some();
+        if !render_current {
+            captures_history::encode_png(&self.frame.pixels)
+                .and_then(|png| {
+                    editor_draft::save_render(&self.drafts_root, &self.artifact_id, &png)
+                })
+                .map_err(|error| error.to_string())?;
+            self.persisted_render = Some(Arc::downgrade(&self.frame.pixels));
+        }
         self.persisted_assets = sources(document).into_iter().map(str::to_owned).collect();
         self.persisted = document.clone();
         self.has_draft = true;
@@ -2706,6 +2737,7 @@ impl EditorSession {
         self.baseline = Some(original.clone());
         self.persisted = original;
         self.persisted_assets.clear();
+        self.persisted_render = None;
         self.assets = assets;
         self.frame = frame;
         self.has_draft = false;

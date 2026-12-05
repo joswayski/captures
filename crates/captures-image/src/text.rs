@@ -75,6 +75,11 @@ pub struct TextRenderer {
     platform: PlatformFonts,
     /// Supplied plus platform faces, built the first time a line needs it.
     platform_fonts: Option<FontSystem>,
+    /// Separate glyph cache for `platform_fonts` so `fontdb::ID` values from
+    /// the two font systems can never collide.
+    platform_raster: SwashCache,
+    /// Exact supplied family names for O(1) lookup in `shape_line`.
+    supplied_families: HashSet<String>,
     /// [`TextRenderer::measure_line`] results grouped by style so cache hits
     /// look up `&str` without allocating. Wrapping measures every word and
     /// candidate line of every text layer on each editor frame, and the faces
@@ -88,6 +93,8 @@ type MeasureStyleKey = (String, u32, bool, bool);
 
 /// Bounds the measurement cache; it is cleared, not evicted, when full.
 const MAX_MEASURED: usize = 8192;
+/// Bounds retained glyph raster masks per font system; cleared when full.
+const MAX_RASTER_GLYPHS: usize = 1024;
 
 /// No named fallbacks: after the requested family, cosmic-text tries every
 /// face in database order, which [`TextRenderer::with_fallback`] controls.
@@ -171,8 +178,12 @@ impl TextRenderer {
         };
         let mut faces = loaded.faces().cloned().collect::<Vec<_>>();
         faces.sort_by_key(rank);
+        let mut supplied_families = HashSet::new();
         let mut db = fontdb::Database::new();
         for face in faces {
+            for (name, _) in &face.families {
+                supplied_families.insert(name.clone());
+            }
             db.push_face_info(face);
         }
         Ok(Self {
@@ -180,6 +191,8 @@ impl TextRenderer {
             raster: SwashCache::new(),
             platform,
             platform_fonts: None,
+            platform_raster: SwashCache::new(),
+            supplied_families,
             measured: Vec::new(),
             measured_count: 0,
         })
@@ -227,9 +240,7 @@ impl TextRenderer {
     }
 
     pub fn render_line(&mut self, text: &str, style: &TextStyle<'_>) -> Result<TextLine, String> {
-        let result = self.render_line_inner(text, style, None);
-        self.raster.image_cache.clear();
-        result
+        self.render_line_inner(text, style, None)
     }
 
     /// Stroke actual glyph contours with round joins and no filled interior.
@@ -244,10 +255,7 @@ impl TextRenderer {
         if !width.is_finite() || width <= 0. || width > 512. {
             return Err("Text outline width must be greater than zero and at most 512.".into());
         }
-        let result = self.render_line_inner(text, style, Some(width));
-        self.raster.image_cache.clear();
-        self.raster.outline_command_cache.clear();
-        result
+        self.render_line_inner(text, style, Some(width))
     }
 
     /// Shape without allocating glyph bitmaps; wrapping measures many candidate lines.
@@ -310,12 +318,7 @@ impl TextRenderer {
         if !style.size.is_finite() || style.size <= 0. || style.size > 512. {
             return Err("Text size must be greater than zero and at most 512.".into());
         }
-        if !self
-            .fonts
-            .db()
-            .faces()
-            .any(|face| face.families.iter().any(|(name, _)| name == style.family))
-        {
+        if !self.supplied_families.contains(style.family) {
             return Err("Requested text family was not supplied.".into());
         }
         let buffer = shape(&mut self.fonts, text, style)?;
@@ -395,21 +398,31 @@ impl TextRenderer {
             fonts,
             raster,
             platform_fonts,
+            platform_raster,
             ..
         } = self;
-        let fonts = if platform {
-            platform_fonts
-                .as_mut()
-                .expect("the line was shaped with platform fonts")
+        let (fonts, raster) = if platform {
+            (
+                platform_fonts
+                    .as_mut()
+                    .expect("the line was shaped with platform fonts"),
+                platform_raster,
+            )
         } else {
-            fonts
+            (fonts, raster)
         };
+        if raster.image_cache.len() >= MAX_RASTER_GLYPHS {
+            raster.image_cache.clear();
+        }
+        if outline_width.is_some() && raster.outline_command_cache.len() >= MAX_RASTER_GLYPHS {
+            raster.outline_command_cache.clear();
+        }
         let run = buffer.layout_runs().next().expect("validated line");
         if run.line_w > MAX_EXTENT {
             return Err("Text line exceeds the raster bounds limit.".into());
         }
         // Operation-local: different widths and filled/outlined calls cannot reuse
-        // one another's masks. Commands and fill images are cleared by the caller.
+        // one another's masks.
         let mut outlines = HashMap::new();
         let mut placements = Vec::new();
         let mut bounds: Option<(i32, i32, i32, i32)> = None;
@@ -504,12 +517,13 @@ impl TextRenderer {
                             }
                             let dst =
                                 Rgba::from_slice_mut(&mut dst_row[column * 4..column * 4 + 4]);
-                            dst.blend(&Rgba([
-                                style.color[0],
-                                style.color[1],
-                                style.color[2],
-                                coverage,
-                            ]));
+                            let rgba =
+                                Rgba([style.color[0], style.color[1], style.color[2], coverage]);
+                            if dst[3] == 0 {
+                                *dst = rgba;
+                            } else {
+                                dst.blend(&rgba);
+                            }
                         }
                     }
                     SwashContent::Color => {
@@ -533,7 +547,12 @@ impl TextRenderer {
                             }
                             let dst =
                                 Rgba::from_slice_mut(&mut dst_row[column * 4..column * 4 + 4]);
-                            dst.blend(&Rgba(rgba));
+                            let rgba = Rgba(rgba);
+                            if dst[3] == 0 {
+                                *dst = rgba;
+                            } else {
+                                dst.blend(&rgba);
+                            }
                         }
                     }
                     SwashContent::SubpixelMask => unreachable!("rejected above"),

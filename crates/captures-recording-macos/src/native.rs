@@ -617,6 +617,50 @@ fn unshared_window_ids(process_id: i32) -> Vec<u32> {
         .collect()
 }
 
+/// Captures' own normal-level shareable window IDs from the window server.
+/// Polling this lightweight window list avoids 2 Hz `SCShareableContent::get()`
+/// XPC round-trips while no Captures windows are opening or closing.
+fn regular_captures_window_ids_cg(process_id: i32) -> Option<Vec<u32>> {
+    let list = copy_window_info(kCGWindowListOptionAll, kCGNullWindowID)?;
+    let layer_key = CFString::from_static_string("kCGWindowLayer");
+    let mut ids = list
+        .get_all_values()
+        .into_iter()
+        .filter_map(|entry| {
+            if entry.is_null() {
+                return None;
+            }
+            // SAFETY: CGWindowListCopyWindowInfo returns an array of
+            // dictionaries that `list` keeps alive for this closure.
+            let entry: CFDictionary<CFString, CFType> =
+                unsafe { CFDictionary::wrap_under_get_rule(entry as CFDictionaryRef) };
+            let number = |key: CFStringRef| {
+                // SAFETY: the window info keys are immutable CFString constants.
+                entry
+                    .find(unsafe { CFString::wrap_under_get_rule(key) })?
+                    .downcast::<CFNumber>()?
+                    .to_i64()
+            };
+            // SAFETY (each key read): the keys are immutable CFString constants.
+            let owner = number(unsafe { kCGWindowOwnerPID })?;
+            if owner != i64::from(process_id) {
+                return None;
+            }
+            let sharing = number(unsafe { kCGWindowSharingState })?;
+            if sharing == 0 {
+                return None;
+            }
+            let layer = entry.find(&layer_key)?.downcast::<CFNumber>()?.to_i64()?;
+            if layer != i64::from(NORMAL_WINDOW_LAYER) {
+                return None;
+            }
+            u32::try_from(number(unsafe { kCGWindowNumber })?).ok()
+        })
+        .collect::<Vec<_>>();
+    ids.sort_unstable();
+    Some(ids)
+}
+
 fn window_ids(windows: &[SCWindow]) -> Vec<u32> {
     let mut ids = windows.iter().map(SCWindow::window_id).collect::<Vec<_>>();
     ids.sort_unstable();
@@ -638,6 +682,8 @@ impl CapturesWindowRefresh {
     fn spawn(stream: SCStream, display: SCDisplay, mut kept: Vec<u32>) -> Self {
         let stop = Arc::new((Mutex::new(false), Condvar::new()));
         let thread_stop = stop.clone();
+        let process_id = current_process_id();
+        let mut last_cg_ids = regular_captures_window_ids_cg(process_id);
         let thread = thread::Builder::new()
             .name("captures-recording-windows".to_owned())
             .spawn(move || {
@@ -653,19 +699,27 @@ impl CapturesWindowRefresh {
                         return;
                     }
                     drop(stopped);
+                    let current_cg_ids = regular_captures_window_ids_cg(process_id);
+                    if current_cg_ids.is_some() && current_cg_ids == last_cg_ids {
+                        continue;
+                    }
                     let Ok(content) = SCShareableContent::get() else {
                         continue;
                     };
                     let windows = regular_captures_windows(&content);
                     let ids = window_ids(&windows);
-                    if ids != kept
-                        && stream
+                    if ids != kept {
+                        if stream
                             .update_content_filter(&excluding_captures_filter(
                                 &display, &content, &windows,
                             ))
                             .is_ok()
-                    {
-                        kept = ids;
+                        {
+                            kept = ids;
+                            last_cg_ids = current_cg_ids;
+                        }
+                    } else {
+                        last_cg_ids = current_cg_ids;
                     }
                 }
             })

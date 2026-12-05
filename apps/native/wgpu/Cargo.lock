@@ -918,6 +918,7 @@ dependencies = [
  "captures-capture",
  "captures-recording",
  "chrono",
+ "fast_image_resize",
  "image",
  "png 0.17.16",
  "serde",
@@ -938,6 +939,7 @@ dependencies = [
  "jpeg-encoder",
  "png 0.17.16",
  "quantette",
+ "rayon",
  "serde",
  "swash",
  "tiny-skia 0.11.4",
@@ -1018,6 +1020,7 @@ dependencies = [
  "mp4",
  "parking_lot",
  "pipewire",
+ "rayon",
  "ringbuf",
  "thiserror 2.0.20",
  "uuid",
@@ -1064,6 +1067,7 @@ version = "0.1.0"
 dependencies = [
  "mp4",
  "openh264",
+ "rayon",
  "thiserror 2.0.20",
 ]
 

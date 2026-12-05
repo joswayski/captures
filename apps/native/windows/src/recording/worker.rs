@@ -43,7 +43,7 @@ pub(super) struct Presented {
 
 impl Presented {
     fn of(session: &RecordingEditorSession, directory: &Path, output: &Values) -> Self {
-        let frame = Arc::new(Frame::new(&session.frame()));
+        let frame = Arc::new(Frame::from_arc(session.frame()));
         Self::with_frame(session, directory, output, frame, false)
     }
 
@@ -84,7 +84,7 @@ impl Presented {
         let position = session.snapshot_v2().editor.position_ms;
         if cache.as_ref().is_none_or(|(at, _)| *at != position) {
             let frame = session.source_frame(cancel)?;
-            *cache = Some((position, Arc::new(Frame::new(&frame))));
+            *cache = Some((position, Arc::new(Frame::from_arc(frame))));
         }
         let frame = cache.as_ref().expect("source frame").1.clone();
         Ok(Self::with_frame(session, directory, output, frame, true))
@@ -353,8 +353,8 @@ impl Worker {
                                 Ok(super::compare::Encoded {
                                     revision: sample.revision,
                                     position_ms: sample.position_ms,
-                                    before: Arc::new(Frame::new(&sample.before_frame())),
-                                    after: Arc::new(Frame::new(&sample.after_frame())),
+                                    before: Arc::new(Frame::from_arc(sample.before_frame())),
+                                    after: Arc::new(Frame::from_arc(sample.after_frame())),
                                     bytes,
                                 })
                             })();

@@ -11,6 +11,7 @@ bytes = "1"
 captures-capture = { path = "../captures-capture" }
 captures-recording = { path = "../captures-recording" }
 chrono.workspace = true
+fast_image_resize = "6.1"
 image.workspace = true
 png = "0.17"
 serde.workspace = true

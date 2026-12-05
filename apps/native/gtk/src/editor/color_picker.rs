@@ -31,7 +31,7 @@ struct State {
     focused: Cell<Channel>,
     show_focus: Cell<bool>,
     dragging: Cell<Option<Channel>>,
-    wheel: RefCell<Option<(f64, cairo::ImageSurface)>>,
+    wheel: RefCell<Option<cairo::ImageSurface>>,
 }
 
 impl State {
@@ -337,10 +337,10 @@ fn draw(state: &State, tokens: &Tokens, snapshot: &gtk::Snapshot, w: f32, h: f32
     };
 
     let mut cache = state.wheel.borrow_mut();
-    if cache.as_ref().is_none_or(|(v, _)| *v != color.v) {
-        *cache = wheel_surface(color.v).map(|surface| (color.v, surface));
+    if cache.is_none() {
+        *cache = wheel_surface(1.);
     }
-    if let Some((_, surface)) = cache.as_ref()
+    if let Some(surface) = cache.as_ref()
         && cr
             .set_source_surface(surface, picker::PADDING, picker::PADDING)
             .is_ok()
@@ -348,6 +348,12 @@ fn draw(state: &State, tokens: &Tokens, snapshot: &gtk::Snapshot, w: f32, h: f32
         let _ = cr.paint();
     }
     drop(cache);
+    let dim = (1. - color.v).clamp(0., 1.);
+    if dim > 0. {
+        cr.arc(center, center, radius, 0., TAU);
+        cr.set_source_rgba(0., 0., 0., dim);
+        let _ = cr.fill();
+    }
     cr.arc(center, center, radius - 0.5, 0., TAU);
     source(&cr, &tokens.rgba("border"));
     cr.set_line_width(1.);
