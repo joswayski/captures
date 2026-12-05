@@ -191,9 +191,6 @@ fn segmented_indicator(buttons: &[&gtk::ToggleButton], tokens: &Rc<Tokens>) -> S
                 return;
             }
             let Some(tween) = tween else { return };
-            if !area.settings().is_gtk_enable_animations() {
-                return;
-            }
             let (slide, end) = (slide.clone(), tween.duration_ms);
             area.add_tick_callback(move |area, _| {
                 if slide.since_us.get() != since {

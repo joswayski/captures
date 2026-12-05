@@ -70,10 +70,10 @@ impl PointerSource {
         }
     }
 
-    pub fn cursor_image(&self) -> Option<captures_capture::CursorImage> {
+    pub fn cursor_image(&self) -> Option<std::sync::Arc<captures_capture::CursorImage>> {
         #[cfg(target_os = "windows")]
         {
-            captures_capture::pointer_cursor()?.image
+            captures_capture::pointer_cursor_image()
         }
         #[cfg(target_os = "linux")]
         {

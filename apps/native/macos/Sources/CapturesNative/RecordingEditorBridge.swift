@@ -692,12 +692,13 @@ final class NativeRecordingEditorSession {
         let data = try JSONSerialization.data(withJSONObject: ["destination": destination,
                                                                  "export": export], options: [.sortedKeys])
         let sink = RecordingEditorProgressSink(progress)
-        let response = String(decoding: data, as: UTF8.self).withCString {
-            captures_recording_editor_save_new_v1(handle, $0, cancel.handle,
-                recordingEditorProgressCallback,
-                Unmanaged.passUnretained(sink).toOpaque())
+        let response = withExtendedLifetime(sink) {
+            String(decoding: data, as: UTF8.self).withCString {
+                captures_recording_editor_save_new_v1(handle, $0, cancel.handle,
+                    recordingEditorProgressCallback,
+                    Unmanaged.passUnretained(sink).toOpaque())
+            }
         }
-        withExtendedLifetime(sink) {}
         guard let response else { throw AppBridgeError.invalidResponse }
         defer { captures_settings_free_v1(response) }
         let value = try AppBridge.decode(Data(bytes: response, count: strlen(response)))
@@ -716,19 +717,19 @@ final class NativeRecordingEditorSession {
                          progress: @escaping (RecordingEditorProgress) -> Void) throws
         -> RecordingReplaceResult {
         let sink = RecordingEditorProgressSink(progress)
-        let response: UnsafeMutablePointer<CChar>?
-        if let destination {
-            response = destination.withCString {
-                captures_recording_editor_replace_original_v2(
-                    handle, $0, cancel.handle, recordingEditorProgressCallback,
+        let response: UnsafeMutablePointer<CChar>? = withExtendedLifetime(sink) {
+            if let destination {
+                return destination.withCString {
+                    captures_recording_editor_replace_original_v2(
+                        handle, $0, cancel.handle, recordingEditorProgressCallback,
+                        Unmanaged.passUnretained(sink).toOpaque())
+                }
+            } else {
+                return captures_recording_editor_replace_original_v1(
+                    handle, cancel.handle, recordingEditorProgressCallback,
                     Unmanaged.passUnretained(sink).toOpaque())
             }
-        } else {
-            response = captures_recording_editor_replace_original_v1(
-                handle, cancel.handle, recordingEditorProgressCallback,
-                Unmanaged.passUnretained(sink).toOpaque())
         }
-        withExtendedLifetime(sink) {}
         guard let response else {
             throw RecordingReplaceError(message: "No replacement result was returned.",
                                         requiresReopen: true)

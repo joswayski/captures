@@ -182,12 +182,13 @@ export default function ProductLightbox({
       // Synthetic or unsupported pointer events may reject capture.
     }
     pointersRef.current.set(event.pointerId, { x: event.clientX, y: event.clientY });
-    movedRef.current = false;
     const onImage = event.target === imageRef.current;
     if (pointersRef.current.size === 1) {
+      movedRef.current = false;
       gestureStartRef.current = { x: event.clientX, y: event.clientY, onImage };
     }
     if (pointersRef.current.size === 2) {
+      movedRef.current = true;
       panRef.current = null;
       const [first, second] = Array.from(pointersRef.current.values());
       if (first && second) {
@@ -206,7 +207,11 @@ export default function ProductLightbox({
   function handlePointerMove(event: ReactPointerEvent<HTMLDivElement>) {
     const previous = pointersRef.current.get(event.pointerId);
     if (!previous) return;
-    if (Math.hypot(event.clientX - previous.x, event.clientY - previous.y) > 6) {
+    const start = gestureStartRef.current;
+    if (
+      (start && Math.hypot(event.clientX - start.x, event.clientY - start.y) > 6) ||
+      Math.hypot(event.clientX - previous.x, event.clientY - previous.y) > 6
+    ) {
       movedRef.current = true;
     }
     pointersRef.current.set(event.pointerId, { x: event.clientX, y: event.clientY });
@@ -274,12 +279,14 @@ export default function ProductLightbox({
     );
   }
 
-  function handlePointerCancel() {
-    pointersRef.current.clear();
-    pinchRef.current = null;
-    panRef.current = null;
-    gestureStartRef.current = null;
-    movedRef.current = false;
+  function handlePointerCancel(event: ReactPointerEvent<HTMLDivElement>) {
+    if (!pointersRef.current.delete(event.pointerId)) return;
+    if (pointersRef.current.size < 2) pinchRef.current = null;
+    if (pointersRef.current.size === 0) {
+      panRef.current = null;
+      gestureStartRef.current = null;
+      movedRef.current = false;
+    }
   }
 
   function viewportPoint(clientX: number, clientY: number): Point {

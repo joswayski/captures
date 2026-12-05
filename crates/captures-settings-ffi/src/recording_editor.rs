@@ -149,6 +149,48 @@ pub unsafe extern "C" fn captures_recording_editor_request_v2(
     })
 }
 
+/// Opaque owner for a recording editor RGBA frame returned across FFI.
+/// Playback frames carry the decoder's `PlaybackBufferRecycler` so freeing
+/// the frame returns its pages to the decoder pool instead of reallocating
+/// 8–33 MB per frame at 60 fps.
+pub struct RecordingEditorFrame {
+    pixels: Option<Arc<RgbaImage>>,
+    recycler: Option<captures_media::PlaybackBufferRecycler>,
+}
+
+impl RecordingEditorFrame {
+    fn shared(pixels: Arc<RgbaImage>) -> *mut Self {
+        Box::into_raw(Box::new(Self {
+            pixels: Some(pixels),
+            recycler: None,
+        }))
+    }
+
+    fn recycled(
+        pixels: Arc<RgbaImage>,
+        recycler: captures_media::PlaybackBufferRecycler,
+    ) -> *mut Self {
+        Box::into_raw(Box::new(Self {
+            pixels: Some(pixels),
+            recycler: Some(recycler),
+        }))
+    }
+
+    fn pixels(&self) -> &RgbaImage {
+        self.pixels.as_ref().expect("frame live until drop")
+    }
+}
+
+impl Drop for RecordingEditorFrame {
+    fn drop(&mut self) {
+        if let (Some(pixels), Some(recycler)) = (self.pixels.take(), self.recycler.take())
+            && let Ok(image) = Arc::try_unwrap(pixels)
+        {
+            recycler.recycle(image.into_raw());
+        }
+    }
+}
+
 /// Retain the last accepted preview without copying pixels.
 ///
 /// # Safety
@@ -157,10 +199,10 @@ pub unsafe extern "C" fn captures_recording_editor_request_v2(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn captures_recording_editor_frame_v1(
     session: *const RecordingEditorSession,
-) -> *mut Arc<RgbaImage> {
+) -> *mut RecordingEditorFrame {
     // SAFETY: caller retains a live session for this call.
     unsafe { session.as_ref() }
-        .map(|session| Box::into_raw(Box::new(session.frame())))
+        .map(|session| RecordingEditorFrame::shared(session.frame()))
         .unwrap_or(ptr::null_mut())
 }
 
@@ -170,14 +212,14 @@ pub unsafe extern "C" fn captures_recording_editor_frame_v1(
 /// Frame remains live through every read. Output is aligned writable storage.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn captures_recording_editor_frame_pixels_v1(
-    frame: *const Arc<RgbaImage>,
+    frame: *const RecordingEditorFrame,
     output: *mut RegionPixels,
 ) -> bool {
     if frame.is_null() || output.is_null() {
         return false;
     }
     // SAFETY: caller retains immutable frame and writable output.
-    let image = unsafe { &*frame };
+    let image = unsafe { &*frame }.pixels();
     unsafe {
         output.write(RegionPixels {
             data: image.as_ptr(),
@@ -193,7 +235,7 @@ pub unsafe extern "C" fn captures_recording_editor_frame_pixels_v1(
 /// # Safety
 /// Null or a live frame owner, released once after all pixel reads finish.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn captures_recording_editor_frame_free_v1(frame: *mut Arc<RgbaImage>) {
+pub unsafe extern "C" fn captures_recording_editor_frame_free_v1(frame: *mut RecordingEditorFrame) {
     if !frame.is_null() {
         // SAFETY: caller transfers unique box ownership.
         drop(unsafe { Box::from_raw(frame) });
@@ -212,7 +254,7 @@ pub unsafe extern "C" fn captures_recording_editor_source_frame_v1(
     session: *const RecordingEditorSession,
     cancel: *const CancelToken,
     output: *mut *mut c_char,
-) -> *mut Arc<RgbaImage> {
+) -> *mut RecordingEditorFrame {
     if output.is_null() {
         return ptr::null_mut();
     }
@@ -236,7 +278,7 @@ pub unsafe extern "C" fn captures_recording_editor_source_frame_v1(
                     "height": frame.height(),
                 },
             });
-            (Box::into_raw(Box::new(frame)), value)
+            (RecordingEditorFrame::shared(frame), value)
         }
         Err(error) => (ptr::null_mut(), json!({"ok":false,"error":error})),
     };
@@ -299,10 +341,10 @@ pub unsafe extern "C" fn captures_recording_editor_comparison_v1(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn captures_recording_editor_comparison_before_frame_v1(
     comparison: *const RecordingEditorComparison,
-) -> *mut Arc<RgbaImage> {
+) -> *mut RecordingEditorFrame {
     // SAFETY: caller retains comparison during this call.
     unsafe { comparison.as_ref() }
-        .map(|comparison| Box::into_raw(Box::new(comparison.0.before_frame())))
+        .map(|comparison| RecordingEditorFrame::shared(comparison.0.before_frame()))
         .unwrap_or(ptr::null_mut())
 }
 
@@ -311,10 +353,10 @@ pub unsafe extern "C" fn captures_recording_editor_comparison_before_frame_v1(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn captures_recording_editor_comparison_after_frame_v1(
     comparison: *const RecordingEditorComparison,
-) -> *mut Arc<RgbaImage> {
+) -> *mut RecordingEditorFrame {
     // SAFETY: caller retains comparison during this call.
     unsafe { comparison.as_ref() }
-        .map(|comparison| Box::into_raw(Box::new(comparison.0.after_frame())))
+        .map(|comparison| RecordingEditorFrame::shared(comparison.0.after_frame()))
         .unwrap_or(ptr::null_mut())
 }
 
@@ -546,21 +588,25 @@ pub unsafe extern "C" fn captures_recording_editor_playback_open_v3(
 pub unsafe extern "C" fn captures_recording_editor_playback_next_v1(
     playback: *mut RecordingEditorPlayback,
     output: *mut *mut c_char,
-) -> *mut Arc<RgbaImage> {
+) -> *mut RecordingEditorFrame {
     if output.is_null() {
         return ptr::null_mut();
     }
     let result = catch_unwind(AssertUnwindSafe(|| {
         // SAFETY: caller retains exclusive playback ownership for this call.
         let playback = unsafe { playback.as_mut() }.ok_or("recording playback handle is null")?;
-        playback.0.next_frame()
+        let recycler = playback.0.recycler();
+        playback
+            .0
+            .next_frame()
+            .map(|frame| frame.map(|frame| (frame, recycler)))
     }))
     .unwrap_or_else(|_| Err("internal panic".into()));
     let (handle, value) = match result {
-        Ok(Some(frame)) => {
+        Ok(Some((frame, recycler))) => {
             let position_ms = frame.position_ms;
             (
-                Box::into_raw(Box::new(frame.pixels())),
+                RecordingEditorFrame::recycled(frame.into_pixels(), recycler),
                 json!({"ok":true,"result":{"eof":false,"position_ms":position_ms}}),
             )
         }
@@ -1100,7 +1146,7 @@ mod tests {
     #[test]
     fn retained_frame_and_cancel_owners_are_independent() {
         let image = Arc::new(RgbaImage::from_pixel(3, 2, image::Rgba([1, 2, 3, 4])));
-        let frame = Box::into_raw(Box::new(image));
+        let frame = RecordingEditorFrame::shared(image);
         let mut output = MaybeUninit::<RegionPixels>::uninit();
         // SAFETY: frame and output are live for the call.
         assert!(unsafe { captures_recording_editor_frame_pixels_v1(frame, output.as_mut_ptr()) });

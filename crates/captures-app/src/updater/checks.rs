@@ -398,13 +398,29 @@ impl CheckWorker {
                             continue;
                         };
                         let release = update.info().clone();
+                        let mut last_progress: Option<std::time::Instant> = None;
+                        let mut last_total: Option<u64> = None;
                         let result = update.stage(
                             directory,
                             &token,
                             |received, total| {
                                 if !cancelled.is_cancelled() && !token.is_cancelled() {
-                                    let _ = finished.send(Event::Progress(received, total));
-                                    wake();
+                                    let done = total > 0 && received >= total;
+                                    let total_changed = last_total != Some(total);
+                                    if received == 0
+                                        || done
+                                        || total_changed
+                                        || last_progress.is_none_or(|t| {
+                                            t.elapsed() >= std::time::Duration::from_millis(100)
+                                        })
+                                    {
+                                        if received > 0 {
+                                            last_progress = Some(std::time::Instant::now());
+                                        }
+                                        last_total = Some(total);
+                                        let _ = finished.send(Event::Progress(received, total));
+                                        wake();
+                                    }
                                 }
                             },
                             || {
@@ -537,7 +553,7 @@ impl CheckWorker {
             CheckStatus::Available { .. } | CheckStatus::Staged { .. } => {
                 return !self.cancel.is_cancelled()
                     && self.thread.is_some()
-                    && self.jobs.send(Job::Refresh(CancelToken::default())).is_ok();
+                    && self.jobs.send(Job::Refresh(self.cancel.clone())).is_ok();
             }
             _ => return false,
         }

@@ -277,9 +277,16 @@ pub fn update_metadata(root: &Path, entry: &HistoryEntry) -> Result<(), Error> {
     if !directory.is_dir() {
         return Err(Error::HistoryUnavailable);
     }
-    let temporary = directory.join(format!(".{}.metadata.tmp", Uuid::new_v4()));
-    fs::write(&temporary, serde_json::to_vec_pretty(entry)?)?;
-    fs::rename(temporary, directory.join(HISTORY_METADATA_FILE))?;
+    let payload = serde_json::to_vec_pretty(entry)?;
+    let mut temporary = tempfile::Builder::new()
+        .prefix(".metadata.")
+        .suffix(".tmp")
+        .tempfile_in(&directory)?;
+    std::io::Write::write_all(temporary.as_file_mut(), &payload)?;
+    temporary.as_file().sync_all()?;
+    temporary
+        .persist(directory.join(HISTORY_METADATA_FILE))
+        .map_err(|error| Error::Io(error.error))?;
     Ok(())
 }
 
@@ -431,11 +438,14 @@ pub fn fast_thumbnail(image: &RgbaImage, width: u32, height: u32) -> RgbaImage {
         ),
         Image::from_slice_u8(width, height, &mut dst_buf, PixelType::U8x4),
     ) {
-        let mut resizer = Resizer::new();
+        thread_local! {
+            static RESIZER: std::cell::RefCell<Resizer> = std::cell::RefCell::new(Resizer::new());
+        }
         let options = ResizeOptions::new()
             .resize_alg(ResizeAlg::Convolution(ResizeFilter::Box))
             .use_alpha(!opaque);
-        if resizer.resize(&src, &mut dst, &options).is_ok()
+        let resized = RESIZER.with(|resizer| resizer.borrow_mut().resize(&src, &mut dst, &options));
+        if resized.is_ok()
             && let Some(out) = RgbaImage::from_raw(width, height, dst_buf)
         {
             return out;
@@ -494,7 +504,10 @@ pub fn encode_png_with_quality(
     compression: CompressionType,
     filter: FilterType,
 ) -> Result<Vec<u8>, Error> {
-    let mut bytes = vec![];
+    let estimated = (image.width() as usize)
+        .saturating_mul(image.height() as usize)
+        .clamp(4096, 2 * 1024 * 1024);
+    let mut bytes = Vec::with_capacity(estimated);
     {
         let mut encoder = png::Encoder::new(&mut bytes, image.width(), image.height());
         encoder.set_color(png::ColorType::Rgba);

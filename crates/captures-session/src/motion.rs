@@ -23,29 +23,45 @@ pub fn prefers_reduced_motion() -> Option<bool> {
             arg::{RefArg, Variant},
             blocking::Connection,
         };
-        use std::{collections::HashMap, time::Duration};
+        use std::{collections::HashMap, sync::Mutex, time::Duration};
         type Settings = HashMap<String, HashMap<String, Variant<Box<dyn RefArg>>>>;
-        let connection = Connection::new_session().ok()?;
-        let proxy = connection.with_proxy(
-            "org.freedesktop.portal.Desktop",
-            "/org/freedesktop/portal/desktop",
-            Duration::from_millis(250),
-        );
-        // ReadAll is available on v1 and avoids Read's historical double variant.
-        let (settings,): (Settings,) = proxy
-            .method_call(
+        static SESSION_BUS: Mutex<Option<Connection>> = Mutex::new(None);
+        let mut guard = SESSION_BUS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for attempt in 0..2 {
+            if guard.is_none() {
+                *guard = Connection::new_session().ok();
+            }
+            let connection = guard.as_ref()?;
+            let proxy = connection.with_proxy(
+                "org.freedesktop.portal.Desktop",
+                "/org/freedesktop/portal/desktop",
+                Duration::from_millis(250),
+            );
+            // ReadAll is available on v1 and avoids Read's historical double variant.
+            match proxy.method_call::<(Settings,), _, _, _>(
                 "org.freedesktop.portal.Settings",
                 "ReadAll",
                 (vec!["org.freedesktop.appearance"],),
-            )
-            .ok()?;
-        portal_value(
-            settings
-                .get("org.freedesktop.appearance")?
-                .get("reduced-motion")?
-                .0
-                .as_ref(),
-        )
+            ) {
+                Ok((settings,)) => {
+                    return portal_value(
+                        settings
+                            .get("org.freedesktop.appearance")?
+                            .get("reduced-motion")?
+                            .0
+                            .as_ref(),
+                    );
+                }
+                Err(_) if attempt == 0 => {
+                    // Drop potentially broken session bus and reconnect once.
+                    *guard = None;
+                }
+                Err(_) => return None,
+            }
+        }
+        None
     }
     #[cfg(not(any(target_os = "windows", target_os = "linux")))]
     None
@@ -119,7 +135,7 @@ fn portal_watch(changed: Box<dyn Fn(Option<bool>) + Send>) -> bool {
 mod windows_watch {
     use std::{cell::RefCell, sync::mpsc};
     use windows_sys::Win32::{
-        Foundation::{HWND, LPARAM, LRESULT, WPARAM},
+        Foundation::{ERROR_CLASS_ALREADY_EXISTS, GetLastError, HWND, LPARAM, LRESULT, WPARAM},
         System::LibraryLoader::GetModuleHandleW,
         UI::WindowsAndMessaging::{
             CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, MSG, RegisterClassW,
@@ -168,7 +184,9 @@ mod windows_watch {
                 };
                 // SAFETY: the class name outlives registration and the window;
                 // `procedure` matches WNDPROC.
-                let registered = unsafe { RegisterClassW(&definition) } != 0;
+                let registered = unsafe {
+                    RegisterClassW(&definition) != 0 || GetLastError() == ERROR_CLASS_ALREADY_EXISTS
+                };
                 // A hidden (never shown) top-level window: WM_SETTINGCHANGE is
                 // broadcast to top-level windows only.
                 // SAFETY: all pointers are valid or null as CreateWindowExW allows.

@@ -514,6 +514,21 @@ struct NativeEditorSnapshot: Equatable {
     let width: Double
     let height: Double
     let background: String?
+    var hasOpaqueBackground: Bool {
+        guard let raw = background?.trimmingCharacters(in: .whitespacesAndNewlines),
+              raw.hasPrefix("#") else { return false }
+        let hex = raw.dropFirst()
+        switch hex.count {
+        case 3, 6:
+            return hex.allSatisfy(\.isHexDigit)
+        case 4:
+            return hex.allSatisfy(\.isHexDigit) && (hex.last == "f" || hex.last == "F")
+        case 8:
+            return hex.allSatisfy(\.isHexDigit) && hex.suffix(2).lowercased() == "ff"
+        default:
+            return false
+        }
+    }
     let canUndo: Bool
     let canRedo: Bool
     let canPasteLayer: Bool
@@ -977,7 +992,7 @@ final class NativeEditorFrame {
     init(handle: OpaquePointer) { self.handle = handle }
     deinit { captures_editor_frame_free_v1(handle) }
 
-    func image() throws -> CGImage {
+    func image(opaque: Bool = false) throws -> CGImage {
         var pixels = CapturesRegionPixels()
         guard captures_editor_frame_pixels_v1(handle, &pixels),
               let data = pixels.data, pixels.width > 0, pixels.height > 0 else {
@@ -990,10 +1005,11 @@ final class NativeEditorFrame {
             }) else {
             retained.release(); throw AppBridgeError.invalidResponse
         }
+        let alphaInfo: CGImageAlphaInfo = opaque ? .noneSkipLast : .last
         guard let image = CGImage(width: Int(pixels.width), height: Int(pixels.height),
             bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: pixels.bytes_per_row,
             space: CGColorSpace(name: CGColorSpace.sRGB)!,
-            bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.last.rawValue),
+            bitmapInfo: CGBitmapInfo(rawValue: alphaInfo.rawValue),
             provider: provider, decode: nil, shouldInterpolate: false, intent: .defaultIntent)
         else { throw AppBridgeError.invalidResponse }
         return image
@@ -1099,7 +1115,8 @@ private final class NativeEditorSession {
             throw AppBridgeError.invalidResponse
         }
         let frame = NativeEditorFrame(handle: handle)
-        return EditorPresentation(snapshot: snapshot, image: try frame.image())
+        return EditorPresentation(snapshot: snapshot,
+                                  image: try frame.image(opaque: snapshot.hasOpaqueBackground))
     }
 
     /// The Wand loupe at a document point, or nil off every visible image.

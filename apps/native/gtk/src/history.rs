@@ -1629,7 +1629,9 @@ impl CardView {
                     && *card.id.borrow() == id
                 {
                     card.loading.set(false);
-                    card.thumbnail.set_texture(Some(texture));
+                    if let Some(texture) = texture {
+                        card.thumbnail.set_texture(Some(texture));
+                    }
                 }
             });
     }
@@ -1956,7 +1958,7 @@ pub fn reveal(path: &Path) {
     });
 }
 
-type Ready = Box<dyn FnOnce(gdk::Texture)>;
+type Ready = Box<dyn FnOnce(Option<gdk::Texture>)>;
 
 /// Thumbnail textures decoded off the UI thread at display size, with a
 /// small LRU so scrolling back does not decode again.
@@ -1965,7 +1967,8 @@ struct Thumbnails {
     cache: RefCell<VecDeque<(String, gdk::Texture)>>,
     /// Ids a bound card still shows; workers skip anything scrolled away.
     wanted: Arc<Mutex<HashSet<String>>>,
-    waiting: RefCell<HashMap<String, Vec<Ready>>>,
+    waiting: RefCell<HashMap<String, (u64, Vec<Ready>)>>,
+    generation: Cell<u64>,
 }
 
 impl Thumbnails {
@@ -1974,25 +1977,27 @@ impl Thumbnails {
         root: &Path,
         id: &str,
         (width, height): (i32, i32),
-        ready: impl FnOnce(gdk::Texture) + 'static,
+        ready: impl FnOnce(Option<gdk::Texture>) + 'static,
     ) {
         let id = id.to_owned();
         {
             let mut cache = self.cache.borrow_mut();
             if let Some(index) = cache.iter().position(|(key, _)| *key == id) {
                 let hit = cache.remove(index).expect("indexed");
-                ready(hit.1.clone());
+                ready(Some(hit.1.clone()));
                 cache.push_front(hit);
                 return;
             }
         }
         self.wanted.lock().expect("wanted").insert(id.clone());
         let mut waiting = self.waiting.borrow_mut();
-        if let Some(callbacks) = waiting.get_mut(&id) {
+        if let Some((_, callbacks)) = waiting.get_mut(&id) {
             callbacks.push(Box::new(ready));
             return;
         }
-        waiting.insert(id.clone(), vec![Box::new(ready)]);
+        let generation = self.generation.get().wrapping_add(1);
+        self.generation.set(generation);
+        waiting.insert(id.clone(), (generation, vec![Box::new(ready)]));
         drop(waiting);
         let path = root.join(&id).join("preview.png");
         let wanted = self.wanted.clone();
@@ -2013,17 +2018,32 @@ impl Thumbnails {
             let Some(thumbnails) = weak.upgrade() else {
                 return;
             };
-            let callbacks = thumbnails.waiting.borrow_mut().remove(&id);
-            let Some(texture) = decoded else { return };
-            let mut cache = thumbnails.cache.borrow_mut();
-            if let Some(pos) = cache.iter().position(|(key, _)| *key == id) {
-                cache.remove(pos);
-            }
-            cache.push_front((id, texture.clone()));
-            cache.truncate(THUMBNAIL_CACHE);
-            drop(cache);
-            for ready in callbacks.into_iter().flatten() {
-                ready(texture.clone());
+            let callbacks = {
+                let mut waiting = thumbnails.waiting.borrow_mut();
+                if waiting
+                    .get(&id)
+                    .is_some_and(|(active, _)| *active == generation)
+                {
+                    waiting.remove(&id).map(|(_, callbacks)| callbacks)
+                } else {
+                    None
+                }
+            };
+            if let Some(texture) = decoded {
+                let mut cache = thumbnails.cache.borrow_mut();
+                if let Some(pos) = cache.iter().position(|(key, _)| *key == id) {
+                    cache.remove(pos);
+                }
+                cache.push_front((id, texture.clone()));
+                cache.truncate(THUMBNAIL_CACHE);
+                drop(cache);
+                for ready in callbacks.into_iter().flatten() {
+                    ready(Some(texture.clone()));
+                }
+            } else {
+                for ready in callbacks.into_iter().flatten() {
+                    ready(None);
+                }
             }
         });
     }

@@ -224,11 +224,14 @@ impl ThumbnailCache {
         });
         for element in &document.elements {
             let id = &element.base().id;
-            if self
-                .entries
-                .get(id)
-                .is_some_and(|entry| thumbnail_key_matches(&entry.element, element))
+            if let Some(entry) = self.entries.get_mut(id)
+                && thumbnail_key_matches(&entry.element, element)
             {
+                if entry.element != *element {
+                    // Refresh the cached element so later edits hit the fast
+                    // `cached == current` check without re-cloning both sides.
+                    entry.element = element.clone();
+                }
                 continue;
             }
             match render_thumbnail(element, assets, &mut render) {
@@ -310,15 +313,12 @@ fn direct_image_thumbnail(
     };
     if (raw_target_w, raw_target_h) != (raw_w, raw_h) {
         // Downscale the raw asset first so rotated/flipped 4K layers never
-        // allocate a full 33 MB oriented copy just to produce a 64 px thumb.
+        // allocate a full 33 MB oriented copy or evict full-res cache entries.
         let small = captures_history::fast_thumbnail(asset.as_ref(), raw_target_w, raw_target_h);
         if orientation == crate::editor::ImageOrientation::Normal {
             Some(small)
         } else {
-            Some(Arc::unwrap_or_clone(crate::editor_render::oriented_asset(
-                &Arc::new(small),
-                orientation,
-            )))
+            Some(crate::editor_render::orient_image(&small, orientation))
         }
     } else {
         let oriented = crate::editor_render::oriented_asset(asset, orientation);

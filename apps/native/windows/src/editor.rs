@@ -1024,7 +1024,7 @@ impl Published {
     /// Whether `frame` is the frame on screen.
     fn shows(&self, frame: *const RgbaImage) -> bool {
         match &self.chain {
-            Some((shown, _)) => std::ptr::eq(shown.as_ptr(), frame),
+            Some((shown, _)) => shown.strong_count() > 0 && std::ptr::eq(shown.as_ptr(), frame),
             None => self
                 .base
                 .as_ref()

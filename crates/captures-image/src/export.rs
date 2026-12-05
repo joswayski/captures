@@ -221,35 +221,42 @@ fn resize_premultiplied_lanczos3(image: &RgbaImage, dst_w: u32, dst_h: u32) -> R
 
     let mut output = vec![0_u8; dst_w_u * dst_h_u * 4];
     let dst_stride = dst_w_u * 4;
+    const TILE: usize = 64;
     output
         .par_chunks_exact_mut(dst_stride)
         .enumerate()
         .for_each(|(y, out_row)| {
             let start = v_kernel.starts[y];
             let ws = &v_kernel.weights[v_kernel.offsets[y]..v_kernel.offsets[y + 1]];
-            for (x, out_px) in out_row.chunks_exact_mut(4).enumerate() {
-                let mut r = 0.0_f32;
-                let mut g = 0.0_f32;
-                let mut b = 0.0_f32;
-                let mut a = 0.0_f32;
+            let mut acc = [[0.0_f32; 4]; TILE];
+            let mut x0 = 0;
+            while x0 < dst_w_u {
+                let len = (dst_w_u - x0).min(TILE);
+                acc[..len].fill([0.0; 4]);
                 for (i, &w) in ws.iter().enumerate() {
-                    let px = horiz[(start + i) * dst_w_u + x];
-                    r += px[0] * w;
-                    g += px[1] * w;
-                    b += px[2] * w;
-                    a += px[3] * w;
+                    let row_slice = &horiz[(start + i) * dst_w_u + x0..][..len];
+                    for (sum, px) in acc[..len].iter_mut().zip(row_slice) {
+                        sum[0] += px[0] * w;
+                        sum[1] += px[1] * w;
+                        sum[2] += px[2] * w;
+                        sum[3] += px[3] * w;
+                    }
                 }
-                let alpha = a.clamp(0.0, 1.0);
-                let alpha_byte = (alpha * 255.0).round() as u8;
-                if alpha_byte == 0 {
-                    out_px.copy_from_slice(&[0, 0, 0, 0]);
-                } else {
-                    let inv_alpha_255 = 255.0 / alpha;
-                    out_px[0] = (r.clamp(0.0, alpha) * inv_alpha_255).round() as u8;
-                    out_px[1] = (g.clamp(0.0, alpha) * inv_alpha_255).round() as u8;
-                    out_px[2] = (b.clamp(0.0, alpha) * inv_alpha_255).round() as u8;
-                    out_px[3] = alpha_byte;
+                let out_tile = &mut out_row[x0 * 4..(x0 + len) * 4];
+                for (out_px, [r, g, b, a]) in out_tile.chunks_exact_mut(4).zip(&acc[..len]) {
+                    let alpha = a.clamp(0.0, 1.0);
+                    let alpha_byte = (alpha * 255.0).round() as u8;
+                    if alpha_byte == 0 {
+                        out_px.copy_from_slice(&[0, 0, 0, 0]);
+                    } else {
+                        let inv_alpha_255 = 255.0 / alpha;
+                        out_px[0] = (r.clamp(0.0, alpha) * inv_alpha_255).round() as u8;
+                        out_px[1] = (g.clamp(0.0, alpha) * inv_alpha_255).round() as u8;
+                        out_px[2] = (b.clamp(0.0, alpha) * inv_alpha_255).round() as u8;
+                        out_px[3] = alpha_byte;
+                    }
                 }
+                x0 += len;
             }
         });
 
@@ -286,7 +293,8 @@ pub fn encode_export(image: &RgbaImage, options: ExportOptions) -> Result<Vec<u8
 
         let mut best = minimum;
         let mut low = 41_u8;
-        let mut high = maximum_quality;
+        // Quality 100 was already tried above and exceeded `maximum`.
+        let mut high = maximum_quality.min(99);
         while low <= high {
             let quality = low + (high - low) / 2;
             let candidate = encode_jpeg(&rgb, quality)?;

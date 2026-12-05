@@ -990,16 +990,18 @@ fn encode_indexed_png(
         } else {
             let bits = depth as usize;
             let per_byte = 8 / bits;
-            packed = indices
-                .chunks(width as usize)
-                .flat_map(|row| {
-                    row.chunks(per_byte).map(|chunk| {
-                        chunk.iter().enumerate().fold(0, |byte, (offset, index)| {
-                            byte | (index << (8 - bits * (offset + 1)))
-                        })
-                    })
-                })
-                .collect::<Vec<u8>>();
+            let row_bytes = (width as usize).div_ceil(per_byte);
+            let mut buffer = Vec::with_capacity(row_bytes * height as usize);
+            for row in indices.chunks(width as usize) {
+                for chunk in row.chunks(per_byte) {
+                    let mut byte = 0_u8;
+                    for (offset, &index) in chunk.iter().enumerate() {
+                        byte |= index << (8 - bits * (offset + 1));
+                    }
+                    buffer.push(byte);
+                }
+            }
+            packed = buffer;
             packed.as_slice()
         };
         writer

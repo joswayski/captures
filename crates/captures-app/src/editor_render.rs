@@ -1034,6 +1034,67 @@ fn parse_color(value: &str, description: &str) -> Result<Rgba<u8>, String> {
     ]))
 }
 
+type OrientedEntry = (std::sync::Weak<RgbaImage>, ImageOrientation, Arc<RgbaImage>);
+
+static ORIENTED_ASSET_CACHE: std::sync::LazyLock<std::sync::Mutex<Vec<OrientedEntry>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(Vec::with_capacity(8)));
+
+/// Drop any cached rotated/flipped layers whose source `Arc<RgbaImage>` is no
+/// longer referenced (e.g. when a screenshot editor session closes).
+pub(crate) fn prune_oriented_asset_cache() {
+    if let Ok(mut cache) = ORIENTED_ASSET_CACHE.lock() {
+        cache.retain(|(weak, _, _)| weak.strong_count() > 0);
+    }
+}
+
+/// Apply `orientation` directly without touching the full-resolution oriented
+/// asset cache (used for thumbnails and cache misses).
+pub(crate) fn orient_image(asset: &RgbaImage, orientation: ImageOrientation) -> RgbaImage {
+    match orientation {
+        ImageOrientation::Normal => asset.clone(),
+        ImageOrientation::Rotate90 => image::imageops::rotate90(asset),
+        ImageOrientation::Rotate180 => image::imageops::rotate180(asset),
+        ImageOrientation::Rotate270 => image::imageops::rotate270(asset),
+        ImageOrientation::FlipHorizontal => image::imageops::flip_horizontal(asset),
+        ImageOrientation::FlipVertical => image::imageops::flip_vertical(asset),
+        ImageOrientation::Transpose => {
+            let (width, height) = asset.dimensions();
+            let src = asset.as_raw();
+            let src_stride = width as usize * 4;
+            let dst_stride = height as usize * 4;
+            let mut dst = vec![0_u8; src.len()];
+            for y in 0..height as usize {
+                let src_row = &src[y * src_stride..(y + 1) * src_stride];
+                for x in 0..width as usize {
+                    let s = x * 4;
+                    let d = x * dst_stride + y * 4;
+                    dst[d..d + 4].copy_from_slice(&src_row[s..s + 4]);
+                }
+            }
+            RgbaImage::from_raw(height, width, dst).expect("exact dimensions")
+        }
+        ImageOrientation::Transverse => {
+            let (width, height) = asset.dimensions();
+            let src = asset.as_raw();
+            let src_stride = width as usize * 4;
+            let dst_stride = height as usize * 4;
+            let w = width as usize;
+            let h = height as usize;
+            let mut dst = vec![0_u8; src.len()];
+            for y in 0..h {
+                let src_row = &src[y * src_stride..(y + 1) * src_stride];
+                let dst_x = (h - 1 - y) * 4;
+                for x in 0..w {
+                    let s = x * 4;
+                    let d = (w - 1 - x) * dst_stride + dst_x;
+                    dst[d..d + 4].copy_from_slice(&src_row[s..s + 4]);
+                }
+            }
+            RgbaImage::from_raw(height, width, dst).expect("exact dimensions")
+        }
+    }
+}
+
 pub(crate) fn oriented_asset(
     asset: &Arc<RgbaImage>,
     orientation: ImageOrientation,
@@ -1041,12 +1102,8 @@ pub(crate) fn oriented_asset(
     if orientation == ImageOrientation::Normal {
         return asset.clone();
     }
-    use std::sync::{LazyLock, Mutex, Weak};
-    type OrientedEntry = (Weak<RgbaImage>, ImageOrientation, Arc<RgbaImage>);
-    static CACHE: LazyLock<Mutex<Vec<OrientedEntry>>> =
-        LazyLock::new(|| Mutex::new(Vec::with_capacity(8)));
     {
-        let cache = CACHE
+        let cache = ORIENTED_ASSET_CACHE
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         for (weak, cached_orientation, oriented) in cache.iter() {
@@ -1059,33 +1116,8 @@ pub(crate) fn oriented_asset(
             }
         }
     }
-    let (width, height) = asset.dimensions();
-    let swaps_axes = matches!(
-        orientation,
-        ImageOrientation::Rotate90
-            | ImageOrientation::Rotate270
-            | ImageOrientation::Transpose
-            | ImageOrientation::Transverse
-    );
-    let (output_width, output_height) = if swaps_axes {
-        (height, width)
-    } else {
-        (width, height)
-    };
-    let oriented = Arc::new(RgbaImage::from_fn(output_width, output_height, |x, y| {
-        let (source_x, source_y) = match orientation {
-            ImageOrientation::Normal => unreachable!(),
-            ImageOrientation::Rotate90 => (y, height - 1 - x),
-            ImageOrientation::Rotate180 => (width - 1 - x, height - 1 - y),
-            ImageOrientation::Rotate270 => (width - 1 - y, x),
-            ImageOrientation::FlipHorizontal => (width - 1 - x, y),
-            ImageOrientation::FlipVertical => (x, height - 1 - y),
-            ImageOrientation::Transpose => (y, x),
-            ImageOrientation::Transverse => (width - 1 - y, height - 1 - x),
-        };
-        *asset.get_pixel(source_x, source_y)
-    }));
-    let mut cache = CACHE
+    let oriented = Arc::new(orient_image(asset, orientation));
+    let mut cache = ORIENTED_ASSET_CACHE
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     cache.retain(|(weak, _, _)| weak.strong_count() > 0);

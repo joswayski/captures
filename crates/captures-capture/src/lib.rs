@@ -24,7 +24,7 @@ pub use backend::XcapBackend;
 pub use cursor::{
     CursorImage, CursorPatch, PointerCursor, draw_frozen_capture_cursor, overlay_pointer_cursor,
     overlay_pointer_cursor_in_crop, overlay_pointer_cursor_on_window, pointer_cursor,
-    pointer_position, screenshot_pointer_scale,
+    pointer_cursor_image, pointer_position, screenshot_pointer_scale,
 };
 pub use error::{CaptureError, CaptureResult};
 pub use geometry::{LogicalRect, PhysicalRect};

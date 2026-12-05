@@ -57,8 +57,8 @@ pub struct Picker {
     pub focused: Channel,
     pub show_focus: bool,
     dragging: Option<Channel>,
-    /// The wheel's premultiplied BGRA pixels for (brightness, side in px).
-    wheel: RefCell<Option<(f64, u32, Vec<u8>)>>,
+    /// The full-brightness (`v = 1.0`) wheel's premultiplied BGRA pixels for `side` px.
+    wheel: RefCell<Option<(u32, Vec<u8>)>>,
 }
 
 /// The card's size in points: `picker::width()` × `picker::height(alpha)`.
@@ -251,16 +251,15 @@ impl Picker {
         };
         let focus = t.color_alpha("theme-accent", 0.55);
 
-        // The wheel bitmap, rebuilt only when brightness or scale changes.
+        // The full-brightness wheel bitmap, rebuilt only when scale changes;
+        // brightness dims it via a black alpha ellipse instead of re-running
+        // atan2/hypot per pixel on every slider drag.
         let side = ((picker::WHEEL as f32) * scale).round().max(1.) as u32;
         let mut cache = self.wheel.borrow_mut();
-        if cache
-            .as_ref()
-            .is_none_or(|(v, s, _)| *v != c.v || *s != side)
-        {
-            *cache = Some((c.v, side, wheel_pixels(c.v, side)));
+        if cache.as_ref().is_none_or(|(s, _)| *s != side) {
+            *cache = Some((side, wheel_pixels(1.0, side)));
         }
-        if let Some((_, side, pixels)) = cache.as_ref() {
+        if let Some((side, pixels)) = cache.as_ref() {
             unsafe {
                 let bitmap = dc.CreateBitmap(
                     D2D_SIZE_U {
@@ -291,6 +290,15 @@ impl Picker {
             }
         }
         drop(cache);
+        let dim = (1. - c.v).clamp(0., 1.) as f32;
+        if dim > 0. {
+            unsafe {
+                dc.FillEllipse(
+                    &ellipse(center, center, radius),
+                    &gfx::brush(dc, solid(0., 0., 0., dim))?,
+                );
+            }
+        }
         unsafe {
             dc.DrawEllipse(
                 &ellipse(center, center, radius - 0.5),

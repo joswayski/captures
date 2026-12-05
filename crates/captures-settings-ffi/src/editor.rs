@@ -1231,6 +1231,9 @@ pub unsafe extern "C" fn captures_editor_save_new_v1(
         let request = serde_json::from_str::<SaveNewRequest>(unsafe { text(request_json) }?)
             .map_err(|error| error.to_string())?;
         let session = unsafe { session.as_ref() }.ok_or("editor handle is null")?;
+        if session.has_active_text_input() {
+            return Err("Finish or cancel the active text input before continuing.".into());
+        }
         captures_app::editor_output::save_new_export(
             &request.history_root,
             &session.pixels(),

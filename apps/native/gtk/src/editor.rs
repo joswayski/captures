@@ -327,7 +327,7 @@ pub struct Editor {
 }
 
 type PresenceChanged = Box<dyn Fn()>;
-type CompareSyncKey = (bool, Option<u64>, Option<u64>, bool, bool);
+type CompareSyncKey = (bool, Option<u64>, Option<u64>, bool, bool, bool);
 
 struct State {
     tokens: LiveTokens,
@@ -392,7 +392,7 @@ struct State {
     /// The Est. size shown, the inputs it was (or is being) encoded for,
     /// its generation and the debounce before the next encode.
     estimate: Cell<EstimateState>,
-    estimate_key: Cell<Option<(usize, ExportOptions, bool)>>,
+    estimate_key: RefCell<Option<(std::sync::Weak<RgbaImage>, ExportOptions, bool)>>,
     estimate_generation: Cell<u64>,
     estimate_timer: RefCell<Option<glib::SourceId>>,
     /// The History entry's file size, the Preserve baseline.
@@ -1236,7 +1236,7 @@ pub fn build(
         queued: RefCell::default(),
         chooser: RefCell::default(),
         estimate: Cell::default(),
-        estimate_key: Cell::default(),
+        estimate_key: RefCell::default(),
         estimate_generation: Cell::default(),
         estimate_timer: RefCell::default(),
         original_bytes,
@@ -1292,13 +1292,16 @@ pub fn build(
             if let Some(timer) = state.estimate_timer.borrow_mut().take() {
                 timer.remove();
             }
+            state
+                .estimate_generation
+                .set(state.estimate_generation.get().wrapping_add(1));
+            if let Some(timer) = state.autosave_timer.take() {
+                timer.remove();
+            }
+            state.autosave.borrow_mut().cancel();
             if let Ok(mut session) = state.session.lock()
                 && let Some(session) = session.as_mut()
             {
-                if let Some(timer) = state.autosave_timer.take() {
-                    timer.remove();
-                }
-                state.autosave.borrow_mut().cancel();
                 state.commit_text_for_close(session);
                 let _ = session.execute(Request::AutosaveDraft {
                     updated_at_ms: now_ms(),
@@ -3029,6 +3032,7 @@ impl State {
             }
             return;
         };
+        self.schedule_estimate(&presented.pixels);
         let view = editor_export::present(
             target,
             self.options.get(),
@@ -3051,7 +3055,6 @@ impl State {
         );
         w.export.set_sensitive(!self.saving.get());
         w.change_folder.set_sensitive(!self.saving.get());
-        self.schedule_estimate(&presented.pixels);
         let compresses = self.options.get().quality != ExportQuality::Preserve;
         w.export
             .set_show_compare(compresses && self.compare.dismissed.get());
@@ -3102,11 +3105,19 @@ impl State {
     fn schedule_estimate(&self, pixels: &Arc<RgbaImage>) {
         let options = self.options.get();
         let comparing = self.compare_visible();
-        let key = (Arc::as_ptr(pixels) as usize, options, comparing);
-        if self.estimate_key.get() == Some(key) {
+        let same = self.estimate_key.borrow().as_ref().is_some_and(
+            |(weak, prev_options, prev_comparing)| {
+                *prev_options == options
+                    && *prev_comparing == comparing
+                    && weak
+                        .upgrade()
+                        .is_some_and(|prev| Arc::ptr_eq(&prev, pixels))
+            },
+        );
+        if same {
             return;
         }
-        self.estimate_key.set(Some(key));
+        *self.estimate_key.borrow_mut() = Some((Arc::downgrade(pixels), options, comparing));
         let generation = self.estimate_generation.get() + 1;
         self.estimate_generation.set(generation);
         if let Some(timer) = self.estimate_timer.borrow_mut().take() {
@@ -3185,12 +3196,14 @@ impl State {
         let suppressed = self.compare_suppressed_now();
         self.compare_suppressed.set(suppressed);
         let drawing = !matches!(self.tool.borrow().as_str(), "v" | "h");
+        let has_texture = self.compare.texture.borrow().is_some();
         let params = (
             visible && !suppressed,
             estimate.baseline_bytes,
             estimate.bytes,
             estimate.pending,
             drawing,
+            has_texture,
         );
         if self.compare_last.replace(Some(params)) == Some(params) {
             return;

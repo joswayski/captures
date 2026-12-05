@@ -414,24 +414,33 @@ fn nvenc_encoder_args(bitrate_bps: u32, frame_rate: u16) -> Vec<String> {
 /// The first render node whose VA-API driver encoded a test clip of this
 /// size with the system FFmpeg, cached per size and rate for the process.
 fn nvenc_available(key: ProbeKey) -> bool {
+    {
+        let probes = NVENC_PROBES
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if let Some((_, available)) = probes.iter().find(|(probed, _)| *probed == key) {
+            return *available;
+        }
+    }
+    let available = encodes_test_clip(&[], &[], &nvenc_encoder_args(1_000_000, key.2), key);
     let mut probes = NVENC_PROBES
         .lock()
         .unwrap_or_else(|error| error.into_inner());
-    if let Some((_, available)) = probes.iter().find(|(probed, _)| *probed == key) {
-        return *available;
+    if !probes.iter().any(|(probed, _)| *probed == key) {
+        probes.push((key, available));
     }
-    let available = encodes_test_clip(&[], &[], &nvenc_encoder_args(1_000_000, key.2), key);
-    probes.push((key, available));
     available
 }
 
 fn vaapi_device(width: u32, height: u32, frame_rate: u16) -> Option<PathBuf> {
     let key = (width, height, frame_rate);
-    let mut probes = VAAPI_PROBES
-        .lock()
-        .unwrap_or_else(|error| error.into_inner());
-    if let Some((_, device)) = probes.iter().find(|(probed, _)| *probed == key) {
-        return device.clone();
+    {
+        let probes = VAAPI_PROBES
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if let Some((_, device)) = probes.iter().find(|(probed, _)| *probed == key) {
+            return device.clone();
+        }
     }
     let mut nodes = fs::read_dir("/dev/dri")
         .into_iter()
@@ -453,7 +462,12 @@ fn vaapi_device(width: u32, height: u32, frame_rate: u16) -> Option<PathBuf> {
             key,
         )
     });
-    probes.push((key, device.clone()));
+    let mut probes = VAAPI_PROBES
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    if !probes.iter().any(|(probed, _)| *probed == key) {
+        probes.push((key, device.clone()));
+    }
     device
 }
 

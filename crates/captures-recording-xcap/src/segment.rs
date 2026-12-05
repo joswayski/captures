@@ -936,16 +936,45 @@ fn record_frames(
 
 /// Snapshot of the overlay drawn into the most recently encoded frame, used to
 /// detect unchanged ticks and skip re-running `rgb_to_i420`.
-#[derive(PartialEq)]
 enum StaticOverlayState {
     None,
     Static {
         position: Option<(i32, i32)>,
-        cursor_dims: Option<(u32, u32)>,
-        cursor_raw: Option<Vec<u8>>,
-        cursor_mask: Option<Vec<u8>>,
+        cursor: Option<Arc<captures_capture::CursorImage>>,
     },
     Animated,
+}
+
+impl PartialEq for StaticOverlayState {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::None, Self::None) | (Self::Animated, Self::Animated) => true,
+            (
+                Self::Static {
+                    position: a_pos,
+                    cursor: a_cur,
+                },
+                Self::Static {
+                    position: b_pos,
+                    cursor: b_cur,
+                },
+            ) => {
+                a_pos == b_pos
+                    && match (a_cur, b_cur) {
+                        (None, None) => true,
+                        (Some(a), Some(b)) => {
+                            Arc::ptr_eq(a, b)
+                                || (a.pixels.dimensions() == b.pixels.dimensions()
+                                    && a.pixels.as_raw() == b.pixels.as_raw()
+                                    && a.and_mask.as_ref().map(|m| m.as_raw())
+                                        == b.and_mask.as_ref().map(|m| m.as_raw()))
+                        }
+                        _ => false,
+                    }
+            }
+            _ => false,
+        }
+    }
 }
 
 fn encode_frame(
@@ -976,20 +1005,17 @@ fn encode_frame(
         let position = overlay.map_sample(sample);
         StaticOverlayState::Static {
             position,
-            cursor_dims: cursor.as_ref().map(|c| c.pixels.dimensions()),
-            cursor_raw: cursor.as_ref().map(|c| c.pixels.as_raw().clone()),
-            cursor_mask: cursor
-                .as_ref()
-                .and_then(|c| c.and_mask.as_ref().map(|m| m.as_raw().clone())),
+            cursor: cursor.clone(),
         }
     } else {
         StaticOverlayState::None
     };
     if current_state != StaticOverlayState::Animated && previous_static == Some(&current_state) {
+        overlay.sync_buttons(sample);
         let _ = writer.repeat_last_frame(elapsed_ms)?;
         return Ok(current_state);
     }
-    let patch = overlay.draw(rgb, sample, cursor.as_ref(), now);
+    let patch = overlay.draw(rgb, sample, cursor.as_deref(), now);
     let encoded = writer.encode_rgb(rgb, elapsed_ms);
     patch.restore(rgb);
     let _ = encoded?;
@@ -1010,10 +1036,17 @@ fn select_while_draining(
         let drain = thread::Builder::new()
             .name("captures-portal-region-drain".to_owned())
             .spawn_scoped(scope, || {
-                let mut latest = None;
+                let mut latest: Option<Frame> = None;
                 while !done.load(Ordering::Acquire) {
                     match receiver.recv_timeout(CONTROL_POLL_INTERVAL) {
-                        Ok(frame) => latest = Some(frame),
+                        Ok(frame) => {
+                            if let Some(old) = latest.replace(frame) {
+                                #[cfg(target_os = "linux")]
+                                crate::portal::recycle(old.raw);
+                                #[cfg(not(target_os = "linux"))]
+                                drop(old);
+                            }
+                        }
                         Err(RecvTimeoutError::Timeout) => {}
                         Err(RecvTimeoutError::Disconnected) => break,
                     }

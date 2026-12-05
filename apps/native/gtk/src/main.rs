@@ -437,6 +437,8 @@ struct Host {
     selector: RefCell<Option<selector::Handle>>,
     /// An accepted or starting take, independent of a screenshot beside it.
     recorder: RefCell<Option<Rc<recording_controls::Controls>>>,
+    /// True once `live::stop()` begins shutting down windows on quit.
+    stopping: Cell<bool>,
 }
 
 impl Host {
@@ -558,7 +560,7 @@ impl Host {
     /// the take is still in History; a later one replaces it. Only the
     /// resident app has it, as shipping.
     fn show_recording_ready(self: &Rc<Self>, id: &str) {
-        if self.instance.borrow().is_none() {
+        if self.stopping.get() || self.instance.borrow().is_none() {
             return;
         }
         let Some(entry) = captures_history::load_entry(&self.history_root, id, chrono::Utc::now())
@@ -1168,6 +1170,7 @@ fn main() -> glib::ExitCode {
             recording_ready: RefCell::default(),
             selector: RefCell::default(),
             recorder: RefCell::default(),
+            stopping: Cell::new(false),
         });
         hosts.borrow_mut().push(host.clone());
         let weak = Rc::downgrade(&host);

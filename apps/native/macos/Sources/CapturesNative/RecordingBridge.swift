@@ -274,12 +274,13 @@ final class RecordingRecoveryWorker: RecordingRecoveryWorking {
                 guard let identity = draft.identity else { throw AppBridgeError.invalidResponse }
                 let tools = try NativeMediaTools.locate()
                 let sink = RecordingRecoveryProgressSink(progress)
-                let value = try Self.request(["history_root": historyRoot, "session_id": draft.sessionID,
-                    "expected_identity": identity, "ffmpeg": tools.ffmpeg, "ffprobe": tools.ffprobe], call: {
-                    captures_recording_recovery_recover_v1($0, cancel.handle,
-                        recordingRecoveryProgress, Unmanaged.passUnretained(sink).toOpaque())
-                })
-                withExtendedLifetime(sink) {}
+                let value = try withExtendedLifetime(sink) {
+                    try Self.request(["history_root": historyRoot, "session_id": draft.sessionID,
+                        "expected_identity": identity, "ffmpeg": tools.ffmpeg, "ffprobe": tools.ffprobe], call: {
+                        captures_recording_recovery_recover_v1($0, cancel.handle,
+                            recordingRecoveryProgress, Unmanaged.passUnretained(sink).toOpaque())
+                    })
+                }
                 guard let status = value["status"] as? String,
                       ["recovered", "already_recovered"].contains(status),
                       let entry = value["entry"] as? [String: Any],
@@ -496,8 +497,9 @@ struct NativeMediaTools {
 extension ProcessInfo {
     var machineHardwareName: String {
         var info = utsname(); uname(&info)
+        let capacity = MemoryLayout.size(ofValue: info.machine)
         return withUnsafePointer(to: &info.machine) {
-            $0.withMemoryRebound(to: CChar.self, capacity: 1) { String(cString: $0) }
+            $0.withMemoryRebound(to: CChar.self, capacity: capacity) { String(cString: $0) }
         }
     }
 }

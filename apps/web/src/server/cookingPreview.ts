@@ -11,6 +11,53 @@ const PREVIEW_TAG = /^v(\d{4})\.(\d{2})\.(\d{2})\.([1-9]\d?)$/u;
 const GITHUB_TIMEOUT_MS = 5_000;
 /** How long to serve the fallback before retrying GitHub after a failed lookup. */
 const FAILURE_RETRY_MS = 60_000;
+/** Minimum backoff when GitHub rate-limits the server without an explicit reset header. */
+const RATE_LIMIT_RETRY_MS = 10 * 60_000;
+const MAX_RETRY_BACKOFF_MS = COOKING_STATUS_CACHE_MS;
+
+class GitHubRequestError extends Error {
+  readonly status: number;
+  readonly retryAfterMs: number | null;
+
+  constructor(status: number, retryAfterMs: number | null) {
+    super(`GitHub request failed (${status})`);
+    this.name = "GitHubRequestError";
+    this.status = status;
+    this.retryAfterMs = retryAfterMs;
+  }
+}
+
+function retryAfterMsFromResponse(response: Response, now: number): number | null {
+  const retryAfter = response.headers.get("retry-after");
+  if (retryAfter) {
+    const seconds = Number(retryAfter);
+    if (Number.isFinite(seconds) && seconds > 0) {
+      return Math.min(Math.max(seconds * 1_000, FAILURE_RETRY_MS), MAX_RETRY_BACKOFF_MS);
+    }
+    const timestamp = Date.parse(retryAfter);
+    if (Number.isFinite(timestamp) && timestamp > now) {
+      return Math.min(Math.max(timestamp - now, FAILURE_RETRY_MS), MAX_RETRY_BACKOFF_MS);
+    }
+  }
+
+  const rateLimitReset = response.headers.get("x-ratelimit-reset");
+  const rateLimitRemaining = response.headers.get("x-ratelimit-remaining");
+  if (
+    rateLimitReset &&
+    (response.status === 429 || response.status === 403 || rateLimitRemaining === "0")
+  ) {
+    const resetSeconds = Number(rateLimitReset);
+    if (Number.isFinite(resetSeconds) && resetSeconds * 1_000 > now) {
+      return Math.min(Math.max(resetSeconds * 1_000 - now, FAILURE_RETRY_MS), MAX_RETRY_BACKOFF_MS);
+    }
+  }
+
+  if (response.status === 429 || response.status === 403) {
+    return RATE_LIMIT_RETRY_MS;
+  }
+
+  return null;
+}
 
 type GitHubRelease = {
   draft: boolean;
@@ -58,7 +105,7 @@ async function githubJson<T>(path: string): Promise<T> {
     signal: AbortSignal.timeout(GITHUB_TIMEOUT_MS),
   });
   if (!response.ok) {
-    throw new Error(`GitHub request failed (${response.status})`);
+    throw new GitHubRequestError(response.status, retryAfterMsFromResponse(response, Date.now()));
   }
   return (await response.json()) as T;
 }
@@ -143,11 +190,15 @@ export async function resolveCookingPreviewShas(
       })
       .catch((error: unknown) => {
         // Back off instead of retrying GitHub on every request during an
-        // outage. Serve the last known value (possibly expired) meanwhile.
+        // outage or rate limit. Serve the last known value (possibly expired) meanwhile.
         const fallback = cookingPreviewCache?.key === cacheKey ? cookingPreviewCache.value : [];
+        const retryDelayMs =
+          error instanceof GitHubRequestError && error.retryAfterMs !== null
+            ? error.retryAfterMs
+            : FAILURE_RETRY_MS;
         cookingPreviewCache = {
           key: cacheKey,
-          expiresAt: Date.now() + FAILURE_RETRY_MS,
+          expiresAt: Date.now() + retryDelayMs,
           value: fallback,
         };
         console.error("cooking preview lookup failed", error);

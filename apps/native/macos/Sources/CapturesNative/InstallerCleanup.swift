@@ -14,6 +14,13 @@ enum InstallerCleanup {
     /// Applications and this process should exit.
     static func offerMoveToApplications(bundle: Bundle = .main) -> Bool {
         let source = originalURL(bundle.bundleURL)
+        let resolvedPath = source.resolvingSymlinksInPath().path
+        if applicationFolders.contains(where: { folder in
+            let prefix = folder.resolvingSymlinksInPath().path
+            return resolvedPath == prefix || resolvedPath.hasPrefix(prefix + "/")
+        }) {
+            return false
+        }
         guard let identifier = bundle.bundleIdentifier,
               image(containing: source, in: mountedImages()) != nil,
               // An installed copy is already running; election forwards to it.
@@ -112,6 +119,9 @@ enum InstallerCleanup {
         try process.run()
     }
 
+    private static let securityFramework: UnsafeMutableRawPointer? =
+        dlopen("/System/Library/Frameworks/Security.framework/Security", RTLD_LAZY)
+
     /// Gatekeeper may run a quarantined app from a randomized read-only copy
     /// (App Translocation); this returns where the user actually opened it.
     static func originalURL(_ url: URL) -> URL {
@@ -119,7 +129,7 @@ enum InstallerCleanup {
             (CFURL, UnsafeMutablePointer<Bool>, UnsafeMutablePointer<Unmanaged<CFError>?>?) -> DarwinBoolean
         typealias OriginalPath = @convention(c)
             (CFURL, UnsafeMutablePointer<Unmanaged<CFError>?>?) -> Unmanaged<CFURL>?
-        guard let security = dlopen("/System/Library/Frameworks/Security.framework/Security", RTLD_LAZY),
+        guard let security = securityFramework,
               let isSymbol = dlsym(security, "SecTranslocateIsTranslocatedURL"),
               let originalSymbol = dlsym(security, "SecTranslocateCreateOriginalPathForURL")
         else { return url }

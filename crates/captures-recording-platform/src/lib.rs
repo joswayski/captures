@@ -181,9 +181,12 @@ fn start_segment(
 /// before the capture bar opens; Windows and Linux probe on a background
 /// thread, since their hosts load capabilities on the UI thread.
 fn warm_video_encoding() {
-    for display in XcapBackend.displays().unwrap_or_default() {
+    for (display, refresh_rate_hz) in XcapBackend
+        .displays_with_refresh_rates()
+        .unwrap_or_default()
+    {
         let (width, height) = display.pixel_size();
-        let fps = display_frames_per_second(XcapBackend.refresh_rate_hz(&display.id));
+        let fps = display_frames_per_second(refresh_rate_hz);
         #[cfg(target_os = "macos")]
         captures_recording_macos::video_encoding(width & !1, height & !1, fps.max(60));
         #[cfg(any(target_os = "windows", target_os = "linux"))]

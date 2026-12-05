@@ -523,6 +523,13 @@ pub struct EditorSession {
     brush: Option<BrushStroke>,
 }
 
+impl Drop for EditorSession {
+    fn drop(&mut self) {
+        self.assets.clear();
+        crate::editor_render::prune_oriented_asset_cache();
+    }
+}
+
 /// A resolved background-brush request (see `EditorSession::brush_setup`).
 struct BrushSetup {
     index: usize,

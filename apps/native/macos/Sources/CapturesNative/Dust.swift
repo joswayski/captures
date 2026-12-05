@@ -24,21 +24,34 @@ enum NativeError: Error { case noMetal, renderFailed }
 // `reference: true` renders each chip through Core Image, the original
 // filtering the vImage chips are compared with.
 final class DustTextures {
-    let deviceName: String
-    private let device: MTLDevice
-    private lazy var context = CIContext(mtlDevice: device, options: [
-        .workingColorSpace: CGColorSpace(name: CGColorSpace.sRGB)!,
-        .cacheIntermediates: false,
-    ])
+    private var cachedDevice: MTLDevice?
+    private var cachedContext: CIContext?
 
-    init() throws {
+    var deviceName: String {
+        (try? metalDevice().name) ?? "CPU"
+    }
+
+    init() throws {}
+
+    private func metalDevice() throws -> MTLDevice {
+        if let cachedDevice { return cachedDevice }
         guard let device = MTLCreateSystemDefaultDevice() else { throw NativeError.noMetal }
-        self.device = device
-        deviceName = device.name
+        cachedDevice = device
+        return device
+    }
+
+    private func ciContext() throws -> CIContext {
+        if let cachedContext { return cachedContext }
+        let context = CIContext(mtlDevice: try metalDevice(), options: [
+            .workingColorSpace: CGColorSpace(name: CGColorSpace.sRGB)!,
+            .cacheIntermediates: false,
+        ])
+        cachedContext = context
+        return context
     }
 
     func render(_ image: CIImage, rect: CGRect) throws -> CGImage {
-        guard let result = context.createCGImage(image, from: rect, format: .RGBA8,
+        guard let result = try ciContext().createCGImage(image, from: rect, format: .RGBA8,
             colorSpace: CGColorSpace(name: CGColorSpace.sRGB)) else { throw NativeError.renderFailed }
         return result
     }

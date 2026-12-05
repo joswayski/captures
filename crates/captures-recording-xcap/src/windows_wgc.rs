@@ -216,11 +216,16 @@ impl WgcRecorder {
         Ok(texture)
     }
 
+    pub(crate) fn restore_cpu_frames(&self) {
+        *self.gpu_target.lock() = None;
+    }
+
     pub(crate) fn stop(&self) -> windows::core::Result<()> {
         *SPARE.lock() = None;
-        self.session.Close()?;
-        self.frame_pool.Close()?;
-        self.device.Close()
+        let session = self.session.Close();
+        let frame_pool = self.frame_pool.Close();
+        let device = self.device.Close();
+        session.and(frame_pool).and(device)
     }
 }
 

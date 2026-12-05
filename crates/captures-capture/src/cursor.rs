@@ -229,6 +229,18 @@ pub fn pointer_cursor() -> Option<PointerCursor> {
     crate::windows_cursor::pointer_cursor()
 }
 
+/// Returns the current OS cursor bitmap without deep-cloning cached cursor pixels.
+pub fn pointer_cursor_image() -> Option<std::sync::Arc<CursorImage>> {
+    #[cfg(target_os = "windows")]
+    {
+        crate::windows_cursor::pointer_cursor_image()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        pointer_cursor().and_then(|cursor| cursor.image.map(std::sync::Arc::new))
+    }
+}
+
 #[cfg(not(target_os = "linux"))]
 pub fn pointer_position() -> Option<(i32, i32)> {
     use mouse_position::mouse_position::Mouse;

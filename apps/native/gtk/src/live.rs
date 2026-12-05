@@ -175,6 +175,13 @@ pub struct Update {
 
 /// Stop accepting forwarded launches and release the profile.
 pub fn stop(host: &Host) {
+    host.stopping.set(true);
+    if let Some(window) = host.recording_ready.borrow_mut().take() {
+        window.close();
+    }
+    if let Some(window) = host.startup_notice.borrow_mut().take() {
+        window.close();
+    }
     // `GApplication::quit` destroys windows without `close-request`, which is
     // where an editor commits its open label and flushes its draft. Close the
     // editors first so tray Quit, SIGTERM (logout) and `--quit-after` keep

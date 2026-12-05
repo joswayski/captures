@@ -7,6 +7,7 @@ use windows_sys::{
         System::{
             Com::{
                 CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
+                CoUninitialize,
             },
             RemoteDesktop::{
                 WTS_CURRENT_SERVER_HANDLE, WTS_CURRENT_SESSION, WTSActive, WTSConnectState,
@@ -80,8 +81,29 @@ struct IAppVisibilityVtbl {
     unadvise: unsafe extern "system" fn(this: *mut IAppVisibility, cookie: u32) -> i32,
 }
 
+struct ComGuard {
+    initialized: Cell<bool>,
+    should_uninit: Cell<bool>,
+}
+
+impl Drop for ComGuard {
+    fn drop(&mut self) {
+        if self.should_uninit.get() {
+            // SAFETY: balances the matching successful CoInitializeEx on this thread.
+            unsafe {
+                CoUninitialize();
+            }
+        }
+    }
+}
+
 thread_local! {
-    static COM_INITIALIZED: Cell<bool> = const { Cell::new(false) };
+    static COM_GUARD: ComGuard = const {
+        ComGuard {
+            initialized: Cell::new(false),
+            should_uninit: Cell::new(false),
+        }
+    };
 }
 
 pub(super) fn capture_session_available() -> bool {
@@ -209,16 +231,17 @@ fn launcher_visible_via_com() -> Option<bool> {
 }
 
 fn ensure_com() {
-    COM_INITIALIZED.with(|ready| {
-        if ready.get() {
+    COM_GUARD.with(|guard| {
+        if guard.initialized.get() {
             return;
         }
-        // SAFETY: first COM init on this thread; a failed or already-initialized
-        // HRESULT is ignored because later CoCreateInstance reports its own errors.
-        unsafe {
-            CoInitializeEx(ptr::null(), COINIT_APARTMENTTHREADED as u32);
+        // SAFETY: first COM init on this thread; S_OK / S_FALSE (>= 0) must be
+        // balanced by CoUninitialize when the thread exits.
+        let hr = unsafe { CoInitializeEx(ptr::null(), COINIT_APARTMENTTHREADED as u32) };
+        guard.initialized.set(true);
+        if hr >= 0 {
+            guard.should_uninit.set(true);
         }
-        ready.set(true);
     });
 }
 
@@ -242,9 +265,13 @@ unsafe extern "system" fn enum_shell_flyout(hwnd: HWND, lparam: LPARAM) -> BOOL 
 }
 
 fn window_is_visible_shell_flyout(hwnd: HWND) -> bool {
-    // SAFETY: `hwnd` is a top-level window from EnumWindows. The RECT and
-    // process-id out-pointers are valid for the duration of each call.
-    let (visible, iconic, width, height, pid) = unsafe {
+    // SAFETY: `hwnd` is a top-level window from EnumWindows. Short-circuit the
+    // vast majority of hidden/minimized HWNDs before querying rects or PIDs.
+    let (visible, iconic) = unsafe { (IsWindowVisible(hwnd) != 0, IsIconic(hwnd) != 0) };
+    if !visible || iconic {
+        return false;
+    }
+    let (width, height, pid) = unsafe {
         let mut rect = RECT {
             left: 0,
             top: 0,
@@ -255,8 +282,6 @@ fn window_is_visible_shell_flyout(hwnd: HWND) -> bool {
         let mut pid = 0_u32;
         GetWindowThreadProcessId(hwnd, &mut pid);
         (
-            IsWindowVisible(hwnd) != 0,
-            IsIconic(hwnd) != 0,
             if sized {
                 rect.right.saturating_sub(rect.left)
             } else {
@@ -270,7 +295,7 @@ fn window_is_visible_shell_flyout(hwnd: HWND) -> bool {
             pid,
         )
     };
-    if iconic || pid == 0 {
+    if pid == 0 {
         return false;
     }
     if !window_qualifies_as_shell_flyout(visible, window_is_cloaked(hwnd), width, height) {

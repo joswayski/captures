@@ -104,6 +104,7 @@ impl Prefs {
 
     /// Write one setting, save, then refresh the look and dependent rows.
     fn set(&self, path: &str, value: Value) {
+        self.flush_deferred();
         let Some(next) = with_setting(&self.settings.borrow(), path, value) else {
             return;
         };

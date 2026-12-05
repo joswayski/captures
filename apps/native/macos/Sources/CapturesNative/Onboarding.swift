@@ -791,6 +791,11 @@ final class OnboardingView: NSView {
         return (Self.ctaSpread * opacity, opacity)
     }
 
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        if window == nil { stopPulse() }
+    }
+
     private func stopPulse() {
         pulseTimer?.invalidate(); pulseTimer = nil; pulseStarted = nil
     }
@@ -814,8 +819,12 @@ final class OnboardingView: NSView {
         }
         guard !NativeMotion.reduceMotion else { stopPulse(); return }
         if pulseTimer == nil {
-            let timer = Timer(timeInterval: 1.0 / 60, repeats: true) { [weak self] _ in
-                guard let self, self.ctaPulsing else { self?.stopPulse(); return }
+            let timer = Timer(timeInterval: 1.0 / 60, repeats: true) { [weak self] timer in
+                guard let self, self.ctaPulsing else {
+                    timer.invalidate()
+                    self?.stopPulse()
+                    return
+                }
                 guard self.window?.occlusionState.contains(.visible) == true,
                       !self.isHiddenOrHasHiddenAncestor else { return }
                 self.setNeedsDisplay(self.primaryButton.frame.insetBy(dx: -Self.ctaSpread - 1,

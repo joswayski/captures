@@ -156,8 +156,17 @@ function LatestChangesList({
 
   useEffect(() => {
     setNow(Date.now());
-    const interval = window.setInterval(() => setNow(Date.now()), 60_000);
-    return () => window.clearInterval(interval);
+    const tick = () => {
+      if (document.visibilityState === "visible") {
+        setNow(Date.now());
+      }
+    };
+    const interval = window.setInterval(tick, 60_000);
+    document.addEventListener("visibilitychange", tick);
+    return () => {
+      window.clearInterval(interval);
+      document.removeEventListener("visibilitychange", tick);
+    };
   }, []);
 
   return (
@@ -388,8 +397,9 @@ function formatRelativeTime(date: string, now: number) {
 
   let duration = secondsFromNow;
   for (const division of divisions) {
-    if (Math.abs(duration) < division.amount) {
-      return relativeTimeFormatter.format(Math.round(duration), division.unit);
+    const rounded = Math.round(duration);
+    if (Math.abs(rounded) < division.amount) {
+      return relativeTimeFormatter.format(rounded, division.unit);
     }
     duration /= division.amount;
   }

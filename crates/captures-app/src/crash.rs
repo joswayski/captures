@@ -230,23 +230,35 @@ fn coredumpctl_list(started: Option<std::time::SystemTime>) -> Option<String> {
         .stderr(std::process::Stdio::null())
         .spawn()
         .ok()?;
+    let stdout = child.stdout.take()?;
+    // Drain stdout concurrently so >64 KiB of coredumpctl JSON cannot fill the
+    // OS pipe buffer and deadlock `child.try_wait()` until the 1.5 s timeout.
+    let reader = std::thread::spawn(move || {
+        let mut output = String::new();
+        stdout.take(256 * 1024).read_to_string(&mut output).ok()?;
+        Some(output)
+    });
     let deadline = Instant::now() + Duration::from_millis(1_500);
-    while child.try_wait().ok()?.is_none() {
-        if Instant::now() >= deadline {
-            let _ = child.kill();
-            let _ = child.wait();
-            return None;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => return reader.join().ok().flatten(),
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = reader.join();
+                    return None;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = reader.join();
+                return None;
+            }
         }
-        std::thread::sleep(Duration::from_millis(20));
     }
-    let mut output = String::new();
-    child
-        .stdout
-        .take()?
-        .take(256 * 1024)
-        .read_to_string(&mut output)
-        .ok()?;
-    Some(output)
 }
 
 /// The newest systemd-coredump entry in `list` (coredumpctl's `--json=short`

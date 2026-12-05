@@ -46,11 +46,15 @@ fn from_bitmaps(
 }
 
 #[cfg(target_os = "windows")]
-pub(crate) use win32::pointer_cursor;
+pub(crate) use win32::{pointer_cursor, pointer_cursor_image};
 
 #[cfg(target_os = "windows")]
 mod win32 {
-    use std::{mem::size_of, ptr::null_mut, sync::Mutex};
+    use std::{
+        mem::size_of,
+        ptr::null_mut,
+        sync::{Arc, Mutex},
+    };
 
     use windows_sys::Win32::{
         Graphics::Gdi::{
@@ -65,7 +69,7 @@ mod win32 {
 
     use crate::PointerCursor;
 
-    static LAST_CURSOR: Mutex<Option<(usize, crate::CursorImage)>> = Mutex::new(None);
+    static LAST_CURSOR: Mutex<Option<(usize, Arc<crate::CursorImage>)>> = Mutex::new(None);
 
     struct OwnedIcon(HICON);
     impl Drop for OwnedIcon {
@@ -101,11 +105,23 @@ mod win32 {
         }
         Some(PointerCursor {
             position: (info.ptScreenPos.x, info.ptScreenPos.y),
-            image: Some(cursor_image(info.hCursor)?),
+            image: Some((*cursor_image(info.hCursor)?).clone()),
         })
     }
 
-    fn cursor_image(handle: HICON) -> Option<crate::CursorImage> {
+    pub(crate) fn pointer_cursor_image() -> Option<Arc<crate::CursorImage>> {
+        let mut info = CURSORINFO {
+            cbSize: size_of::<CURSORINFO>() as u32,
+            ..Default::default()
+        };
+        // SAFETY: info is an initialized, writable Win32 structure with cbSize.
+        if unsafe { GetCursorInfo(&mut info) } == 0 || info.flags & CURSOR_SHOWING == 0 {
+            return None;
+        }
+        cursor_image(info.hCursor)
+    }
+
+    fn cursor_image(handle: HICON) -> Option<Arc<crate::CursorImage>> {
         if handle.is_null() {
             return None;
         }
@@ -116,7 +132,7 @@ mod win32 {
             .as_ref()
             && *cached_key == key
         {
-            return Some(cached.clone());
+            return Some(Arc::clone(cached));
         }
         // SAFETY: handle is a live cursor. CopyIcon gives us a snapshot
         // independent of future cursor changes; owned wrappers release it and
@@ -139,9 +155,10 @@ mod win32 {
             };
             super::from_bitmaps(color, mask, (bitmaps.0.xHotspot, bitmaps.0.yHotspot))
         }?;
+        let image = Arc::new(image);
         *LAST_CURSOR
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((key, image.clone()));
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((key, Arc::clone(&image)));
         Some(image)
     }
 

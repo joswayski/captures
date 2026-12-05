@@ -315,7 +315,9 @@ impl CaptureFlow {
             manager
                 .register(HotKey::new(None, Code::Escape))
                 .map_err(|error| format!("Could not register capture Escape: {error}"))?;
-            captures_session::ensure_capture_escape_hook()?;
+            captures_session::ensure_capture_escape_hook().inspect_err(|_| {
+                let _ = manager.unregister(HotKey::new(None, Code::Escape));
+            })?;
             captures_session::set_capture_escape_handler(Some(escape));
             captures_session::set_capture_escape_enabled(true);
             Ok(manager)

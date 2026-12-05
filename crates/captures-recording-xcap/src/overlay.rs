@@ -173,6 +173,14 @@ impl PointerOverlay {
     }
 
     #[cfg(any(target_os = "windows", target_os = "linux"))]
+    pub fn sync_buttons(&mut self, sample: Option<PointerSample>) {
+        if let Some(sample) = sample {
+            self.primary_down = sample.primary_down;
+            self.secondary_down = sample.secondary_down;
+        }
+    }
+
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
     pub fn has_active_clicks(&self, sample: Option<PointerSample>, now: Instant) -> bool {
         if !self.highlight_clicks {
             return false;

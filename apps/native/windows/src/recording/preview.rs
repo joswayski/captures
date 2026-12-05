@@ -13,7 +13,22 @@ use super::*;
 
 enum FramePixels {
     Opaque(Arc<RgbaImage>),
+    RecycledOpaque {
+        image: Option<Arc<RgbaImage>>,
+        recycler: captures_media::PlaybackBufferRecycler,
+    },
     PremultipliedRgba(Vec<u8>),
+}
+
+impl Drop for FramePixels {
+    fn drop(&mut self) {
+        if let Self::RecycledOpaque { image, recycler } = self
+            && let Some(pixels) = image.take()
+            && let Ok(raw) = Arc::try_unwrap(pixels)
+        {
+            recycler.recycle(raw.into_raw());
+        }
+    }
 }
 
 pub(super) struct Frame {
@@ -26,13 +41,16 @@ impl Frame {
     fn bytes(&self) -> &[u8] {
         match &self.pixels {
             FramePixels::Opaque(image) => image.as_raw(),
+            FramePixels::RecycledOpaque { image, .. } => {
+                image.as_ref().map_or(&[], |image| image.as_raw())
+            }
             FramePixels::PremultipliedRgba(bytes) => bytes,
         }
     }
 
     fn alpha_mode(&self) -> D2D1_ALPHA_MODE {
         match &self.pixels {
-            FramePixels::Opaque(_) => D2D1_ALPHA_MODE_IGNORE,
+            FramePixels::Opaque(_) | FramePixels::RecycledOpaque { .. } => D2D1_ALPHA_MODE_IGNORE,
             FramePixels::PremultipliedRgba(_) => D2D1_ALPHA_MODE_PREMULTIPLIED,
         }
     }
@@ -59,6 +77,20 @@ impl Frame {
         }
     }
 
+    fn premultiply_rgba(image: &RgbaImage) -> Vec<u8> {
+        let mut rgba = Vec::with_capacity(image.as_raw().len());
+        for px in image.as_raw().chunks_exact(4) {
+            let a = u16::from(px[3]);
+            if a == u16::from(u8::MAX) {
+                rgba.extend_from_slice(px);
+            } else {
+                let premul = |c: u8| ((u16::from(c) * a + 127) / 255) as u8;
+                rgba.extend_from_slice(&[premul(px[0]), premul(px[1]), premul(px[2]), px[3]]);
+            }
+        }
+        rgba
+    }
+
     /// Zero-copy for opaque decoded video frames; premultiplies translucent
     /// frames (e.g. GIFs with transparency) on the media worker without
     /// swizzling RGBA to BGRA.
@@ -68,15 +100,33 @@ impl Frame {
         let pixels = if opaque {
             FramePixels::Opaque(image)
         } else {
-            let mut rgba = Vec::with_capacity(image.as_raw().len());
-            for px in image.as_raw().chunks_exact(4) {
-                let a = u16::from(px[3]);
-                if a == u16::from(u8::MAX) {
-                    rgba.extend_from_slice(px);
-                } else {
-                    let premul = |c: u8| ((u16::from(c) * a + 127) / 255) as u8;
-                    rgba.extend_from_slice(&[premul(px[0]), premul(px[1]), premul(px[2]), px[3]]);
-                }
+            FramePixels::PremultipliedRgba(Self::premultiply_rgba(&image))
+        };
+        Self {
+            width,
+            height,
+            pixels,
+        }
+    }
+
+    /// Zero-copy playback frame that returns its decoded RGBA buffer to
+    /// `recycler` on drop instead of cloning 33 MB per 4K frame.
+    pub fn from_recycled(
+        image: Arc<RgbaImage>,
+        recycler: captures_media::PlaybackBufferRecycler,
+        known_opaque: bool,
+    ) -> Self {
+        let (width, height) = image.dimensions();
+        let opaque = known_opaque || image.as_raw().chunks_exact(4).all(|px| px[3] == u8::MAX);
+        let pixels = if opaque {
+            FramePixels::RecycledOpaque {
+                image: Some(image),
+                recycler,
+            }
+        } else {
+            let rgba = Self::premultiply_rgba(&image);
+            if let Ok(raw) = Arc::try_unwrap(image) {
+                recycler.recycle(raw.into_raw());
             }
             FramePixels::PremultipliedRgba(rgba)
         };
@@ -452,7 +502,11 @@ impl Recording {
                 ..Matrix3x2::identity()
             });
             dc.PushAxisAlignedClip(&clip, D2D1_ANTIALIAS_MODE_ALIASED);
-            let result = gfx::fill_round(dc, media, t.n("r-md"), t.color("glass-strong-solid"));
+            let result = if mode == D2D1_ALPHA_MODE_IGNORE {
+                Ok(())
+            } else {
+                gfx::fill_round(dc, media, t.n("r-md"), t.color("glass-strong-solid"))
+            };
             if result.is_ok() {
                 dc.FillRoundedRectangle(
                     &D2D1_ROUNDED_RECT {

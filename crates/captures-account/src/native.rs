@@ -224,13 +224,15 @@ impl Worker {
                                 }
                                 let sender = out.clone();
                                 let wake = wake.clone();
-                                let last =
-                                    std::sync::Mutex::new(Instant::now() - Duration::from_secs(1));
+                                let last: std::sync::Mutex<Option<Instant>> =
+                                    std::sync::Mutex::new(None);
                                 let progress = Arc::new(move |read, total| {
                                     let mut last = last.lock().unwrap();
-                                    if last.elapsed() >= Duration::from_millis(100) || read == total
+                                    if last
+                                        .is_none_or(|t| t.elapsed() >= Duration::from_millis(100))
+                                        || read == total
                                     {
-                                        *last = Instant::now();
+                                        *last = Some(Instant::now());
                                         let _ = sender.send(Event::Progress { read, total });
                                         wake();
                                     }
@@ -265,12 +267,16 @@ impl Worker {
                             }
                         }
                         Command::Trash => {
-                            coordinator(account, &root)?.trash(id(&selected)?)?;
-                            opened = coordinator(account, &root)?.open(id(&selected)?)?;
+                            let mut sharing = coordinator(account, &root)?;
+                            let artifact_id = id(&selected)?;
+                            sharing.trash(artifact_id)?;
+                            opened = sharing.open(artifact_id)?;
                         }
                         Command::Restore => {
-                            coordinator(account, &root)?.restore(id(&selected)?)?;
-                            opened = coordinator(account, &root)?.open(id(&selected)?)?;
+                            let mut sharing = coordinator(account, &root)?;
+                            let artifact_id = id(&selected)?;
+                            sharing.restore(artifact_id)?;
+                            opened = sharing.open(artifact_id)?;
                         }
                         Command::Shutdown => unreachable!(),
                     }

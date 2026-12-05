@@ -419,15 +419,20 @@ impl Worker {
                                     loop_flag.clone(),
                                     &cancel,
                                 )?;
+                                let recycler = playback.recycler();
+                                let known_opaque =
+                                    session.snapshot_v2().editor.source.mime_type != "image/gif";
                                 while let Some(frame) = playback.next_frame()? {
                                     if cancel.is_cancelled() {
                                         playback.recycle(frame.into_pixels());
                                         break;
                                     }
                                     let position_ms = frame.position_ms;
-                                    let pixels = frame.into_pixels();
-                                    let converted = Arc::new(Frame::new(&pixels));
-                                    playback.recycle(pixels);
+                                    let converted = Arc::new(Frame::from_recycled(
+                                        frame.into_pixels(),
+                                        recycler.clone(),
+                                        known_opaque,
+                                    ));
                                     let frame = PlaybackFrame {
                                         generation,
                                         position_ms,

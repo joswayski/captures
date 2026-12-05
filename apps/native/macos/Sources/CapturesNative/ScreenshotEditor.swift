@@ -867,9 +867,12 @@ final class EditorDrawOverlay: EditorViewportGestureView {
         // Composite the annotation once, including overlapping fill and stroke.
         // Erase/Restore guides above do not use annotation opacity.
         let context = NSGraphicsContext.current?.cgContext
-        context?.setAlpha(annotationOpacity)
-        context?.beginTransparencyLayer(auxiliaryInfo: nil)
-        defer { context?.endTransparencyLayer() }
+        let needsLayer = annotationOpacity < 0.999
+        if needsLayer {
+            context?.setAlpha(annotationOpacity)
+            context?.beginTransparencyLayer(auxiliaryInfo: nil)
+        }
+        defer { if needsLayer { context?.endTransparencyLayer() } }
         if shape == .line || shape == .arrow || shape == .pen || shape.polygonGeometryKind != nil {
             let samples = shape == .pen ? penPoints : [canvasPoint(for: startPoint), canvasPoint(for: currentPoint)]
             let kind = shape.polygonGeometryKind ?? (shape == .arrow ? 0 : 1)
@@ -8135,6 +8138,7 @@ final class ScreenshotEditorController: NSObject, NSWindowDelegate, NSTableViewD
         cancelCrop()
         cancelDrawing()
         showShapeFlyout(false)
+        closeLayerMenu()
         cancelPendingImport()
         // Shipping flushes the draft on close; it runs before the session is freed.
         flushDraft()
@@ -8143,7 +8147,8 @@ final class ScreenshotEditorController: NSObject, NSWindowDelegate, NSTableViewD
         selectedLayerID = nil; preferredLayerID = nil
         backgroundSwatches?.deactivate(); queuedBackground = nil
         copyInFlight = false; pendingSaveAfterCopy = false; saveInFlight = false
-        state.close(); editedImage = nil; invalidateOutput(); preview.image = nil
+        state.close(); editedImage = nil; pendingCanvas = nil; invalidateOutput(); preview.image = nil
+        EditorLayerThumbnails.clear()
         estimateWork?.cancel(); estimateWork = nil; estimateGeneration += 1
         comparisonWork?.cancel(); comparisonWork = nil; comparisonGeneration += 1
         cancelViewportPan()

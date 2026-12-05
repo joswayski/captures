@@ -254,6 +254,7 @@ final class RecordingSavedNoticeController {
     private func performPrimaryAction() {
         if let request = model.beginSave() {
             timer?.invalidate(); timer = nil
+            exitTimer?.invalidate(); exitTimer = nil
             save(request.artifactID) { [weak self] result in
                 guard let self else { return }
                 self.model.finishSave(generation: request.generation, result: result)
@@ -282,7 +283,8 @@ final class RecordingSavedNoticeController {
         let exitAt = Self.lifetime - Self.closeAfterAnimation - NativeMotion.exitDuration(Self.motion, tokens: tokens)
         guard !NativeMotion.reduceMotion, exitAt > 0 else { return }
         exitTimer = Timer.scheduledTimer(withTimeInterval: exitAt, repeats: false) { [weak self] _ in
-            guard let self, self.model.generation == generation, let view = self.panel?.noticeView else { return }
+            guard let self, self.model.generation == generation, self.model.state != .saving,
+                  let view = self.panel?.noticeView else { return }
             NativeMotion.playExit(Self.motion, on: view, tokens: self.tokens)
         }
     }

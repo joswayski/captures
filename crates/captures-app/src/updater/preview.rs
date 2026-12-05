@@ -289,8 +289,20 @@ impl Client {
                     continue;
                 }
             };
-            let manifest: Manifest = serde_json::from_slice(&bytes).map_err(|_| Error::Manifest)?;
-            let version = Version::parse(&manifest.version).map_err(|_| Error::Version)?;
+            let manifest: Manifest = match serde_json::from_slice(&bytes) {
+                Ok(manifest) => manifest,
+                Err(_) => {
+                    last_error = Error::Manifest;
+                    continue;
+                }
+            };
+            let version = match Version::parse(&manifest.version) {
+                Ok(version) => version,
+                Err(_) => {
+                    last_error = Error::Version;
+                    continue;
+                }
+            };
             if version <= self.current {
                 return Ok(None);
             }
@@ -497,7 +509,8 @@ impl Pending {
             return Err(Error::Size);
         }
         let total = response.content_length().unwrap_or(expected);
-        let mut bytes = Vec::new();
+        let initial_capacity = usize::try_from(total.min(limit)).unwrap_or(0);
+        let mut bytes = Vec::with_capacity(initial_capacity);
         let mut buffer = [0u8; 64 * 1024];
         loop {
             check_cancel(cancel)?;

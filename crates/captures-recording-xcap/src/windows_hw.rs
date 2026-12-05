@@ -189,7 +189,10 @@ impl HardwareEncoder {
             outputs: 0,
             skipped: 0,
         };
-        encoder.gpu.set_source(&latest).ok()?;
+        if encoder.gpu.set_source(&latest).is_err() {
+            recorder.restore_cpu_frames();
+            return None;
+        }
         Some(encoder)
     }
 
@@ -210,16 +213,11 @@ impl HardwareEncoder {
             self.pump()?;
         }
         let slot = (self.inputs % RING as u64) as usize;
-        let texture = {
-            let _lock = self.gpu.lock();
-            match (pointer, self.overlay.as_mut()) {
-                (Some((overlay, source)), Some(canvas)) => {
-                    self.gpu
-                        .convert_with_overlay(slot, canvas, overlay, source)?;
-                }
-                _ => self.gpu.convert(slot)?,
-            }
-            self.gpu.ring[slot].0.clone()
+        let texture = match (pointer, self.overlay.as_mut()) {
+            (Some((overlay, source)), Some(canvas)) => self
+                .gpu
+                .convert_with_overlay(slot, canvas, overlay, source)?,
+            _ => self.gpu.convert(slot)?,
         };
         let sample = unsafe {
             let buffer = MFCreateDXGISurfaceBuffer(&ID3D11Texture2D::IID, &texture, 0, false)?;
@@ -478,14 +476,16 @@ impl Gpu {
         MultithreadLock(self.multithread.clone())
     }
 
-    fn convert(&self, slot: usize) -> Result<()> {
+    fn convert(&self, slot: usize) -> Result<ID3D11Texture2D> {
+        let _lock = self.lock();
         let source = self.source_view.as_ref().ok_or_else(Error::empty)?;
         blt(
             &self.video_context,
             &self.scale.1,
             source,
             &self.ring[slot].1,
-        )
+        )?;
+        Ok(self.ring[slot].0.clone())
     }
 
     fn convert_with_overlay(
@@ -494,29 +494,63 @@ impl Gpu {
         canvas: &mut OverlayCanvas,
         overlay: &mut PointerOverlay,
         pointer: &PointerSource,
-    ) -> Result<()> {
-        let source = self.source_view.as_ref().ok_or_else(Error::empty)?;
-        let target = self.canvas.as_ref().ok_or_else(Error::empty)?;
-        blt(
-            &self.video_context,
-            &self.scale.1,
-            source,
-            &target.output_view,
-        )?;
+    ) -> Result<ID3D11Texture2D> {
+        // Sample cursor state and compute the dirty sub-rectangle before
+        // taking the D3D11 context lock so WGC and MF never wait on Win32/GDI.
         let sample = pointer.sample();
         let cursor = overlay
             .shows_cursor()
             .then(|| pointer.cursor_image())
             .flatten();
         let now = Instant::now();
-        if let Some(bounds) = overlay.prepare_bounds(sample, cursor.as_ref(), now) {
+        let bounds = overlay.prepare_bounds(sample, cursor.as_deref(), now);
+
+        let texture = {
+            let _lock = self.lock();
+            let source = self.source_view.as_ref().ok_or_else(Error::empty)?;
+            let target = self.canvas.as_ref().ok_or_else(Error::empty)?;
+            blt(
+                &self.video_context,
+                &self.scale.1,
+                source,
+                &target.output_view,
+            )?;
             let texture = target.texture.clone();
-            let region_len = (bounds.2 - bounds.0) as usize * (bounds.3 - bounds.1) as usize * 3;
-            canvas.rgb.resize(region_len, 0);
-            self.read_region(&texture, bounds, &mut canvas.rgb)?;
-            overlay.draw_region(&mut canvas.rgb, bounds, sample, cursor.as_ref(), now);
-            self.write_region(&texture, bounds, &canvas.rgb, &mut canvas.upload);
+            if let Some(bounds) = bounds {
+                let region_len =
+                    (bounds.2 - bounds.0) as usize * (bounds.3 - bounds.1) as usize * 3;
+                canvas.rgb.resize(region_len, 0);
+                self.read_region(&texture, bounds, &mut canvas.rgb)?;
+            } else {
+                let (_, convert) = self.convert.as_ref().ok_or_else(Error::empty)?;
+                let target = self.canvas.as_ref().ok_or_else(Error::empty)?;
+                blt(
+                    &self.video_context,
+                    convert,
+                    &target.input_view,
+                    &self.ring[slot].1,
+                )?;
+                return Ok(self.ring[slot].0.clone());
+            }
+            texture
+        };
+
+        let bounds = bounds.expect("checked Some above");
+        overlay.draw_region(&mut canvas.rgb, bounds, sample, cursor.as_deref(), now);
+        let (width, height) = (
+            (bounds.2 - bounds.0) as usize,
+            (bounds.3 - bounds.1) as usize,
+        );
+        canvas.upload.clear();
+        canvas.upload.reserve(width * height * 4);
+        for pixel in canvas.rgb[..width * height * 3].chunks_exact(3) {
+            canvas
+                .upload
+                .extend_from_slice(&[pixel[2], pixel[1], pixel[0], 255]);
         }
+
+        let _lock = self.lock();
+        self.upload_region(&texture, bounds, &canvas.upload);
         let (_, convert) = self.convert.as_ref().ok_or_else(Error::empty)?;
         let target = self.canvas.as_ref().ok_or_else(Error::empty)?;
         blt(
@@ -524,7 +558,8 @@ impl Gpu {
             convert,
             &target.input_view,
             &self.ring[slot].1,
-        )
+        )?;
+        Ok(self.ring[slot].0.clone())
     }
 
     /// Copies `bounds` of the BGRA canvas texture into a tight RGB sub-buffer.
@@ -592,20 +627,14 @@ impl Gpu {
         Ok(())
     }
 
-    /// Uploads a tight RGB sub-buffer back into `bounds` of the BGRA canvas texture.
-    fn write_region(
+    /// Uploads a pre-packed BGRA sub-buffer back into `bounds` of the canvas texture.
+    fn upload_region(
         &self,
         texture: &ID3D11Texture2D,
         (left, top, right, bottom): (u32, u32, u32, u32),
-        rgb: &[u8],
-        upload: &mut Vec<u8>,
+        upload: &[u8],
     ) {
-        let (width, height) = ((right - left) as usize, (bottom - top) as usize);
-        upload.clear();
-        upload.reserve(width * height * 4);
-        for pixel in rgb[..width * height * 3].chunks_exact(3) {
-            upload.extend_from_slice(&[pixel[2], pixel[1], pixel[0], 255]);
-        }
+        let width = (right - left) as usize;
         let region = D3D11_BOX {
             left,
             top,
@@ -784,6 +813,18 @@ fn output_view(
     view.ok_or_else(Error::empty)
 }
 
+/// Keeps Media Foundation initialized until every MF COM field on `Mft` has
+/// dropped (Rust drops struct fields in declaration order after `Drop::drop`).
+struct MfSession;
+
+impl Drop for MfSession {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = MFShutdown();
+        }
+    }
+}
+
 /// An asynchronous hardware H.264 encoder MFT on the capture device.
 struct Mft {
     activate: IMFActivate,
@@ -795,6 +836,8 @@ struct Mft {
     provides_samples: bool,
     output_size: u32,
     need_input: u32,
+    /// Must remain the last field so `MFShutdown()` runs after all COM objects release.
+    _mf_session: MfSession,
 }
 
 impl Mft {
@@ -805,16 +848,12 @@ impl Mft {
         bitrate: u32,
     ) -> Result<Self> {
         unsafe { MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET)? };
-        let created = Self::find(device, output, frame_rate, bitrate);
-        if created.is_err() {
-            unsafe {
-                let _ = MFShutdown();
-            }
-        }
-        created
+        let session = MfSession;
+        Self::find(session, device, output, frame_rate, bitrate)
     }
 
     fn find(
+        session: MfSession,
         device: &ID3D11Device,
         output: (u32, u32),
         frame_rate: u16,
@@ -866,7 +905,7 @@ impl Mft {
         let mut last = Error::empty();
         for activate in activates {
             match Self::open(activate.clone(), device, output, frame_rate, bitrate) {
-                Ok(mft) => return Ok(mft),
+                Ok(mft) => return Ok(mft.with_session(session)),
                 Err(error) => {
                     unsafe {
                         let _ = activate.ShutdownObject();
@@ -875,6 +914,8 @@ impl Mft {
                 }
             }
         }
+        // Explicitly release MF COM objects before `session` drops and calls MFShutdown.
+        drop(attributes);
         Err(last)
     }
 
@@ -884,7 +925,7 @@ impl Mft {
         (width, height): (u32, u32),
         frame_rate: u16,
         bitrate: u32,
-    ) -> Result<Self> {
+    ) -> Result<OpenedMft> {
         let transform: IMFTransform = unsafe { activate.ActivateObject()? };
         let attributes = unsafe { transform.GetAttributes()? };
         if unsafe { attributes.GetUINT32(&MF_TRANSFORM_ASYNC) }.unwrap_or(0) == 0 {
@@ -954,21 +995,20 @@ impl Mft {
             transform.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0)?;
             transform.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0)?;
         }
-        Ok(Self {
+        Ok(OpenedMft {
             activate,
             transform,
             events,
-            _manager: manager,
+            manager,
             input_id: input_ids[0],
             output_id: output_ids[0],
             provides_samples: info.dwFlags & MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 as u32 != 0,
             output_size: info.cbSize.max(1 << 20),
-            need_input: 0,
         })
     }
 
     /// One encoded access unit, or `None` after a format change.
-    fn output(&self) -> Result<Option<EncodedFrame>> {
+    fn output(&mut self) -> Result<Option<EncodedFrame>> {
         let sample = if self.provides_samples {
             None
         } else {
@@ -996,11 +1036,15 @@ impl Mft {
         match result {
             Ok(()) => {}
             Err(error) if error.code() == MF_E_TRANSFORM_STREAM_CHANGE => {
-                unsafe {
+                let info = unsafe {
                     let media_type = self.transform.GetOutputAvailableType(self.output_id, 0)?;
                     self.transform
                         .SetOutputType(self.output_id, &media_type, 0)?;
-                }
+                    self.transform.GetOutputStreamInfo(self.output_id)?
+                };
+                self.provides_samples =
+                    info.dwFlags & MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 as u32 != 0;
+                self.output_size = info.cbSize.max(1 << 20);
                 return Ok(None);
             }
             Err(error) => return Err(error),
@@ -1013,7 +1057,11 @@ impl Mft {
             let mut data = std::ptr::null_mut();
             let mut len = 0;
             buffer.Lock(&mut data, None, Some(&mut len))?;
-            let bytes = std::slice::from_raw_parts(data, len as usize).to_vec();
+            let bytes = if len == 0 || data.is_null() {
+                Vec::new()
+            } else {
+                std::slice::from_raw_parts(data, len as usize).to_vec()
+            };
             buffer.Unlock()?;
             Ok(Some(EncodedFrame {
                 time_100ns: u64::try_from(time).unwrap_or(0),
@@ -1038,6 +1086,34 @@ impl Mft {
     }
 }
 
+struct OpenedMft {
+    activate: IMFActivate,
+    transform: IMFTransform,
+    events: IMFMediaEventGenerator,
+    manager: IMFDXGIDeviceManager,
+    input_id: u32,
+    output_id: u32,
+    provides_samples: bool,
+    output_size: u32,
+}
+
+impl OpenedMft {
+    fn with_session(self, mf_session: MfSession) -> Mft {
+        Mft {
+            activate: self.activate,
+            transform: self.transform,
+            events: self.events,
+            _manager: self.manager,
+            input_id: self.input_id,
+            output_id: self.output_id,
+            provides_samples: self.provides_samples,
+            output_size: self.output_size,
+            need_input: 0,
+            _mf_session: mf_session,
+        }
+    }
+}
+
 impl Drop for Mft {
     fn drop(&mut self) {
         unsafe {
@@ -1045,7 +1121,6 @@ impl Drop for Mft {
                 .transform
                 .ProcessMessage(MFT_MESSAGE_NOTIFY_END_STREAMING, 0);
             let _ = self.activate.ShutdownObject();
-            let _ = MFShutdown();
         }
     }
 }

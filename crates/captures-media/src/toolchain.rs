@@ -1319,6 +1319,7 @@ impl MediaToolchain {
             at_ms,
             None,
             expected_bytes,
+            expected_bytes,
             Some(expected_bytes),
             cancel,
         )
@@ -1350,8 +1351,16 @@ impl MediaToolchain {
                 .filter(|&bytes| bytes > 0)
                 .ok_or(MediaToolError::IncompleteMetadata)?;
             let max_bytes = usize::try_from(PREVIEW_MAX_RGBA_BYTES).unwrap_or(usize::MAX);
-            let bytes =
-                self.extract_still_rgba(input, at_ms, Some(&filter), max_bytes, None, cancel)?;
+            let initial_capacity = rgba_frame_byte_len(width, height).unwrap_or(256 * 1024);
+            let bytes = self.extract_still_rgba(
+                input,
+                at_ms,
+                Some(&filter),
+                max_bytes,
+                initial_capacity,
+                None,
+                cancel,
+            )?;
             if bytes.len() % row_bytes != 0 {
                 return Err(MediaToolError::Process(
                     "decoded preview frame dimensions do not match the recording metadata".into(),
@@ -1369,6 +1378,7 @@ impl MediaToolchain {
                 at_ms,
                 Some(&filter),
                 expected_bytes,
+                expected_bytes,
                 Some(expected_bytes),
                 cancel,
             )?;
@@ -1376,12 +1386,14 @@ impl MediaToolchain {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn extract_still_rgba(
         &self,
         input: &Path,
         at_ms: u64,
         filter: Option<&str>,
         max_bytes: usize,
+        initial_capacity: usize,
         exact_bytes: Option<usize>,
         cancel: &CancelToken,
     ) -> Result<Vec<u8>, MediaToolError> {
@@ -1426,7 +1438,13 @@ impl MediaToolchain {
                 "rawvideo",
                 "pipe:1",
             ]);
-            let bytes = run_command_stdout_bounded(&mut command, max_bytes, cancel, "FFmpeg")?;
+            let bytes = run_command_stdout_bounded(
+                &mut command,
+                max_bytes,
+                initial_capacity,
+                cancel,
+                "FFmpeg",
+            )?;
             if let Some(expected) = exact_bytes {
                 if bytes.len() == expected {
                     return Ok(bytes);
@@ -2187,7 +2205,11 @@ impl MediaToolchain {
             ]);
         }
         let (width, height) = mp4_attempt_dimensions(attempt);
-        let video_filter = video_filter(edit, width, height, attempt.frames_per_second);
+        let video_filter = video_filter_with_scale(
+            edit,
+            &format!("scale={width}:{height}:flags=lanczos"),
+            attempt.frames_per_second,
+        );
         if !video_filter.is_empty() {
             command.args(["-vf", &video_filter]);
         }
@@ -3330,6 +3352,7 @@ fn rgba_frame_byte_len(width: u32, height: u32) -> Result<usize, MediaToolError>
 fn run_command_stdout_bounded(
     command: &mut Command,
     max_stdout_bytes: usize,
+    initial_capacity: usize,
     cancel: &CancelToken,
     tool: &'static str,
 ) -> Result<Vec<u8>, MediaToolError> {
@@ -3356,8 +3379,9 @@ fn run_command_stdout_bounded(
             "failed to capture media tool errors".to_owned(),
         ));
     };
+    let reserve = initial_capacity.min(max_stdout_bytes).min(16 * 1024 * 1024);
     let stdout_reader = thread::spawn(move || -> io::Result<Vec<u8>> {
-        let mut bytes = Vec::with_capacity(max_stdout_bytes.min(16 * 1024 * 1024));
+        let mut bytes = Vec::with_capacity(reserve);
         stdout
             .take(max_stdout_bytes as u64 + 1)
             .read_to_end(&mut bytes)?;
@@ -3374,22 +3398,31 @@ fn run_command_stdout_bounded(
             let _ = stderr_reader.join();
             return Err(MediaToolError::Cancelled);
         }
-        if let Some(status) = child.try_wait()? {
-            let stdout = stdout_reader.join().map_err(|_| {
-                MediaToolError::Process("media tool output reader panicked".to_owned())
-            })??;
-            let stderr = stderr_reader.join().map_err(|_| {
-                MediaToolError::Process("media tool error reader panicked".to_owned())
-            })??;
-            complete_child(status, &stderr)?;
-            if stdout.len() > max_stdout_bytes {
-                return Err(MediaToolError::Process(
-                    "decoded preview frame exceeds the byte limit".to_owned(),
-                ));
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                let stdout = stdout_reader.join().map_err(|_| {
+                    MediaToolError::Process("media tool output reader panicked".to_owned())
+                })??;
+                let stderr = stderr_reader.join().map_err(|_| {
+                    MediaToolError::Process("media tool error reader panicked".to_owned())
+                })??;
+                complete_child(status, &stderr)?;
+                if stdout.len() > max_stdout_bytes {
+                    return Err(MediaToolError::Process(
+                        "decoded preview frame exceeds the byte limit".to_owned(),
+                    ));
+                }
+                return Ok(stdout);
             }
-            return Ok(stdout);
+            Ok(None) => exit_poll.wait(),
+            Err(error) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = stdout_reader.join();
+                let _ = stderr_reader.join();
+                return Err(error.into());
+            }
         }
-        exit_poll.wait();
     }
 }
 

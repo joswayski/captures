@@ -570,15 +570,25 @@ struct PremultipliedBgra {
 /// straight RGBA still cost a 33 MB conversion per drag frame at 4K; this
 /// converts once off the GTK main thread. GTK's own rounding, so pixels are unchanged.
 fn premultiplied_bgra(image: &image::RgbaImage) -> PremultipliedBgra {
-    let mut pixels = image.as_raw().clone();
-    for pixel in pixels.chunks_exact_mut(4) {
-        let alpha = u32::from(pixel[3]);
-        pixel.swap(0, 2);
-        if alpha < 255 {
-            for channel in &mut pixel[..3] {
-                let t = u32::from(*channel) * alpha + 0x80;
-                *channel = (((t >> 8) + t) >> 8) as u8;
-            }
+    let raw = image.as_raw();
+    let mut pixels = vec![0_u8; raw.len()];
+    for (dst, src) in pixels.chunks_exact_mut(4).zip(raw.chunks_exact(4)) {
+        let a = src[3];
+        if a == 255 {
+            dst[0] = src[2];
+            dst[1] = src[1];
+            dst[2] = src[0];
+            dst[3] = 255;
+        } else if a != 0 {
+            let alpha = u32::from(a);
+            let premul = |c: u8| {
+                let t = u32::from(c) * alpha + 0x80;
+                (((t >> 8) + t) >> 8) as u8
+            };
+            dst[0] = premul(src[2]);
+            dst[1] = premul(src[1]);
+            dst[2] = premul(src[0]);
+            dst[3] = a;
         }
     }
     PremultipliedBgra {

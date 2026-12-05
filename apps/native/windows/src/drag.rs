@@ -150,16 +150,19 @@ fn icon_from_image(preview: image::DynamicImage) -> Icon {
         // followed by SIMD Box downsampling via `captures_history::fast_thumbnail`.
         let wratio = f64::from(ICON_WIDTH) / f64::from(sw);
         let hratio = f64::from(ICON_HEIGHT) / f64::from(sh);
-        let cropped = if wratio > hratio {
+        let (x, y, crop_w, crop_h) = if wratio > hratio {
             let crop_h = ((f64::from(ICON_HEIGHT) / wratio).round() as u32).clamp(1, sh);
-            let y = (sh - crop_h) / 2;
-            image::imageops::crop_imm(&source, 0, y, sw, crop_h).to_image()
+            (0, (sh - crop_h) / 2, sw, crop_h)
         } else {
             let crop_w = ((f64::from(ICON_WIDTH) / hratio).round() as u32).clamp(1, sw);
-            let x = (sw - crop_w) / 2;
-            image::imageops::crop_imm(&source, x, 0, crop_w, sh).to_image()
+            ((sw - crop_w) / 2, 0, crop_w, sh)
         };
-        captures_history::fast_thumbnail(&cropped, ICON_WIDTH, ICON_HEIGHT)
+        if (x, y, crop_w, crop_h) == (0, 0, sw, sh) {
+            captures_history::fast_thumbnail(&source, ICON_WIDTH, ICON_HEIGHT)
+        } else {
+            let cropped = image::imageops::crop_imm(&source, x, y, crop_w, crop_h).to_image();
+            captures_history::fast_thumbnail(&cropped, ICON_WIDTH, ICON_HEIGHT)
+        }
     };
     let (width, height) = rgba.dimensions();
     let mut bgra = rgba.into_raw();

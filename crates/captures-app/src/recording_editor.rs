@@ -1244,7 +1244,12 @@ impl RecordingEditorSession {
                 }
                 let rollback = stage_dir.path().join(format!("rollback.{extension}"));
                 let restored = copy_for_rollback(&recovery, &rollback)
-                    .and_then(|_| fs::File::open(&rollback)?.sync_all())
+                    .and_then(|_| {
+                        fs::OpenOptions::new()
+                            .write(true)
+                            .open(&rollback)?
+                            .sync_all()
+                    })
                     .and_then(|_| fs::rename(&rollback, &permanent));
                 if restored.is_ok()
                     && file_digest(&permanent).is_ok_and(|digest| digest == old_digest)

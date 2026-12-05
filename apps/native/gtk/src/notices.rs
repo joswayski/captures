@@ -1099,6 +1099,9 @@ impl UpdateNotice {
         self.build(&p, &mut live);
         // Title, version line and notes select and copy, as macOS and Windows.
         crate::preferences::selectable_copy(&self.card);
+        if let Some(id) = self.live.borrow_mut().pulse.take() {
+            id.remove();
+        }
         *self.live.borrow_mut() = live;
         crate::emit(
             "update-notice",

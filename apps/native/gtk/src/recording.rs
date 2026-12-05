@@ -106,7 +106,7 @@ enum KeyOwner {
 
 enum Job {
     Apply(RecordingEditorRequestV2),
-    Play(u64, CancelToken),
+    Play(u64, u64, CancelToken),
     Save(RecordingSaveRequest, CancelToken),
     Replace(PathBuf, CancelToken),
     Thumbnails,
@@ -122,7 +122,7 @@ enum Outcome {
     Opened(Box<Presented>, Option<PathBuf>, SaveDefaults),
     Presented(Result<Box<Presented>, String>),
     Thumbnails(RecordingTimelineThumbnails),
-    PlaybackEnded(Result<(), String>),
+    PlaybackEnded(u64, Result<(), String>),
     Progress(String, u16),
     Saved(Result<(PathBuf, Option<Box<Presented>>), String>),
     SourceFrame(u64, Arc<RgbaImage>),
@@ -152,9 +152,9 @@ impl Drop for RecycledPixels {
     }
 }
 
-/// The newest playback frame (position, recycled pixels); the UI takes it at
-/// 60 Hz and older frames return their backing buffer to the decoder pool.
-type LatestFrame = Arc<Mutex<Option<(u64, RecycledPixels)>>>;
+/// The newest playback frame (generation, position, recycled pixels); the UI
+/// takes it at 60 Hz and older frames return their backing buffer to the pool.
+type LatestFrame = Arc<Mutex<Option<(u64, u64, RecycledPixels)>>>;
 
 pub(crate) fn toolchain() -> MediaToolchain {
     let (ffmpeg, ffprobe) = media_tools();
@@ -330,7 +330,7 @@ fn worker(
                     Job::Estimate(generation, cancel) => {
                         Outcome::Estimate(generation, session.estimate_save_export(&cancel))
                     }
-                    Job::Play(position, cancel) => {
+                    Job::Play(generation, position, cancel) => {
                         let result = (|| {
                             let mut playback = session.looping_playback(
                                 position,
@@ -345,6 +345,7 @@ fn worker(
                                 }
                                 let position_ms = frame.position_ms;
                                 *latest.lock().expect("frame") = Some((
+                                    generation,
                                     position_ms,
                                     RecycledPixels {
                                         pixels: Some(frame.into_pixels()),
@@ -355,11 +356,14 @@ fn worker(
                             }
                             Ok(())
                         })();
-                        Outcome::PlaybackEnded(if cancel.is_cancelled() {
-                            Ok(())
-                        } else {
-                            result
-                        })
+                        Outcome::PlaybackEnded(
+                            generation,
+                            if cancel.is_cancelled() {
+                                Ok(())
+                            } else {
+                                result
+                            },
+                        )
                     }
                     Job::Save(request, cancel) => {
                         Outcome::Saved(session.save_new(request, &cancel, progress).map(|saved| {
@@ -410,6 +414,7 @@ struct State {
     drag: Cell<Option<(TimelineTrimEdge, TimelineTrimDrag)>>,
     pending_apply: RefCell<Option<glib::SourceId>>,
     playing: RefCell<Option<CancelToken>>,
+    play_generation: Cell<u64>,
     one_to_one: Cell<bool>,
     original: RefCell<Option<PathBuf>>,
     /// The default save name, before Save as new adds `-edited`.
@@ -920,6 +925,7 @@ pub fn build(app: &gtk::Application, tokens: Rc<Tokens>, options: Options) -> Re
         drag: Cell::new(None),
         pending_apply: RefCell::default(),
         playing: RefCell::default(),
+        play_generation: Cell::default(),
         one_to_one: Cell::new(false),
         original: RefCell::default(),
         source_stem: RefCell::default(),
@@ -1217,14 +1223,14 @@ impl State {
         self.compare.hide.connect_clicked(move |_| {
             if let Some(state) = weak.upgrade() {
                 state.compare.dismissed.set(true);
-                state.refresh_compare();
+                state.schedule_compare();
             }
         });
         let weak = Rc::downgrade(self);
         self.output.show_compare.connect_clicked(move |_| {
             if let Some(state) = weak.upgrade() {
                 state.compare.dismissed.set(false);
-                state.refresh_compare();
+                state.schedule_compare();
             }
         });
 
@@ -1600,8 +1606,12 @@ impl State {
                 *self.filmstrip.borrow_mut() = Some(texture_of(thumbnails.pixels()));
                 self.w.track.queue_draw();
             }
-            Outcome::PlaybackEnded(result) => {
+            Outcome::PlaybackEnded(generation, result) => {
+                if generation != self.play_generation.get() {
+                    return;
+                }
                 self.playing.borrow_mut().take();
+                *self.latest.lock().expect("frame") = None;
                 self.set_playing_ui(false);
                 if let Err(error) = result {
                     self.notify(&error, true);
@@ -1734,7 +1744,14 @@ impl State {
             // Shipping brings a hidden comparison back with a new mode.
             self.compare.dismissed.set(false);
         }
-        self.refresh_compare();
+        if change == Change::CropShown
+            && self.compare_visible()
+            && self.compare.texture.borrow().is_none()
+        {
+            self.schedule_compare();
+        } else {
+            self.refresh_compare();
+        }
         self.sync_crop_handles();
         self.w.preview.queue_draw();
         self.schedule_apply();
@@ -1834,7 +1851,7 @@ impl State {
         self.compare_generation
             .set(self.compare_generation.get() + 1);
         self.compare_pending.set(false);
-        if !self.output.compresses() || self.playing.borrow().is_some() {
+        if !self.compare_visible() {
             self.refresh_compare();
             return;
         }
@@ -1844,7 +1861,7 @@ impl State {
             move || {
                 let Some(state) = weak.upgrade() else { return };
                 state.compare_timer.borrow_mut().take();
-                if !state.output.compresses() || state.saving.get() {
+                if !state.compare_visible() || state.saving.get() {
                     return;
                 }
                 let cancel = CancelToken::default();
@@ -1904,20 +1921,26 @@ impl State {
         if self.playing.borrow().is_none() {
             return;
         }
-        let Some((position, pixels)) = self.latest.lock().expect("frame").take() else {
+        let Some((generation, position, pixels)) = self.latest.lock().expect("frame").take() else {
             return;
         };
+        if generation != self.play_generation.get() {
+            return;
+        }
         self.playhead.set(position);
         *self.frame.borrow_mut() = Some(recycled_texture_of(pixels));
         self.w.preview.queue_draw();
         self.w.track.queue_draw();
     }
 
-    fn toggle_play(&self) {
+    fn toggle_play(self: &Rc<Self>) {
         // Release the borrow first: the playing UI reads `playing` again.
         let playing = self.playing.borrow_mut().take();
         if let Some(cancel) = playing {
+            self.play_generation
+                .set(self.play_generation.get().wrapping_add(1));
             cancel.cancel();
+            *self.latest.lock().expect("frame") = None;
             self.set_playing_ui(false);
             return;
         }
@@ -1931,13 +1954,15 @@ impl State {
             from = start as u64;
         }
         self.sought.set(None);
+        let generation = self.play_generation.get().wrapping_add(1);
+        self.play_generation.set(generation);
         let cancel = CancelToken::default();
         *self.playing.borrow_mut() = Some(cancel.clone());
         self.set_playing_ui(true);
-        let _ = self.jobs.send(Job::Play(from, cancel));
+        let _ = self.jobs.send(Job::Play(generation, from, cancel));
     }
 
-    fn set_playing_ui(&self, playing: bool) {
+    fn set_playing_ui(self: &Rc<Self>, playing: bool) {
         self.w
             .play_icon
             .set_name(if playing { "pause" } else { "resume" });
@@ -1953,7 +1978,16 @@ impl State {
             "Play (Space)"
         }));
         // Playback hides the comparison, as shipping's `!previewPlaying`.
-        self.refresh_compare();
+        if !playing
+            && self.compare_visible()
+            && self.compare.texture.borrow().is_none()
+            && !self.compare_pending.get()
+            && self.compare_timer.borrow().is_none()
+        {
+            self.schedule_compare();
+        } else {
+            self.refresh_compare();
+        }
         self.sync_crop_handles();
         self.w
             .play

@@ -285,8 +285,12 @@ fn repair(request: &Request, monitor: &mut Monitor, directory: &Path) -> Result<
     // Never terminate an importing or hung process: it could be writing data.
     // Never launch a second GUI. OS file locks, not PID reuse or elapsed time,
     // decide when the failed host is actually gone.
+    let mut wrote_waiting = false;
     while monitor.state()? == State::Starting {
-        status(directory, "waiting-for-app-exit", None)?;
+        if !wrote_waiting {
+            status(directory, "waiting-for-app-exit", None)?;
+            wrote_waiting = true;
+        }
         if started.elapsed() > EXIT_TIMEOUT {
             return Err(Error::Installation(
                 "Captures is still running; nothing was replaced",

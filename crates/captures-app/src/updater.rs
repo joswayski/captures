@@ -609,7 +609,7 @@ fn http_client(redirect: Policy) -> Result<Client, Error> {
     ensure_tls_provider();
     Client::builder()
         .connect_timeout(Duration::from_secs(10))
-        .timeout(Duration::from_secs(60))
+        .timeout(Duration::from_secs(600))
         .redirect(redirect)
         .user_agent(concat!("Captures-Native/", env!("CARGO_PKG_VERSION")))
         .build()
@@ -696,7 +696,12 @@ fn fetch_metadata(
     cancel: &CancelToken,
 ) -> Result<Vec<u8>, Error> {
     check_cancel(cancel)?;
-    let response = successful(client.get(url.clone()).send()?)?;
+    let response = successful(
+        client
+            .get(url.clone())
+            .timeout(Duration::from_secs(30))
+            .send()?,
+    )?;
     if response
         .content_length()
         .is_some_and(|length| length > limit)

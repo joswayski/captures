@@ -32,11 +32,21 @@ impl XcapBackend {
     }
 
     pub fn displays(&self) -> CaptureResult<Vec<DisplayDescriptor>> {
+        self.displays_with_refresh_rates()
+            .map(|items| items.into_iter().map(|(display, _)| display).collect())
+    }
+
+    /// Enumerates displays and their refresh rates from a single `Monitor::all()`
+    /// call so callers probing all displays avoid O(N²) monitor enumerations.
+    pub fn displays_with_refresh_rates(
+        &self,
+    ) -> CaptureResult<Vec<(DisplayDescriptor, Option<f64>)>> {
         Monitor::all()
             .map_err(|error| CaptureError::Backend(error.to_string()))?
             .into_iter()
             .map(|monitor| {
-                Ok(DisplayDescriptor {
+                let refresh_rate_hz = Self::monitor_refresh_rate_hz(&monitor);
+                let descriptor = DisplayDescriptor {
                     id: monitor
                         .id()
                         .map_err(|error| CaptureError::Backend(error.to_string()))?
@@ -64,7 +74,8 @@ impl XcapBackend {
                     is_primary: monitor
                         .is_primary()
                         .map_err(|error| CaptureError::Backend(error.to_string()))?,
-                })
+                };
+                Ok((descriptor, refresh_rate_hz))
             })
             .collect()
     }

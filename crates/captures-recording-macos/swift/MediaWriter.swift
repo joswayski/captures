@@ -726,6 +726,7 @@ private final class CapturesMediaWriter {
     }
 
     func cancel() {
+        removeClickMonitor()
         lock.lock()
         defer { lock.unlock() }
         if finished { return }
@@ -735,12 +736,6 @@ private final class CapturesMediaWriter {
         latestVideoBuffer = nil
         latestVideoBufferIsCaptureSurface = false
         writer.cancelWriting()
-    }
-
-    var droppedFrameCount: UInt64 {
-        lock.lock()
-        defer { lock.unlock() }
-        return droppedFrames
     }
 
     var durationMilliseconds: UInt64 {
@@ -842,7 +837,7 @@ public func capturesMediaWriterDuration(_ handle: UnsafeMutableRawPointer) -> UI
 
 @_cdecl("captures_media_writer_dropped_frames")
 public func capturesMediaWriterDroppedFrames(_ handle: UnsafeMutableRawPointer) -> UInt64 {
-    Unmanaged<CapturesMediaWriter>.fromOpaque(handle).takeUnretainedValue().droppedFrameCount
+    Unmanaged<CapturesMediaWriter>.fromOpaque(handle).takeUnretainedValue().droppedFrames
 }
 
 @_cdecl("captures_media_writer_error")

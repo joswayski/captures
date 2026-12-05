@@ -65,24 +65,44 @@ pub async fn preview(State(state): State<ApiState>) -> Response {
         .timeout(Duration::from_secs(5))
         .send()
         .await;
-    if let Ok(response) = fetched
+    if let Ok(mut response) = fetched
         && response.status().is_success()
-        && let Ok(bytes) = response.bytes().await
-        && bytes.len() <= 256 * 1024
-        && let Ok(value) = serde_json::from_slice::<Value>(&bytes)
-        && value
-            .get("version")
-            .and_then(Value::as_str)
-            .is_some_and(|v| !v.trim().is_empty())
-        && value.get("platforms").is_some_and(Value::is_object)
+        && response
+            .content_length()
+            .is_none_or(|len| len <= 256 * 1024)
     {
-        let text = String::from_utf8_lossy(&bytes).into_owned();
-        *state.manifest.lock().await = Some(CachedManifest {
-            text: text.clone(),
-            fetched: SystemTime::now(),
-            expires: Instant::now() + Duration::from_secs(60),
-        });
-        return manifest_response(text, 0);
+        const MAX_MANIFEST_BYTES: usize = 256 * 1024;
+        let mut bytes = Vec::with_capacity(
+            response
+                .content_length()
+                .and_then(|len| usize::try_from(len).ok())
+                .unwrap_or(4096)
+                .min(MAX_MANIFEST_BYTES),
+        );
+        let mut within_limit = true;
+        while let Ok(Some(chunk)) = response.chunk().await {
+            if bytes.len() + chunk.len() > MAX_MANIFEST_BYTES {
+                within_limit = false;
+                break;
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        if within_limit
+            && let Ok(value) = serde_json::from_slice::<Value>(&bytes)
+            && value
+                .get("version")
+                .and_then(Value::as_str)
+                .is_some_and(|v| !v.trim().is_empty())
+            && value.get("platforms").is_some_and(Value::is_object)
+        {
+            let text = String::from_utf8_lossy(&bytes).into_owned();
+            *state.manifest.lock().await = Some(CachedManifest {
+                text: text.clone(),
+                fetched: SystemTime::now(),
+                expires: Instant::now() + Duration::from_secs(60),
+            });
+            return manifest_response(text, 0);
+        }
     }
     cached_manifest(&state, true).await.unwrap_or_else(|| {
         api_json(
@@ -168,8 +188,9 @@ pub async fn feedback(State(state): State<ApiState>, headers: HeaderMap, body: B
         .filter(|v| !v.is_empty())
         .unwrap_or("unknown")
         .to_owned();
+    let now = Instant::now();
     let mut limits = state.feedback_clients.lock().await;
-    limits.retain(|_, time| time.elapsed() < Duration::from_secs(60));
+    limits.retain(|_, time| now.saturating_duration_since(*time) < Duration::from_secs(60));
     if limits.contains_key(&client) {
         return api_json(
             StatusCode::TOO_MANY_REQUESTS,
@@ -185,7 +206,7 @@ pub async fn feedback(State(state): State<ApiState>, headers: HeaderMap, body: B
     {
         limits.remove(&oldest);
     }
-    limits.insert(client.clone(), Instant::now());
+    limits.insert(client.clone(), now);
     drop(limits);
     let result = state
         .client
