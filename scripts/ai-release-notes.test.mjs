@@ -334,13 +334,15 @@ test("OpenRouter writes the notes when Gemini fails or answers invalidly", async
       cwd: f.cwd,
       env: { ...env, OPENROUTER_API_KEY: "router-key" },
       fetch: async (url, options) => {
-        requests.push(JSON.parse(options.body));
+        const body = JSON.parse(options.body);
+        requests.push(body);
         if (!url.startsWith("https://openrouter.ai/")) return gemini();
         assert.equal(url, "https://openrouter.ai/api/v1/chat/completions");
         assert.equal(options.headers.Authorization, "Bearer router-key");
-        const [geminiRequest, request] = requests;
-        assert.equal(request.model, "meta/muse-spark-1.3");
-        assert.equal(request.messages[1].content, geminiRequest.contents[0].parts[0].text);
+        assert.equal(body.messages[1].content, requests[0].contents[0].parts[0].text);
+        if (body.model === "particle-ai/particle-1:free")
+          return new Response("gone", { status: 404 });
+        assert.equal(body.model, "nvidia/nemotron-3.5-super-vl:free");
         const content = JSON.stringify({ highlights: [highlight(after)] });
         return Response.json({ choices: [{ finish_reason: "stop", message: { content } }] });
       },
@@ -350,6 +352,51 @@ test("OpenRouter writes the notes when Gemini fails or answers invalidly", async
       notes,
       "## What's Changed\n* Keep your capture handy — You can reopen your last screenshot.\n",
     );
-    assert.equal(requests.length, 2);
+    assert.deepEqual(
+      requests.slice(1).map(({ model }) => model),
+      ["particle-ai/particle-1:free", "nvidia/nemotron-3.5-super-vl:free"],
+    );
+  }
+});
+
+test("OpenRouter override accepts :free model lists and rejects invalid IDs", async () => {
+  const f = fixture();
+  const after = f.commit({ "crates/core/src/lib.rs": "capture" }, "Improve capture");
+  const seen = [];
+  const notes = await aiReleaseNotes(f.base, after, fallback, {
+    cwd: f.cwd,
+    env: {
+      OPENROUTER_API_KEY: "router-key",
+      OPENROUTER_MODEL: " vendor/first:free , openrouter/free ",
+    },
+    fetch: async (_url, options) => {
+      const { model } = JSON.parse(options.body);
+      seen.push(model);
+      const item =
+        seen.length === 1 ? { ...highlight(after), commits: [f.base] } : highlight(after);
+      return Response.json({
+        choices: [
+          { finish_reason: "stop", message: { content: JSON.stringify({ highlights: [item] }) } },
+        ],
+      });
+    },
+    warn: () => assert.fail("the second override model answered"),
+  });
+  assert.deepEqual(seen, ["vendor/first:free", "openrouter/free"]);
+  assert.match(notes, /Keep your capture handy/u);
+
+  for (const bad of ["bad model", "vendor/first:free,", "vendor/model:bad suffix"]) {
+    let calls = 0;
+    const result = await aiReleaseNotes(f.base, after, fallback, {
+      cwd: f.cwd,
+      env: { OPENROUTER_API_KEY: "router-key", OPENROUTER_MODEL: bad },
+      fetch: async () => {
+        calls++;
+        throw new Error("unexpected request");
+      },
+      warn: () => {},
+    });
+    assert.equal(result, fallback, bad);
+    assert.equal(calls, 0, bad);
   }
 });

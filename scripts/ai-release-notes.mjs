@@ -282,11 +282,27 @@ async function askGemini(source, env, fetch) {
   return JSON.parse(texts.join(""));
 }
 
-/** The fallback writer, used when Gemini fails or answers invalidly. */
-async function askOpenRouter(source, env, fetch) {
-  const model = env.OPENROUTER_MODEL || "meta/muse-spark-1.3";
-  if (!/^[a-z0-9][a-z0-9._-]{0,63}\/[a-z0-9][a-z0-9._-]{0,63}$/u.test(model))
+const DEFAULT_OPENROUTER_MODELS = [
+  "particle-ai/particle-1:free",
+  "nvidia/nemotron-3.5-super-vl:free",
+  "baidu/ernie-5.5-flash-preview:free",
+  "openrouter/free",
+];
+const OPENROUTER_MODEL_ID =
+  /^[a-z0-9][a-z0-9._-]{0,63}\/[a-z0-9][a-z0-9._-]{0,63}(?::[a-z0-9._-]{1,32})?$/u;
+
+function openRouterModels(env) {
+  const raw = (env.OPENROUTER_MODEL || "").trim();
+  if (!raw) return DEFAULT_OPENROUTER_MODELS;
+  const models = raw.split(",").map((model) => model.trim());
+  if (!models.every((model) => OPENROUTER_MODEL_ID.test(model)))
     throw new Error("invalid fallback model");
+  return models;
+}
+
+/** One OpenRouter fallback attempt, used when Gemini fails or answers invalidly. */
+async function askOpenRouter(source, env, fetch, model) {
+  if (!OPENROUTER_MODEL_ID.test(model)) throw new Error("invalid fallback model");
   // The same system prompt and budgeted evidence Gemini receives.
   const gemini = JSON.parse(requestBody(source, { ...env, GEMINI_THINKING_LEVEL: "" }));
   const body = JSON.stringify({
@@ -319,20 +335,24 @@ async function askOpenRouter(source, env, fetch) {
   return JSON.parse(choice.message.content);
 }
 
-/** Gemini's validated answer, else the OpenRouter fallback's when its key is set. */
+/** Gemini's validated answer, else the OpenRouter fallbacks when OPENROUTER_API_KEY is set. */
 async function ask(source, env, fetch) {
-  const writers = [
-    ...(env.GEMINI_API_KEY ? [askGemini] : []),
-    ...(env.OPENROUTER_API_KEY ? [askOpenRouter] : []),
-  ];
-  for (const [index, writer] of writers.entries()) {
+  if (env.GEMINI_API_KEY) {
     try {
-      return render(await writer(source, env, fetch), source);
+      return render(await askGemini(source, env, fetch), source);
     } catch (error) {
-      if (index === writers.length - 1) throw error;
+      if (!env.OPENROUTER_API_KEY) throw error;
     }
   }
-  throw new Error("missing key");
+  if (!env.OPENROUTER_API_KEY) throw new Error("missing key");
+  const models = openRouterModels(env);
+  for (const [index, model] of models.entries()) {
+    try {
+      return render(await askOpenRouter(source, env, fetch, model), source);
+    } catch (error) {
+      if (index === models.length - 1) throw error;
+    }
+  }
 }
 
 function render(result, source) {
