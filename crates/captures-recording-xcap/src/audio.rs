@@ -33,6 +33,7 @@ const AUDIO_DRAIN_INTERVAL: Duration = Duration::from_millis(20);
 const AUDIO_WRITER_BUFFER_BYTES: usize = 64 * 1024;
 
 type Writer = hound::WavWriter<BufWriter<File>>;
+#[cfg(target_os = "linux")]
 pub(crate) type WriterHandle = Arc<Mutex<Option<Writer>>>;
 
 pub struct AudioSegmentInfo {
@@ -669,6 +670,7 @@ pub(crate) fn set_failure(failure: &Arc<Mutex<Option<String>>>, message: String)
     }
 }
 
+#[cfg(target_os = "linux")]
 pub(crate) fn finalize_writer(writer: &WriterHandle) -> XcapRecordingResult<()> {
     let writer = writer
         .lock()
