@@ -1982,6 +1982,11 @@ final class ScreenshotEditorController: NSObject, NSWindowDelegate, NSTableViewD
     private var drawingFillColorLabel: NSTextField!
     /// Shipping's drawing Size (stroke width, 2–40 px) and Opacity sliders.
     private var drawingStrokeWidth: EditorMarkedSlider!
+    private var drawingNonArrowStrokeWidth: Double = 8
+    private var drawingArrowStrokeWidth: Double = 14
+    private var currentDrawingStrokeWidth: Double {
+        drawShape == .arrow ? drawingArrowStrokeWidth : drawingNonArrowStrokeWidth
+    }
     private var drawingOpacity: EditorMarkedSlider!
     /// Shipping `.screenshot-shape-picker` for the grouped shape tools.
     private(set) var shapePicker: EditorShapePicker!
@@ -3893,7 +3898,15 @@ final class ScreenshotEditorController: NSObject, NSWindowDelegate, NSTableViewD
             accessibilityLabel: "New drawing stroke width", range: EditorAnnotationControls.strokeWidthRange,
             value: 8, marks: []) { "\(Int($0)) px" }
         strokeWidth.frame.size = NSSize(width: width, height: EditorMarkedSlider.plainHeight)
-        strokeWidth.changed = { [weak self] _ in self?.updateDrawingPreviewStyle() }
+        strokeWidth.changed = { [weak self] value in
+            guard let self else { return }
+            if self.drawShape == .arrow {
+                self.drawingArrowStrokeWidth = value
+            } else {
+                self.drawingNonArrowStrokeWidth = value
+            }
+            self.updateDrawingPreviewStyle()
+        }
         content.addSubview(strokeWidth); drawingStrokeWidth = strokeWidth
         let opacity = EditorMarkedSlider(tokens: tokens, title: "Opacity",
             accessibilityLabel: "New drawing opacity", range: 0...100, value: 100, marks: []) { "\(Int($0))%" }
@@ -3918,7 +3931,9 @@ final class ScreenshotEditorController: NSObject, NSWindowDelegate, NSTableViewD
         drawingDefaultsArtifactID = snapshot.artifactID
         drawingStrokeColor?.selectedHex = style.color
         drawingFillColor?.selectedHex = style.fill ?? style.color
-        drawingStrokeWidth?.value = style.strokeWidth
+        drawingNonArrowStrokeWidth = style.strokeWidth
+        drawingArrowStrokeWidth = snapshot.initialArrowStrokeWidth ?? 14
+        drawingStrokeWidth?.value = currentDrawingStrokeWidth
         drawingOpacity?.value = 100
         drawingStroke.state = style.strokeEnabled ? .on : .off
         drawingFill.state = style.fill == nil ? .off : .on
@@ -5099,6 +5114,8 @@ final class ScreenshotEditorController: NSObject, NSWindowDelegate, NSTableViewD
             view.frame.origin.y = base + shift
         }
         if brush { drawToolPreview.frame.origin.y = Self.drawPreviewTop }
+        drawingStrokeWidth?.value = currentDrawingStrokeWidth
+        drawOverlay.annotationStrokeWidth = CGFloat(currentDrawingStrokeWidth)
         let defaultsBottom = layoutDrawingDefaults(drawing: creatingDrawing, text: creatingText)
         refreshDrawToolPreview()
         if shape != .wand { hideWandLoupe() }
@@ -6063,7 +6080,7 @@ final class ScreenshotEditorController: NSObject, NSWindowDelegate, NSTableViewD
             return nil
         }
         // The Size slider only produces whole numbers from 2 to 40.
-        let width = drawingStrokeWidth?.value ?? 8
+        let width = shape == .arrow ? drawingArrowStrokeWidth : drawingNonArrowStrokeWidth
         let closed = [.rectangle, .ellipse, .triangle, .diamond, .star].contains(shape)
         var fill: Any = NSNull()
         if closed && drawingFill.state == .on {

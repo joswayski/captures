@@ -5684,6 +5684,43 @@ final class ScreenshotEditorTests: XCTestCase {
         try render(controller.root, name: "screenshot-editor-new-drawing-shadow-compact-light")
     }
 
+    func testArrowDefaultsToFourteenPixelsIndependentlyOfShapes() throws {
+        _ = NSApplication.shared
+        let worker = FakeEditorWorker(snapshot: snapshot(id: "arrow-defaults"))
+        let controller = ScreenshotEditorController(tokens: Tokens.variants["dark-mustard"]!, worker: worker)
+        defer { controller.window.orderOut(nil) }
+        controller.present(artifact: artifact(id: "arrow-defaults"), historyRoot: "/native/History")
+        controller.window.setContentSize(NSSize(width: 1000, height: 1000))
+        controller.root.layoutSubtreeIfNeeded()
+        try showDraw(in: controller.root)
+
+        let size = try rangeSlider("New drawing stroke width", in: controller.root)
+        XCTAssertEqual(size.value, 8, "closed shapes keep the 8 px default stroke width")
+
+        controller.selectDrawTool(.arrow)
+        XCTAssertEqual(size.value, 14, "Arrow starts at a 14 px default stroke width")
+        XCTAssertEqual(size.readout.stringValue, "14 px")
+        XCTAssertEqual(controller.drawOverlay.annotationStrokeWidth, 14)
+
+        let overlay = controller.drawOverlay
+        let imageRect = overlay.presentedImageRect
+        let start = NSPoint(x: imageRect.minX + imageRect.width * 0.2,
+                            y: imageRect.minY + imageRect.height * 0.2)
+        let end = NSPoint(x: imageRect.minX + imageRect.width * 0.7,
+                          y: imageRect.minY + imageRect.height * 0.6)
+        overlay.begin(at: start); overlay.drag(to: end); overlay.end(at: end)
+        let arrowRequest = try XCTUnwrap(worker.requests.last)
+        XCTAssertEqual(arrowRequest["operation"] as? String, "create_open_shape")
+        XCTAssertEqual(arrowRequest["shape"] as? String, "arrow")
+        XCTAssertEqual((arrowRequest["style"] as? [String: Any])?["strokeWidth"] as? Double, 14)
+
+        try slide("New drawing stroke width", to: 20, in: controller.root)
+        controller.selectDrawTool(.rectangle)
+        XCTAssertEqual(size.value, 8, "changing Arrow stroke width leaves shapes at 8 px")
+        controller.selectDrawTool(.arrow)
+        XCTAssertEqual(size.value, 20, "Arrow remembers its own stroke width across tool switches")
+    }
+
     func testDrawingShadowDefaultsComeFromRustWithoutFreezingToInitialWidth() throws {
         let narrow = try NativeDrawingStyle.defaultShadow(strokeWidth: 2)
         XCTAssertEqual(narrow.blur, 6); XCTAssertEqual(narrow.offsetY, 2)
@@ -6080,6 +6117,7 @@ final class ScreenshotEditorTests: XCTestCase {
             "initial_annotation_style": ["color": "#123456", "fill": "#abcdef",
                                            "strokeWidth": 13.0, "strokeEnabled": true,
                                            "dropShadow": false],
+            "initial_arrow_stroke_width": 14.0,
             "selection_outlines": ["rotated": [
                 ["x": 12, "y": 4], ["x": 26, "y": 18], ["x": 12, "y": 32], ["x": -2, "y": 18],
             ]],
@@ -6091,6 +6129,7 @@ final class ScreenshotEditorTests: XCTestCase {
                        NativeDrawingStyle(["color": "#123456", "fill": "#abcdef",
                                            "strokeWidth": 13.0, "strokeEnabled": true,
                                            "dropShadow": false]))
+        XCTAssertEqual(parsed.initialArrowStrokeWidth, 14.0)
         XCTAssertEqual(parsed.layers[0].selectionOutline,
                        [CGPoint(x: 12, y: 4), CGPoint(x: 26, y: 18),
                         CGPoint(x: 12, y: 32), CGPoint(x: -2, y: 18)])

@@ -639,6 +639,9 @@ impl ElementStyle {
     }
 }
 
+/// Default stroke width for newly drawn arrows (thicker than shapes/lines/pen).
+pub const DEFAULT_ARROW_STROKE_WIDTH: f64 = 14.;
+
 impl Default for ElementStyle {
     fn default() -> Self {
         Self {

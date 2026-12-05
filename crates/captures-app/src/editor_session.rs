@@ -379,6 +379,8 @@ pub struct Snapshot<'a> {
     /// Initial local drawing controls, not document or draft state. Hosts adopt
     /// these once; selection, undo and later snapshots retain the user's choices.
     pub initial_annotation_style: ElementStyle,
+    /// Initial stroke width for the Arrow tool, kept separate from shapes/lines/pen.
+    pub initial_arrow_stroke_width: f64,
     /// Present while a host-owned inline input is active. Hosts must use this
     /// lifecycle marker rather than committed history or unsaved flags.
     pub active_text_input: Option<ActiveTextInput<'a>>,
@@ -1137,6 +1139,7 @@ impl EditorSession {
             original_export_path: self.original_export_path.as_deref(),
             initial_text_size: self.initial_text_size,
             initial_annotation_style: ElementStyle::default(),
+            initial_arrow_stroke_width: crate::editor::DEFAULT_ARROW_STROKE_WIDTH,
             active_text_input: self.text_input.as_ref().map(|input| ActiveTextInput {
                 input_id: &input.input_id,
                 layer_id: &input.layer_id,

@@ -564,11 +564,22 @@ impl Values {
 }
 
 /// Window-local new-tool defaults (shipping `defaultStyle` and
-/// `defaultOpacity`).
+/// `defaultOpacity`), with a thicker default stroke width for Arrow.
 #[derive(Clone, Debug)]
 pub struct Defaults {
     pub style: ElementStyle,
+    pub arrow_stroke_width: f64,
     pub opacity: f64,
+}
+
+impl Defaults {
+    pub fn style_for(&self, tool: &str) -> ElementStyle {
+        let mut style = self.style.clone();
+        if tool == "a" {
+            style.stroke_width = self.arrow_stroke_width;
+        }
+        style
+    }
 }
 
 /// One change from a control.
@@ -751,8 +762,9 @@ impl Editor {
             }
             Section::Defaults => {
                 let d = self.defaults.as_ref()?;
+                let style = d.style_for(self.tool);
                 Some(Values::from_style(
-                    &d.style,
+                    &style,
                     closed_kind(self.tool).is_some(),
                     d.opacity,
                 ))
@@ -1625,13 +1637,14 @@ impl Editor {
                 let Some(d) = self.defaults.as_mut() else {
                     return;
                 };
+                let active_shadow = d.style_for(self.tool).resolved_drop_shadow_style();
                 let s = &mut d.style;
                 match change.clone() {
                     Change::Color(Field::Stroke, color) => s.color = color,
                     Change::Color(Field::Fill, color) => s.fill = Some(color),
                     Change::Color(Field::Shadow, color) => {
                         s.drop_shadow = Some(true);
-                        let mut shadow = s.resolved_drop_shadow_style();
+                        let mut shadow = active_shadow;
                         shadow.color = color;
                         s.drop_shadow_style = Some(shadow);
                     }
@@ -1644,7 +1657,7 @@ impl Editor {
                     | Change::Color(Field::Text | Field::Plate | Field::Canvas, _) => {}
                     Change::Offset(x_axis, value) => {
                         s.drop_shadow = Some(true);
-                        let mut shadow = s.resolved_drop_shadow_style();
+                        let mut shadow = active_shadow;
                         if x_axis {
                             shadow.offset_x = value;
                         } else {
@@ -1652,12 +1665,18 @@ impl Editor {
                         }
                         s.drop_shadow_style = Some(shadow);
                     }
-                    Change::Range(Range::Width, value) => s.stroke_width = value,
+                    Change::Range(Range::Width, value) => {
+                        if self.tool == "a" {
+                            d.arrow_stroke_width = value;
+                        } else {
+                            s.stroke_width = value;
+                        }
+                    }
                     Change::Range(Range::Opacity, value) => d.opacity = value,
                     Change::Range(range, _) if eraser_range(range) || range == Range::Curve => {}
                     Change::Range(range, value) => {
                         s.drop_shadow = Some(true);
-                        let mut shadow = s.resolved_drop_shadow_style();
+                        let mut shadow = active_shadow;
                         if range == Range::ShadowOpacity {
                             shadow.opacity = value;
                         } else {

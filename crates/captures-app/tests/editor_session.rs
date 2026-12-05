@@ -934,9 +934,11 @@ fn initial_annotation_controls_match_shipping_without_following_document_edits()
         "color": "#ff3b5c", "fill": "#ff3b5c", "strokeWidth": 8.0,
         "strokeEnabled": false, "dropShadow": false,
     });
+    let snapshot = serde_json::to_value(editor.snapshot()).unwrap();
+    assert_eq!(snapshot["initial_annotation_style"], expected);
     assert_eq!(
-        serde_json::to_value(editor.snapshot()).unwrap()["initial_annotation_style"],
-        expected
+        snapshot["initial_arrow_stroke_width"],
+        captures_app::editor::DEFAULT_ARROW_STROKE_WIDTH
     );
     editor
         .execute(Request::CreateClosedShape {
@@ -955,9 +957,11 @@ fn initial_annotation_controls_match_shipping_without_following_document_edits()
             },
         })
         .unwrap();
+    let snapshot = serde_json::to_value(editor.snapshot()).unwrap();
+    assert_eq!(snapshot["initial_annotation_style"], expected);
     assert_eq!(
-        serde_json::to_value(editor.snapshot()).unwrap()["initial_annotation_style"],
-        expected
+        snapshot["initial_arrow_stroke_width"],
+        captures_app::editor::DEFAULT_ARROW_STROKE_WIDTH
     );
 }
 

@@ -510,6 +510,7 @@ struct NativeEditorSnapshot: Equatable {
     let originalExportPath: String?
     let initialTextSize: Double
     let initialAnnotationStyle: NativeDrawingStyle?
+    let initialArrowStrokeWidth: Double?
     let width: Double
     let height: Double
     let background: String?
@@ -607,6 +608,14 @@ struct NativeEditorSnapshot: Equatable {
             initialAnnotationStyle = nil
         } else {
             return nil
+        }
+        if let width = value["initial_arrow_stroke_width"] {
+            guard let parsed = width as? NSNumber, !(width is Bool), parsed.doubleValue.isFinite else {
+                return nil
+            }
+            initialArrowStrokeWidth = parsed.doubleValue
+        } else {
+            initialArrowStrokeWidth = nil
         }
         self.width = width.doubleValue; self.height = height.doubleValue
         self.background = document["background"] as? String

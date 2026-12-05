@@ -81,6 +81,7 @@ struct Presented {
     can_merge_visible: bool,
     can_flatten: bool,
     style: ElementStyle,
+    arrow_stroke_width: f64,
     has_draft: bool,
     source: Option<ExportSource>,
     initial_text_size: f64,
@@ -219,6 +220,7 @@ fn present(session: &mut EditorSession, artifact_id: &str) -> Presented {
         can_merge_visible: snapshot.can_merge_visible,
         can_flatten: snapshot.can_flatten,
         style: snapshot.initial_annotation_style.clone(),
+        arrow_stroke_width: snapshot.initial_arrow_stroke_width,
         has_draft: snapshot.has_draft,
         initial_text_size: snapshot.initial_text_size,
         font_families: snapshot.font_families.cloned().unwrap_or_default(),
@@ -2310,6 +2312,9 @@ impl State {
                     let defaults = &self.properties.inspector.defaults.values;
                     defaults.text_size.set(presented.initial_text_size.round());
                     *defaults.style.borrow_mut() = presented.style.clone();
+                    defaults
+                        .arrow_stroke_width
+                        .set(presented.arrow_stroke_width);
                     w.banner.set_visible(presented.has_draft);
                     *self.target.borrow_mut() = Some(ExportTarget::new(
                         presented.source.clone(),
@@ -4229,7 +4234,11 @@ impl State {
     /// The new shape or stroke being drawn, as its commit would create it.
     fn drawing_request(&self, gesture: &Gesture) -> Option<Request> {
         let defaults = &self.properties.inspector.defaults.values;
-        let style = defaults.style.borrow().clone();
+        let tool = match gesture {
+            Gesture::Shape { tool, .. } => tool.as_str(),
+            _ => "",
+        };
+        let style = defaults.style_for(tool);
         let opacity = defaults.opacity.get();
         match gesture {
             Gesture::Freehand(points) if points.len() >= 2 => Some(Request::CreateFreehandPath {

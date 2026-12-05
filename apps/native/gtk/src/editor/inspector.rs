@@ -8,8 +8,8 @@ use std::collections::BTreeMap;
 use std::rc::Rc;
 
 use captures_app::editor::{
-    AnnotationStylePatch, Element, ElementStyle, LayerEdit, OptionalNullable, ShapeElement,
-    TextElement,
+    AnnotationStylePatch, DropShadowStyle, Element, ElementStyle, LayerEdit, OptionalNullable,
+    ShapeElement, TextElement,
 };
 use captures_app::editor_canvas::{self, CurveEdit};
 use captures_app::editor_chrome::{colors, text_format};
@@ -755,9 +755,20 @@ impl Inspector {
 /// `defaultFontSize`, `defaultTextStyle`): window-local, never in history.
 pub(super) struct Defaults {
     pub(super) style: RefCell<ElementStyle>,
+    pub(super) arrow_stroke_width: Cell<f64>,
     pub(super) opacity: Cell<f64>,
     pub(super) text_size: Cell<f64>,
     pub(super) text_preset: RefCell<String>,
+}
+
+impl Defaults {
+    pub(super) fn style_for(&self, tool: &str) -> ElementStyle {
+        let mut style = self.style.borrow().clone();
+        if tool == "a" {
+            style.stroke_width = self.arrow_stroke_width.get();
+        }
+        style
+    }
 }
 
 fn closed_tool(tool: &str) -> bool {
@@ -769,11 +780,15 @@ fn closed_tool(tool: &str) -> bool {
 
 /// Apply a shadow change to a local style, as the session does for layers:
 /// any style value turns the shadow on over the resolved defaults.
-fn apply_shadow(style: &mut ElementStyle, change: ShadowEdit) {
+fn apply_shadow(style: &mut ElementStyle, change: ShadowEdit, fallback: DropShadowStyle) {
     match change {
         ShadowEdit::Enabled(on) => style.drop_shadow = Some(on),
         ShadowEdit::Style { patch, .. } => {
-            let mut shadow = style.resolved_drop_shadow_style();
+            let mut shadow = if style.drop_shadow_style.is_some() {
+                style.resolved_drop_shadow_style()
+            } else {
+                fallback
+            };
             if let Some(color) = patch.color {
                 shadow.color = color;
             }
@@ -823,6 +838,7 @@ impl DefaultsSection {
     pub(super) fn new(tokens: &LiveTokens) -> Rc<Self> {
         let values = Rc::new(Defaults {
             style: RefCell::new(ElementStyle::default()),
+            arrow_stroke_width: Cell::new(captures_app::editor::DEFAULT_ARROW_STROKE_WIDTH),
             opacity: Cell::new(100.),
             text_size: Cell::new(48.),
             text_preset: RefCell::new("rounded-box".into()),
@@ -901,9 +917,17 @@ impl DefaultsSection {
         });
         {
             let update = update.clone();
+            let tool = tool.clone();
             width.scale.connect_value_changed(move |scale| {
                 let value = scale.value().round();
-                update(&|d| d.style.borrow_mut().stroke_width = value);
+                let is_arrow = *tool.borrow() == "a";
+                update(&|d| {
+                    if is_arrow {
+                        d.arrow_stroke_width.set(value);
+                    } else {
+                        d.style.borrow_mut().stroke_width = value;
+                    }
+                });
             });
         }
         stroke.append(&width.root);
@@ -967,11 +991,19 @@ impl DefaultsSection {
 
         let shadow = {
             let update = update.clone();
+            let tool = tool.clone();
             DropShadow::new(tokens, move |change| {
                 let change = RefCell::new(Some(change));
+                let active_tool = tool.borrow().clone();
                 update(&|d| {
                     if let Some(change) = change.borrow_mut().take() {
-                        apply_shadow(&mut d.style.borrow_mut(), change);
+                        let fallback = if active_tool == "t" {
+                            editor_text::new_text_shadow_style(&d.style.borrow(), d.text_size.get())
+                                .resolved_drop_shadow_style()
+                        } else {
+                            d.style_for(&active_tool).resolved_drop_shadow_style()
+                        };
+                        apply_shadow(&mut d.style.borrow_mut(), change, fallback);
                     }
                 });
             })
@@ -1024,7 +1056,7 @@ impl DefaultsSection {
             .iter()
             .any(|item| item.key == tool);
         let values = &self.values;
-        let style = values.style.borrow().clone();
+        let style = values.style_for(&tool);
         self.syncing.set(true);
         self.picker.set_visible(grouped);
         for (key, button) in &self.shapes {
@@ -1064,5 +1096,29 @@ impl DefaultsSection {
             false,
         );
         self.syncing.set(false);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn arrow_uses_its_own_default_stroke_width() {
+        let defaults = Defaults {
+            style: RefCell::new(ElementStyle::default()),
+            arrow_stroke_width: Cell::new(captures_app::editor::DEFAULT_ARROW_STROKE_WIDTH),
+            opacity: Cell::new(100.),
+            text_size: Cell::new(48.),
+            text_preset: RefCell::new("rounded-box".into()),
+        };
+        assert_eq!(defaults.style_for("rectangle").stroke_width, 8.);
+        assert_eq!(defaults.style_for("line").stroke_width, 8.);
+        assert_eq!(defaults.style_for("p").stroke_width, 8.);
+        assert_eq!(defaults.style_for("a").stroke_width, 14.);
+
+        defaults.arrow_stroke_width.set(20.);
+        assert_eq!(defaults.style_for("a").stroke_width, 20.);
+        assert_eq!(defaults.style_for("rectangle").stroke_width, 8.);
     }
 }

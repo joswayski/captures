@@ -486,6 +486,7 @@ pub struct Presented {
     pub can_undo: bool,
     pub can_redo: bool,
     pub style: ElementStyle,
+    pub arrow_stroke_width: f64,
     pub has_draft: bool,
     /// Shipping `canTrimEdges`.
     pub can_trim: bool,
@@ -1147,6 +1148,7 @@ fn present(session: &mut EditorSession, artifact_id: &str, published: &mut Publi
         can_undo: snapshot.can_undo,
         can_redo: snapshot.can_redo,
         style: snapshot.initial_annotation_style.clone(),
+        arrow_stroke_width: snapshot.initial_arrow_stroke_width,
         has_draft: snapshot.has_draft,
         can_trim: snapshot.can_trim,
         trim_preview: snapshot.trim_preview.clone(),
@@ -2267,8 +2269,9 @@ impl Editor {
     pub fn select_tool(&mut self, key: &'static str) {
         if let Some(i) = SHAPE_TOOLS.iter().position(|s| s.key == key) {
             self.last_shape = i;
-            let base = self.layered(Target::Tool(shapes_index())).base;
-            self.nodes[base].dirty = true;
+            let shapes = self.layered(Target::Tool(shapes_index()));
+            self.nodes[shapes.base].dirty = true;
+            self.nodes[shapes.lit].dirty = true;
         }
         if key == self.tool {
             return;
@@ -2283,13 +2286,15 @@ impl Editor {
             self.crop = None;
         }
         for i in 0..RAIL_TOOLS.len() {
-            let base = self.layered(Target::Tool(i)).base;
-            self.nodes[base].dirty = true;
+            let tool = self.layered(Target::Tool(i));
+            self.nodes[tool.base].dirty = true;
+            self.nodes[tool.lit].dirty = true;
             self.events.push(Event::Toggled(Target::Tool(i)));
         }
         for i in 0..SHAPE_TOOLS.len() {
-            let base = self.layered(Target::Shape(i)).base;
-            self.nodes[base].dirty = true;
+            let shape = self.layered(Target::Shape(i));
+            self.nodes[shape.base].dirty = true;
+            self.nodes[shape.lit].dirty = true;
         }
         self.range_drag = None;
         // `.screenshot-properties` stays mounted, so like its `scrollTop`
@@ -2614,6 +2619,7 @@ impl Editor {
                 if self.defaults.is_none() {
                     self.defaults = Some(props::Defaults {
                         style: presented.style.clone(),
+                        arrow_stroke_width: presented.arrow_stroke_width,
                         opacity: 100.,
                     });
                 }
@@ -3092,11 +3098,21 @@ impl Editor {
 
     /// The new shape or stroke being drawn, as its commit would create it.
     fn drawing_request(&self, gesture: &Gesture) -> Option<Request> {
+        let tool = match gesture {
+            Gesture::Shape { tool, .. } => *tool,
+            _ => "",
+        };
         let (style, opacity) = self
             .defaults
             .as_ref()
-            .map(|d| (d.style.clone(), d.opacity))
-            .unwrap_or_else(|| (ElementStyle::default(), 100.));
+            .map(|d| (d.style_for(tool), d.opacity))
+            .unwrap_or_else(|| {
+                let mut style = ElementStyle::default();
+                if tool == "a" {
+                    style.stroke_width = captures_app::editor::DEFAULT_ARROW_STROKE_WIDTH;
+                }
+                (style, 100.)
+            });
         match gesture {
             Gesture::Freehand(points) if points.len() >= 2 => Some(Request::CreateFreehandPath {
                 create: FreehandPathCreate {
@@ -3865,7 +3881,13 @@ impl Editor {
         for (target, layered) in self.controls.clone() {
             let enabled = self.enabled(target);
             let dragging = target == Target::Divider && self.divider_drag.is_some();
+            let active_skip_hover = match target {
+                Target::Tool(i) => self.tool_active(i),
+                Target::Shape(i) => i == self.last_shape,
+                _ => false,
+            };
             let lit = enabled
+                && !active_skip_hover
                 && (self.hover == Some(target)
                     || dragging
                     || (target == Target::Divider
@@ -5165,6 +5187,9 @@ impl Editor {
             }
             Target::Tool(i) => {
                 let active = self.tool_active(i);
+                if lit && active {
+                    return Ok(());
+                }
                 let ink = if active {
                     gfx::fill_round(dc, all, radius, c("theme-accent"))?;
                     c("theme-accent-ink")
@@ -5174,9 +5199,6 @@ impl Editor {
                 } else {
                     c("text-muted")
                 };
-                if lit && active {
-                    return Ok(());
-                }
                 let name = if i == shapes_index() && SHAPE_TOOLS.iter().any(|s| s.key == self.tool)
                 {
                     SHAPE_TOOLS[self.last_shape].icon
@@ -5204,6 +5226,9 @@ impl Editor {
             }
             Target::Shape(i) => {
                 let active = i == self.last_shape;
+                if lit && active {
+                    return Ok(());
+                }
                 let ink = if active {
                     gfx::fill_round(dc, all, r_md, c("theme-accent"))?;
                     c("theme-accent-ink")
@@ -5213,9 +5238,6 @@ impl Editor {
                 } else {
                     c("text-muted")
                 };
-                if lit && active {
-                    return Ok(());
-                }
                 icon(SHAPE_TOOLS[i].icon, 22., 1.75, ink)?;
             }
             Target::Divider => {
@@ -7286,7 +7308,10 @@ pub fn render_offscreen(
                 x: w * 0.7,
                 y: h * 0.3,
             };
-            let style = snapshot.initial_annotation_style.clone();
+            let mut style = snapshot.initial_annotation_style.clone();
+            if kind != "rect" {
+                style.stroke_width = snapshot.initial_arrow_stroke_width;
+            }
             let request = if kind == "rect" {
                 Request::CreateClosedShape {
                     create: ClosedShapeCreate {
@@ -8935,6 +8960,171 @@ mod tests {
         e.apply_export_choice(Ex::Quality, 0);
         e.prepare().unwrap();
         assert!(!e.compare_visible() && !e.exists(show));
+        drop(e);
+        let _ = std::fs::remove_dir_all(data);
+        unsafe { CoUninitialize() };
+    }
+
+    /// Arrow starts at 14 px while shapes/lines/pen keep 8 px, and editing one
+    /// tool's default stroke width does not overwrite the other's.
+    #[test]
+    fn arrow_defaults_to_fourteen_pixels_independently_of_shapes() {
+        use windows::Win32::System::Com::*;
+        unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok().unwrap() };
+        let data =
+            std::env::temp_dir().join(format!("captures-arrow-width-{}", std::process::id()));
+        let capture = captures_app::persist_screenshot(
+            &data.join("history"),
+            &RgbaImage::from_pixel(640, 360, Rgba([20, 50, 80, 255])),
+            CaptureMode::Region,
+        )
+        .unwrap();
+        let options = crate::parse(
+            [
+                "test".into(),
+                "--profile".into(),
+                data.to_string_lossy().into_owned(),
+                "--scene".into(),
+                "editor".into(),
+                "--artifact".into(),
+                capture.entry.id,
+            ]
+            .into_iter(),
+        )
+        .unwrap();
+        let tokens = crate::appearance::tokens(Some("dark"), &Default::default());
+        let mut e = render_offscreen(
+            &options,
+            Gfx::new(&tokens, false).unwrap(),
+            tokens,
+            (1280., 840.),
+        )
+        .unwrap();
+
+        e.select_tool("rectangle");
+        assert_eq!(e.values().unwrap().width, 8.);
+        let rect_req = e.drawing_request(&Gesture::Shape {
+            tool: "rectangle",
+            start: Point { x: 10., y: 10. },
+            end: Point { x: 100., y: 80. },
+        });
+        assert!(matches!(
+            rect_req,
+            Some(Request::CreateClosedShape { create }) if create.style.stroke_width == 8.
+        ));
+
+        e.select_tool("a");
+        assert_eq!(
+            e.values().unwrap().width,
+            captures_app::editor::DEFAULT_ARROW_STROKE_WIDTH
+        );
+        let arrow_req = e.drawing_request(&Gesture::Shape {
+            tool: "a",
+            start: Point { x: 10., y: 10. },
+            end: Point { x: 120., y: 80. },
+        });
+        assert!(matches!(
+            arrow_req,
+            Some(Request::CreateOpenShape { create })
+                if create.style.stroke_width == captures_app::editor::DEFAULT_ARROW_STROKE_WIDTH
+        ));
+
+        // Adjusting Arrow's stroke width leaves shapes at 8 px, and vice versa.
+        e.apply(props::Change::Range(props::Range::Width, 20.));
+        assert_eq!(e.values().unwrap().width, 20.);
+        e.select_tool("rectangle");
+        assert_eq!(e.values().unwrap().width, 8.);
+        e.apply(props::Change::Range(props::Range::Width, 5.));
+        assert_eq!(e.values().unwrap().width, 5.);
+        e.select_tool("a");
+        assert_eq!(e.values().unwrap().width, 20.);
+
+        drop(e);
+        let _ = std::fs::remove_dir_all(data);
+        unsafe { CoUninitialize() };
+    }
+
+    /// Selecting a grouped shape dirties both base and hover layers on the rail
+    /// and flyout and suppresses hover opacity while the active tool or shape
+    /// is hovered, preventing stale misaligned icons from showing over it.
+    #[test]
+    fn active_shapes_rail_and_flyout_suppress_stale_hover_layer() {
+        use windows::Win32::System::Com::*;
+        unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok().unwrap() };
+        let data =
+            std::env::temp_dir().join(format!("captures-shapes-hover-{}", std::process::id()));
+        let capture = captures_app::persist_screenshot(
+            &data.join("history"),
+            &RgbaImage::from_pixel(640, 360, Rgba([20, 50, 80, 255])),
+            CaptureMode::Region,
+        )
+        .unwrap();
+        let options = crate::parse(
+            [
+                "test".into(),
+                "--profile".into(),
+                data.to_string_lossy().into_owned(),
+                "--scene".into(),
+                "editor".into(),
+                "--artifact".into(),
+                capture.entry.id,
+            ]
+            .into_iter(),
+        )
+        .unwrap();
+        let tokens = crate::appearance::tokens(Some("dark"), &Default::default());
+        let mut e = render_offscreen(
+            &options,
+            Gfx::new(&tokens, false).unwrap(),
+            tokens,
+            (1280., 840.),
+        )
+        .unwrap();
+        let shapes_target = Target::Tool(shapes_index());
+        let ellipse_index = SHAPE_TOOLS
+            .iter()
+            .position(|s| s.key == "ellipse")
+            .expect("ellipse");
+        let ellipse_target = Target::Shape(ellipse_index);
+        let rect_target = Target::Shape(0);
+
+        // Hover Shapes while inactive: its hover layer lights up.
+        e.hover = Some(shapes_target);
+        e.refresh(false);
+        assert_eq!(e.nodes[e.layered(shapes_target).lit].opacity, 1.);
+
+        // Clear dirty flags as a commit would, then choose Ellipse.
+        for node in &mut e.nodes {
+            node.dirty = false;
+        }
+        e.select_tool("ellipse");
+        assert!(e.nodes[e.layered(shapes_target).base].dirty);
+        assert!(e.nodes[e.layered(shapes_target).lit].dirty);
+        assert!(e.nodes[e.layered(ellipse_target).base].dirty);
+        assert!(e.nodes[e.layered(ellipse_target).lit].dirty);
+        assert_eq!(
+            e.nodes[e.layered(shapes_target).lit].opacity,
+            0.,
+            "hovering the active Shapes rail button must not light its hover layer"
+        );
+
+        // Open the flyout and hover the already-selected Ellipse vs unselected Rectangle.
+        e.set_flyout(true);
+        e.hover = Some(ellipse_target);
+        e.refresh(false);
+        assert_eq!(
+            e.nodes[e.layered(ellipse_target).lit].opacity,
+            0.,
+            "hovering the active flyout shape must not light its hover layer"
+        );
+        e.hover = Some(rect_target);
+        e.refresh(false);
+        assert_eq!(
+            e.nodes[e.layered(rect_target).lit].opacity,
+            1.,
+            "hovering an unselected flyout shape still highlights it"
+        );
+
         drop(e);
         let _ = std::fs::remove_dir_all(data);
         unsafe { CoUninitialize() };
