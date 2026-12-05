@@ -21,8 +21,13 @@ use sqlx::{
 
 static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("./migrations");
 
+pub(crate) fn ensure_tls_provider() {
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+}
+
 #[tokio::main]
 async fn main() {
+    ensure_tls_provider();
     tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
         .init();
@@ -155,4 +160,21 @@ async fn shutdown() {
     }
     #[cfg(not(unix))]
     let _ = tokio::signal::ctrl_c().await;
+}
+
+#[cfg(test)]
+mod tls_tests {
+    use super::ensure_tls_provider;
+
+    #[test]
+    fn tls_provider_prefers_post_quantum_key_exchange() {
+        ensure_tls_provider();
+        let provider = rustls::crypto::CryptoProvider::get_default()
+            .expect("ensure_tls_provider must install a default rustls provider");
+        let first = provider
+            .kx_groups
+            .first()
+            .expect("provider must expose key exchange groups");
+        assert_eq!(first.name(), rustls::NamedGroup::X25519MLKEM768);
+    }
 }

@@ -245,6 +245,7 @@ pub struct SharingCoordinator<'a, V: Vault> {
 }
 impl<'a, V: Vault> SharingCoordinator<'a, V> {
     pub fn new(account: &'a mut AccountClient<V>, store: AssociationStore) -> Result<Self, Error> {
+        crate::ensure_tls_provider();
         let object_http = Client::builder()
             .timeout(Duration::from_secs(120))
             .redirect(Policy::none())

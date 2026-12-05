@@ -116,6 +116,7 @@ impl<V: Vault> AccountClient<V> {
         {
             return Err(Error::InvalidInput);
         }
+        ensure_tls_provider();
         let http = Client::builder()
             .timeout(Duration::from_secs(20))
             .redirect(Policy::none())
@@ -309,4 +310,25 @@ fn decode<T: for<'de> Deserialize<'de>>(response: Response, expected: u16) -> Re
         return Err(Error::MalformedResponse);
     }
     serde_json::from_slice(&bytes).map_err(|_| Error::MalformedResponse)
+}
+
+pub(crate) fn ensure_tls_provider() {
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+}
+
+#[cfg(test)]
+mod tls_tests {
+    use super::ensure_tls_provider;
+
+    #[test]
+    fn tls_provider_prefers_post_quantum_key_exchange() {
+        ensure_tls_provider();
+        let provider = rustls::crypto::CryptoProvider::get_default()
+            .expect("ensure_tls_provider must install a default rustls provider");
+        let first = provider
+            .kx_groups
+            .first()
+            .expect("provider must expose key exchange groups");
+        assert_eq!(first.name(), rustls::NamedGroup::X25519MLKEM768);
+    }
 }

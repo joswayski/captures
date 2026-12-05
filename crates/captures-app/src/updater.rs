@@ -601,7 +601,12 @@ fn installed_package(target: Target) -> Option<PathBuf> {
     Some(package.to_owned())
 }
 
+fn ensure_tls_provider() {
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+}
+
 fn http_client(redirect: Policy) -> Result<Client, Error> {
+    ensure_tls_provider();
     Client::builder()
         .connect_timeout(Duration::from_secs(10))
         .timeout(Duration::from_secs(60))
@@ -1326,5 +1331,17 @@ mod tests {
             install_failure_message("bad signature"),
             "Could not install the update: bad signature"
         );
+    }
+
+    #[test]
+    fn tls_provider_prefers_post_quantum_key_exchange() {
+        ensure_tls_provider();
+        let provider = rustls::crypto::CryptoProvider::get_default()
+            .expect("ensure_tls_provider must install a default rustls provider");
+        let first = provider
+            .kx_groups
+            .first()
+            .expect("provider must expose key exchange groups");
+        assert_eq!(first.name(), rustls::NamedGroup::X25519MLKEM768);
     }
 }

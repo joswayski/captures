@@ -36,6 +36,7 @@ struct CachedManifest {
 
 impl ApiState {
     pub fn new(webhook: Option<String>) -> Self {
+        crate::ensure_tls_provider();
         Self {
             client: reqwest::Client::new(),
             webhook,

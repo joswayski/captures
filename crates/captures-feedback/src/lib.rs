@@ -114,6 +114,7 @@ impl FeedbackClient {
         {
             return Err("Feedback requires HTTPS (HTTP is allowed only on loopback).".into());
         }
+        ensure_tls_provider();
         let client = Client::builder()
             .timeout(Duration::from_secs(20))
             .redirect(Policy::none())
@@ -182,6 +183,10 @@ impl FeedbackClient {
             status.as_u16()
         ))
     }
+}
+
+fn ensure_tls_provider() {
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 }
 
 #[cfg(test)]
@@ -372,5 +377,17 @@ mod tests {
         assert!(FeedbackClient::new("http://example.com/api/feedback").is_err());
         assert!(FeedbackClient::new("https://user:secret@example.com/api/feedback").is_err());
         assert!(FeedbackClient::new(DEFAULT_FEEDBACK_URL).is_ok()); // Constructs only; no request.
+    }
+
+    #[test]
+    fn tls_provider_prefers_post_quantum_key_exchange() {
+        ensure_tls_provider();
+        let provider = rustls::crypto::CryptoProvider::get_default()
+            .expect("ensure_tls_provider must install a default rustls provider");
+        let first = provider
+            .kx_groups
+            .first()
+            .expect("provider must expose key exchange groups");
+        assert_eq!(first.name(), rustls::NamedGroup::X25519MLKEM768);
     }
 }
