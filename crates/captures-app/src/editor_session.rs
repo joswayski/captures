@@ -2449,9 +2449,10 @@ impl EditorSession {
         Ok(frame)
     }
 
-    /// Incrementally render a layer transform or new drawing preview by
-    /// compositing only the changed element (and any layers above it that
-    /// intersect the dirty rect) onto a cached lower-layer composite.
+    /// Incrementally render a layer transform or new drawing preview: paint
+    /// the changed element onto a cached composite of the layers below it,
+    /// at canvas coordinates and canvas size, so every pixel is the one a
+    /// whole render gives. `None` means render the whole frame instead.
     fn preview_gesture_incremental(
         &mut self,
         document: &Document,
@@ -2479,8 +2480,35 @@ impl EditorSession {
         let (below, working, prev_rect, is_first) = match retained {
             Some(cache) => (cache.below, cache.pixels, cache.last_rect, false),
             None => {
+                // Continuing from the layers below is exact only when the
+                // whole render paints layer by layer onto an opaque
+                // full-canvas image, and that image is among those layers.
+                if !document.elements[..active_index]
+                    .iter()
+                    .any(|element| element.base().visible)
+                {
+                    return Ok(None);
+                }
+                let text = if has_visible_text(document) {
+                    match self.fonts.as_mut() {
+                        Some(fonts) => Some(fonts.renderer_and_families()?),
+                        None => return Ok(None),
+                    }
+                } else {
+                    None
+                };
+                if !crate::editor_render::paints_layer_by_layer(document, &self.assets, text)? {
+                    return Ok(None);
+                }
                 let (below, old_rect) = match layer_index {
-                    None => (self.frame.pixels.clone(), None),
+                    None => {
+                        // The committed frame is the layers below only when
+                        // the drawing was added above every committed layer.
+                        if document.elements[..active_index] != current.elements[..] {
+                            return Ok(None);
+                        }
+                        (self.frame.pixels.clone(), None)
+                    }
                     Some(index) => {
                         let old_element = &current.elements[index];
                         let Some(old_reach) = paint_reach(old_element, self.fonts.as_mut())? else {
@@ -2497,6 +2525,9 @@ impl EditorSession {
                         (below, clamp_rect_to_canvas(old_reach, canvas_w, canvas_h))
                     }
                 };
+                if below.dimensions() != (canvas_w, canvas_h) {
+                    return Ok(None);
+                }
                 (below, self.frame.pixels.clone(), old_rect, true)
             }
         };
@@ -2552,27 +2583,29 @@ impl EditorSession {
                     width: f64::from(dw),
                     height: f64::from(dh),
                 };
-                let mut active_elements = Vec::with_capacity(1);
-                if active_element.base().visible {
-                    active_elements.push(active_element.clone());
-                }
-                if let Some(index) = layer_index {
-                    for upper in &document.elements[index + 1..] {
-                        if !upper.base().visible {
-                            continue;
-                        }
-                        let intersects = match paint_reach(upper, self.fonts.as_mut())? {
-                            Some(reach) => rects_intersect(reach, dirty_f),
-                            None => true,
-                        };
-                        if intersects {
-                            active_elements.push(upper.clone());
-                        }
+                // A layer above that paints into the dirty area has to be
+                // painted over it again. Painting is not clipped, so the
+                // frame then restarts from `below` with every layer above.
+                let mut overlapped = false;
+                for upper in &document.elements[active_index + 1..] {
+                    if !upper.base().visible {
+                        continue;
+                    }
+                    if paint_reach(upper, self.fonts.as_mut())?
+                        .is_none_or(|reach| rects_intersect(reach, dirty_f))
+                    {
+                        overlapped = true;
+                        break;
                     }
                 }
-                let text_ctx = if active_elements
+                let painted = if overlapped {
+                    &document.elements[active_index..]
+                } else {
+                    std::slice::from_ref(active_element)
+                };
+                let text_ctx = if painted
                     .iter()
-                    .any(|element| matches!(element, Element::Text(_)))
+                    .any(|element| element.base().visible && matches!(element, Element::Text(_)))
                 {
                     let fonts = self
                         .fonts
@@ -2582,24 +2615,35 @@ impl EditorSession {
                 } else {
                     None
                 };
-                let patch = crate::editor_render::render_elements_on_region(
-                    &active_elements,
-                    &below,
-                    (dx, dy, dw, dh),
-                    &self.assets,
-                    text_ctx,
-                )?;
                 let since = Arc::downgrade(&working);
                 let mut pixels = if is_first {
-                    (*working).clone()
+                    // The committed frame stays as it is.
+                    (*if overlapped { &below } else { &working })
+                        .as_ref()
+                        .clone()
                 } else {
                     Arc::try_unwrap(working).unwrap_or_else(|shared| (*shared).clone())
                 };
-                let row_bytes = dw as usize * 4;
-                for (row, src) in (dy..dy + dh).zip(patch.as_raw().chunks_exact(row_bytes)) {
-                    let dst_start = (row as usize * canvas_w as usize + dx as usize) * 4;
-                    pixels.as_mut()[dst_start..dst_start + row_bytes].copy_from_slice(src);
+                if overlapped {
+                    if !is_first {
+                        pixels.as_mut().copy_from_slice(below.as_raw());
+                    }
+                } else {
+                    // Only the changed layer paints here: take its last paint
+                    // out of the dirty area and paint it where it is now.
+                    let row_bytes = dw as usize * 4;
+                    for row in dy..dy + dh {
+                        let start = (row as usize * canvas_w as usize + dx as usize) * 4;
+                        pixels.as_mut()[start..start + row_bytes]
+                            .copy_from_slice(&below.as_raw()[start..start + row_bytes]);
+                    }
                 }
+                let pixels = crate::editor_render::paint_elements_over(
+                    painted,
+                    pixels,
+                    &self.assets,
+                    text_ctx,
+                )?;
                 (
                     Arc::new(pixels),
                     Some(PreviewDamage {

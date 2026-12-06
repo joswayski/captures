@@ -1530,6 +1530,55 @@ fn first_opaque_full_canvas_bitmap<'a>(
     })
 }
 
+/// Whether a render of `layers` on a `width` by `height` source starts from
+/// the first layer's opaque full-canvas bitmap and paints every other layer
+/// onto it in turn. The pixels after any leading run of the layers are then
+/// exactly what [`paint_over`] continues from.
+pub fn paints_layer_by_layer(
+    width: u32,
+    height: u32,
+    layers: &[Layer],
+    shadows: &BTreeMap<u64, DropShadow>,
+) -> bool {
+    layers
+        .iter()
+        .all(|layer| layer.blend_mode == BlendMode::Normal)
+        && first_opaque_full_canvas_bitmap(layers, width, height, shadows).is_some()
+}
+
+/// Paint `layers` in order onto `output`, the way a render that
+/// [`paints_layer_by_layer`] paints them after the layers `output` already
+/// holds. `output` must be fully opaque. Layers keep their canvas
+/// coordinates, so their anti-aliasing, clipping and shadows are those of
+/// the whole render.
+pub fn paint_over(
+    output: RgbaImage,
+    layers: &[Layer],
+    shadows: &BTreeMap<u64, DropShadow>,
+) -> Result<RgbaImage, String> {
+    for layer in layers {
+        layer.validate()?;
+        if layer.blend_mode != BlendMode::Normal {
+            return Err(format!("Layer {} cannot be painted in place", layer.id));
+        }
+        if let Some(shadow) = shadows.get(&layer.id) {
+            shadow.validate(layer.id)?;
+            if matches!(layer.shape, Shape::Text { .. }) {
+                return Err(format!("Layer {} cannot render a drop shadow", layer.id));
+            }
+        }
+    }
+    let (width, height) = output.dimensions();
+    let size = tiny_skia::IntSize::from_wh(width, height).ok_or("Source image is empty")?;
+    let mut canvas =
+        Pixmap::from_vec(output.into_raw(), size).ok_or("Source image is too large")?;
+    for layer in layers {
+        draw_layer(&mut canvas, layer, shadows.get(&layer.id))?;
+    }
+    RgbaImage::from_raw(width, height, canvas.take())
+        .ok_or_else(|| "Source image is too large".into())
+}
+
 fn validate_render(document: &Document, shadows: &BTreeMap<u64, DropShadow>) -> Result<(), String> {
     let (width, height) = document.source.dimensions();
     if width == 0 || height == 0 {

@@ -73,37 +73,36 @@ pub(crate) fn render_thumbnail_frame(
     render_inner_arc(document, assets, text, scale as f32).map(Arc::unwrap_or_clone)
 }
 
-/// Composite `elements` (in document paint order) onto the cropped sub-region
-/// `region = (x, y, width, height)` of `base`, shifting layer coordinates by
-/// `(-x, -y)`. Used by `EditorSession` to incrementally preview layer drags and
-/// drawings without re-rendering untouched layers or cloning a full 4K canvas.
-pub(crate) fn render_elements_on_region(
+/// Whether `document` renders by painting its layers one by one onto an
+/// opaque full-canvas first image. [`paint_elements_over`] can then continue
+/// a frame that holds the document's first elements with the ones after
+/// them, pixel for pixel as the whole render would.
+pub(crate) fn paints_layer_by_layer(
+    document: &Document,
+    assets: &BTreeMap<String, Arc<RgbaImage>>,
+    text: Option<(&mut TextRenderer, &BTreeMap<String, String>)>,
+) -> Result<bool, String> {
+    let (width, height) = validate_canvas(document)?;
+    let (layers, shadows) = build_layers(&document.elements, assets, text)?;
+    Ok(captures_image::paints_layer_by_layer(
+        width, height, &layers, &shadows,
+    ))
+}
+
+/// Paint `elements` (in document paint order) onto `frame` at their canvas
+/// coordinates. `EditorSession` previews layer drags and drawings with it
+/// without rendering untouched layers again. Painting a cropped copy moved
+/// to the origin instead would not match the whole render: shadows clip and
+/// blur against the canvas edge, and f32 geometry rounds differently once
+/// translated.
+pub(crate) fn paint_elements_over(
     elements: &[Element],
-    base: &RgbaImage,
-    region: (u32, u32, u32, u32),
+    frame: RgbaImage,
     assets: &BTreeMap<String, Arc<RgbaImage>>,
     text: Option<(&mut TextRenderer, &BTreeMap<String, String>)>,
 ) -> Result<RgbaImage, String> {
-    let (rx, ry, rw, rh) = region;
-    let (mut layers, shadows) = build_layers(elements, assets, text)?;
-    if rx != 0 || ry != 0 {
-        let (dx, dy) = (-(rx as f32), -(ry as f32));
-        for layer in &mut layers {
-            translate_layer(layer, dx, dy);
-        }
-    }
-    let sub_base = image::imageops::crop_imm(base, rx, ry, rw, rh).to_image();
-    if layers.is_empty() {
-        return Ok(sub_base);
-    }
-    captures_image::render_with_shadows_owned(
-        captures_image::Document {
-            source: Arc::new(sub_base),
-            crop: None,
-            layers,
-        },
-        &shadows,
-    )
+    let (layers, shadows) = build_layers(elements, assets, text)?;
+    captures_image::paint_over(frame, &layers, &shadows)
 }
 
 fn build_layers(
@@ -188,32 +187,6 @@ fn build_layers(
         }
     }
     Ok((layers, shadows))
-}
-
-fn translate_layer(layer: &mut Layer, dx: f32, dy: f32) {
-    let shift = |p: &mut Point| {
-        p.x += dx;
-        p.y += dy;
-    };
-    if let Some(origin) = &mut layer.rotation_origin {
-        shift(origin);
-    }
-    match &mut layer.shape {
-        Shape::Freehand(points)
-        | Shape::SmoothPath(points)
-        | Shape::ControlledPath(points)
-        | Shape::Polygon(points)
-        | Shape::TaperedArrow(points) => points.iter_mut().for_each(shift),
-        Shape::Line { start, end } | Shape::Arrow { start, end } => {
-            shift(start);
-            shift(end);
-        }
-        Shape::Rectangle { origin, .. }
-        | Shape::RoundedRectangle { origin, .. }
-        | Shape::Ellipse { origin, .. }
-        | Shape::Image { origin, .. }
-        | Shape::Text { origin, .. } => shift(origin),
-    }
 }
 
 fn render_inner_arc(
