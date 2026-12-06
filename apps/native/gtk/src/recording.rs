@@ -300,6 +300,15 @@ fn worker(
                             break;
                         }
                     }
+                } else if matches!(job, Job::SourceFrame(_)) {
+                    while let Ok(next) = jobs.try_recv() {
+                        if matches!(next, Job::SourceFrame(_)) {
+                            job = next;
+                        } else {
+                            pending_job = Some(next);
+                            break;
+                        }
+                    }
                 }
                 let outcome = match job {
                     Job::Apply(request) => Outcome::Presented(
@@ -1933,7 +1942,7 @@ impl State {
         self.w.track.queue_draw();
     }
 
-    fn toggle_play(self: &Rc<Self>) {
+    fn stop_playback(self: &Rc<Self>) -> bool {
         // Release the borrow first: the playing UI reads `playing` again.
         let playing = self.playing.borrow_mut().take();
         if let Some(cancel) = playing {
@@ -1942,6 +1951,13 @@ impl State {
             cancel.cancel();
             *self.latest.lock().expect("frame") = None;
             self.set_playing_ui(false);
+            return true;
+        }
+        false
+    }
+
+    fn toggle_play(self: &Rc<Self>) {
+        if self.stop_playback() {
             return;
         }
         // A pending trim apply is fine: the worker plays after it. Saving is not.
@@ -2042,7 +2058,7 @@ impl State {
         )
     }
 
-    fn track_begin(&self, x: f64) {
+    fn track_begin(self: &Rc<Self>, x: f64) {
         let duration = self.duration() as f64;
         let (left, width) = self.track_rect();
         let (start, end) = self.trim.get();
@@ -2058,17 +2074,18 @@ impl State {
         match edge.and_then(|edge| {
             TimelineTrimDrag::begin(edge, x, start, end, duration).map(|drag| (edge, drag))
         }) {
-            Some(drag) => {
-                if let Some(cancel) = self.playing.borrow_mut().take() {
-                    cancel.cancel();
-                }
-                self.drag.set(Some(drag));
+            Some((edge, drag)) => {
+                self.drag.set(Some((edge, drag)));
+                self.seek_to(match edge {
+                    TimelineTrimEdge::Start => start,
+                    TimelineTrimEdge::End => (end - 1.).max(0.),
+                });
             }
             None => self.seek_to_x(x),
         }
     }
 
-    fn track_update(&self, x: f64) {
+    fn track_update(self: &Rc<Self>, x: f64) {
         let Some((edge, drag)) = self.drag.get() else {
             self.seek_to_x(x);
             return;
@@ -2079,14 +2096,21 @@ impl State {
         };
         self.drag.set(Some((edge, update.drag)));
         let (start, end) = self.trim.get();
-        self.trim.set(match edge {
+        let next = match edge {
             TimelineTrimEdge::Start => (update.time_ms, end),
             TimelineTrimEdge::End => (start, update.time_ms),
-        });
+        };
+        self.trim.set(next);
         self.trim_changed();
+        if update.drag.dragging {
+            self.seek_to(match edge {
+                TimelineTrimEdge::Start => next.0,
+                TimelineTrimEdge::End => (next.1 - 1.).max(0.),
+            });
+        }
     }
 
-    fn seek_to_x(&self, x: f64) {
+    fn seek_to_x(self: &Rc<Self>, x: f64) {
         let (left, width) = self.track_rect();
         let Some(time) = captures_app::recording_timeline::timeline_time_at_client_x(
             x,
@@ -2100,10 +2124,12 @@ impl State {
     }
 
     /// Stop playback and move the playhead (clamped to the recording).
-    fn seek_to(&self, time: f64) {
-        let time = time.clamp(0., self.duration() as f64).round() as u64;
-        if let Some(cancel) = self.playing.borrow_mut().take() {
-            cancel.cancel();
+    fn seek_to(self: &Rc<Self>, time: f64) {
+        let max_position = self.duration().saturating_sub(1);
+        let time = time.clamp(0., max_position as f64).round() as u64;
+        let stopped = self.stop_playback();
+        if !stopped && self.sought.get().is_none() && self.playhead.get() == time {
+            return;
         }
         self.playhead.set(time);
         self.sought.set(Some(time));
@@ -2436,7 +2462,13 @@ impl State {
         );
         let crop_view = self.crop_view();
         let comparing = self.compare_visible();
-        let before = comparing
+        let compare_fresh = comparing
+            && self
+                .presented
+                .borrow()
+                .as_ref()
+                .is_some_and(|p| self.compare_revision.get() == Some(p.revision));
+        let before = compare_fresh
             .then(|| self.compare_before.borrow().clone())
             .flatten();
         let Some(texture) = crop_view
@@ -2460,16 +2492,16 @@ impl State {
         if let Some((crop, _)) = crop_view {
             self.draw_crop(snapshot, &bounds, scale, crop);
         } else if comparing {
-            self.draw_compare(snapshot, &bounds);
+            self.draw_compare(snapshot, &bounds, compare_fresh);
         }
         snapshot.pop();
     }
 
     /// The After encode right of the divider, the divider, and the veil
     /// while a new comparison encodes (shipping `is-cover`).
-    fn draw_compare(&self, snapshot: &gtk::Snapshot, bounds: &graphene::Rect) {
+    fn draw_compare(&self, snapshot: &gtk::Snapshot, bounds: &graphene::Rect, fresh: bool) {
         let t = self.tokens.get();
-        if let Some(after) = self.compare.texture.borrow().as_ref() {
+        if fresh && let Some(after) = self.compare.texture.borrow().as_ref() {
             let x = bounds.x() + bounds.width() * self.compare.split.get() as f32;
             snapshot.push_clip(&graphene::Rect::new(
                 x,

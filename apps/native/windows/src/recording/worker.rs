@@ -81,9 +81,26 @@ impl Presented {
         cache: &mut Option<(u64, Arc<Frame>)>,
         cancel: &CancelToken,
     ) -> Result<Self, String> {
-        let position = session.snapshot_v2().editor.position_ms;
+        let snapshot = session.snapshot_v2();
+        let position = snapshot.editor.position_ms;
         if cache.as_ref().is_none_or(|(at, _)| *at != position) {
-            let frame = session.source_frame(cancel)?;
+            // When the accepted edit leaves a video uncropped at its full
+            // source dimensions for an MP4 preview, `session.frame()` was
+            // already decoded from the source at `position`. Reuse it instead
+            // of spawning a second FFmpeg decode for the same timestamp.
+            let session_frame = session.frame();
+            let same_as_source = snapshot.editor.source.mime_type != "image/gif"
+                && snapshot.editor.edit.crop.is_none()
+                && snapshot.editor.edit.output_width.is_none()
+                && snapshot.editor.edit.output_height.is_none()
+                && snapshot.save_export.format == captures_media::ExportFormat::Mp4
+                && session_frame.dimensions()
+                    == (snapshot.editor.source.width, snapshot.editor.source.height);
+            let frame = if same_as_source {
+                session_frame
+            } else {
+                session.source_frame(cancel)?
+            };
             *cache = Some((position, Arc::new(Frame::from_arc(frame))));
         }
         let frame = cache.as_ref().expect("source frame").1.clone();

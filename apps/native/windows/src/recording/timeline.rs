@@ -11,6 +11,7 @@ pub(super) struct Timeline {
     pub start: u64,
     pub end: u64,
     pub generation: u64,
+    pub displayed_generation: u64,
     pub pending: bool,
     pub resume: bool,
     pub drag: Option<(Target, TimelineTrimDrag)>,
@@ -195,7 +196,13 @@ impl Recording {
             } else if let Some(time) =
                 timeline_time_at_client_x(x.into(), track.x.into(), track.w.into(), duration as f64)
             {
-                self.seek_timeline(time.round() as u64);
+                let target_ms = (time.round() as u64).min(duration.saturating_sub(1));
+                if msg == WM_LBUTTONDOWN
+                    || self.preview.playing
+                    || target_ms != self.preview.position_ms
+                {
+                    self.seek_timeline(target_ms);
+                }
             }
         }
         if msg == WM_LBUTTONUP {

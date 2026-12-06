@@ -1775,4 +1775,79 @@ mod tests {
         drop(w);
         std::fs::remove_dir_all(profile).unwrap();
     }
+
+    #[test]
+    fn scrubbing_updates_preview_frame_while_dragging() {
+        let solid = |color: [u8; 4]| {
+            Arc::new(Frame::new(&RgbaImage::from_fn(16, 16, |_, _| {
+                image::Rgba(color)
+            })))
+        };
+        let (mut w, profile) = fixture();
+        w.layout().unwrap();
+        let track = w.timeline_track();
+        let y = track.y + track.h / 2.;
+
+        assert!(w.timeline_pointer(WM_LBUTTONDOWN, track.x + track.w * 0.25, y));
+        let first_gen = w.timeline.generation;
+        assert_eq!(w.preview.position_ms, 1500);
+
+        // Vertical pointer jitter at the same millisecond must not bump generation.
+        assert!(w.timeline_pointer(WM_MOUSEMOVE, track.x + track.w * 0.25, y + 6.));
+        assert_eq!(w.timeline.generation, first_gen);
+
+        assert!(w.timeline_pointer(WM_MOUSEMOVE, track.x + track.w * 0.50, y));
+        let second_gen = w.timeline.generation;
+        assert!(second_gen > first_gen);
+
+        assert!(w.timeline_pointer(WM_MOUSEMOVE, track.x + track.w * 0.75, y));
+        let latest_gen = w.timeline.generation;
+        assert!(latest_gen > second_gen);
+        assert_eq!(w.preview.position_ms, 4500);
+        w.dirty[PREVIEW] = false;
+
+        // Intermediate decoded frames paint live onto the preview stage without
+        // snapping the playhead backward or clearing `pending`.
+        let (mut src, src_profile) = fixture();
+        let mut mid = src.presented.take().unwrap();
+        let mid_frame = solid([12, 220, 40, 255]);
+        mid.position_ms = 1500;
+        mid.frame = mid_frame.clone();
+        w.apply_outcome(Outcome::Preview(first_gen, Box::new(mid), None));
+        assert!(w.dirty[PREVIEW]);
+        assert!(Arc::ptr_eq(w.preview.frame.as_ref().unwrap(), &mid_frame));
+        assert_eq!(w.preview.position_ms, 4500);
+        assert!(w.timeline.pending);
+
+        // Errored intermediate outcomes must not replace the live frame.
+        w.dirty[PREVIEW] = false;
+        let (mut err_src, err_profile) = fixture();
+        let mut failed = err_src.presented.take().unwrap();
+        failed.frame = solid([250, 10, 10, 255]);
+        w.apply_outcome(Outcome::Preview(
+            second_gen,
+            Box::new(failed),
+            Some("decode failed".into()),
+        ));
+        assert!(Arc::ptr_eq(w.preview.frame.as_ref().unwrap(), &mid_frame));
+        assert!(!w.dirty[PREVIEW]);
+
+        // Releasing and receiving the latest generation settles pending state.
+        w.end_timeline_drag();
+        let mut final_p = w.presented.take().unwrap();
+        let final_frame = solid([30, 80, 240, 255]);
+        final_p.position_ms = 4500;
+        final_p.frame = final_frame.clone();
+        w.apply_outcome(Outcome::Preview(latest_gen, Box::new(final_p), None));
+        assert!(!w.timeline.pending);
+        assert!(Arc::ptr_eq(w.preview.frame.as_ref().unwrap(), &final_frame));
+        assert!(w.enabled(Target::Play));
+
+        drop(w);
+        drop(src);
+        drop(err_src);
+        std::fs::remove_dir_all(profile).unwrap();
+        std::fs::remove_dir_all(src_profile).unwrap();
+        std::fs::remove_dir_all(err_profile).unwrap();
+    }
 }

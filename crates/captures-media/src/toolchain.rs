@@ -1412,10 +1412,13 @@ impl MediaToolchain {
             Ok((width, actual_height, bytes))
         } else {
             let expected_bytes = rgba_frame_byte_len(width, height)?;
+            let identity_mp4 = edit.crop.is_none()
+                && spec.format == ExportFormat::Mp4
+                && (width, height) == (probe.metadata.width, probe.metadata.height);
             let bytes = self.extract_still_rgba(
                 input,
                 at_ms,
-                Some(&filter),
+                (!identity_mp4).then_some(filter.as_str()),
                 expected_bytes,
                 expected_bytes,
                 Some(expected_bytes),

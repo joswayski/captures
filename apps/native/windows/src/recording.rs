@@ -1049,11 +1049,28 @@ impl Recording {
                 self.events.push(Event::Structure);
             }
             Outcome::Preview(generation, p, error) => {
-                if generation != self.timeline.generation || self.closing {
+                if self.closing {
+                    return;
+                }
+                if generation != self.timeline.generation {
+                    // While scrubbing or dragging trim handles, paint completed
+                    // intermediate frames onto the preview stage instead of
+                    // leaving it frozen until the pointer stops moving. Keep
+                    // accepted trim, playhead, and pending state for the newest
+                    // generation so older results never pull the UI backward.
+                    if error.is_none()
+                        && !self.preview.playing
+                        && self.timeline.pending
+                        && generation > self.timeline.displayed_generation
+                    {
+                        self.timeline.displayed_generation = generation;
+                        self.set_preview_frame(p.frame.clone());
+                    }
                     return;
                 }
                 let crop_was_shown = self.crop_shown();
                 self.timeline.pending = false;
+                self.timeline.displayed_generation = generation;
                 self.timeline.start = p.edit.trim_start_ms;
                 self.timeline.end = p.edit.trim_end_ms.unwrap_or(p.duration_ms).max(1);
                 self.preview.position_ms = p.position_ms;
@@ -1113,6 +1130,7 @@ impl Recording {
                         if let Some(p) = saved.replaced {
                             self.source_directory = PathBuf::from(&p.defaults.directory);
                             self.source_stem = p.defaults.stem.clone();
+                            self.timeline.displayed_generation = self.timeline.generation;
                             self.set_preview_frame(p.frame.clone());
                             self.preview.position_ms = 0;
                             self.timeline.start = p.edit.trim_start_ms;
