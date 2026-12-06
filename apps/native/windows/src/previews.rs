@@ -665,7 +665,15 @@ impl Stack {
         let count = self.cards.len();
         let from = self.cards.iter().position(|c| c.entry.id == id);
         let (offset, top) = (self.offset(), self.top);
-        let aimed = y.map(|y| drag_style::drop_index(count, f64::from(y - offset), top));
+        let current = self
+            .carried
+            .as_ref()
+            .filter(|c| c.id == id && c.reorder.is_hovering())
+            .map(|c| c.reorder.to())
+            .or(from);
+        let aimed = y
+            .zip(current)
+            .map(|(y, cur)| drag_style::hover_drop_index(count, cur, f64::from(y - offset), top));
         let Some(imprint) = self
             .imprints
             .iter_mut()
@@ -688,12 +696,19 @@ impl Stack {
         };
         let to = aimed.filter(|_| hovering).unwrap_or(from);
         let settled = !self.collapsed() && self.exits.is_empty() && count == self.stack.ids().len();
-        if self.carried.is_none() && settled && to != from {
+        if let Some(carried) = self.carried.as_mut().filter(|c| c.id == id) {
+            if carried.reorder.is_hovering() {
+                carried.reorder.aim(to);
+            } else if settled && to != from {
+                // Take over a cancelled direct carry still gliding home.
+                carried.reorder.resume_hovering(to);
+            }
+        } else if self.carried.is_none() && settled && to != from {
             let reorder = Reorder::hovering(count, from, self.top, now, self.reduced);
             self.carry(id, reorder, now);
-        }
-        if let Some(carried) = self.carried.as_mut().filter(|c| c.id == id) {
-            carried.reorder.aim(to);
+            if let Some(carried) = self.carried.as_mut().filter(|c| c.id == id) {
+                carried.reorder.aim(to);
+            }
         }
         true
     }
@@ -739,13 +754,22 @@ impl Stack {
         let Some(from) = self.cards.iter().position(|c| c.entry.id == id) else {
             return true;
         };
-        let to = drag_style::drop_index(count, f64::from(y - self.offset()), self.top);
-        // Hovering, the stack already opened a slot: land there.
+        let content_y = f64::from(y - self.offset());
+        // Hovering, the stack already opened a slot: land there (or take over
+        // a cancelled direct carry of the same card that is still gliding home).
         if let Some(carried) = self.carried.as_mut().filter(|c| c.id == id) {
-            carried.reorder.aim(to);
+            if carried.reorder.is_hovering() {
+                let to =
+                    drag_style::hover_drop_index(count, carried.reorder.to(), content_y, self.top);
+                carried.reorder.aim(to);
+            } else {
+                let to = drag_style::drop_index(count, content_y, self.top);
+                carried.reorder.resume_hovering(to);
+            }
             carried.reorder.drop(now);
             return true;
         }
+        let to = drag_style::drop_index(count, content_y, self.top);
         let settled = !self.collapsed()
             && self.exits.is_empty()
             && self.carried.is_none()
@@ -868,8 +892,12 @@ impl Stack {
         let dx = (PAD - x).max(x - (PAD + CARD_W)).max(0.);
         let tops = [0, count.saturating_sub(1)].map(|i| Reorder::slot_top(count, i, self.top));
         let offset = f64::from(self.offset());
-        let first = tops[0].min(tops[1]) + offset;
-        let last = tops[0].max(tops[1]) + offset + f64::from(CARD_H);
+        let mut first = tops[0].min(tops[1]) + offset;
+        let mut last = tops[0].max(tops[1]) + offset + f64::from(CARD_H);
+        if self.height > 0. {
+            first = first.max(0.);
+            last = last.min(f64::from(self.height));
+        }
         let y = f64::from(y);
         drag_style::reorder_escapes(f64::from(dx), (first - y).max(y - last))
     }
@@ -904,8 +932,11 @@ impl Stack {
     }
 
     /// Move display `from` to `to` in the membership and the cards for good.
-    fn commit_move(&mut self, id: &str, from: usize, to: usize) {
-        if self.stack.move_card(id, to) && from < self.cards.len() {
+    fn commit_move(&mut self, id: &str, _from: usize, to: usize) {
+        let Some(from) = self.cards.iter().position(|c| c.entry.id == id) else {
+            return;
+        };
+        if self.stack.move_card(id, to) {
             let card = self.cards.remove(from);
             self.cards.insert(to.min(self.cards.len()), card);
             // The display order follows the new membership.
@@ -934,6 +965,9 @@ impl Stack {
                 Hit::Card(i) => Hit::Card(moved(i)),
                 other => other,
             });
+            self.hovered = None;
+            self.hot = None;
+            self.pressed = None;
         }
     }
 
@@ -1684,6 +1718,8 @@ impl Stack {
             error: None,
             presence: EditorPresence::default(),
         });
+        // Card count and top-anchored visual slots shifted under any carry.
+        self.carried = None;
         self.exits.sync(self.stack.ids());
         self.sync_toolbar(ToolbarCause::Other);
         // A new capture brings the newest card back into view.
@@ -4329,10 +4365,10 @@ struct Previews {
     /// A press on the pile: where in the window (DIPs) and on the screen
     /// (px), and whether it moved far enough to carry instead of expand.
     carry: Option<Carry>,
-    /// A press on an expanded card's image: its id, display index and where
-    /// on the screen (px), until it moves far enough to reorder the card or
-    /// drag its file, or lets go.
-    drag_press: Option<(String, usize, POINT)>,
+    /// A press on an expanded card's image: its id and where on the screen
+    /// (px), until it moves far enough to reorder the card or drag its file,
+    /// or lets go.
+    drag_press: Option<(String, POINT)>,
     /// The card being carried to reorder it, and where the press was on the
     /// screen (px).
     reorder_press: Option<(String, POINT)>,
@@ -4449,6 +4485,9 @@ pub fn show(
         previews.stack.reduced = crate::appearance::reduced_motion();
         previews.stack.push(&g, entry.clone(), image.as_ref());
         previews.stack.sync_presence(&open_editor_ids(), now_ms());
+        if previews.stack.carried.is_none() && previews.reorder_press.take().is_some() {
+            let _ = unsafe { ReleaseCapture() };
+        }
         previews.prepare_card_drag(entry.id.clone(), image);
         previews.prune_prepared();
         // Follows editors only while a card shows; `sync_presence` stops it.
@@ -5402,9 +5441,9 @@ impl Previews {
         self.stack.reduced = crate::appearance::reduced_motion();
         // A card already leaving keeps its exit.
         let live = self.stack.stack.ids().contains(&id);
-        let result_point = match &result {
-            Some(Ok(outcome)) => Some(outcome.point),
-            _ => None,
+        let (accepted, result_point) = match &result {
+            Some(Ok(outcome)) => (outcome.accepted, Some(outcome.point)),
+            _ => (false, None),
         };
         let outcome = match result {
             Some(Ok(outcome)) if live => {
@@ -5413,9 +5452,11 @@ impl Previews {
             }
             _ => None,
         };
-        // A drop back on this stack moves the card to the slot under the
-        // pointer, as a reorder would.
-        let landed = outcome == Some(preview::PreviewDragOutcome::Reject)
+        // A drop back on this stack (not an Esc/right-click cancel while
+        // hovering it) moves the card to the slot under the pointer, as a
+        // reorder would.
+        let landed = accepted
+            && outcome == Some(preview::PreviewDragOutcome::Reject)
             && result_point.is_some_and(|mut p| {
                 unsafe {
                     let _ = windows::Win32::Graphics::Gdi::ScreenToClient(self.hwnd, &mut p);
@@ -5468,34 +5509,46 @@ impl Previews {
                 // A carried card follows the pointer up and down; leaving
                 // its column hands the gesture to the file drag.
                 if let Some((id, press)) = self.reorder_press.clone() {
-                    let (x, y) = point(lp, self.scale);
-                    if self.stack.reorder_escapes(x, y) {
-                        self.stack.reorder_cancel(now_ms());
-                        let departing = self.cursor().is_some();
-                        self.begin_drag(id, departing);
+                    if self.stack.carried.is_none() {
+                        self.reorder_press = None;
+                        let _ = unsafe { ReleaseCapture() };
                     } else {
-                        // The carry moves on the frame timer (`reorder_frame`);
-                        // a paint per mouse move would only repeat the last one.
-                        self.stack.reorder_pointer(since(press, self.scale).1);
-                        self.animate();
+                        let (x, y) = point(lp, self.scale);
+                        if self.stack.reorder_escapes(x, y) {
+                            self.stack.reorder_cancel(now_ms());
+                            let departing = self.cursor().is_some();
+                            self.begin_drag(id, departing);
+                        } else {
+                            // The carry moves on the frame timer (`reorder_frame`);
+                            // a paint per mouse move would only repeat the last one.
+                            self.stack.reorder_pointer(since(press, self.scale).1);
+                            self.animate();
+                        }
+                        return Some(LRESULT(0));
                     }
-                    return Some(LRESULT(0));
                 }
                 // A mostly vertical press reorders; otherwise past the system
                 // drag threshold it drags the file.
-                if let Some((id, index, press)) = self.drag_press.clone() {
+                if let Some((id, press)) = self.drag_press.clone() {
                     let (dx, dy) = since(press, self.scale);
                     let count = self.stack.stack.ids().len();
                     match drag_style::press_intent(dx, dy, count) {
                         Some(PressIntent::Reorder) if self.stack.can_reorder() => {
+                            if let Some(index) =
+                                self.stack.cards.iter().position(|c| c.entry.id == id)
+                            {
+                                let now = now_ms();
+                                self.drag_press = None;
+                                self.stack.reduced = crate::appearance::reduced_motion();
+                                self.stack.begin_reorder(index, now);
+                                self.stack.reorder_pointer(dy);
+                                self.stack.reorder_frame(now);
+                                self.reorder_press = Some((id, press));
+                                let _ = self.render();
+                                self.animate();
+                                return Some(LRESULT(0));
+                            }
                             self.drag_press = None;
-                            self.stack.reduced = crate::appearance::reduced_motion();
-                            self.stack.begin_reorder(index, now_ms());
-                            self.stack.reorder_pointer(dy);
-                            self.reorder_press = Some((id, press));
-                            let _ = self.render();
-                            self.animate();
-                            return Some(LRESULT(0));
                         }
                         Some(_) if crate::drag::beyond_threshold(press, cursor) => {
                             let departing = self.cursor().is_some();
@@ -5521,8 +5574,12 @@ impl Previews {
                 }
             }
             // The wheel scrolls a stack taller than its window, like
-            // shipping's scrolling `<main>`.
+            // shipping's scrolling `<main>`. Ignore while carrying a card so
+            // slots do not slide out from under the pointer.
             WM_MOUSEWHEEL => {
+                if self.reorder_press.is_some() {
+                    return Some(LRESULT(0));
+                }
                 let notches = f32::from((_wp.0 >> 16) as u16 as i16) / 120.;
                 self.stack.reduced = crate::appearance::reduced_motion();
                 if self.stack.wheel(-notches * WHEEL_STEP) {
@@ -5594,7 +5651,7 @@ impl Previews {
                     && !card.busy
                     && self.dragging.is_none()
                 {
-                    self.drag_press = Some((card.entry.id.clone(), index, screen));
+                    self.drag_press = Some((card.entry.id.clone(), screen));
                 }
                 if self.stack.pressed == Some(Hit::Expand) {
                     self.carry = Some(Carry {
@@ -5651,6 +5708,12 @@ impl Previews {
                     if let Some(hit) = self.stack.focus {
                         self.run(hit);
                     }
+                } else if key == VK_ESCAPE && self.reorder_press.take().is_some() {
+                    self.stack.reorder_cancel(now_ms());
+                    let _ = unsafe { ReleaseCapture() };
+                    self.stack.pressed = None;
+                    let _ = self.render();
+                    self.animate();
                 } else if key == VK_ESCAPE && !self.stack.collapsed() {
                     self.run(Hit::Minimize);
                 } else {
@@ -6794,9 +6857,64 @@ mod tests {
         s.begin_drag_out("a1", DragStyle::Well, now);
         s.set_drag_out_departing("a1", true);
         let first = s.card_rect(0).unwrap();
-        // Dragged straight up over the other card, never leaving the window:
-        // its slot opens there at once.
-        assert!(s.hover_drag_out("a1", Some(first.top + 4.), now + 16.));
+        // Brushing the gap or bottom edge of the neighbour must not flip
+        // slots prematurely.
+        assert!(!s.hover_drag_out("a1", Some(first.bottom - 4.), now + 16.));
+        assert!(s.carried.is_none());
+        // Dragged clearly into the other card, never leaving the window:
+        // its slot opens there smoothly.
+        assert!(s.hover_drag_out("a1", Some(first.top + 4.), now + 32.));
         assert!(s.carried.as_ref().is_some_and(|c| c.reorder.to() == 0));
+    }
+
+    #[test]
+    fn file_drag_hover_does_not_flip_at_the_top_edge_of_the_neighbour() {
+        use captures_settings::MiniPreviewPlacement as P;
+        let mut s = stack(P::BottomLeft, &[false, false]);
+        let now = now_ms();
+        s.begin_drag_out("a0", DragStyle::Dock, now);
+        let second = s.card_rect(1).unwrap();
+        // Crossing the gap or hovering the top edge of the lower card holds
+        // slot 0 instead of snapping immediately.
+        assert!(s.hover_drag_out("a0", Some(second.top - 4.), now + 16.));
+        assert!(s.carried.is_none());
+        assert!(s.hover_drag_out("a0", Some(second.top + 8.), now + 32.));
+        assert!(s.carried.is_none());
+        // Entering the middle of the lower card opens slot 1.
+        let mid = (second.top + second.bottom) / 2.;
+        assert!(s.hover_drag_out("a0", Some(mid), now + 48.));
+        assert!(s.carried.as_ref().is_some_and(|c| c.reorder.to() == 1));
+        // Nudging back to the top edge of slot 1 holds slot 1 without
+        // oscillating.
+        assert!(s.hover_drag_out("a0", Some(second.top), now + 64.));
+        assert!(s.carried.as_ref().is_some_and(|c| c.reorder.to() == 1));
+    }
+
+    #[test]
+    fn hovering_or_dropping_takes_over_a_cancelling_carry_from_escape() {
+        use captures_settings::MiniPreviewPlacement as P;
+        let mut s = stack(P::BottomLeft, &[false, false]);
+        let second = s.card_rect(1).unwrap();
+        let mid = (second.top + second.bottom) / 2.;
+        let now = now_ms();
+        s.begin_reorder(0, now);
+        s.reorder_pointer(drag_style::SLOT_PITCH);
+        s.reorder_frame(now + 32.);
+        // Escape into a file drag while the cancelled carry is still gliding home.
+        s.reorder_cancel(now + 48.);
+        s.begin_drag_out("a0", DragStyle::Frosted, now + 48.);
+        assert!(s.hover_drag_out("a0", Some(mid), now + 64.));
+        assert!(
+            s.carried
+                .as_ref()
+                .is_some_and(|c| c.reorder.is_hovering() && c.reorder.to() == 1)
+        );
+        assert!(s.land_drag_out("a0", mid, now + 80.));
+        let mut t = now + 80.;
+        while !s.reorder_frame(t) {
+            t += 16.;
+            assert!(t < now + 3_000., "takeover reorder never settled");
+        }
+        assert_eq!(s.stack.ids(), ["a1", "a0"]);
     }
 }

@@ -1408,6 +1408,29 @@ pub extern "C" fn captures_preview_reorder_escapes_v1(dx_outside: f64, beyond: f
     preview_drag_style::reorder_escapes(dx_outside, beyond)
 }
 
+/// Chronological slot nearest `pointer_y` in stack content (`drop_index`).
+#[unsafe(no_mangle)]
+pub extern "C" fn captures_preview_drop_index_v1(
+    count: usize,
+    pointer_y: f64,
+    top_anchor: bool,
+) -> usize {
+    preview_drag_style::drop_index(count, pointer_y, top_anchor)
+}
+
+/// Chronological slot a hovering file aims at relative to `current`
+/// (`hover_drop_index`), with hysteresis so crossing the gap at the top of a
+/// neighbouring card never flips slots prematurely.
+#[unsafe(no_mangle)]
+pub extern "C" fn captures_preview_hover_drop_index_v1(
+    count: usize,
+    current: usize,
+    pointer_y: f64,
+    top_anchor: bool,
+) -> usize {
+    preview_drag_style::hover_drop_index(count, current, pointer_y, top_anchor)
+}
+
 /// Opaque, single-owner reorder of one card. Calls must never overlap.
 pub struct CapturesPreviewReorder(Reorder);
 
@@ -1481,6 +1504,45 @@ pub unsafe extern "C" fn captures_preview_reorder_aim_v1(
     if let Some(handle) = unsafe { handle.as_mut() } {
         handle.0.aim(to);
     }
+}
+
+/// Take over an in-flight reorder (such as a cancelled direct carry still
+/// gliding home) as a hovering file aimed at `to` without jumping cards
+/// (see `Reorder::resume_hovering`).
+/// # Safety
+/// Handle is live and exclusive, or null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn captures_preview_reorder_resume_hover_v1(
+    handle: *mut CapturesPreviewReorder,
+    to: usize,
+) {
+    // SAFETY: Caller guarantees null or exclusive live storage.
+    if let Some(handle) = unsafe { handle.as_mut() } {
+        handle.0.resume_hovering(to);
+    }
+}
+
+/// Current aimed chronological index (`Reorder::to`). Null returns 0.
+/// # Safety
+/// Handle is live or null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn captures_preview_reorder_to_v1(
+    handle: *const CapturesPreviewReorder,
+) -> usize {
+    // SAFETY: Caller guarantees null or live storage.
+    unsafe { handle.as_ref() }.map_or(0, |handle| handle.0.to())
+}
+
+/// Whether the reorder is an active file-drag hover (`Reorder::is_hovering`).
+/// Null returns false.
+/// # Safety
+/// Handle is live or null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn captures_preview_reorder_is_hovering_v1(
+    handle: *const CapturesPreviewReorder,
+) -> bool {
+    // SAFETY: Caller guarantees null or live storage.
+    unsafe { handle.as_ref() }.is_some_and(|handle| handle.0.is_hovering())
 }
 
 /// How much of its slot the carried card takes now (its drag-out pose's
@@ -2432,6 +2494,12 @@ mod tests {
             assert_eq!((from, to, lift), (0, 2, 1.));
             assert_eq!(offsets[1], -preview_drag_style::SLOT_PITCH);
             assert!(captures_preview_reorder_moving_v1(reorder));
+            assert!(!captures_preview_reorder_is_hovering_v1(reorder));
+            assert_eq!(captures_preview_reorder_to_v1(reorder), 2);
+            captures_preview_reorder_release_v1(reorder, true, 32.);
+            captures_preview_reorder_resume_hover_v1(reorder, 1);
+            assert!(captures_preview_reorder_is_hovering_v1(reorder));
+            assert_eq!(captures_preview_reorder_to_v1(reorder), 1);
             captures_preview_reorder_release_v1(reorder, false, 32.);
             assert!(captures_preview_reorder_frame_v1(
                 reorder,
@@ -2443,7 +2511,12 @@ mod tests {
                 null_mut()
             ));
             captures_preview_reorder_free_v1(reorder);
+            assert!(!captures_preview_reorder_is_hovering_v1(null()));
+            assert_eq!(captures_preview_reorder_to_v1(null()), 0);
         }
+        assert_eq!(captures_preview_drop_index_v1(2, 284., false), 1);
+        assert_eq!(captures_preview_hover_drop_index_v1(2, 0, 204., false), 0);
+        assert_eq!(captures_preview_hover_drop_index_v1(2, 0, 284., false), 1);
         assert_eq!(captures_preview_press_intent_v1(0., 8., 3), 1);
         assert_eq!(captures_preview_press_intent_v1(8., 0., 3), 2);
         assert_eq!(captures_preview_press_intent_v1(1., 1., 3), 0);

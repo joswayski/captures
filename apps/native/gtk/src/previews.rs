@@ -241,7 +241,22 @@ pub fn build(
             state.stack.borrow_mut().move_card(id, to);
             state.quiet.set(false);
             for card in state.cards.borrow().iter() {
-                card.held.set(false);
+                if !state.pile.is_dragging(&card.entry.id) {
+                    card.held.set(false);
+                }
+                card.refresh();
+            }
+        }
+    });
+    let weak = Rc::downgrade(&state);
+    pile.connect_reorder_abandoned(move || {
+        if let Some(state) = weak.upgrade() {
+            state.quiet.set(false);
+            for card in state.cards.borrow().iter() {
+                card.image.set_cursor_from_name(Some("grab"));
+                if !state.pile.is_dragging(&card.entry.id) {
+                    card.held.set(false);
+                }
                 card.refresh();
             }
         }
@@ -306,9 +321,15 @@ pub fn build(
         let Some(state) = weak.upgrade() else {
             return glib::Propagation::Proceed;
         };
-        if key == gdk::Key::Escape && !state.stack.borrow().is_collapsed() {
-            state.toggle_collapsed();
-            return glib::Propagation::Stop;
+        if key == gdk::Key::Escape {
+            if state.pile.is_reordering() {
+                state.pile.reorder_cancel();
+                return glib::Propagation::Stop;
+            }
+            if !state.stack.borrow().is_collapsed() {
+                state.toggle_collapsed();
+                return glib::Propagation::Stop;
+            }
         }
         glib::Propagation::Proceed
     });
@@ -493,6 +514,11 @@ fn reorder_cards(state: &Rc<State>) {
             current.decided = true;
         }
         if !current.reordering {
+            return;
+        }
+        if !state.pile.is_reordering() {
+            current.reordering = false;
+            current.card.image.set_cursor_from_name(Some("grab"));
             return;
         }
         state.pile.reorder_pointer(dy);

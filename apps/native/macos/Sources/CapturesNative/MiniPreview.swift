@@ -2610,9 +2610,14 @@ final class MiniPreviewView: NSView {
 
     func warningText(for artifactID: String) -> String? { cards[artifactID]?.warningText }
 
-    /// Escape collapses an expanded stack, as on Windows and Linux. False
-    /// when it is already collapsed (or empty), so the key goes on as usual.
+    /// Escape cancels an active reorder, or collapses an expanded stack, as on
+    /// Windows and Linux. False when it is already collapsed (or empty), so the
+    /// key goes on as usual.
     func collapseFromKeyboard() -> Bool {
+        if reorder != nil, !hoverReorder {
+            endReorder(cancel: true)
+            return true
+        }
         guard !stackCollapsed, !artifactIDs.isEmpty else { return false }
         setStackCollapsed(true)
         return true
@@ -2922,9 +2927,15 @@ final class MiniPreviewView: NSView {
         tickReorder()
         let point = document.convert(pointer, from: nil)
         let tops = artifactIDs.compactMap { restLayouts[$0].map { CGFloat($0.y) } }
-        guard let first = tops.min(), let last = tops.max() else { return false }
+        guard var first = tops.min(), var last = tops.max() else { return false }
+        last += card.frame.height
+        let visible = document.visibleRect
+        if visible.height > 0 {
+            first = max(first, visible.minY)
+            last = min(last, visible.maxY)
+        }
         let outside = max(0, card.frame.minX - point.x, point.x - card.frame.maxX)
-        let beyond = max(first - point.y, point.y - (last + card.frame.height))
+        let beyond = max(first - point.y, point.y - last)
         return captures_preview_reorder_escapes_v1(Double(outside), Double(beyond))
     }
 
@@ -3014,26 +3025,43 @@ final class MiniPreviewView: NSView {
     /// the slot under the pointer, or nil when the stack cannot move it.
     func landing(for id: String, at screenPoint: NSPoint) -> (from: Int, to: Int)? {
         guard !stackCollapsed, reorder == nil, exitingArtifactIDs.isEmpty, artifactIDs.count >= 2,
-              let from = artifactIDs.firstIndex(of: id), let to = slot(for: id, at: screenPoint)
+              let from = artifactIDs.firstIndex(of: id), let to = dropSlot(at: screenPoint)
         else { return nil }
         return (from, to)
     }
 
-    /// Whether `screenPoint` is nearest a slot other than `id`'s own.
+    /// Whether `screenPoint` crosses into a slot other than `id`'s own.
     func aimsElsewhere(_ id: String, at screenPoint: NSPoint) -> Bool {
-        guard let from = artifactIDs.firstIndex(of: id), let to = slot(for: id, at: screenPoint) else { return false }
+        guard let from = artifactIDs.firstIndex(of: id), let to = hoverSlot(for: id, at: screenPoint) else { return false }
         return to != from
     }
 
-    /// The chronological slot nearest `screenPoint` for `id`'s card.
-    private func slot(for id: String, at screenPoint: NSPoint) -> Int? {
-        guard let window, let card = cards[id] else { return nil }
-        let y = document.convert(window.convertPoint(fromScreen: screenPoint), from: nil).y
-        let half = card.frame.height / 2
-        let distance = { (index: Int) -> CGFloat in
-            self.restLayouts[self.artifactIDs[index]].map { abs(CGFloat($0.y) + half - y) } ?? .infinity
+    private func contentY(at screenPoint: NSPoint) -> Double? {
+        guard let window else { return nil }
+        return Double(document.convert(window.convertPoint(fromScreen: screenPoint), from: nil).y)
+    }
+
+    /// The chronological slot nearest `screenPoint` (when dropping without a
+    /// prior hover slot).
+    private func dropSlot(at screenPoint: NSPoint) -> Int? {
+        guard !artifactIDs.isEmpty, let y = contentY(at: screenPoint) else { return nil }
+        return Int(captures_preview_drop_index_v1(artifactIDs.count, y, anchoredAtTop))
+    }
+
+    /// The chronological slot a hovering file aims at relative to its current
+    /// slot, using the shared hysteresis so crossing a card gap never flips
+    /// prematurely.
+    private func hoverSlot(for id: String, at screenPoint: NSPoint) -> Int? {
+        guard !artifactIDs.isEmpty, let from = artifactIDs.firstIndex(of: id),
+              let y = contentY(at: screenPoint) else { return nil }
+        let current: Int
+        if hoverReorder, let reorder, reorder.id == id,
+           captures_preview_reorder_is_hovering_v1(reorder.handle) {
+            current = Int(captures_preview_reorder_to_v1(reorder.handle))
+        } else {
+            current = from
         }
-        return artifactIDs.indices.min(by: { distance($0) < distance($1) })
+        return Int(captures_preview_hover_drop_index_v1(artifactIDs.count, current, y, anchoredAtTop))
     }
 
     /// `id`'s file is back over the stack at `screenPoint`, or left it
@@ -3041,23 +3069,47 @@ final class MiniPreviewView: NSView {
     /// home slot once the file left), until `landHover` or `cancelHover`.
     func hoverDragOut(_ id: String, at screenPoint: NSPoint?) {
         guard let from = artifactIDs.firstIndex(of: id) else { return }
-        let to = screenPoint.flatMap { slot(for: id, at: $0) } ?? from
-        if reorder == nil, to != from, !stackCollapsed, exitingArtifactIDs.isEmpty, let card = cards[id],
+        let to = screenPoint.flatMap { hoverSlot(for: id, at: $0) } ?? from
+        let settled = !stackCollapsed && exitingArtifactIDs.isEmpty
+        if let reorder, reorder.id == id {
+            if hoverReorder {
+                let before = Int(captures_preview_reorder_to_v1(reorder.handle))
+                captures_preview_reorder_aim_v1(reorder.handle, to)
+                if to != before || captures_preview_reorder_moving_v1(reorder.handle) {
+                    tickReorder()
+                }
+            } else if settled, to != from {
+                // Take over a cancelled direct carry still gliding home.
+                hoverReorder = true
+                captures_preview_reorder_resume_hover_v1(reorder.handle, to)
+                tickReorder()
+            }
+            return
+        }
+        if reorder == nil, to != from, settled, let card = cards[id],
            let handle = captures_preview_reorder_hovering_v1(artifactIDs.count, from, anchoredAtTop,
                                                              Self.nowMs, NativeMotion.reduceMotion) {
             startReorder(handle, id: id, card: card)
             hoverReorder = true
+            captures_preview_reorder_aim_v1(handle, to)
+            tickReorder()
         }
-        guard hoverReorder, let reorder, reorder.id == id else { return }
-        captures_preview_reorder_aim_v1(reorder.handle, to)
-        tickReorder()
     }
 
     /// `id`'s file was dropped on the stack at `screenPoint` while hovering
-    /// it: the card lands in the slot there. False when no slot was open.
+    /// it (or while a cancelled direct carry of `id` was still gliding home):
+    /// the card lands in the slot there. False when no reorder was active.
     func landHover(_ id: String, at screenPoint: NSPoint) -> Bool {
-        guard hoverReorder, let reorder, reorder.id == id else { return false }
-        if let to = slot(for: id, at: screenPoint) { captures_preview_reorder_aim_v1(reorder.handle, to) }
+        guard let reorder, reorder.id == id else { return false }
+        if hoverReorder {
+            if let to = hoverSlot(for: id, at: screenPoint) {
+                captures_preview_reorder_aim_v1(reorder.handle, to)
+            }
+        } else if let to = dropSlot(at: screenPoint) {
+            captures_preview_reorder_resume_hover_v1(reorder.handle, to)
+        } else {
+            return false
+        }
         hoverReorder = false
         captures_preview_reorder_release_v1(reorder.handle, false, Self.nowMs)
         tickReorder()
@@ -3386,20 +3438,28 @@ final class MiniPreviewPanel: NSPanel {
     /// One of the stack's own cards is dragged over it, at this screen
     /// point, or left it (nil).
     var dragHover: (NSPoint?) -> Void = { _ in }
+    /// True after AppKit exited this drop target (including Esc-cancel while
+    /// hovering), cleared on re-entry or drop.
+    private(set) var dragTargetExited = false
 
     @objc func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
         guard let url = sender.draggingPasteboard.string(forType: .fileURL).flatMap(URL.init(string:)),
               previewView.containsPreparedDragPath(url.path) else { return [] }
+        dragTargetExited = false
         dragHover(convertPoint(toScreen: sender.draggingLocation))
         return .copy
     }
 
     @objc func draggingUpdated(_ sender: NSDraggingInfo) -> NSDragOperation { draggingEntered(sender) }
 
-    @objc func draggingExited(_ sender: NSDraggingInfo?) { dragHover(nil) }
+    @objc func draggingExited(_ sender: NSDraggingInfo?) {
+        dragTargetExited = true
+        dragHover(nil)
+    }
 
     @objc func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
-        draggingEntered(sender).contains(.copy)
+        dragTargetExited = false
+        return draggingEntered(sender).contains(.copy)
     }
 }
 
@@ -4187,7 +4247,8 @@ final class MiniPreviewController {
                 self.endDragOut(id, dropped: false); return
             }
             self.panel?.previewView.setFileDragging(false, for: id)
-            if self.panel?.frame.contains(point) == true {
+            let cancelledOnStack = !operation.contains(.copy) && self.panel?.dragTargetExited == true
+            if self.panel?.frame.contains(point) == true, !cancelledOnStack {
                 self.landDragOut(id, at: point)
             } else if operation.contains(.copy) && !NSApp.windows.contains(where: {
                 $0 !== self.panel && $0.isVisible && $0.frame.contains(point)

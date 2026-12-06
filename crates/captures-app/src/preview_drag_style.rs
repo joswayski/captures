@@ -506,12 +506,78 @@ pub fn drop_index(count: usize, pointer_y: f64, top_anchor: bool) -> usize {
     reorder_index(count, pointer_y - THUMBNAIL_CARD_HEIGHT / 2., top_anchor)
 }
 
+/// How far past the midpoint between two slots (in points) a file-drag
+/// pointer must travel into a neighbouring card before the stack swaps
+/// slots. At 72 pt (out of 88 pt from gap midpoint to card centre), the
+/// pointer has moved 64 pt (~40 %) into the neighbour instead of flipping
+/// right in the gap at its top edge, and a 144 pt deadband prevents
+/// oscillation near card boundaries.
+pub const HOVER_REORDER_HYSTERESIS: f64 = 72.;
+
+/// Deadband around each slot midpoint during a direct vertical carry so
+/// holding near a boundary never flickers between slots.
+pub const CARRY_REORDER_HYSTERESIS: f64 = 24.;
+
+/// Chronological index for `card_top` relative to `current` with a deadband
+/// of `±hysteresis` around each slot boundary.
+fn hysteretic_index(
+    count: usize,
+    current: usize,
+    card_top: f64,
+    top_anchor: bool,
+    hysteresis: f64,
+) -> usize {
+    if count <= 1 {
+        return 0;
+    }
+    let current = current.min(count - 1);
+    let current_slot = visual_slot(count, current, top_anchor);
+    let rel = card_top - first_slot(top_anchor);
+    let current_top = current_slot as f64 * SLOT_PITCH;
+    let next_slot = if rel > current_top {
+        ((rel - hysteresis) / SLOT_PITCH + 0.5)
+            .floor()
+            .clamp(current_slot as f64, (count - 1) as f64) as usize
+    } else if rel < current_top {
+        ((rel + hysteresis) / SLOT_PITCH + 0.5)
+            .floor()
+            .clamp(0., current_slot as f64) as usize
+    } else {
+        current_slot
+    };
+    if top_anchor {
+        count - 1 - next_slot
+    } else {
+        next_slot
+    }
+}
+
+/// The chronological index a file hovering its own stack aims at, relative to
+/// its current aimed slot `current`: the pointer must cross well into a
+/// neighbouring card rather than flipping in the gap at its top edge.
+pub fn hover_drop_index(count: usize, current: usize, pointer_y: f64, top_anchor: bool) -> usize {
+    hysteretic_index(
+        count,
+        current,
+        pointer_y - THUMBNAIL_CARD_HEIGHT / 2.,
+        top_anchor,
+        HOVER_REORDER_HYSTERESIS,
+    )
+}
+
 /// Lift: the carried card grows slightly as it leaves its slot.
 pub const REORDER_LIFT_SCALE: f64 = 1.03;
 const REORDER_LIFT_MS: f64 = 140.;
-/// Neighbours glide toward their new slots with this time constant.
-const REORDER_GLIDE_TAU_MS: f64 = 60.;
+/// Critically damped spring angular frequency (rad/ms) for cards gliding to
+/// their new slots: smooth zero-velocity ease-in, no overshoot, and a clean
+/// ~260–380 ms settle matching the stack's dock/return motion.
+const REORDER_SPRING_OMEGA: f64 = 0.022;
 const REORDER_SETTLE_EPSILON: f64 = 0.25;
+const REORDER_VELOCITY_EPSILON: f64 = 0.01;
+/// Cap a normal frame step so a compositor hitch never jumps a card.
+const REORDER_MAX_DT_MS: f64 = 32.;
+/// First frame step when waking from a settled hover pause.
+const REORDER_WAKE_DT_MS: f64 = 16.;
 /// A press that moves this far more vertically than horizontally reorders;
 /// a mostly horizontal one drags the file out at once.
 pub const REORDER_THRESHOLD: f64 = 4.;
@@ -558,11 +624,17 @@ pub struct Reorder {
     carried_top: f64,
     /// Visual y offsets from each card's resting slot, chronological.
     offsets: Vec<f64>,
+    /// Visual y velocities (pt/ms) for the critically damped glide spring.
+    velocities: Vec<f64>,
     /// How much of its slot the carried card takes ([`Self::set_slot`]).
     slot: f64,
     /// Whether a frame has run (before it, [`Self::set_slot`] places the
     /// cards where the closing slot already holds them).
     framed: bool,
+    /// True after a hovering reorder settled and hosts stopped ticking it, so
+    /// the next wake advances by at most one frame instead of jumping by the
+    /// whole pause.
+    idle: bool,
     /// A file hovering its own stack ([`Reorder::hovering`]): the card
     /// waits in the slot it was aimed at instead of following the pointer.
     aiming: bool,
@@ -583,8 +655,10 @@ impl Reorder {
             last_ms: now_ms,
             carried_top: Self::slot_top(count, from, top_anchor),
             offsets: vec![0.; count],
+            velocities: vec![0.; count],
             slot: 1.,
             framed: false,
+            idle: false,
             aiming: false,
             dropped: None,
             reduced,
@@ -625,8 +699,24 @@ impl Reorder {
         reorder
     }
 
-    /// Where a hovering card would land now (see [`drop_index`]); its home
-    /// slot when the file has left the stack. Ignored once let go.
+    /// Whether this reorder is actively hovering a file over the stack (not a
+    /// direct carry and not yet released).
+    pub fn is_hovering(&self) -> bool {
+        self.aiming && self.dropped.is_none()
+    }
+
+    /// Take over an in-flight reorder (such as a cancelled direct carry that
+    /// escaped into a file drag and is still gliding home) as a hovering file
+    /// aimed at `to`, keeping every card's live position and velocity so
+    /// nothing jumps.
+    pub fn resume_hovering(&mut self, to: usize) {
+        self.aiming = true;
+        self.dropped = None;
+        self.to = to.min(self.count.saturating_sub(1));
+    }
+
+    /// Where a hovering card would land now (see [`hover_drop_index`]); its
+    /// home slot when the file has left the stack. Ignored once let go.
     pub fn aim(&mut self, to: usize) {
         if self.aiming && self.dropped.is_none() {
             self.to = to.min(self.count.saturating_sub(1));
@@ -679,7 +769,13 @@ impl Reorder {
         let first = first_slot(self.top_anchor);
         let last = first + (self.count.saturating_sub(1)) as f64 * SLOT_PITCH;
         self.carried_top = (home + dy).clamp(first, last);
-        self.to = reorder_index(self.count, self.carried_top, self.top_anchor);
+        self.to = hysteretic_index(
+            self.count,
+            self.to,
+            self.carried_top,
+            self.top_anchor,
+            CARRY_REORDER_HYSTERESIS,
+        );
     }
 
     /// Where each card should sit now, as visual offsets from its slot.
@@ -726,23 +822,39 @@ impl Reorder {
     /// Advance to `now_ms`. Returns each card's visual y offset from its
     /// resting slot (chronological), and the carried card's lift (0…1).
     pub fn frame(&mut self, now_ms: f64) -> (Vec<f64>, f64) {
-        let dt = (now_ms - self.last_ms).clamp(0., 64.);
-        self.last_ms = now_ms.max(self.last_ms);
-        let k = if self.reduced {
-            1.
+        let max_dt = if self.idle {
+            self.idle = false;
+            REORDER_WAKE_DT_MS
         } else {
-            1. - (-dt / REORDER_GLIDE_TAU_MS).exp()
+            REORDER_MAX_DT_MS
         };
+        let dt = (now_ms - self.last_ms).clamp(0., max_dt);
+        self.last_ms = now_ms.max(self.last_ms);
         self.framed = true;
-        for (index, target) in self.targets().into_iter().enumerate() {
+        let exp = (-REORDER_SPRING_OMEGA * dt).exp();
+        let targets = self.targets();
+        for (index, target) in targets.iter().copied().enumerate() {
             let offset = &mut self.offsets[index];
-            // The carried card follows the pointer exactly until it is let go.
-            if index == self.from && !self.aiming && self.dropped.is_none() {
+            let velocity = &mut self.velocities[index];
+            // The carried card follows the pointer exactly until it is let go,
+            // and reduced motion snaps straight to each slot.
+            if self.reduced || (index == self.from && !self.aiming && self.dropped.is_none()) {
                 *offset = target;
+                *velocity = 0.;
             } else {
-                *offset += (target - *offset) * k;
-                if (target - *offset).abs() < REORDER_SETTLE_EPSILON {
+                // Exact analytical critically damped spring step.
+                let disp = *offset - target;
+                let slope = *velocity + REORDER_SPRING_OMEGA * disp;
+                let next_disp = exp * (disp + slope * dt);
+                let next_vel = exp * (*velocity - REORDER_SPRING_OMEGA * slope * dt);
+                if next_disp.abs() < REORDER_SETTLE_EPSILON
+                    && next_vel.abs() < REORDER_VELOCITY_EPSILON
+                {
                     *offset = target;
+                    *velocity = 0.;
+                } else {
+                    *offset = target + next_disp;
+                    *velocity = next_vel;
                 }
             }
         }
@@ -755,7 +867,14 @@ impl Reorder {
         } else {
             SETTLE.ease(((now_ms - self.began_ms) / REORDER_LIFT_MS).clamp(0., 1.))
         };
+        if self.aiming && self.dropped.is_none() && self.at_rest(&targets) {
+            self.idle = true;
+        }
         (self.offsets.clone(), lift)
+    }
+
+    fn at_rest(&self, targets: &[f64]) -> bool {
+        self.offsets == targets && self.velocities.iter().all(|&v| v == 0.)
     }
 
     /// Let go: the carried card glides into its new slot.
@@ -777,7 +896,7 @@ impl Reorder {
     /// whose stack has opened its aimed slot holds still, until it is aimed
     /// elsewhere, let go or cancelled, or its [slot](Self::set_slot) moves.
     pub fn moving(&self) -> bool {
-        !self.aiming || self.dropped.is_some() || self.offsets != self.targets()
+        !self.aiming || self.dropped.is_some() || !self.at_rest(&self.targets())
     }
 
     /// Let go and every card has reached its slot: commit `from → to` to the
@@ -786,7 +905,7 @@ impl Reorder {
         let Some(at) = self.dropped else {
             return false;
         };
-        (self.reduced || now_ms - at >= REORDER_LIFT_MS) && self.offsets == self.targets()
+        (self.reduced || now_ms - at >= REORDER_LIFT_MS) && self.at_rest(&self.targets())
     }
 }
 
@@ -1279,5 +1398,99 @@ mod tests {
         // The dock demo closes its gap toward the bottom.
         let dock = demo(DragStyle::Dock, DEMO_OUT_MS + 600., false);
         assert!(dock.card_tops[0] > demo(DragStyle::Dock, 0., false).card_tops[0]);
+    }
+
+    #[test]
+    fn hover_drop_waits_until_pointer_enters_neighbour_and_holds_across_boundary() {
+        for top in [false, true] {
+            let slot0 = Reorder::slot_top(2, if top { 1 } else { 0 }, top);
+            let slot1 = Reorder::slot_top(2, if top { 0 } else { 1 }, top);
+            let top_card = if top { 1 } else { 0 };
+            let bot_card = if top { 0 } else { 1 };
+            let gap_mid = slot0 + THUMBNAIL_CARD_HEIGHT + THUMBNAIL_GAP / 2.;
+            // Crossing the gap or brushing the top edge of the other card must
+            // not immediately flip the order.
+            assert_eq!(hover_drop_index(2, top_card, gap_mid, top), top_card);
+            assert_eq!(hover_drop_index(2, top_card, slot1, top), top_card);
+            assert_eq!(hover_drop_index(2, top_card, slot1 + 32., top), top_card);
+            // Moving cleanly into the middle of the other card switches slots.
+            let mid1 = slot1 + THUMBNAIL_CARD_HEIGHT / 2.;
+            assert_eq!(hover_drop_index(2, top_card, mid1, top), bot_card);
+            // Once swapped, hovering back near the top edge or gap stays put
+            // instead of oscillating.
+            assert_eq!(hover_drop_index(2, bot_card, slot1, top), bot_card);
+            assert_eq!(hover_drop_index(2, bot_card, gap_mid, top), bot_card);
+            assert_eq!(
+                hover_drop_index(2, bot_card, slot0 + THUMBNAIL_CARD_HEIGHT - 32., top),
+                bot_card
+            );
+            // Crossing into the middle of the first slot switches back.
+            let mid0 = slot0 + THUMBNAIL_CARD_HEIGHT / 2.;
+            assert_eq!(hover_drop_index(2, bot_card, mid0, top), top_card);
+        }
+    }
+
+    #[test]
+    fn direct_carry_has_hysteresis_around_slot_boundaries() {
+        let mut reorder = Reorder::new(2, 0, false, 0., false);
+        // Barely crossing half a slot pitch must not prematurely flip.
+        reorder.pointer(SLOT_PITCH / 2. + 4.);
+        assert_eq!(reorder.to(), 0);
+        // Moving past the hysteresis deadband flips to slot 1.
+        reorder.pointer(SLOT_PITCH / 2. + CARRY_REORDER_HYSTERESIS + 1.);
+        assert_eq!(reorder.to(), 1);
+        // Nudging back across the midpoint holds slot 1 without flickering.
+        reorder.pointer(SLOT_PITCH / 2. - 4.);
+        assert_eq!(reorder.to(), 1);
+        // Pulling back past the upper deadband returns to slot 0.
+        reorder.pointer(SLOT_PITCH / 2. - CARRY_REORDER_HYSTERESIS - 1.);
+        assert_eq!(reorder.to(), 0);
+    }
+
+    #[test]
+    fn waking_a_paused_hover_glides_gently_instead_of_teleporting() {
+        let mut hover = Reorder::hovering(2, 0, false, 0., false);
+        hover.aim(1);
+        let mut now = 0.;
+        while hover.moving() {
+            now += 16.;
+            hover.frame(now);
+            assert!(now < 1_000.);
+        }
+        // Pause for 5 seconds while hovering, then retarget back to slot 0.
+        let wake = now + 5_000.;
+        hover.aim(0);
+        let (first, _) = hover.frame(wake);
+        // First frame must ease in gently (< 15 % of the slot pitch), never
+        // snapping two-thirds of the way on a stale timestamp.
+        let moved_card0 = (SLOT_PITCH - first[0]).abs();
+        let moved_card1 = (-SLOT_PITCH - first[1]).abs();
+        assert!(
+            moved_card0 > 0. && moved_card0 < SLOT_PITCH * 0.15,
+            "card 0 jumped {moved_card0} pt on wake"
+        );
+        assert!(
+            moved_card1 > 0. && moved_card1 < SLOT_PITCH * 0.15,
+            "card 1 jumped {moved_card1} pt on wake"
+        );
+    }
+
+    #[test]
+    fn resuming_hover_takes_over_a_cancelling_carry_without_jumping() {
+        let mut reorder = Reorder::new(2, 0, false, 0., false);
+        reorder.pointer(SLOT_PITCH);
+        for step in 1..=10 {
+            reorder.frame(step as f64 * 16.);
+        }
+        reorder.cancel(160.);
+        let (mid_cancel, _) = reorder.frame(192.);
+        assert!(!reorder.is_hovering());
+        reorder.resume_hovering(1);
+        assert!(reorder.is_hovering());
+        assert_eq!(reorder.to(), 1);
+        // First frame after takeover continues smoothly from the live offset.
+        let (after, lift) = reorder.frame(208.);
+        assert_eq!(lift, 0.);
+        assert!((after[1] - mid_cancel[1]).abs() < SLOT_PITCH * 0.2);
     }
 }

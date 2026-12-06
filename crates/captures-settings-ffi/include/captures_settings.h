@@ -462,6 +462,9 @@ bool captures_preview_drag_out_moving_v1(const CapturesPreviewDragOut *handle, d
 double captures_preview_closing_shift_v1(double slot, bool top_anchor);
 uint32_t captures_preview_press_intent_v1(double dx, double dy, size_t count);
 bool captures_preview_reorder_escapes_v1(double dx_outside, double beyond);
+size_t captures_preview_drop_index_v1(size_t count, double pointer_y, bool top_anchor);
+size_t captures_preview_hover_drop_index_v1(size_t count, size_t current, double pointer_y,
+    bool top_anchor);
 typedef struct CapturesPreviewReorder CapturesPreviewReorder;
 CapturesPreviewReorder *captures_preview_reorder_new_v1(size_t count, size_t from, bool top_anchor,
     double now_ms, bool reduced_motion);
@@ -470,6 +473,9 @@ CapturesPreviewReorder *captures_preview_reorder_landing_v1(size_t count, size_t
 CapturesPreviewReorder *captures_preview_reorder_hovering_v1(size_t count, size_t from,
     bool top_anchor, double now_ms, bool reduced_motion);
 void captures_preview_reorder_aim_v1(CapturesPreviewReorder *handle, size_t to);
+void captures_preview_reorder_resume_hover_v1(CapturesPreviewReorder *handle, size_t to);
+size_t captures_preview_reorder_to_v1(const CapturesPreviewReorder *handle);
+bool captures_preview_reorder_is_hovering_v1(const CapturesPreviewReorder *handle);
 void captures_preview_reorder_set_slot_v1(CapturesPreviewReorder *handle, double open);
 void captures_preview_reorder_free_v1(CapturesPreviewReorder *handle);
 void captures_preview_reorder_pointer_v1(CapturesPreviewReorder *handle, double dy);

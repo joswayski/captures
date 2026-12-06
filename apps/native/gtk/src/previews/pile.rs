@@ -221,8 +221,6 @@ pub struct Carried {
     lift: f64,
     /// The latest frame moved something.
     moving: bool,
-    /// The carried card's resting top in the pile when it was picked up.
-    home_top: f64,
 }
 
 /// Take the drags whose end has played by `now`: the others keep their
@@ -325,6 +323,8 @@ mod imp {
         pub on_returned: RefCell<Option<super::CardCallback>>,
         /// A reorder settled: the card now sits at this chronological index.
         pub on_reordered: RefCell<Option<super::ReorderCallback>>,
+        /// A reorder was abandoned because cards changed underneath it.
+        pub on_reorder_abandoned: RefCell<Option<Box<dyn Fn()>>>,
         /// `--drag` fixtures: a still clock for drags and reorders.
         pub drag_clock: Cell<Option<f64>>,
     }
@@ -559,7 +559,10 @@ impl Pile {
             let Some(pile) = weak.upgrade() else {
                 return glib::Propagation::Proceed;
             };
-            if pile.imp().collapsed.get() || pile.imp().max_scroll.get() <= 0. {
+            if pile.imp().collapsed.get()
+                || pile.imp().max_scroll.get() <= 0.
+                || pile.imp().carried.borrow().is_some()
+            {
                 return glib::Propagation::Proceed;
             }
             // GTK's own wheel step: the viewport height to the 2/3 power.
@@ -904,6 +907,32 @@ impl Pile {
         *self.imp().on_reordered.borrow_mut() = Some(Box::new(reordered));
     }
 
+    pub fn connect_reorder_abandoned(&self, abandoned: impl Fn() + 'static) {
+        *self.imp().on_reorder_abandoned.borrow_mut() = Some(Box::new(abandoned));
+    }
+
+    /// Whether `id` currently has an active or settling file drag.
+    pub fn is_dragging(&self, id: &str) -> bool {
+        self.imp().drags.borrow().iter().any(|drag| drag.id == id)
+    }
+
+    /// The resting y origin of the expanded stack content in pile coordinates,
+    /// matching `place` at rest without including live reorder or closing
+    /// animation offsets.
+    fn content_origin(&self) -> f64 {
+        let imp = self.imp();
+        let count = imp.cards.borrow().len();
+        let content = preview::stack_height(count);
+        let height = f64::from(self.height());
+        let max_scroll = (content - height).max(0.);
+        let scroll_top = self.scroll_top(self.now_ms(), max_scroll);
+        if imp.top_anchor.get() {
+            -scroll_top
+        } else {
+            (height - content) + (max_scroll - scroll_top)
+        }
+    }
+
     fn card_root(&self, id: &str) -> Option<gtk::Widget> {
         self.imp()
             .cards
@@ -991,15 +1020,21 @@ impl Pile {
         let imp = self.imp();
         let now = self.drag_now();
         let top = imp.top_anchor.get();
+        let content = self.content_origin();
         // The chronological slot under `y` for `id`'s card, and its own.
         let aim = |id: &str| {
-            let count = imp.cards.borrow().len();
-            let from = imp.cards.borrow().iter().position(|card| card.id == id)?;
-            let home_top = f64::from(imp.origins.borrow().get(id)?.1);
-            let content = home_top - Reorder::slot_top(count, from, top);
+            let cards = imp.cards.borrow();
+            let count = cards.len();
+            let from = cards.iter().position(|card| card.id == id)?;
+            let current = imp
+                .carried
+                .borrow()
+                .as_ref()
+                .filter(|carried| carried.id == id && carried.model.is_hovering())
+                .map_or(from, |carried| carried.model.to());
             Some((
                 from,
-                y.map(|y| drag_style::drop_index(count, y - content, top)),
+                y.map(|y| drag_style::hover_drop_index(count, current, y - content, top)),
             ))
         };
         let Some((id, style, was_hovering, hovering)) =
@@ -1038,32 +1073,41 @@ impl Pile {
         }
         let count = imp.cards.borrow().len();
         let from = imp.cards.borrow().iter().position(|card| card.id == id);
-        let home_top = imp
-            .origins
-            .borrow()
-            .get(&id)
-            .map(|&(_, top)| f64::from(top));
-        if let (Some(from), Some(home_top)) = (from, home_top) {
-            let top = imp.top_anchor.get();
-            let content = home_top - Reorder::slot_top(count, from, top);
-            let to = y.map_or(from, |y| drag_style::drop_index(count, y - content, top));
+        if let Some(from) = from {
+            let current = imp
+                .carried
+                .borrow()
+                .as_ref()
+                .filter(|carried| carried.id == id && carried.model.is_hovering())
+                .map_or(from, |carried| carried.model.to());
+            let to = y.map_or(from, |y| {
+                drag_style::hover_drop_index(count, current, y - content, top)
+            });
             let settled = !imp.collapsed.get() && imp.exits.borrow().is_empty();
             let mut carried = imp.carried.borrow_mut();
-            if carried.is_none() && settled && to != from {
+            if let Some(carried) = carried.as_mut().filter(|carried| carried.id == id) {
+                if carried.model.is_hovering() {
+                    let before = carried.model.to();
+                    carried.model.aim(to);
+                    if to != before || carried.model.moving() {
+                        carried.moving = true;
+                    }
+                } else if settled && to != from {
+                    // Take over a cancelled direct carry still gliding home.
+                    carried.model.resume_hovering(to);
+                    carried.moving = true;
+                }
+            } else if carried.is_none() && settled && to != from {
                 let mut model = Reorder::hovering(count, from, top, now, self.reduced());
                 let offsets = self.take_slot(&id, &mut model, now);
+                model.aim(to);
                 *carried = Some(Carried {
                     id: id.clone(),
                     model,
                     offsets,
                     lift: 0.,
                     moving: true,
-                    home_top,
                 });
-            }
-            if let Some(carried) = carried.as_mut().filter(|carried| carried.id == id) {
-                carried.model.aim(to);
-                carried.moving = true;
             }
         }
         self.animate();
@@ -1088,16 +1132,18 @@ impl Pile {
         };
         let count = imp.cards.borrow().len();
         let from = imp.cards.borrow().iter().position(|card| card.id == id);
-        let home_top = imp.origins.borrow().get(id).map(|&(_, top)| f64::from(top));
         let top = imp.top_anchor.get();
-        // Hovering, the stack already opened a slot: land there.
-        let hovering = imp.carried.borrow_mut().take_if(|carried| carried.id == id);
-        if let Some(mut carried) = hovering {
-            if let (Some(from), Some(home_top)) = (from, home_top) {
-                let content = home_top - Reorder::slot_top(count, from, top);
-                carried
-                    .model
-                    .aim(drag_style::drop_index(count, y - content, top));
+        let content = self.content_origin();
+        // Hovering, the stack already opened a slot: land there (or take over
+        // a cancelled direct carry of the same card still gliding home).
+        let existing = imp.carried.borrow_mut().take_if(|carried| carried.id == id);
+        if let Some(mut carried) = existing {
+            if carried.model.is_hovering() {
+                let to = drag_style::hover_drop_index(count, carried.model.to(), y - content, top);
+                carried.model.aim(to);
+            } else {
+                let to = drag_style::drop_index(count, y - content, top);
+                carried.model.resume_hovering(to);
             }
             carried.model.drop(now);
             carried.moving = true;
@@ -1106,16 +1152,15 @@ impl Pile {
             self.animate();
             return true;
         }
-        let to = from.zip(home_top).and_then(|(from, home_top)| {
-            let content = home_top - Reorder::slot_top(count, from, top);
+        let to = from.and_then(|from| {
             let to = drag_style::drop_index(count, y - content, top);
             let settled = !imp.collapsed.get()
                 && imp.exits.borrow().is_empty()
                 && imp.carried.borrow().is_none();
-            (settled && to != from).then_some((from, to, home_top))
+            (settled && to != from).then_some((from, to))
         });
         self.drag_out_end(id, DragEnd::Returned);
-        let Some((from, to, home_top)) = to else {
+        let Some((from, to)) = to else {
             return true;
         };
         if closed {
@@ -1129,7 +1174,6 @@ impl Pile {
                 offsets,
                 lift: 0.,
                 moving: true,
-                home_top,
             });
         }
         self.animate();
@@ -1228,9 +1272,6 @@ impl Pile {
             };
             (cards.len(), from, cards[from].root.clone())
         };
-        let Some(&(_, home_top)) = imp.origins.borrow().get(id) else {
-            return false;
-        };
         if count < 2 {
             return false;
         }
@@ -1242,7 +1283,6 @@ impl Pile {
             offsets: vec![0.; count],
             lift: 0.,
             moving: true,
-            home_top: f64::from(home_top),
         });
         root.add_css_class("reorder-lifted");
         self.animate();
@@ -1269,11 +1309,15 @@ impl Pile {
         };
         let count = carried.offsets.len();
         let top = imp.top_anchor.get();
-        let from = carried.model.from();
-        let content = carried.home_top - Reorder::slot_top(count, from, top);
+        let content = self.content_origin();
         let tops = (0..count).map(|index| Reorder::slot_top(count, index, top));
-        let first = tops.clone().fold(f64::INFINITY, f64::min) + content;
-        let last = tops.fold(f64::NEG_INFINITY, f64::max) + content + f64::from(HEIGHT);
+        let mut first = tops.clone().fold(f64::INFINITY, f64::min) + content;
+        let mut last = tops.fold(f64::NEG_INFINITY, f64::max) + content + f64::from(HEIGHT);
+        let height = f64::from(self.height());
+        if height > 0. {
+            first = first.max(0.);
+            last = last.min(height);
+        }
         let pad = preview::THUMBNAIL_PADDING;
         let outside = (pad - x).max(x - (pad + CARD_WIDTH)).max(0.);
         drag_style::reorder_escapes(outside, (first - y).max(y - last))
@@ -1317,10 +1361,13 @@ impl Pile {
 
     /// Drop a reorder at once: the stack's cards changed under it.
     fn abandon_reorder(&self) {
-        if let Some(carried) = self.imp().carried.take()
-            && let Some(root) = self.card_root(&carried.id)
-        {
-            root.remove_css_class("reorder-lifted");
+        if let Some(carried) = self.imp().carried.take() {
+            if let Some(root) = self.card_root(&carried.id) {
+                root.remove_css_class("reorder-lifted");
+            }
+            if let Some(abandoned) = self.imp().on_reorder_abandoned.borrow().as_ref() {
+                abandoned();
+            }
         }
     }
 
