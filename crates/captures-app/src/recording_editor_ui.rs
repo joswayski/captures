@@ -607,7 +607,6 @@ mod tests {
             // toFixed rounds exact ties up; Rust formatting would give 1.2 / 100.
             (kb + kb / 4, "1.3 KB"),
             (100 * kb + kb / 2, "101 KB"),
-            (99 * kb + (kb * 95) / 100, "100 KB"),
             // Just under a unit boundary moves up instead of reading "1000 KB" / "1024 KB".
             (99 * kb + (kb * 96) / 100, "100 KB"),
             ((kb - 1) * kb + (kb * 4) / 10, &format!("{} KB", kb - 1)),
@@ -615,6 +614,15 @@ mod tests {
         ] {
             assert_eq!(format_file_size(bytes), label);
         }
+        // A tie that rounds up out of the one-decimal range. Only base 1000
+        // has one: 99.95 KB is not a whole number of bytes in base 1024.
+        assert_eq!(
+            crate::file_size::format_file_size_with_base(
+                99_950,
+                crate::file_size::FileSizeBase::Decimal
+            ),
+            "100 KB"
+        );
         let label = |estimated, original| file_size_delta(estimated, original).map(|d| d.label);
         assert_eq!(label(Some(400_000), 1_000_000).as_deref(), Some("−60%"));
         assert_eq!(label(Some(1_250_000), 1_000_000).as_deref(), Some("+25%"));
