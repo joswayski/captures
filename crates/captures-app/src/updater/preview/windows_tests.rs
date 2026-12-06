@@ -92,6 +92,7 @@ SectionEnd
         version: "2026.10.1101".into(),
         target: Target::WindowsX64,
         signature,
+        mldsa65_signature: None,
         installation: InstallTarget::Windows {
             executable: directory.join("captures.exe"),
         },
