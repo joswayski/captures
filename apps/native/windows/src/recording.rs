@@ -2220,8 +2220,10 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
     unsafe {
         // Commit composition before actions move focus or save. Completion
         // sends WM_IME_COMPOSITION synchronously, so release the window first.
-        if (matches!(msg, WM_LBUTTONDOWN | WM_CLOSE | WM_KILLFOCUS)
-            || msg == WM_KEYDOWN && wp.0 == VK_TAB.0 as usize)
+        if (matches!(
+            msg,
+            WM_LBUTTONDOWN | WM_LBUTTONDBLCLK | WM_CLOSE | WM_KILLFOCUS
+        ) || msg == WM_KEYDOWN && wp.0 == VK_TAB.0 as usize)
             && with_recording(hwnd, |w| w.filename.editor.composing()) == Some(true)
         {
             textfield::ime_complete(hwnd);

@@ -267,7 +267,7 @@ impl Recording {
 
     pub(super) fn compare_pointer(&mut self, msg: u32, x: f32, y: f32) -> bool {
         let media = self.preview_media();
-        let starts = msg == WM_LBUTTONDOWN
+        let starts = matches!(msg, WM_LBUTTONDOWN | WM_LBUTTONDBLCLK)
             && self.enabled(Target::CompareSplit)
             && self.crop_hit(x, y).is_none()
             && self.page_visible_rect(self.preview_view()).contains(x, y)

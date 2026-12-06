@@ -144,7 +144,7 @@ impl Recording {
         }
         let track = self.timeline_track();
         let duration = self.presented.as_ref().map_or(1, |p| p.duration_ms.max(1));
-        if msg == WM_LBUTTONDOWN {
+        if matches!(msg, WM_LBUTTONDOWN | WM_LBUTTONDBLCLK) {
             if y < 0. || y >= self.rects[FOOTER].y {
                 return false;
             }
@@ -184,7 +184,7 @@ impl Recording {
         if !self.timeline.scrubbing && self.timeline.drag.is_none() {
             return false;
         }
-        if msg == WM_MOUSEMOVE || msg == WM_LBUTTONDOWN {
+        if matches!(msg, WM_MOUSEMOVE | WM_LBUTTONDOWN | WM_LBUTTONDBLCLK) {
             if let Some((target, drag)) = self.timeline.drag {
                 if let Some(update) = drag.update(x.into(), track.x.into(), track.w.into()) {
                     self.timeline.drag = Some((target, update.drag));

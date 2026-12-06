@@ -828,7 +828,7 @@ impl Recording {
             return true;
         }
         if let Some(t) = self.output.slider {
-            if msg == WM_MOUSEMOVE || msg == WM_LBUTTONDOWN {
+            if matches!(msg, WM_MOUSEMOVE | WM_LBUTTONDOWN | WM_LBUTTONDBLCLK) {
                 let r = self.volume_track(t);
                 self.set_volume(t, range::value_at(((x - r.x) / r.w).into(), 0., 200., 1.));
             }

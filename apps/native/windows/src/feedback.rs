@@ -1926,9 +1926,11 @@ pub fn render_offscreen(
 extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     unsafe {
         // Commit a composition before a click or close moves on.
-        if matches!(msg, WM_LBUTTONDOWN | WM_CLOSE | WM_KILLFOCUS)
-            && with_feedback(|f| f.message.composing() || f.contact.editor.composing())
-                == Some(true)
+        if matches!(
+            msg,
+            WM_LBUTTONDOWN | WM_LBUTTONDBLCLK | WM_CLOSE | WM_KILLFOCUS
+        ) && with_feedback(|f| f.message.composing() || f.contact.editor.composing())
+            == Some(true)
         {
             textfield::ime_complete(hwnd);
         }

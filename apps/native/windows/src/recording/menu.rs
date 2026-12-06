@@ -138,12 +138,12 @@ impl Recording {
                 self.menu.as_mut().expect("menu").active = i;
                 self.dirty[MENU] = true;
             }
-            if msg == WM_LBUTTONDOWN {
+            if matches!(msg, WM_LBUTTONDOWN | WM_LBUTTONDBLCLK) {
                 self.choose_output(m.target, i);
             }
             return true;
         }
-        if msg == WM_LBUTTONDOWN {
+        if matches!(msg, WM_LBUTTONDOWN | WM_LBUTTONDBLCLK) {
             self.close_output_menu();
             return true;
         }

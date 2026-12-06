@@ -200,7 +200,7 @@ impl Recording {
     }
 
     pub(super) fn crop_pointer(&mut self, msg: u32, x: f32, y: f32) -> bool {
-        if msg == WM_LBUTTONDOWN {
+        if matches!(msg, WM_LBUTTONDOWN | WM_LBUTTONDBLCLK) {
             if !self.enabled(Target::Crop) {
                 return false;
             }

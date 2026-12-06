@@ -375,7 +375,11 @@ impl Host {
                     let visual = &self.visuals[i];
                     visual.SetOffsetX2(offset.0)?;
                     visual.SetOffsetY2(offset.1)?;
-                    visual.SetOpacity2(node.opacity)?;
+                    // The caret's opacity belongs to its blink animation: a
+                    // static value here would replace it after any relayout.
+                    if !matches!(node.kind, Kind::Caret) {
+                        visual.SetOpacity2(node.opacity)?;
+                    }
                     visual.SetVisible(node.visible)?;
                     if let Some(rotation) = &self.rotations[i] {
                         let bleed = (node.bleed * s).round();
