@@ -877,7 +877,8 @@ pub fn install(request_path: &Path) -> Result<(), Error> {
     })
 }
 
-#[cfg(test)]
+// Its callers are the Linux recovery test and the Windows tests.
+#[cfg(all(test, any(windows, target_os = "linux")))]
 fn install_with(
     request_path: &Path,
     current: &str,

@@ -791,18 +791,8 @@ final class OnboardingView: NSView {
         return (Self.ctaSpread * opacity, opacity)
     }
 
-    override func viewDidMoveToWindow() {
-        super.viewDidMoveToWindow()
-        if window == nil { stopPulse() }
-    }
-
     private func stopPulse() {
         pulseTimer?.invalidate(); pulseTimer = nil; pulseStarted = nil
-    }
-
-    override func viewDidMoveToWindow() {
-        super.viewDidMoveToWindow()
-        if window == nil { stopPulse() }
     }
 
     deinit { pulseTimer?.invalidate() }

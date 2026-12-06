@@ -418,8 +418,8 @@ impl Editor {
                     if let Some(r) = self.doc_rect(guide.target) {
                         // Covers outward bloom (`min(96, 42%)`), 8% end overhang,
                         // 36 px edge bar halo + 2 px offset, and 22 px target glow.
-                        let px = (r.w * 0.42).min(96.).max(40.) + r.w * 0.08 + 6.;
-                        let py = (r.h * 0.42).min(96.).max(40.) + r.h * 0.08 + 6.;
+                        let px = (r.w * 0.42).clamp(40., 96.) + r.w * 0.08 + 6.;
+                        let py = (r.h * 0.42).clamp(40., 96.) + r.h * 0.08 + 6.;
                         bounds = super::cover(
                             bounds,
                             Rect::new(r.x - px, r.y - py, r.w + 2. * px, r.h + 2. * py),

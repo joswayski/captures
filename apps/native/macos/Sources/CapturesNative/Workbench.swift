@@ -182,7 +182,9 @@ final class CaptureButton: NSButton, TokenRestyling {
 
     override var isHidden: Bool {
         didSet {
-            if isHidden && appliedHandCursor {
+            guard isHidden else { return }
+            stopReadyPing()
+            if appliedHandCursor {
                 appliedHandCursor = false
                 NSCursor.arrow.set()
             }
@@ -497,10 +499,6 @@ final class CaptureButton: NSButton, TokenRestyling {
             readyPingTimer = timer
         }
         return pose.opacity > 0 ? (CGFloat(pose.scale), CGFloat(pose.opacity)) : nil
-    }
-
-    override var isHidden: Bool {
-        didSet { if isHidden { stopReadyPing() } }
     }
 
     private func stopReadyPing() {
