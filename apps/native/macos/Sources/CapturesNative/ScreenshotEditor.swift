@@ -7510,7 +7510,7 @@ final class ScreenshotEditorController: NSObject, NSWindowDelegate, NSTableViewD
                 dropGuideView.active = false; dropGuideView.guide = nil; return false
             }
             let image = presentedImageRect
-            let documentPoint = image.contains(point) && image.width > 0
+            let documentPoint = image.width > 0 && image.height > 0
                 ? CGPoint(x: (point.x - image.minX) * snapshot.width / image.width,
                           y: (point.y - image.minY) * snapshot.height / image.height) : nil
             dropGuideView.canvasSize = NSSize(width: snapshot.width, height: snapshot.height)

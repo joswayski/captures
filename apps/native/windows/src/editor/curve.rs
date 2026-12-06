@@ -121,6 +121,52 @@ impl Editor {
         }
     }
 
+    /// Bounding box of `draw_curve_handles` in well DIPs, for overlay dirty rects.
+    pub(super) fn curve_handles_bounds(&self) -> Option<crate::scene::Rect> {
+        if self.held_outline.is_some() {
+            return None;
+        }
+        let mut shape = self.selected_curve()?.clone();
+        let shown = match &self.gesture {
+            None => true,
+            Some(Gesture::Curve {
+                id, handle, end, ..
+            }) if *id == shape.base.id => editor_canvas::apply_curve_edit(
+                &mut shape,
+                CurveEdit::Move {
+                    handle: *handle,
+                    point: *end,
+                },
+            )
+            .is_ok(),
+            Some(_) => false,
+        };
+        if !shown {
+            return None;
+        }
+        let handles = editor_canvas::curve_handles(&shape)?;
+        let (mut x0, mut y0, mut x1, mut y1) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
+        let mut any = false;
+        for point in [handles.start, handles.end]
+            .into_iter()
+            .chain(handles.controls)
+            .chain(handles.starters)
+        {
+            if let Some((x, y)) = self.to_well(point) {
+                x0 = x0.min(x);
+                y0 = y0.min(y);
+                x1 = x1.max(x);
+                y1 = y1.max(y);
+                any = true;
+            }
+        }
+        any.then(|| {
+            // Covers 4.5 px control dots + 1.15 px rim and rotated 5.5 px square grips.
+            let pad = 8.;
+            crate::scene::Rect::new(x0 - pad, y0 - pad, x1 - x0 + 2. * pad, y1 - y0 + 2. * pad)
+        })
+    }
+
     /// The endpoints, control dots and starter dots, in well DIPs, for the
     /// stroke as shown: an idle selection, or the one being reshaped.
     pub(super) fn draw_curve_handles(&self, dc: &ID2D1DeviceContext) -> Result<()> {

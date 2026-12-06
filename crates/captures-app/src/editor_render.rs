@@ -73,27 +73,47 @@ pub(crate) fn render_thumbnail_frame(
     render_inner_arc(document, assets, text, scale as f32).map(Arc::unwrap_or_clone)
 }
 
-fn render_inner_arc(
-    document: &Document,
+/// Composite `elements` (in document paint order) onto the cropped sub-region
+/// `region = (x, y, width, height)` of `base`, shifting layer coordinates by
+/// `(-x, -y)`. Used by `EditorSession` to incrementally preview layer drags and
+/// drawings without re-rendering untouched layers or cloning a full 4K canvas.
+pub(crate) fn render_elements_on_region(
+    elements: &[Element],
+    base: &RgbaImage,
+    region: (u32, u32, u32, u32),
+    assets: &BTreeMap<String, Arc<RgbaImage>>,
+    text: Option<(&mut TextRenderer, &BTreeMap<String, String>)>,
+) -> Result<RgbaImage, String> {
+    let (rx, ry, rw, rh) = region;
+    let (mut layers, shadows) = build_layers(elements, assets, text)?;
+    if rx != 0 || ry != 0 {
+        let (dx, dy) = (-(rx as f32), -(ry as f32));
+        for layer in &mut layers {
+            translate_layer(layer, dx, dy);
+        }
+    }
+    let sub_base = image::imageops::crop_imm(base, rx, ry, rw, rh).to_image();
+    if layers.is_empty() {
+        return Ok(sub_base);
+    }
+    captures_image::render_with_shadows_owned(
+        captures_image::Document {
+            source: Arc::new(sub_base),
+            crop: None,
+            layers,
+        },
+        &shadows,
+    )
+}
+
+fn build_layers(
+    elements: &[Element],
     assets: &BTreeMap<String, Arc<RgbaImage>>,
     mut text: Option<(&mut TextRenderer, &BTreeMap<String, String>)>,
-    scale: f32,
-) -> Result<Arc<RgbaImage>, String> {
-    let (width, height) = validate_canvas(document)?;
-    let background = document
-        .background
-        .as_deref()
-        .map(|color| parse_color(color, "editor background"))
-        .transpose()?
-        .unwrap_or(Rgba([0, 0, 0, 0]));
-
+) -> Result<(Vec<Layer>, BTreeMap<u64, DropShadow>), String> {
     // Reject unsupported visible styles/assets before orientation or canvas
     // allocation. Shaping/rasterization can still fail on line controls/budgets.
-    for element in document
-        .elements
-        .iter()
-        .filter(|element| element.base().visible)
-    {
+    for element in elements.iter().filter(|element| element.base().visible) {
         match element {
             Element::Image(image) => validate_image(image, assets)?,
             Element::Text(element) => {
@@ -110,8 +130,8 @@ fn render_inner_arc(
     let mut layers = Vec::new();
     let mut shadows = BTreeMap::new();
     let mut text_pixels_remaining = 16_777_216;
-    let mut next_text_id = document.elements.len() as u64;
-    for (index, element) in document.elements.iter().enumerate() {
+    let mut next_text_id = elements.len() as u64;
+    for (index, element) in elements.iter().enumerate() {
         if !element.base().visible {
             continue;
         }
@@ -167,6 +187,49 @@ fn render_inner_arc(
             }
         }
     }
+    Ok((layers, shadows))
+}
+
+fn translate_layer(layer: &mut Layer, dx: f32, dy: f32) {
+    let shift = |p: &mut Point| {
+        p.x += dx;
+        p.y += dy;
+    };
+    if let Some(origin) = &mut layer.rotation_origin {
+        shift(origin);
+    }
+    match &mut layer.shape {
+        Shape::Freehand(points)
+        | Shape::SmoothPath(points)
+        | Shape::ControlledPath(points)
+        | Shape::Polygon(points)
+        | Shape::TaperedArrow(points) => points.iter_mut().for_each(shift),
+        Shape::Line { start, end } | Shape::Arrow { start, end } => {
+            shift(start);
+            shift(end);
+        }
+        Shape::Rectangle { origin, .. }
+        | Shape::RoundedRectangle { origin, .. }
+        | Shape::Ellipse { origin, .. }
+        | Shape::Image { origin, .. }
+        | Shape::Text { origin, .. } => shift(origin),
+    }
+}
+
+fn render_inner_arc(
+    document: &Document,
+    assets: &BTreeMap<String, Arc<RgbaImage>>,
+    text: Option<(&mut TextRenderer, &BTreeMap<String, String>)>,
+    scale: f32,
+) -> Result<Arc<RgbaImage>, String> {
+    let (width, height) = validate_canvas(document)?;
+    let background = document
+        .background
+        .as_deref()
+        .map(|color| parse_color(color, "editor background"))
+        .transpose()?
+        .unwrap_or(Rgba([0, 0, 0, 0]));
+    let (mut layers, shadows) = build_layers(&document.elements, assets, text)?;
 
     if scale != 1. {
         for layer in &mut layers {

@@ -260,11 +260,13 @@ thread_local! {
     static SERVICING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// Shortcuts, tray items and the capture flow they start, as the host loop
-/// runs them. A modal loop inside (an error dialog) cannot reenter it.
+/// Shortcuts, tray items, open editor frames and the capture flow they start,
+/// as the host loop runs them. A modal loop inside (an error dialog) cannot
+/// reenter it.
 unsafe extern "system" fn service_during_drag(_: HWND, _: u32, _: usize, _: u32) {
     if !SERVICING.replace(true) {
         crate::live::service();
+        crate::editor::service_all();
         SERVICING.set(false);
     }
 }

@@ -527,6 +527,33 @@ pub struct EditorSession {
     thumbnails: crate::editor_layers::ThumbnailCache,
     /// The background-brush preview in progress, if any.
     brush: Option<BrushStroke>,
+    /// Cached base composite and working buffer for incremental drag/draw
+    /// previews, avoiding full-canvas re-renders on every pointer move.
+    gesture_preview: Option<GesturePreview>,
+}
+
+/// Retained state for incremental gesture previews (moving, resizing, rotating
+/// or curving an existing layer, or drawing a new shape/stroke on top).
+struct GesturePreview {
+    /// Committed document this cache was built against.
+    base: Document,
+    /// `Some(index)` when transforming an existing layer at `index`; `None`
+    /// when appending a new shape/stroke above all committed layers.
+    layer_index: Option<usize>,
+    /// Composite of all visible layers below `layer_index` (or the committed
+    /// frame pixels when `layer_index` is `None`).
+    below: Arc<RgbaImage>,
+    /// Latest preview frame; reused in-place via `Arc::try_unwrap` across
+    /// frames once the host drops its strong reference.
+    pixels: Arc<RgbaImage>,
+    /// Canvas-clamped pixel footprint of the active element in `pixels`, so
+    /// the next frame only repaints `union(last_rect, next_rect)`.
+    last_rect: Option<(u32, u32, u32, u32)>,
+    /// Document corresponding to `pixels`, allowing `execute()` on mouse-up to
+    /// adopt `pixels` directly without re-rendering when the commit matches.
+    last_document: Document,
+    last_text_bounds: TextBounds,
+    last_outlines: BTreeMap<String, [Point; 4]>,
 }
 
 impl Drop for EditorSession {
@@ -989,6 +1016,34 @@ fn paint_reach(
     }))
 }
 
+fn clamp_rect_to_canvas(rect: Rect, width: u32, height: u32) -> Option<(u32, u32, u32, u32)> {
+    let x0 = rect.x.floor().clamp(0., f64::from(width)) as u32;
+    let y0 = rect.y.floor().clamp(0., f64::from(height)) as u32;
+    let x1 = (rect.x + rect.width).ceil().clamp(0., f64::from(width)) as u32;
+    let y1 = (rect.y + rect.height).ceil().clamp(0., f64::from(height)) as u32;
+    (x1 > x0 && y1 > y0).then_some((x0, y0, x1 - x0, y1 - y0))
+}
+
+fn union_opt_rect(
+    a: Option<(u32, u32, u32, u32)>,
+    b: Option<(u32, u32, u32, u32)>,
+) -> Option<(u32, u32, u32, u32)> {
+    match (a, b) {
+        (Some(a), Some(b)) => {
+            let x0 = a.0.min(b.0);
+            let y0 = a.1.min(b.1);
+            let x1 = (a.0 + a.2).max(b.0 + b.2);
+            let y1 = (a.1 + a.3).max(b.1 + b.3);
+            Some((x0, y0, x1 - x0, y1 - y0))
+        }
+        (a, b) => a.or(b),
+    }
+}
+
+fn rects_intersect(a: Rect, b: Rect) -> bool {
+    a.x < b.x + b.width && b.x < a.x + a.width && a.y < b.y + b.height && b.y < a.y + a.height
+}
+
 fn prepare_frame(
     document: &Document,
     assets: &BTreeMap<String, Arc<RgbaImage>>,
@@ -1159,6 +1214,7 @@ impl EditorSession {
             live: None,
             thumbnails: crate::editor_layers::ThumbnailCache::default(),
             brush: None,
+            gesture_preview: None,
         })
     }
 
@@ -1523,6 +1579,7 @@ impl EditorSession {
         point: Option<Point>,
     ) -> Result<String, String> {
         self.require_finished_text_input()?;
+        self.gesture_preview = None;
         if point.is_some_and(|point| !point.x.is_finite() || !point.y.is_finite()) {
             return Err("Image drop coordinates must be finite.".into());
         }
@@ -2314,20 +2371,26 @@ impl EditorSession {
             mode,
         } = request
         {
+            self.gesture_preview = None;
             return self.preview_brush(points, size, softness, mode);
         }
         self.brush = None;
-        let mut document = self.history.current().clone();
+        let current = self.history.current();
+        let mut document = current.clone();
         let mut guides = Vec::new();
+        let target_index: Option<usize>;
         match request {
             Request::CreateClosedShape { create } => {
                 document.create_closed_shape(create)?;
+                target_index = None;
             }
             Request::CreateOpenShape { create } => {
                 document.create_open_shape(create)?;
+                target_index = None;
             }
             Request::CreateFreehandPath { create } => {
                 document.create_freehand_path(create)?;
+                target_index = None;
             }
             Request::Layer {
                 id,
@@ -2351,6 +2414,7 @@ impl EditorSession {
                     document.elements[index] = preview.element;
                     guides = preview.guides;
                 }
+                target_index = Some(index);
             }
             Request::Layer {
                 id,
@@ -2358,7 +2422,15 @@ impl EditorSession {
                     edit @ LayerEdit::Curve {
                         edit: crate::editor_canvas::CurveEdit::Move { .. },
                     },
-            } => document.edit_layer_with_canvas_expansion(&id, edit, false)?,
+            } => {
+                let index = document
+                    .elements
+                    .iter()
+                    .position(|element| element.base().id == id)
+                    .ok_or("The selected layer no longer exists.")?;
+                document.edit_layer_with_canvas_expansion(&id, edit, false)?;
+                target_index = Some(index);
+            }
             _ => {
                 return Err(
                     "Only drawing, canvas layer gestures and background brush requests can be previewed."
@@ -2366,15 +2438,204 @@ impl EditorSession {
                 );
             }
         }
+        if let Some(frame) =
+            self.preview_gesture_incremental(&document, target_index, guides.clone())?
+        {
+            return Ok(frame);
+        }
+        self.gesture_preview = None;
         let mut frame = prepare_frame(&document, &self.assets, self.fonts.as_mut())?;
         frame.guides = guides;
         Ok(frame)
     }
 
+    /// Incrementally render a layer transform or new drawing preview by
+    /// compositing only the changed element (and any layers above it that
+    /// intersect the dirty rect) onto a cached lower-layer composite.
+    fn preview_gesture_incremental(
+        &mut self,
+        document: &Document,
+        layer_index: Option<usize>,
+        guides: Vec<AlignmentGuide>,
+    ) -> Result<Option<DrawingPreview>, String> {
+        let (canvas_w, canvas_h) = self.frame.pixels.dimensions();
+        if document.width != f64::from(canvas_w) || document.height != f64::from(canvas_h) {
+            return Ok(None);
+        }
+        let active_index = layer_index.unwrap_or_else(|| document.elements.len().saturating_sub(1));
+        let Some(active_element) = document.elements.get(active_index) else {
+            return Ok(None);
+        };
+        let Some(new_reach) = paint_reach(active_element, self.fonts.as_mut())? else {
+            return Ok(None);
+        };
+        let new_rect = clamp_rect_to_canvas(new_reach, canvas_w, canvas_h);
+        let current = self.history.current();
+
+        let retained = self
+            .gesture_preview
+            .take()
+            .filter(|cache| cache.base == *current && cache.layer_index == layer_index);
+        let (below, working, prev_rect, is_first) = match retained {
+            Some(cache) => (cache.below, cache.pixels, cache.last_rect, false),
+            None => {
+                let (below, old_rect) = match layer_index {
+                    None => (self.frame.pixels.clone(), None),
+                    Some(index) => {
+                        let old_element = &current.elements[index];
+                        let Some(old_reach) = paint_reach(old_element, self.fonts.as_mut())? else {
+                            return Ok(None);
+                        };
+                        let below_doc = Document {
+                            width: current.width,
+                            height: current.height,
+                            background: current.background.clone(),
+                            elements: current.elements[..index].to_vec(),
+                            extra: current.extra.clone(),
+                        };
+                        let below = render_frame(&below_doc, &self.assets, self.fonts.as_mut())?;
+                        (below, clamp_rect_to_canvas(old_reach, canvas_w, canvas_h))
+                    }
+                };
+                (below, self.frame.pixels.clone(), old_rect, true)
+            }
+        };
+
+        let dirty = union_opt_rect(prev_rect, new_rect);
+
+        // Compute updated geometry only for the changed/added element, reusing
+        // all untouched text bounds and selection outlines from `self.frame`.
+        let mut text_bounds = self.frame.text_bounds.clone();
+        let mut selection_outlines = self.frame.selection_outlines.clone();
+        if let Element::Text(text) = active_element {
+            let measured = self
+                .fonts
+                .as_mut()
+                .ok_or_else(|| "Text requires explicit font bytes.".to_owned())
+                .and_then(|fonts| fonts.bounds(text));
+            match measured {
+                Ok(bounds) => {
+                    text_bounds.0.insert(
+                        text.base.id.clone(),
+                        Rect {
+                            x: bounds.x - text.base.x,
+                            y: bounds.y - text.base.y,
+                            ..bounds
+                        },
+                    );
+                }
+                Err(error) if text.base.visible => return Err(error),
+                Err(_) => {}
+            }
+        }
+        if let Ok(outline) =
+            active_element.selection_outline_with(&mut |text| text_bounds.bounds(text))
+        {
+            selection_outlines.insert(active_element.base().id.clone(), outline);
+        }
+
+        let (next_pixels, damage) = match dirty {
+            None => {
+                let since = Arc::downgrade(&working);
+                (
+                    working,
+                    Some(PreviewDamage {
+                        since,
+                        rect: (0, 0, 0, 0),
+                    }),
+                )
+            }
+            Some((dx, dy, dw, dh)) => {
+                let dirty_f = Rect {
+                    x: f64::from(dx),
+                    y: f64::from(dy),
+                    width: f64::from(dw),
+                    height: f64::from(dh),
+                };
+                let mut active_elements = Vec::with_capacity(1);
+                if active_element.base().visible {
+                    active_elements.push(active_element.clone());
+                }
+                if let Some(index) = layer_index {
+                    for upper in &document.elements[index + 1..] {
+                        if !upper.base().visible {
+                            continue;
+                        }
+                        let intersects = match paint_reach(upper, self.fonts.as_mut())? {
+                            Some(reach) => rects_intersect(reach, dirty_f),
+                            None => true,
+                        };
+                        if intersects {
+                            active_elements.push(upper.clone());
+                        }
+                    }
+                }
+                let text_ctx = if active_elements
+                    .iter()
+                    .any(|element| matches!(element, Element::Text(_)))
+                {
+                    let fonts = self
+                        .fonts
+                        .as_mut()
+                        .ok_or_else(|| "Text requires explicit font bytes.".to_owned())?;
+                    Some(fonts.renderer_and_families()?)
+                } else {
+                    None
+                };
+                let patch = crate::editor_render::render_elements_on_region(
+                    &active_elements,
+                    &below,
+                    (dx, dy, dw, dh),
+                    &self.assets,
+                    text_ctx,
+                )?;
+                let since = Arc::downgrade(&working);
+                let mut pixels = if is_first {
+                    (*working).clone()
+                } else {
+                    Arc::try_unwrap(working).unwrap_or_else(|shared| (*shared).clone())
+                };
+                let row_bytes = dw as usize * 4;
+                for (row, src) in (dy..dy + dh).zip(patch.as_raw().chunks_exact(row_bytes)) {
+                    let dst_start = (row as usize * canvas_w as usize + dx as usize) * 4;
+                    pixels.as_mut()[dst_start..dst_start + row_bytes].copy_from_slice(src);
+                }
+                (
+                    Arc::new(pixels),
+                    Some(PreviewDamage {
+                        since,
+                        rect: (dx, dy, dw, dh),
+                    }),
+                )
+            }
+        };
+
+        self.gesture_preview = Some(GesturePreview {
+            base: current.clone(),
+            layer_index,
+            below,
+            pixels: next_pixels.clone(),
+            last_rect: new_rect,
+            last_document: document.clone(),
+            last_text_bounds: text_bounds.clone(),
+            last_outlines: selection_outlines.clone(),
+        });
+
+        Ok(Some(DrawingPreview {
+            pixels: next_pixels,
+            text_bounds,
+            selection_outlines,
+            guides,
+            damage,
+        }))
+    }
+
     pub fn execute(&mut self, request: Request) -> Result<(), String> {
-        // Any request ends a brush preview; PaintImageBackground can reuse its
-        // incrementally painted stroke and frame on mouse-up.
+        // Any request ends a brush or gesture preview; PaintImageBackground can
+        // reuse its incrementally painted stroke and frame on mouse-up, and
+        // layer transforms whose commit matches the last preview adopt its frame.
         let retained_brush = self.brush.take();
+        let retained_gesture = self.gesture_preview.take();
         if self.text_input.is_some() {
             match request {
                 Request::Snapshot => return Ok(()),
@@ -2670,6 +2931,16 @@ impl EditorSession {
         // Keep command validation, history and persistence on their normal path.
         let frame = if metadata_only {
             self.frame.clone()
+        } else if let Some(cached) = retained_gesture
+            && cached.last_document == *next.current()
+        {
+            DrawingPreview {
+                pixels: cached.pixels,
+                text_bounds: cached.last_text_bounds,
+                selection_outlines: cached.last_outlines,
+                guides: Vec::new(),
+                damage: None,
+            }
         } else {
             prepare_frame(next.current(), active_assets, self.fonts.as_mut())?
         };

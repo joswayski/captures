@@ -29,7 +29,7 @@ use windows::Win32::System::DataExchange::*;
 use windows::Win32::System::Memory::*;
 use windows::Win32::System::Ole::*;
 use windows::Win32::System::SystemServices::MODIFIERKEYS_FLAGS;
-use windows::Win32::UI::Shell::{DragQueryFileW, HDROP};
+use windows::Win32::UI::Shell::{CLSID_DragDropHelper, DragQueryFileW, HDROP, IDropTargetHelper};
 use windows::core::*;
 
 use super::{Editor, Job, with_editor};
@@ -393,23 +393,42 @@ impl Editor {
             return None;
         }
         let toast = self.drop_toast_rect();
-        let guide = self
-            .drop_guide
-            .as_ref()
-            .and_then(|g| self.doc_rect(g.target));
-        Some(match guide {
-            // Room for the bloom (96 px) and the stack light's pool.
-            Some(r) => super::cover(
-                toast,
-                Rect::new(
-                    r.x - 0.7 * r.w - 4.,
-                    r.y - 0.6 * r.h - 100.,
-                    r.w * 2.4 + 8.,
-                    r.h * 2.4 + 200.,
-                ),
-            ),
-            None => toast,
-        })
+        // Include `shadow-lg` bleed around the toast so dismissing never leaves
+        // shadow artifacts on the overlay surface.
+        let bleed = gfx::shadow_bleed(self.t.shadow("shadow-lg")) + 2.;
+        let mut bounds = Rect::new(
+            toast.x - bleed,
+            toast.y - bleed,
+            toast.w + 2. * bleed,
+            toast.h + 2. * bleed,
+        );
+        if let Some(guide) = &self.drop_guide {
+            match guide.placement {
+                ImportPlacement::Stack => {
+                    if let Some(f) = self.doc_rect(guide.focus) {
+                        // Covers 40 px contact shadow + 28 px warm glow + 1 px rim.
+                        let pad = 44.;
+                        bounds = super::cover(
+                            bounds,
+                            Rect::new(f.x - pad, f.y - pad, f.w + 2. * pad, f.h + 2. * pad),
+                        );
+                    }
+                }
+                _ => {
+                    if let Some(r) = self.doc_rect(guide.target) {
+                        // Covers outward bloom (`min(96, 42%)`), 8% end overhang,
+                        // 36 px edge bar halo + 2 px offset, and 22 px target glow.
+                        let px = (r.w * 0.42).min(96.).max(40.) + r.w * 0.08 + 6.;
+                        let py = (r.h * 0.42).min(96.).max(40.) + r.h * 0.08 + 6.;
+                        bounds = super::cover(
+                            bounds,
+                            Rect::new(r.x - px, r.y - py, r.w + 2. * px, r.h + 2. * py),
+                        );
+                    }
+                }
+            }
+        }
+        Some(bounds)
     }
 
     /// A document rect in well-relative DIPs.
@@ -679,10 +698,12 @@ pub(super) fn hint_bloom(
 
 // ---- OLE drop target ----
 
-/// The editor window's `IDropTarget`: forwards drags to its editor.
+/// The editor window's `IDropTarget`: forwards drags to its editor and keeps
+/// the shell's drag image visible over the window.
 #[implement(IDropTarget)]
 struct DropTarget {
     hwnd: HWND,
+    image: Option<IDropTargetHelper>,
 }
 
 impl DropTarget {
@@ -734,13 +755,22 @@ impl IDropTarget_Impl for DropTarget_Impl {
         if accept {
             let at = self.client(pt);
             with_editor(self.hwnd, |e| e.drag_enter(Some(at)));
+            // Paint immediately: when dragging a mini preview or History card
+            // from this process, OLE's modal `DoDragDrop` blocks the main host
+            // loop so `WM_APP_WAKE` would otherwise wait until drop.
+            super::service_window(self.hwnd);
         }
+        let answer = if accept {
+            DROPEFFECT_COPY
+        } else {
+            DROPEFFECT_NONE
+        };
         unsafe {
-            *effect = if accept {
-                DROPEFFECT_COPY
-            } else {
-                DROPEFFECT_NONE
-            };
+            *effect = answer;
+        }
+        if let (Some(image), Some(data)) = (&self.image, data.as_ref()) {
+            let point = POINT { x: pt.x, y: pt.y };
+            let _ = unsafe { image.DragEnter(self.hwnd, data, &point, answer) };
         }
         Ok(())
     }
@@ -760,18 +790,30 @@ impl IDropTarget_Impl for DropTarget_Impl {
             e.drop_active
         })
         .unwrap_or(false);
+        if active {
+            super::service_window(self.hwnd);
+        }
+        let answer = if active {
+            DROPEFFECT_COPY
+        } else {
+            DROPEFFECT_NONE
+        };
         unsafe {
-            *effect = if active {
-                DROPEFFECT_COPY
-            } else {
-                DROPEFFECT_NONE
-            };
+            *effect = answer;
+        }
+        if let Some(image) = &self.image {
+            let point = POINT { x: pt.x, y: pt.y };
+            let _ = unsafe { image.DragOver(&point, answer) };
         }
         Ok(())
     }
 
     fn DragLeave(&self) -> Result<()> {
         with_editor(self.hwnd, |e| e.drag_leave());
+        super::service_window(self.hwnd);
+        if let Some(image) = &self.image {
+            let _ = unsafe { image.DragLeave() };
+        }
         Ok(())
     }
 
@@ -785,8 +827,14 @@ impl IDropTarget_Impl for DropTarget_Impl {
         let files = data.as_ref().map(data_files).unwrap_or_default();
         let at = self.client(pt);
         with_editor(self.hwnd, |e| e.dropped(files, at));
+        super::service_window(self.hwnd);
+        let answer = DROPEFFECT_COPY;
         unsafe {
-            *effect = DROPEFFECT_COPY;
+            *effect = answer;
+        }
+        if let (Some(image), Some(data)) = (&self.image, data.as_ref()) {
+            let point = POINT { x: pt.x, y: pt.y };
+            let _ = unsafe { image.Drop(data, &point, answer) };
         }
         Ok(())
     }
@@ -797,7 +845,8 @@ pub fn register_drop(hwnd: HWND) {
     unsafe {
         // Already-initialized COM in this apartment makes this S_FALSE.
         let _ = OleInitialize(None);
-        let target: IDropTarget = DropTarget { hwnd }.into();
+        let image = CoCreateInstance(&CLSID_DragDropHelper, None, CLSCTX_ALL).ok();
+        let target: IDropTarget = DropTarget { hwnd, image }.into();
         if let Err(error) = RegisterDragDrop(hwnd, &target) {
             eprintln!("editor drop target: {error}");
         }

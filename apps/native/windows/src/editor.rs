@@ -147,12 +147,10 @@ const CLOSE_FLUSH_MS: u32 = 400;
 /// The most quitting, logging off or reopening an artifact waits for a
 /// closed editor's worker to finish its queue, so a slow disk cannot hang it.
 const WORKER_EXIT_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
-/// Brush and grip previews render on the worker (a grip re-renders the
-/// whole document, about 45 ms at 3840×2160; a brush only its new stroke's
-/// area where nothing else paints, about 16 ms); a pointer reports far more
-/// often than that is useful, so they go at most this often, and never keep
-/// the worker busy more than half the time.
-const PREVIEW_INTERVAL: std::time::Duration = std::time::Duration::from_millis(33);
+/// Gesture previews render incrementally on the worker (only the moved or
+/// newly drawn layer's dirty region); cap dispatch at ~60 Hz while `preview_busy`
+/// keeps at most one preview in flight.
+const PREVIEW_INTERVAL: std::time::Duration = std::time::Duration::from_millis(16);
 
 thread_local! {
     static EDITORS: RefCell<Vec<Editor>> = const { RefCell::new(Vec::new()) };
@@ -191,6 +189,31 @@ pub fn with_editor<R>(hwnd: HWND, f: impl FnOnce(&mut Editor) -> R) -> Option<R>
         editor.wake();
         Some(result)
     })
+}
+
+/// Paint one editor window if due and raise any UIA events; used by
+/// `DropTarget` and `drag::service_during_drag` while OLE's modal `DoDragDrop`
+/// blocks the main host loop.
+pub fn service_window(hwnd: HWND) -> bool {
+    let serviced = with_editor(hwnd, |e| {
+        e.woken = false;
+        let (again, events) = e.service();
+        (again, crate::editor_uia::describe(e, events))
+    });
+    if let Some((again, events)) = serviced {
+        if !events.is_empty() {
+            crate::editor_uia::raise(hwnd, &events);
+        }
+        return again;
+    }
+    false
+}
+
+/// Paint every open editor window that has pending work.
+pub fn service_all() {
+    for hwnd in windows() {
+        service_window(hwnd);
+    }
 }
 
 /// Every open editor window.
@@ -522,13 +545,18 @@ enum Job {
     Autosave,
     /// Closing: write the draft, then report `Outcome::Flushed`.
     Flush,
-    /// Render an uncommitted gesture without touching history.
-    Preview(Request),
+    /// Render an uncommitted gesture without touching history; when `card` is
+    /// true, forward the already-rendered frame to the mini preview thumbnail
+    /// thread without a second render.
+    Preview {
+        request: Request,
+        card: bool,
+    },
     /// Publish the session's pixels again (a cancelled preview).
     Refresh,
-    /// Show the shape or stroke being drawn on the capture's mini preview
-    /// card, or (`None`) the session's pixels again; replies `CardShown`.
-    CardPreview(Option<Request>),
+    /// Restore the capture's mini preview card to the committed canvas pixels
+    /// when a drawing gesture ends without committing.
+    CardReset,
     /// Decode images and add them as one undoable edit.
     Import {
         source: import::Source,
@@ -569,8 +597,6 @@ enum Outcome {
     ),
     /// The canvas at mini preview size.
     Thumbnail(RgbaImage),
-    /// `Job::CardPreview` went to the card; the next may follow.
-    CardShown,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -783,19 +809,15 @@ pub struct Editor {
     ime: bool,
     /// Selecting text with the pointer.
     text_drag: bool,
-    /// A mini preview card frame of the shape or stroke being drawn is with
-    /// the worker, another is due after it, and the card shows one.
-    card_busy: bool,
-    card_dirty: bool,
+    /// A drawing gesture forwarded a preview frame to the capture's mini
+    /// preview card; reset it if the gesture cancels without committing.
     card_previewed: bool,
     /// A gesture preview is with the worker; another is due after it.
     preview_busy: bool,
     preview_dirty: bool,
-    /// When the last preview went to the worker, when the worker may take
-    /// the next (idle at least as long as the last one took), and whether a
-    /// timer will send it.
+    /// When the last preview went to the worker and whether a timer will send
+    /// the next once `PREVIEW_INTERVAL` elapses.
     preview_sent: Option<Instant>,
-    preview_ready: Option<Instant>,
     preview_timer: bool,
     /// The resized layer's outline from the latest preview.
     preview_outline: Option<[Point; 4]>,
@@ -1021,7 +1043,7 @@ struct Published {
 type PixelRect = (u32, u32, u32, u32);
 
 impl Published {
-    /// Whether `frame` is the frame on screen.
+    /// Whether `frame` is the live frame currently on screen.
     fn shows(&self, frame: *const RgbaImage) -> bool {
         match &self.chain {
             Some((shown, _)) => shown.strong_count() > 0 && std::ptr::eq(shown.as_ptr(), frame),
@@ -1029,6 +1051,19 @@ impl Published {
                 .base
                 .as_ref()
                 .is_some_and(|base| std::ptr::eq(Arc::as_ptr(base), frame)),
+        }
+    }
+
+    /// Whether `since` identifies the frame on screen, even after
+    /// `Arc::try_unwrap` dropped its strong count to 0 while reusing the
+    /// buffer in place (`Weak::ptr_eq` remains ABA-safe while both weaks live).
+    fn shows_since(&self, since: &Weak<RgbaImage>) -> bool {
+        match &self.chain {
+            Some((shown, _)) => shown.ptr_eq(since),
+            None => self
+                .base
+                .as_ref()
+                .is_some_and(|base| std::ptr::eq(Arc::as_ptr(base), since.as_ptr())),
         }
     }
 }
@@ -1044,6 +1079,16 @@ fn publish(
 ) -> Option<Pixels> {
     let size = rgba.dimensions();
     if published.shows(Arc::as_ptr(&rgba)) {
+        if damage.is_none() {
+            // A committed edit adopted the preview frame already on screen:
+            // refresh the mini preview card and promote `base` so the stale
+            // pre-drag buffer is released.
+            if let Some(canvas) = &published.canvas {
+                let _ = canvas.send(rgba.clone());
+            }
+            published.base = Some(rgba);
+            published.chain = None;
+        }
         return None;
     }
     if damage.is_none()
@@ -1058,7 +1103,7 @@ fn publish(
         damage: rect,
     };
     if let Some(damage) = damage
-        && published.shows(damage.since.as_ptr())
+        && published.shows_since(&damage.since)
         && published
             .base
             .as_ref()
@@ -1319,8 +1364,14 @@ fn spawn_worker(
                         editor_export::publish(&root, &session.pixels(), &plan, options, mode)
                             .map(|saved| (plan, saved)),
                     ),
-                    Job::Preview(request) => Outcome::Preview(
+                    Job::Preview { request, card } => Outcome::Preview(
                         session.preview_drawing_with_geometry(request).map(|frame| {
+                            if card
+                                && frame.damage.is_some()
+                                && let Some(canvas) = &published.canvas
+                            {
+                                let _ = canvas.send(frame.pixels.clone());
+                            }
                             (
                                 publish(frame.pixels, frame.damage, &mut published),
                                 frame.selection_outlines,
@@ -1331,17 +1382,11 @@ fn spawn_worker(
                     Job::Refresh => {
                         Outcome::Presented(Box::new(present(session, &id, &mut published)))
                     }
-                    // Canvas pixels stay as they are: only the card's
-                    // thumbnail thread sees this frame.
-                    Job::CardPreview(request) => {
-                        let frame = match request {
-                            Some(request) => session.preview_drawing(request).ok(),
-                            None => Some(session.pixels()),
-                        };
-                        if let (Some(frame), Some(canvas)) = (frame, &published.canvas) {
-                            let _ = canvas.send(frame);
+                    Job::CardReset => {
+                        if let Some(canvas) = &published.canvas {
+                            let _ = canvas.send(session.pixels());
                         }
-                        Outcome::CardShown
+                        continue;
                     }
                     Job::Import {
                         source,
@@ -1535,13 +1580,10 @@ impl Editor {
             high_surrogate: None,
             ime: true,
             text_drag: false,
-            card_busy: false,
-            card_dirty: false,
             card_previewed: false,
             preview_busy: false,
             preview_dirty: false,
             preview_sent: None,
-            preview_ready: None,
             preview_timer: false,
             preview_outline: None,
             held_outline: None,
@@ -2745,17 +2787,8 @@ impl Editor {
                 crate::previews::show_edited(&self.artifact_id, &image);
                 return;
             }
-            Outcome::CardShown => {
-                self.card_busy = false;
-                if std::mem::take(&mut self.card_dirty) {
-                    self.preview_card();
-                }
-                return;
-            }
             Outcome::Preview(result) => {
                 self.preview_busy = false;
-                let now = Instant::now();
-                self.preview_ready = self.preview_sent.map(|sent| now + (now - sent));
                 let layer = match &self.gesture {
                     Some(
                         Gesture::Resize { id, .. }
@@ -3063,7 +3096,6 @@ impl Editor {
                 if distance * scale >= DRAG_MIN {
                     self.preview_gesture();
                 }
-                self.preview_card();
             }
             Some(Gesture::Move { start, end, .. }) => {
                 if let Some(point) = point {
@@ -3097,7 +3129,6 @@ impl Editor {
                     points.push(point);
                 }
                 self.preview_gesture();
-                self.preview_card();
             }
             None => return,
         }
@@ -3153,30 +3184,10 @@ impl Editor {
         }
     }
 
-    /// The canvas shows a new shape or stroke through `preview_gesture`; the
-    /// capture's mini preview card gets it rendered by the worker too, one
-    /// frame at a time, so the card follows the pointer.
-    fn preview_card(&mut self) {
-        if self.card_busy {
-            self.card_dirty = true;
-            return;
-        }
-        if !crate::previews::ids().contains(&self.artifact_id) {
-            return;
-        }
-        let Some(request) = self.gesture.as_ref().and_then(|g| self.drawing_request(g)) else {
-            return;
-        };
-        self.card_busy = true;
-        self.card_previewed = true;
-        let _ = self.jobs.send(Job::CardPreview(Some(request)));
-    }
-
     /// The drawing ended without an edit: the card shows the canvas again.
     fn settle_card(&mut self) {
-        self.card_dirty = false;
         if std::mem::take(&mut self.card_previewed) {
-            let _ = self.jobs.send(Job::CardPreview(None));
+            let _ = self.jobs.send(Job::CardReset);
         }
     }
 
@@ -3221,6 +3232,9 @@ impl Editor {
                 if moved(start, end) {
                     Some(self.resize_request(&id, handle, end, lock))
                 } else {
+                    if self.preview_outline.take().is_some() {
+                        let _ = self.jobs.send(Job::Refresh);
+                    }
                     None
                 }
             }
@@ -3266,9 +3280,10 @@ impl Editor {
             Gesture::Crop(_) => None,
             gesture @ Gesture::Shape { .. } => self.drawing_request(&gesture),
         };
+        self.preview_outline = None;
+        self.preview_dirty = false;
         // The commit's frame replaces a card preview; nothing else does.
         if request.is_some() {
-            self.card_dirty = false;
             self.card_previewed = false;
         } else {
             self.settle_card();
@@ -4031,23 +4046,27 @@ impl Editor {
         let step = self
             .controls
             .iter()
-            .map(|(t, _)| *t)
-            .filter(|t| matches!(t, Target::Prop(Prop::Step(..))))
-            .find(|&t| (in_props || header_prop(t)) && inside(t));
+            .filter(|(t, _)| matches!(t, Target::Prop(Prop::Step(..))))
+            .find(|&&(t, layered)| {
+                (in_props || header_prop(t))
+                    && self.exists(t)
+                    && self.absolute(layered.base).contains(x, y)
+            })
+            .map(|&(t, _)| t);
         if step.is_some() {
             return step;
         }
         self.controls
             .iter()
-            .map(|(t, _)| *t)
-            .filter(|t| {
+            .filter(|(t, _)| {
                 !matches!(
                     t,
                     Target::Layer(_) | Target::Eye(_) | Target::Lock(_) | Target::Compare(_)
                 )
             })
-            .filter(|&t| in_props || header_prop(t) || !matches!(t, Target::Prop(_)))
-            .find(|&t| inside(t))
+            .filter(|&&(t, _)| in_props || header_prop(t) || !matches!(t, Target::Prop(_)))
+            .find(|&&(t, layered)| self.exists(t) && self.absolute(layered.base).contains(x, y))
+            .map(|&(t, _)| t)
     }
 
     fn set_pointer(&mut self, pointer: Option<(f32, f32)>) {
@@ -4682,14 +4701,31 @@ impl Editor {
     }
 
     fn overlay_rest(&self) -> Option<Rect> {
+        let mut bounds: Option<Rect> = None;
+        let mut include = |r: Rect| {
+            bounds = Some(match bounds {
+                Some(prev) => cover(prev, r),
+                None => r,
+            });
+        };
         let mut points: Vec<(f32, f32)> = Vec::new();
         let offset = self.move_offset();
         if !self.guides.is_empty()
             && let Some(r) = self.image_rect()
         {
             // Guides span the canvas, with room for their glow.
-            points.push((r.x as f32 - 12., r.y as f32 - 12.));
-            points.push(((r.x + r.width) as f32 + 12., (r.y + r.height) as f32 + 12.));
+            include(Rect::new(
+                r.x as f32 - 12.,
+                r.y as f32 - 12.,
+                r.width as f32 + 24.,
+                r.height as f32 + 24.,
+            ));
+        }
+        if let Some(r) = self.trim_hint_bounds() {
+            include(r);
+        }
+        if let Some(r) = self.expand_hint_bounds() {
+            include(r);
         }
         if let Some(outline) = self.selection_outline() {
             points.extend(outline.iter().filter_map(|p| {
@@ -4699,38 +4735,76 @@ impl Editor {
                 })
             }));
         }
+        if let Some(grip) = self.rotate_grip() {
+            if let Some((ax, ay)) = self.to_well(grip.anchor) {
+                include(Rect::new(ax - 4., ay - 4., 8., 8.));
+            }
+            if let Some((hx, hy)) = self.to_well(grip.handle) {
+                // 8 px radius disc + 1.6 px rim + margin.
+                include(Rect::new(hx - 12., hy - 12., 24., 24.));
+            }
+        }
+        if let Some(r) = self.curve_handles_bounds() {
+            include(r);
+        }
         points.extend(self.text_corners());
-        if self.crop.is_some()
-            && let Some(r) = self.image_rect()
-        {
-            // The dim covers the canvas.
-            points.push((r.x as f32, r.y as f32));
-            points.push(((r.x + r.width) as f32, (r.y + r.height) as f32));
+        if let Some(crop) = self.crop {
+            if let Some(r) = self.image_rect() {
+                // The dim covers the canvas.
+                include(Rect::new(
+                    r.x as f32 - 2.,
+                    r.y as f32 - 2.,
+                    r.width as f32 + 4.,
+                    r.height as f32 + 4.,
+                ));
+            }
+            if let Some(r) = self.doc_rect(crop) {
+                // Covers the 2 px dashed border and the W × H tag below crop.top.
+                let tag_w = 120f32.max(r.w);
+                let cx = r.x + r.w / 2.;
+                include(Rect::new(
+                    (r.x - 4.).min(cx - tag_w / 2. - 4.),
+                    r.y - 4.,
+                    (r.w + 8.).max(tag_w + 8.),
+                    (r.h + 8.).max(40.),
+                ));
+            }
         }
         if let Some(r) = self.drop_bounds() {
-            points.push((r.x, r.y));
-            points.push((r.x + r.w, r.y + r.h));
+            include(r);
         }
-        let (mut x0, mut y0, mut x1, mut y1) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
-        for (x, y) in &points {
-            x0 = x0.min(*x);
-            y0 = y0.min(*y);
-            x1 = x1.max(*x);
-            y1 = y1.max(*y);
-        }
-        (!points.is_empty()).then(|| {
-            // Room for the stroke and the selection grips.
+        if !points.is_empty() {
+            let (mut x0, mut y0, mut x1, mut y1) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
+            for (x, y) in &points {
+                x0 = x0.min(*x);
+                y0 = y0.min(*y);
+                x1 = x1.max(*x);
+                y1 = y1.max(*y);
+            }
+            // Room for the stroke and the selection grips (7 px outer radius).
             let pad = 10.;
-            Rect::new(x0 - pad, y0 - pad, x1 - x0 + 2. * pad, y1 - y0 + 2. * pad)
-        })
+            include(Rect::new(
+                x0 - pad,
+                y0 - pad,
+                x1 - x0 + 2. * pad,
+                y1 - y0 + 2. * pad,
+            ));
+        }
+        bounds
     }
 
     /// How far to shift the selection outline: a move not previewed yet
-    /// follows the pointer; a previewed one has its snapped outline.
+    /// follows the pointer once past the drag threshold; a previewed one has
+    /// its snapped outline.
     fn move_offset(&self) -> (f64, f64) {
         match &self.gesture {
             Some(Gesture::Move { start, end, .. }) if self.preview_outline.is_none() => {
-                (end.x - start.x, end.y - start.y)
+                let scale = self.zoom_percent().unwrap_or(100.) / 100.;
+                if (end.x - start.x).hypot(end.y - start.y) * scale >= DRAG_MIN {
+                    (end.x - start.x, end.y - start.y)
+                } else {
+                    (0., 0.)
+                }
             }
             _ => (0., 0.),
         }
@@ -6076,7 +6150,8 @@ impl Editor {
                 }
                 self.retheme();
             }
-            WM_KILLFOCUS => {
+            WM_CAPTURECHANGED if lp.0 == self.hwnd.0 as isize => return None,
+            WM_KILLFOCUS | WM_CAPTURECHANGED => {
                 self.pressed = None;
                 if let Some(value) = self.quick_opacity_drag {
                     self.set_quick_opacity(value, false);
@@ -6085,8 +6160,11 @@ impl Editor {
                     self.set_range(range, value, false);
                 }
                 self.divider_drag = None;
+                self.thumb_drag = None;
                 self.slider_drag = false;
+                self.compare.dragging = false;
                 self.text_drag = false;
+                self.cancel_row_drag();
                 self.cancel_gesture();
                 self.refresh(true);
                 return None;
@@ -6127,6 +6205,11 @@ impl Editor {
                     self.text_drag_to(x, y);
                 } else if self.gesture.is_some() {
                     self.update(x, y);
+                    self.pointer = Some((x, y));
+                    if self.brush_mode().is_some() {
+                        self.ring_changed();
+                    }
+                    return Some(LRESULT(0));
                 }
                 if self.menu.is_some_and(|m| m.rect.contains(x, y)) {
                     let row = self.menu_item_at(x, y);
@@ -9113,5 +9196,221 @@ mod tests {
         drop(e);
         let _ = std::fs::remove_dir_all(data);
         unsafe { CoUninitialize() };
+    }
+
+    /// The overlay dirty-region bounds must cover every visual element painted
+    /// by `draw_overlay` (expand hint blooms/ghost, trim hint, rotate handle,
+    /// curve control dots, and drop guide + toast shadow) so moving or
+    /// dismissing them never clips or leaves trails on the DirectComposition
+    /// surface.
+    #[test]
+    fn overlay_bounds_cover_expand_trim_rotate_and_curve_handles() {
+        use windows::Win32::System::Com::*;
+        unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok().unwrap() };
+        let data =
+            std::env::temp_dir().join(format!("captures-overlay-bounds-{}", std::process::id()));
+        let capture = captures_app::persist_screenshot(
+            &data.join("history"),
+            &RgbaImage::from_pixel(640, 360, Rgba([20, 50, 80, 255])),
+            CaptureMode::Region,
+        )
+        .unwrap();
+        let options = crate::parse(
+            [
+                "test".into(),
+                "--profile".into(),
+                data.to_string_lossy().into_owned(),
+                "--scene".into(),
+                "editor".into(),
+                "--artifact".into(),
+                capture.entry.id,
+            ]
+            .into_iter(),
+        )
+        .unwrap();
+        let tokens = crate::appearance::tokens(Some("dark"), &Default::default());
+        let mut e = render_offscreen(
+            &options,
+            Gfx::new(&tokens, false).unwrap(),
+            tokens,
+            (1280., 840.),
+        )
+        .unwrap();
+
+        let contains = |outer: Rect, inner: Rect| -> bool {
+            outer.x <= inner.x + 0.5
+                && outer.y <= inner.y + 0.5
+                && outer.x + outer.w >= inner.x + inner.w - 0.5
+                && outer.y + outer.h >= inner.y + inner.h - 0.5
+        };
+
+        // 1. Add a rectangle and verify overlay_rest covers its rotate grip.
+        let mut session = EditorSession::open_with_fonts(
+            open_request(&data.join("history"), &e.artifact_id),
+            Some(captures_app::editor_fonts::bundled()),
+        )
+        .unwrap();
+        session
+            .execute(Request::CreateClosedShape {
+                create: ClosedShapeCreate {
+                    shape: ClosedShapeKind::Rectangle,
+                    start: Point { x: 400., y: 120. },
+                    end: Point { x: 600., y: 220. },
+                    style: ElementStyle::default(),
+                    opacity: 100.,
+                },
+            })
+            .unwrap();
+        let mut published = Published::default();
+        e.receive(Outcome::Presented(Box::new(present(
+            &mut session,
+            &e.artifact_id,
+            &mut published,
+        ))));
+        let rect_id = e.selected.clone().expect("new shape selected");
+        let rest = e.overlay_rest().expect("selection overlay bounds");
+        let grip = e.rotate_grip().expect("rotate grip");
+        let (hx, hy) = e.to_well(grip.handle).expect("handle in well");
+        assert!(
+            contains(rest, Rect::new(hx - 10., hy - 10., 20., 20.)),
+            "overlay_rest {rest:?} must cover rotate handle at ({hx}, {hy})"
+        );
+
+        // 2. Drag the rectangle past the right canvas edge -> live_expand and
+        //    its full dashed ghost + edge bloom must be inside overlay_rest.
+        e.gesture = Some(Gesture::Move {
+            id: rect_id.clone(),
+            start: Point { x: 500., y: 170. },
+            end: Point { x: 620., y: 170. },
+        });
+        let expand = e.expand_hint_bounds().expect("live expand bounds");
+        let rest = e.overlay_rest().expect("live drag overlay bounds");
+        assert!(
+            contains(rest, expand),
+            "overlay_rest {rest:?} must cover live expand hint {expand:?}"
+        );
+        e.gesture = None;
+
+        // 3. Add a curved arrow with a far-out control point -> overlay_rest
+        //    must cover its curve handles.
+        session
+            .execute(Request::CreateOpenShape {
+                create: OpenShapeCreate {
+                    shape: OpenShapeKind::Arrow,
+                    start: Point { x: 100., y: 180. },
+                    end: Point { x: 300., y: 180. },
+                    style: ElementStyle::default(),
+                    opacity: 100.,
+                },
+            })
+            .unwrap();
+        let arrow_id = session
+            .snapshot()
+            .document
+            .elements
+            .last()
+            .unwrap()
+            .base()
+            .id
+            .clone();
+        session
+            .execute(Request::Layer {
+                id: arrow_id.clone(),
+                edit: LayerEdit::Curve {
+                    edit: captures_app::editor_canvas::CurveEdit::Move {
+                        handle: CurveHandle::StarterControl { index: 1 },
+                        point: Point { x: 200., y: 40. },
+                    },
+                },
+            })
+            .unwrap();
+        e.receive(Outcome::Presented(Box::new(present(
+            &mut session,
+            &e.artifact_id,
+            &mut published,
+        ))));
+        let curve = e.curve_handles_bounds().expect("curve handle bounds");
+        let rest = e.overlay_rest().expect("arrow overlay bounds");
+        assert!(
+            contains(rest, curve),
+            "overlay_rest {rest:?} must cover curve handles {curve:?}"
+        );
+
+        // 4. Dragging a file over the editor -> drop_bounds includes toast
+        //    shadow bleed and edge glow inside overlay_rest.
+        e.drag_enter(Some((e.l.well.x + 10., e.l.well.y + e.l.well.h / 2.)));
+        let drop_box = e.drop_bounds().expect("drop bounds");
+        let rest = e.overlay_rest().expect("drop overlay bounds");
+        assert!(
+            contains(rest, drop_box),
+            "overlay_rest {rest:?} must cover drop guide and toast {drop_box:?}"
+        );
+
+        drop(e);
+        let _ = std::fs::remove_dir_all(data);
+        unsafe { CoUninitialize() };
+    }
+
+    /// `publish` must honor `PreviewDamage` across consecutive frames even
+    /// after `Arc::try_unwrap` drops the previous frame's strong count to 0.
+    #[test]
+    fn publish_uses_incremental_damage_after_arc_try_unwrap() {
+        let data =
+            std::env::temp_dir().join(format!("captures-publish-damage-{}", std::process::id()));
+        let capture = captures_app::persist_screenshot(
+            &data.join("history"),
+            &RgbaImage::from_pixel(640, 360, Rgba([20, 50, 80, 255])),
+            CaptureMode::Region,
+        )
+        .unwrap();
+        let mut session = EditorSession::open_with_fonts(
+            open_request(&data.join("history"), &capture.entry.id),
+            Some(captures_app::editor_fonts::bundled()),
+        )
+        .unwrap();
+        session
+            .execute(Request::CreateClosedShape {
+                create: ClosedShapeCreate {
+                    shape: ClosedShapeKind::Rectangle,
+                    start: Point { x: 40., y: 40. },
+                    end: Point { x: 140., y: 100. },
+                    style: ElementStyle::default(),
+                    opacity: 100.,
+                },
+            })
+            .unwrap();
+        let shape_id = session.snapshot().document.elements[1].base().id.clone();
+
+        let mut published = Published::default();
+        let mut ui: Option<Image> = None;
+        if let Some(pixels) = publish(session.pixels(), None, &mut published) {
+            patch(&mut ui, pixels);
+        }
+
+        for step in 1..=4 {
+            let req = Request::Layer {
+                id: shape_id.clone(),
+                edit: LayerEdit::DragMove {
+                    delta_x: f64::from(step * 25),
+                    delta_y: f64::from(step * 10),
+                    display_scale: 1.,
+                },
+            };
+            let frame = session.preview_drawing_with_geometry(req).unwrap();
+            let want = convert(&frame.pixels, (0, 0, 640, 360));
+            let update = publish(frame.pixels, frame.damage, &mut published)
+                .expect("moved shape must publish pixels");
+            let damage = update
+                .damage
+                .expect("incremental drag move must publish partial damage");
+            assert!(
+                damage.2 < 640 && damage.3 < 360,
+                "step {step} damage {damage:?} should stay local"
+            );
+            patch(&mut ui, update);
+            assert_eq!(ui.as_ref().unwrap().bgra, want, "step {step} patched image");
+        }
+
+        let _ = std::fs::remove_dir_all(data);
     }
 }

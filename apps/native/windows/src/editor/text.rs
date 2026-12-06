@@ -1160,14 +1160,11 @@ impl Editor {
             return;
         }
         let now = std::time::Instant::now();
-        let ready = [
-            self.preview_sent.map(|sent| sent + super::PREVIEW_INTERVAL),
-            self.preview_ready,
-        ]
-        .into_iter()
-        .flatten()
-        .max();
-        if let Some(ready) = ready.filter(|ready| *ready > now) {
+        if let Some(ready) = self
+            .preview_sent
+            .map(|sent| sent + super::PREVIEW_INTERVAL)
+            .filter(|ready| *ready > now)
+        {
             self.preview_dirty = true;
             if !self.preview_timer && !self.hwnd.is_invalid() {
                 let wait = (ready - now).as_millis() as u32;
@@ -1183,6 +1180,7 @@ impl Editor {
             }
             return;
         }
+        let mut forward_card = false;
         let request = match self.gesture.clone() {
             Some(Gesture::Resize {
                 id, handle, end, ..
@@ -1212,6 +1210,7 @@ impl Editor {
             // A new shape or stroke shows as its commit would draw it, in
             // the chosen style rather than an accent outline.
             Some(gesture @ (Gesture::Shape { .. } | Gesture::Freehand(_))) => {
+                forward_card = crate::previews::ids().contains(&self.artifact_id);
                 match self.drawing_request(&gesture) {
                     Some(request) => request,
                     None => return,
@@ -1219,10 +1218,16 @@ impl Editor {
             }
             _ => return,
         };
+        if forward_card {
+            self.card_previewed = true;
+        }
         self.preview_busy = true;
         self.preview_dirty = false;
         self.preview_sent = Some(now);
-        let _ = self.jobs.send(Job::Preview(request));
+        let _ = self.jobs.send(Job::Preview {
+            request,
+            card: forward_card,
+        });
     }
 }
 

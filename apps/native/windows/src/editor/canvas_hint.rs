@@ -231,7 +231,11 @@ impl Editor {
     /// layer while it hangs past the canvas, with a transform tool and no
     /// drag or open label.
     pub(super) fn expand_target(&self) -> Option<(&String, &CanvasExpandPreview)> {
-        if self.gesture.is_some() || self.inline.is_some() || !self.transform_tool() {
+        if self.gesture.is_some()
+            || self.held_outline.is_some()
+            || self.inline.is_some()
+            || !self.transform_tool()
+        {
             return None;
         }
         let id = self.selected.as_ref()?;
@@ -276,22 +280,124 @@ impl Editor {
         Some(Rect::new(left, top, w, h))
     }
 
-    /// The overflow of a layer being moved, resized or rotated past the
-    /// canvas edge, shown live instead of only after release.
-    fn live_expand(&self) -> Option<CanvasExpandPreview> {
+    /// The overflow of a layer being moved, resized, rotated or curved past
+    /// the canvas edge, shown live instead of only after release.
+    pub(super) fn live_expand(&self) -> Option<CanvasExpandPreview> {
         if !matches!(
             self.gesture,
-            Some(Gesture::Move { .. } | Gesture::Resize { .. } | Gesture::Rotate { .. })
+            Some(
+                Gesture::Move { .. }
+                    | Gesture::Resize { .. }
+                    | Gesture::Rotate { .. }
+                    | Gesture::Curve { .. }
+            )
         ) {
             return None;
         }
-        let outline = self.selection_outline()?;
+        let (dx, dy) = self.move_offset();
+        let outline = self.selection_outline()?.map(|p| Point {
+            x: p.x + dx,
+            y: p.y + dy,
+        });
         let (width, height) = self.document_size()?;
         editor_canvas::canvas_expand_for_bounds(
             editor_canvas::outline_bounds(&outline),
             width,
             height,
         )
+    }
+
+    /// Bounding box of `draw_trim_hint` in well DIPs, for overlay dirty rects.
+    pub(super) fn trim_hint_bounds(&self) -> Option<Rect> {
+        let preview = self.trim_hint()?;
+        let mut bounds: Option<Rect> = None;
+        let include = |acc: &mut Option<Rect>, r: Rect| {
+            *acc = Some(match *acc {
+                Some(prev) => super::cover(prev, r),
+                None => r,
+            });
+        };
+        for (_, region) in &preview.regions {
+            if let Some(r) = self.doc_rect(*region) {
+                include(&mut bounds, r);
+            }
+        }
+        if let Some(keep) = self.doc_rect(preview.keep) {
+            // Covers TRIM_BLOOM (32 px), 32 px edge halo, 22 px keep glow and
+            // the 2 px outward edge bar.
+            let pad = (TRIM_BLOOM as f32).max(36.) + 4.;
+            include(
+                &mut bounds,
+                Rect::new(
+                    keep.x - pad,
+                    keep.y - pad,
+                    keep.w + 2. * pad,
+                    keep.h + 2. * pad,
+                ),
+            );
+        }
+        bounds
+    }
+
+    /// Bounding box of `draw_expand_hint` in well DIPs, for overlay dirty rects.
+    pub(super) fn expand_hint_bounds(&self) -> Option<Rect> {
+        let live = self.live_expand();
+        let preview = live
+            .as_ref()
+            .or_else(|| self.expand_target().map(|(_, preview)| preview))?;
+        let mut bounds: Option<Rect> = None;
+        let include = |acc: &mut Option<Rect>, r: Rect| {
+            *acc = Some(match *acc {
+                Some(prev) => super::cover(prev, r),
+                None => r,
+            });
+        };
+        for gap in &preview.gaps {
+            if let Some(r) = self.doc_rect(*gap) {
+                include(
+                    &mut bounds,
+                    Rect::new(r.x - 2., r.y - 2., r.w + 4., r.h + 4.),
+                );
+            }
+        }
+        if (live.is_some() || self.expand_armed())
+            && let Some(ghost) = self.doc_rect(preview.rect)
+        {
+            // Outward bloom (EXPAND_GLOW_DEPTH), halo (16 px) + 2 px bar offset
+            // on crossed sides, and 20 px on non-crossed sides for halo caps.
+            let crossed_pad = (EXPAND_GLOW_DEPTH as f32).max(20.) + 4.;
+            let side_pad = 20.;
+            let left = if preview.edges.contains(&CanvasEdge::Left) {
+                crossed_pad
+            } else {
+                side_pad
+            };
+            let top = if preview.edges.contains(&CanvasEdge::Top) {
+                crossed_pad
+            } else {
+                side_pad
+            };
+            let right = if preview.edges.contains(&CanvasEdge::Right) {
+                crossed_pad
+            } else {
+                side_pad
+            };
+            let bottom = if preview.edges.contains(&CanvasEdge::Bottom) {
+                crossed_pad
+            } else {
+                side_pad
+            };
+            include(
+                &mut bounds,
+                Rect::new(
+                    ghost.x - left,
+                    ghost.y - top,
+                    ghost.w + left + right,
+                    ghost.h + top + bottom,
+                ),
+            );
+        }
+        bounds
     }
 
     /// Hovering the action arms the ghost (shipping's `expandButtonHover`).

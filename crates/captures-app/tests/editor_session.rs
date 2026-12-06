@@ -6097,3 +6097,288 @@ fn incremental_brush_previews_equal_full_renders() {
         }
     }
 }
+
+#[test]
+fn incremental_gesture_previews_match_full_render_pixel_for_pixel() {
+    use captures_app::{
+        editor::{
+            ClosedShapeCreate, ClosedShapeKind, ElementStyle, FreehandPathCreate, OpenShapeCreate,
+            OpenShapeKind, ResizeHandle,
+        },
+        editor_canvas::{CurveEdit, CurveHandle},
+        editor_session::TextCreate,
+    };
+
+    let data = tempfile::tempdir().unwrap();
+    let image = RgbaImage::from_fn(480, 320, |x, y| {
+        Rgba([
+            ((x * 3) % 256) as u8,
+            ((y * 5) % 256) as u8,
+            (((x + y) * 2) % 256) as u8,
+            255,
+        ])
+    });
+    let capture =
+        captures_app::persist_screenshot(&data.path().join("history"), &image, CaptureMode::Region)
+            .unwrap();
+    let open = || {
+        EditorSession::open_with_font_fallback(
+            OpenRequest {
+                drafts_root: data.path().join("editor-drafts"),
+                history_root: data.path().join("history"),
+                artifact_id: capture.entry.id.clone(),
+                source_artifact_id: None,
+            },
+            Some(captures_app::editor_fonts::bundled()),
+            PlatformFonts::None,
+        )
+        .unwrap()
+    };
+    let mut editor = open();
+    let mut reference = open();
+
+    // Add a shadowed rectangle, a curved arrow, a shadowed text layer, and a
+    // top overlapping ellipse so we exercise middle-layer drags with layers
+    // both below and above.
+    let setup_requests = || -> Vec<Request> {
+        vec![
+            Request::CreateClosedShape {
+                create: ClosedShapeCreate {
+                    shape: ClosedShapeKind::Rectangle,
+                    start: Point { x: 40., y: 40. },
+                    end: Point { x: 160., y: 120. },
+                    style: ElementStyle {
+                        color: "#ef4444".into(),
+                        fill: Some("#ef444440".into()),
+                        stroke_width: 6.,
+                        stroke_enabled: Some(true),
+                        drop_shadow: Some(true),
+                        ..Default::default()
+                    },
+                    opacity: 100.,
+                },
+            },
+            Request::CreateOpenShape {
+                create: OpenShapeCreate {
+                    shape: OpenShapeKind::Arrow,
+                    start: Point { x: 120., y: 240. },
+                    end: Point { x: 300., y: 100. },
+                    style: ElementStyle {
+                        color: "#22c55e".into(),
+                        fill: None,
+                        stroke_width: 14.,
+                        stroke_enabled: Some(true),
+                        drop_shadow: Some(true),
+                        ..Default::default()
+                    },
+                    opacity: 100.,
+                },
+            },
+            Request::CreateText {
+                create: TextCreate {
+                    point: Point { x: 90., y: 140. },
+                    text: "Moving down".into(),
+                    font_size: 24.,
+                    font_family: "rounded".into(),
+                    color: "#ffffff".into(),
+                    style_preset: Some("rounded-box".into()),
+                    drop_shadow: Some(true),
+                    drop_shadow_style: None,
+                },
+            },
+            Request::CreateClosedShape {
+                create: ClosedShapeCreate {
+                    shape: ClosedShapeKind::Ellipse,
+                    start: Point { x: 200., y: 130. },
+                    end: Point { x: 310., y: 220. },
+                    style: ElementStyle {
+                        color: "#38bdf8".into(),
+                        fill: Some("#38bdf860".into()),
+                        stroke_width: 5.,
+                        stroke_enabled: Some(true),
+                        drop_shadow: Some(true),
+                        ..Default::default()
+                    },
+                    opacity: 90.,
+                },
+            },
+        ]
+    };
+    for req in setup_requests() {
+        editor.execute(req).unwrap();
+    }
+    for req in setup_requests() {
+        reference.execute(req).unwrap();
+    }
+
+    let rect_id = editor.snapshot().document.elements[1].base().id.clone();
+    let arrow_id = editor.snapshot().document.elements[2].base().id.clone();
+    let text_id = editor.snapshot().document.elements[3].base().id.clone();
+    let ref_rect_id = reference.snapshot().document.elements[1].base().id.clone();
+    let ref_arrow_id = reference.snapshot().document.elements[2].base().id.clone();
+    let ref_text_id = reference.snapshot().document.elements[3].base().id.clone();
+
+    // 1. Multi-step DragMove of the shadowed text layer (underneath the top
+    //    ellipse!) across the canvas and past the right edge, then back.
+    let moves = [
+        (30., 10.),
+        (120., 25.),
+        (260., 15.),
+        (420., 15.),
+        (140., -20.),
+    ];
+    let make_move = |id: &str, dx: f64, dy: f64| Request::Layer {
+        id: id.to_owned(),
+        edit: LayerEdit::DragMove {
+            delta_x: dx,
+            delta_y: dy,
+            display_scale: 1.,
+        },
+    };
+    let mut last_preview_pixels = None;
+    for (step, (dx, dy)) in moves.into_iter().enumerate() {
+        let preview = editor
+            .preview_drawing_with_geometry(make_move(&text_id, dx, dy))
+            .unwrap();
+        let damage = preview
+            .damage
+            .as_ref()
+            .expect("incremental DragMove must report PreviewDamage");
+        assert!(
+            u64::from(damage.rect.2) * u64::from(damage.rect.3) < 480 * 320,
+            "step {step} damage {:?} should be smaller than full canvas",
+            damage.rect
+        );
+        // Compare against an independent full commit on `reference` (undoing
+        // after checking so `reference` stays at the same base document).
+        reference.execute(make_move(&ref_text_id, dx, dy)).unwrap();
+        assert_eq!(
+            *preview.pixels,
+            *reference.pixels(),
+            "DragMove step {step} incremental pixels must match full render"
+        );
+        reference.execute(Request::Undo).unwrap();
+        last_preview_pixels = Some(preview.pixels);
+    }
+
+    // Committing the final DragMove reuses the last preview pixels with zero
+    // re-render (Arc::ptr_eq).
+    editor.execute(make_move(&text_id, 140., -20.)).unwrap();
+    reference
+        .execute(make_move(&ref_text_id, 140., -20.))
+        .unwrap();
+    assert!(
+        Arc::ptr_eq(&editor.pixels(), last_preview_pixels.as_ref().unwrap()),
+        "committing an identical DragMove should adopt cached preview pixels"
+    );
+    assert_eq!(*editor.pixels(), *reference.pixels());
+
+    // 2. Rotate + Resize previews on the shadowed rectangle.
+    let rect_edits = [
+        LayerEdit::Rotate { radians: 0.45 },
+        LayerEdit::Rotate { radians: 1.1 },
+        LayerEdit::Resize {
+            handle: ResizeHandle::Se,
+            current: Point { x: 220., y: 170. },
+            display_scale: 1.,
+            lock_aspect: false,
+        },
+    ];
+    for edit in rect_edits {
+        let preview = editor
+            .preview_drawing_with_geometry(Request::Layer {
+                id: rect_id.clone(),
+                edit: edit.clone(),
+            })
+            .unwrap();
+        assert!(preview.damage.is_some());
+        reference
+            .execute(Request::Layer {
+                id: ref_rect_id.clone(),
+                edit,
+            })
+            .unwrap();
+        assert_eq!(*preview.pixels, *reference.pixels());
+        reference.execute(Request::Undo).unwrap();
+    }
+
+    // 3. Curve handle drag on the shadowed arrow.
+    for point in [Point { x: 220., y: 60. }, Point { x: 260., y: 190. }] {
+        let edit = LayerEdit::Curve {
+            edit: CurveEdit::Move {
+                handle: CurveHandle::Start,
+                point,
+            },
+        };
+        let preview = editor
+            .preview_drawing_with_geometry(Request::Layer {
+                id: arrow_id.clone(),
+                edit: edit.clone(),
+            })
+            .unwrap();
+        assert!(preview.damage.is_some());
+        reference
+            .execute(Request::Layer {
+                id: ref_arrow_id.clone(),
+                edit,
+            })
+            .unwrap();
+        assert_eq!(*preview.pixels, *reference.pixels());
+        reference.execute(Request::Undo).unwrap();
+    }
+
+    // 4. Drawing a brand-new shape and freehand path on top of existing layers.
+    let star = ClosedShapeCreate {
+        shape: ClosedShapeKind::Star,
+        start: Point { x: 20., y: 200. },
+        end: Point { x: 110., y: 290. },
+        style: ElementStyle {
+            color: "#f59e0b".into(),
+            fill: Some("#f59e0b80".into()),
+            stroke_width: 4.,
+            stroke_enabled: Some(true),
+            drop_shadow: Some(true),
+            ..Default::default()
+        },
+        opacity: 100.,
+    };
+    let preview = editor
+        .preview_drawing_with_geometry(Request::CreateClosedShape {
+            create: star.clone(),
+        })
+        .unwrap();
+    assert!(preview.damage.is_some());
+    reference
+        .execute(Request::CreateClosedShape { create: star })
+        .unwrap();
+    assert_eq!(*preview.pixels, *reference.pixels());
+    reference.execute(Request::Undo).unwrap();
+
+    let freehand = FreehandPathCreate {
+        points: vec![
+            Point { x: 320., y: 40. },
+            Point { x: 360., y: 90. },
+            Point { x: 410., y: 70. },
+        ],
+        style: ElementStyle {
+            color: "#a855f7".into(),
+            fill: None,
+            stroke_width: 8.,
+            stroke_enabled: Some(true),
+            drop_shadow: Some(true),
+            ..Default::default()
+        },
+        opacity: 100.,
+    };
+    let preview = editor
+        .preview_drawing_with_geometry(Request::CreateFreehandPath {
+            create: freehand.clone(),
+        })
+        .unwrap();
+    assert!(preview.damage.is_some());
+    reference
+        .execute(Request::CreateFreehandPath { create: freehand })
+        .unwrap();
+    assert_eq!(*preview.pixels, *reference.pixels());
+    reference.execute(Request::Undo).unwrap();
+}
