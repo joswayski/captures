@@ -1227,6 +1227,9 @@ final class RecordingEditorController: NSObject, NSWindowDelegate, NSTextFieldDe
 
     /// A user close of the editor window; quitting does not report closes.
     var didClose: (String) -> Void = { _ in }
+    /// Called on the main thread whenever `presentArtifactID` changes.
+    var presenceChanged: (String?) -> Void = { _ in }
+    private var reportedPresence: String?
     /// Reveals a saved copy in Finder; replaceable for tests.
     var revealFiles: ([URL]) -> Void = { NSWorkspace.shared.activateFileViewerSelecting($0) }
 
@@ -1278,6 +1281,7 @@ final class RecordingEditorController: NSObject, NSWindowDelegate, NSTextFieldDe
         if artifactID == artifact.id, presentation != nil {
             window.makeKeyAndOrderFront(nil)
             NSApp.activate(ignoringOtherApps: true)
+            publishPresence()
             completion?(true)
             return
         }
@@ -1357,6 +1361,7 @@ final class RecordingEditorController: NSObject, NSWindowDelegate, NSTextFieldDe
         window.center()
         // An update restart puts the editor back where it sat instead.
         if let reveal { reveal(window) } else { window.makeKeyAndOrderFront(nil); NSApp.activate(ignoringOtherApps: true) }
+        publishPresence()
         worker.open(historyRoot: historyRoot, artifactID: artifact.id) { [weak self] result in
             guard let self, self.generation == current, self.artifactID == artifact.id else {
                 completion?(false); return
@@ -1418,6 +1423,13 @@ final class RecordingEditorController: NSObject, NSWindowDelegate, NSTextFieldDe
 
     var activeArtifactID: String? { window.isVisible ? artifactID : nil }
     var presentArtifactID: String? { window.isVisible || window.isMiniaturized ? artifactID : nil }
+
+    private func publishPresence() {
+        let current = presentArtifactID
+        guard current != reportedPresence else { return }
+        reportedPresence = current
+        presenceChanged(current)
+    }
     /// Closed with no session or open in flight, so the owner may release it.
     var isClosedAndIdle: Bool {
         artifactID == nil && !busy && !window.isVisible && !window.isMiniaturized
@@ -4410,6 +4422,7 @@ final class RecordingEditorController: NSObject, NSWindowDelegate, NSTextFieldDe
         // The last frame may wrap a Rust frame buffer; don't keep it while closed.
         setPreviewImage(nil)
         worker.close()
+        publishPresence()
     }
 
     private func clearError() {

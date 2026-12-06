@@ -59,11 +59,17 @@ pub fn exists() -> bool {
     WINDOWS.with(|w| w.try_borrow().map_or(true, |w| !w.is_empty()))
 }
 
-/// The History artifacts open in recording editors, for an update restart.
+/// The History artifacts open in recording editors, for mini-preview "In
+/// editor" presence and update restarts.
 pub fn ids() -> Vec<String> {
     WINDOWS.with(|w| {
         w.try_borrow()
-            .map(|w| w.iter().map(|w| w.id.clone()).collect())
+            .map(|w| {
+                w.iter()
+                    .filter(|w| !w.closing)
+                    .map(|w| w.id.clone())
+                    .collect()
+            })
             .unwrap_or_default()
     })
 }
@@ -72,7 +78,12 @@ pub fn ids() -> Vec<String> {
 pub fn handles() -> Vec<(String, HWND)> {
     WINDOWS.with(|w| {
         w.try_borrow()
-            .map(|w| w.iter().map(|w| (w.id.clone(), w.hwnd)).collect())
+            .map(|w| {
+                w.iter()
+                    .filter(|w| !w.closing)
+                    .map(|w| (w.id.clone(), w.hwnd))
+                    .collect()
+            })
             .unwrap_or_default()
     })
 }
@@ -2118,7 +2129,12 @@ pub fn register(instance: HINSTANCE) -> Result<()> {
 }
 
 pub fn open(options: &Options, id: &str) -> Result<()> {
-    let existing = WINDOWS.with(|w| w.borrow().iter().find(|w| w.id == id).map(|w| w.hwnd));
+    let existing = WINDOWS.with(|w| {
+        w.borrow()
+            .iter()
+            .find(|w| !w.closing && w.id == id)
+            .map(|w| w.hwnd)
+    });
     if let Some(hwnd) = existing {
         unsafe {
             let _ = ShowWindow(hwnd, SW_SHOWNORMAL);
@@ -2171,6 +2187,7 @@ pub fn open(options: &Options, id: &str) -> Result<()> {
         crate::host::center(hwnd, w, h);
         crate::live::show_opened(hwnd);
     }
+    crate::previews::sync_presence();
     Ok(())
 }
 
@@ -2239,6 +2256,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
             }
             WM_CLOSE => {
                 with_recording(hwnd, |w| w.request_close());
+                crate::previews::sync_presence();
                 return LRESULT(0);
             }
             WM_DESTROY => {
@@ -2249,6 +2267,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                     let w = windows.remove(i);
                     Some((w.options.clone(), w.id.clone()))
                 });
+                crate::previews::sync_presence();
                 // Shipping's resident app shows "Recording ready" as an
                 // editor closes (`show_recording_saved_notice`).
                 if let Some((options, id)) = closed

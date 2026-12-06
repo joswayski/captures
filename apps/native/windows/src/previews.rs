@@ -4,7 +4,8 @@
 //! `styles/mini-preview.css`: the cover image with its size chip and the
 //! clipboard confirmation, and on hover a blurred, dimmed image under Close
 //! and Delete, Edit, and Copy and Save file (Show in Folder once saved). A
-//! recording's card, like GTK's, has no Edit or Copy and saves its video. A
+//! recording's card, like GTK's, has no Copy and saves its video; Edit opens
+//! or focuses its recording editor. A
 //! failed action shows `.thumbnail-message`. Membership, geometry and copy
 //! come from `captures_app::preview` and `preview_chrome`.
 //!
@@ -42,9 +43,10 @@
 //! A new card holds shipping's accent capture highlight for 1 s, then fades
 //! it (`thumbnail-capture-highlight`).
 //!
-//! While a screenshot editor shows a card's capture, its Edit control is
-//! shipping's "In editor" pill with the accent card ring
-//! (`preview_chrome::EditorPresence`, polled from `editor::ids`); once the
+//! While an editor shows a card's capture, its Edit control is shipping's
+//! "In editor" pill with the accent card ring
+//! (`preview_chrome::EditorPresence`, polled from `editor::ids` and
+//! `recording::ids`); once the
 //! editor closes the pill shrinks back and the Edit icon lingers for 3 s.
 
 use std::cell::{Cell, OnceCell, RefCell};
@@ -170,7 +172,8 @@ pub struct Card {
 }
 
 impl Card {
-    /// A recording's card offers no Edit or Copy, and saves the video (GTK).
+    /// A recording's card offers no Copy, opens the recording editor, and saves
+    /// the video (GTK).
     fn recording(&self) -> bool {
         self.entry.kind.is_recording()
     }
@@ -1823,9 +1826,6 @@ impl Stack {
         for (i, hit) in order.into_iter().enumerate() {
             controls.push((hit, at(start + i as f32 * (CONTROL + gap))));
         }
-        if self.cards[index].recording() {
-            return controls;
-        }
         controls.push((Hit::Edit(index), self.edit_rect(index, card)));
         controls
     }
@@ -2994,7 +2994,7 @@ impl Stack {
             )?;
         }
         // An editor's pill and the lingering Edit show without hover.
-        if card.presence.phase().pinned() && !card.recording() {
+        if card.presence.phase().pinned() {
             self.paint_edit(dc, g, t, index, self.edit_rect(index, r))?;
         }
         if controls <= 0. {
@@ -3373,6 +3373,19 @@ pub fn fixture(g: &Gfx, image: &image::RgbaImage, select: Option<&str>) -> Stack
             stack.cards[1].error =
                 Some("Could not save: the Captures folder is not writable".into());
             stack.pointer(Some((150., 90.)));
+        }
+        // A recording card currently open in its editor: "In editor" pill and
+        // ring, or "Show in editor" while the pointer sits on the pill.
+        Some(select @ ("recording-in-editor" | "recording-show-in-editor")) => {
+            stack.measure_pill(g, &Tokens::variant("dark", "mustard"));
+            stack.cards[0].entry.kind = captures_history::ArtifactKind::Video;
+            stack.cards[0].clipboard = false;
+            stack.cards[0].presence = EditorPresence::new(true, now_ms());
+            if select == "recording-show-in-editor" {
+                let card = stack.card_rect(0).expect("card");
+                let pill = stack.edit_rect(0, card);
+                stack.pointer(Some((pill.left + 20., pill.top + 10.)));
+            }
         }
         // Four cards in a 560 DIP window, scrolled one slot from the newest:
         // both cues show.
@@ -4435,6 +4448,7 @@ pub fn show(
         let g = previews.g.clone();
         previews.stack.reduced = crate::appearance::reduced_motion();
         previews.stack.push(&g, entry.clone(), image.as_ref());
+        previews.stack.sync_presence(&open_editor_ids(), now_ms());
         previews.prepare_card_drag(entry.id.clone(), image);
         previews.prune_prepared();
         // Follows editors only while a card shows; `sync_presence` stops it.
@@ -4457,6 +4471,27 @@ pub fn show(
     if let Err(error) = result {
         eprintln!("Could not show the mini preview: {error}");
     }
+    panel_uia::raise(panel_uia::Window::Previews, before);
+}
+
+/// Every capture an open screenshot or recording editor currently shows.
+fn open_editor_ids() -> Vec<String> {
+    let mut ids = crate::editor::ids();
+    ids.extend(crate::recording::ids());
+    ids
+}
+
+/// Immediately refresh "In editor" presence from open editors when the stack is
+/// not already mutably borrowed (e.g., when a recording editor opens or closes).
+pub fn sync_presence() {
+    let before = panel_uia::watch(panel_uia::Window::Previews);
+    PREVIEWS.with(|p| {
+        if let Ok(mut p) = p.try_borrow_mut()
+            && let Some(previews) = p.as_mut()
+        {
+            previews.sync_presence();
+        }
+    });
     panel_uia::raise(panel_uia::Window::Previews, before);
 }
 
@@ -4877,18 +4912,24 @@ impl Previews {
                     post(hwnd);
                 });
             }
-            // Recordings have no Edit or Copy control.
             // While present, the pill brings that editor forward.
-            Hit::Edit(_) if !recording => match crate::editor::open(&self.options, &id) {
-                Ok(()) => {
-                    if !self.stack.cards[index].presence.phase().present() {
-                        self.stack.just_opened = Some(id.clone());
+            Hit::Edit(_) => {
+                let opened = if recording {
+                    crate::recording::open(&self.options, &id)
+                } else {
+                    crate::editor::open(&self.options, &id)
+                };
+                match opened {
+                    Ok(()) => {
+                        if !self.stack.cards[index].presence.phase().present() {
+                            self.stack.just_opened = Some(id.clone());
+                        }
+                        self.stack.sync_presence(&open_editor_ids(), now_ms());
+                        self.animate();
                     }
-                    self.stack.sync_presence(&crate::editor::ids(), now_ms());
-                    self.animate();
+                    Err(error) => self.stack.cards[index].error = Some(error.message()),
                 }
-                Err(error) => self.stack.cards[index].error = Some(error.message()),
-            },
+            }
             Hit::Copy(_) if !recording => {
                 let path = self
                     .root
@@ -4943,8 +4984,7 @@ impl Previews {
                     post(hwnd);
                 });
             }
-            Hit::Edit(_)
-            | Hit::Copy(_)
+            Hit::Copy(_)
             | Hit::Card(_)
             | Hit::ClearAll
             | Hit::Minimize
@@ -5021,7 +5061,7 @@ impl Previews {
             return;
         }
         self.stack.reduced = crate::appearance::reduced_motion();
-        let mut changed = self.stack.sync_presence(&crate::editor::ids(), now_ms());
+        let mut changed = self.stack.sync_presence(&open_editor_ids(), now_ms());
         // Another app replaced the copied capture: drop "Copied to
         // clipboard" and bring Copy back.
         if self.stack.cards.iter().any(|card| card.clipboard)
@@ -6159,15 +6199,25 @@ mod tests {
     }
 
     #[test]
-    fn a_recording_card_offers_no_edit_or_copy_and_shows_its_error() {
+    fn a_recording_card_offers_edit_and_in_editor_pill_without_copy() {
         use captures_settings::MiniPreviewPlacement as P;
         let mut s = stack(P::BottomLeft, &[false]);
+        s.pill_width = 100.;
         s.cards[0].entry.kind = captures_history::ArtifactKind::Video;
         s.cards[0].error = Some("disk full".into());
         let card = s.card_rect(0).unwrap();
+        let compact = s.edit_rect(0, card);
+        // Without an open editor or hover, Edit's corner hits the card itself.
+        assert_eq!(
+            s.hit(compact.left + 4., compact.top + 4.),
+            Some(Hit::Card(0))
+        );
         assert!(s.pointer(Some((card.left + 30., card.top + 30.))));
-        // Edit's corner is the card itself; the only main action is Save.
-        assert_eq!(s.hit(card.right - 20., card.top + 20.), Some(Hit::Card(0)));
+        // Hovered recording card offers Edit (no Copy) and Save file.
+        assert_eq!(
+            s.hit(compact.left + 4., compact.top + 4.),
+            Some(Hit::Edit(0))
+        );
         let items = s.uia_items();
         let names: Vec<&str> = items.iter().map(|i| i.name.as_str()).collect();
         assert_eq!(
@@ -6175,11 +6225,36 @@ mod tests {
             [
                 "Recording preview",
                 "Delete",
+                "Edit",
                 "Save file",
                 "822 KB",
                 "disk full"
             ]
         );
+        // When the recording is open in its editor, the pill pins without hover
+        // and exposes "Show in editor".
+        s.pointer(None);
+        let open = ["a0".to_owned()];
+        assert!(s.sync_presence(&open, 0.));
+        let pill = s.edit_rect(0, card);
+        assert_eq!((pill.right, pill.right - pill.left), (compact.right, 100.));
+        assert_eq!(s.hit(pill.left + 4., pill.top + 4.), Some(Hit::Edit(0)));
+        let edit_name = s
+            .uia_items()
+            .into_iter()
+            .find(|i| Stack::uia_hit(i.key) == Some(Hit::Edit(0)))
+            .map(|i| i.name);
+        assert_eq!(edit_name.as_deref(), Some("Show in editor"));
+        // Closing the recording editor drops back to lingering Edit, then Idle.
+        s.reduced = true;
+        assert!(s.sync_presence(&[], 10.));
+        assert_eq!(s.cards[0].presence.phase(), EditorPhase::Lingering);
+        assert_eq!(
+            s.hit(compact.left + 4., compact.top + 4.),
+            Some(Hit::Edit(0))
+        );
+        assert!(s.sync_presence(&[], 3_010.));
+        assert_eq!(s.cards[0].presence.phase(), EditorPhase::Idle);
     }
 
     fn fixture_entry() -> HistoryEntry {

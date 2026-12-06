@@ -329,7 +329,8 @@ clipboard, when Copy returns); hover blurs and dims the image under
 Close and Delete (Delete alone dismisses an unsaved capture; a saved file goes
 to the Recycle Bin), Edit, Copy and Save file / Show in Folder, plus Clear all.
 A stopped recording joins too, as on GTK (the Tauri app showed no recording
-cards): its card has no Edit or Copy, Save file writes the video and Show in
+cards): its card has Edit / "In editor" (opening or focusing the recording
+editor) and no Copy, Save file writes the video and Show in
 Folder reveals it, and automation names it "Recording preview". A failed
 action shows its error on the card (shipping's `.thumbnail-message`) until
 the next action.
@@ -427,14 +428,15 @@ toolbar-in|toolbar-out`). Hovered or focused, Minimize grows inward into
 shipping's 92 DIP "Collapse" pill (width over 240 ms, the icon trading
 places with the label over 180 ms, both `--ease-out`), keeps it while the
 stack collapses and shows its icon while the toolbar enters or leaves
-otherwise (`--select show-less`). While a screenshot editor shows a card's
+otherwise (`--select show-less`). While a screenshot or recording editor shows a card's
 capture, the card's Edit control grows into shipping's "In editor" pill (an
 accent outline and accent type, filled with accent and reading "Show in
 editor" on hover or focus, which brings that editor forward) and the card
 wears the 2 px accent ring; when the editor closes the pill shrinks back, the
 ring eases out over 0.55 s and the plain Edit stays visible for 3 s
-(`preview_chrome::EditorPresence`; the stack checks `editor::ids` every
-250 ms, and right away after its own Edit). As on macOS, an editor shows
+(`preview_chrome::EditorPresence`; the stack checks `editor::ids` and
+`recording::ids` every 250 ms, and right away when a recording editor opens
+or closes or after its own Edit). As on macOS, an editor shows
 every capture with an image layer in it: a History or mini preview drag
 dropped into an editor keeps its capture (the file `drag.rs` prepared) on
 the new layer through the shared `import_sourced_images`, so that card reads

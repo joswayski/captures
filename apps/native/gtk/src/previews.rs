@@ -77,8 +77,9 @@ struct Card {
     /// Hover-only controls; untargetable while hidden, as shipping's
     /// `pointer-events: none` overlays.
     controls: Vec<gtk::Button>,
-    /// Shipping's `.thumbnail-editor-control` (screenshots only).
-    edit: Option<EditControl>,
+    /// Shipping's `.thumbnail-editor-control` (opens or focuses the screenshot
+    /// or recording editor).
+    edit: EditControl,
     hovered: Cell<bool>,
     focused: Cell<bool>,
     /// Shipping's stale-pointer hover lock: a card that appears, or settles
@@ -801,7 +802,7 @@ impl State {
             } else {
                 card.root.remove_css_class("editor-active");
             }
-            let Some(edit) = &card.edit else { continue };
+            let edit = &card.edit;
             let mut presence = edit.presence.get();
             let now = now_ms();
             presence.set_active(editing, now, reduced);
@@ -817,10 +818,8 @@ impl State {
                 *edit.wake.borrow_mut() = Some(glib::timeout_add_local_once(
                     std::time::Duration::from_millis(delay.ceil() as u64 + 1),
                     move || {
-                        if let Some(card) = card_weak.upgrade()
-                            && let Some(edit) = &card.edit
-                        {
-                            edit.wake.borrow_mut().take();
+                        if let Some(card) = card_weak.upgrade() {
+                            card.edit.wake.borrow_mut().take();
                         }
                         if let Some(state) = weak.upgrade() {
                             state.sync_editing();
@@ -1172,13 +1171,10 @@ impl State {
         root.add_overlay(&top);
 
         let mut controls = vec![close.clone(), delete.clone()];
-        let edit_control = (!recording).then(|| {
-            let control = EditControl::new((self.actions.editing)(&entry.id));
-            root.add_overlay(&control.button);
-            control.apply();
-            control
-        });
-        let edit = edit_control.as_ref().map(|control| control.button.clone());
+        let edit_control = EditControl::new((self.actions.editing)(&entry.id));
+        root.add_overlay(&edit_control.button);
+        edit_control.apply();
+        let edit = edit_control.button.clone();
 
         // `.thumbnail-main-actions`: a centered 140 px column.
         let main = gtk::Box::new(gtk::Orientation::Vertical, 6);
@@ -1351,7 +1347,7 @@ impl State {
                 state.delete(&card);
             }
         });
-        if let Some(edit) = edit {
+        {
             let weak = Rc::downgrade(self);
             let entry = card.entry.clone();
             edit.connect_clicked(move |_| {
@@ -1728,16 +1724,15 @@ impl Card {
         for button in &self.controls {
             button.set_can_target(active);
         }
-        if let Some(edit) = &self.edit {
-            let phase = edit.presence.get().phase();
-            if active {
-                edit.button.add_css_class("revealed");
-            } else {
-                edit.button.remove_css_class("revealed");
-            }
-            edit.button
-                .set_can_target((active || phase.pinned()) && phase.interactive());
+        let edit = &self.edit;
+        let phase = edit.presence.get().phase();
+        if active {
+            edit.button.add_css_class("revealed");
+        } else {
+            edit.button.remove_css_class("revealed");
         }
+        edit.button
+            .set_can_target((active || phase.pinned()) && phase.interactive());
     }
 
     /// A brief error on the chip; then it shows the clipboard state again.

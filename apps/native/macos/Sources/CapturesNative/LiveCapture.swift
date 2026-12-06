@@ -3621,6 +3621,12 @@ final class LiveCaptureController: NSObject {
         }
     }
 
+    private func syncMiniPreviewEditorArtifacts() {
+        var ids = screenshotEditor?.presentArtifactIDs ?? []
+        if let id = recordingEditor?.presentArtifactID { ids.insert(id) }
+        miniPreviews?.setEditorArtifacts(ids)
+    }
+
     private func editScreenshot() {
         guard let index = selectedIndex, artifacts.indices.contains(index),
               !historyRoot.isEmpty, !externalOpenPending else { return }
@@ -3661,8 +3667,13 @@ final class LiveCaptureController: NSObject {
                                 self?.miniPreviews?.dismiss(artifactID, exit: nil)
                                 self?.loadHistory(select: artifactID)
                             })
+                        self.recordingEditor?.presenceChanged = { [weak self] _ in
+                            self?.syncMiniPreviewEditorArtifacts()
+                            self?.editorsChanged()
+                        }
                         self.recordingEditor?.didClose = { [weak self] artifactID in
                             self?.recordingEditorClosed(artifactID)
+                            self?.syncMiniPreviewEditorArtifacts()
                             self?.editorClosed()
                             self?.editorsChanged()
                             // As the screenshot editor: release the closed window and
@@ -3701,8 +3712,8 @@ final class LiveCaptureController: NSObject {
                             self?.loadHistory(select: artifactID)
                         })
                     // Mini previews show "In editor" while this window shows their capture.
-                    self.screenshotEditor?.presenceChanged = { [weak self] artifactIDs in
-                        self?.miniPreviews?.setEditorArtifacts(artifactIDs)
+                    self.screenshotEditor?.presenceChanged = { [weak self] _ in
+                        self?.syncMiniPreviewEditorArtifacts()
                         self?.editorsChanged()
                     }
                     // Its mini preview follows the edit live, and its drag
@@ -3720,6 +3731,7 @@ final class LiveCaptureController: NSObject {
                     // so its window and graphics memory are not kept idle.
                     self.screenshotEditor?.didClose = { [weak self] in
                         self?.screenshotEditor = nil
+                        self?.syncMiniPreviewEditorArtifacts()
                         self?.editorClosed()
                         self?.editorsChanged()
                     }
