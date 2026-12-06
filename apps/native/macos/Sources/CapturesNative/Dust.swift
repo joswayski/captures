@@ -596,6 +596,21 @@ enum DustDissolve {
                 : cubicBezierProgress(0.33, 0, 0.2, 1, (linear - 0.7) / 0.2)
             return NSNumber(value: 1 - fade)
         }, duration: duration)
+        // Every chip, and the layer itself, ends at opacity 0 and is held
+        // there by its animations: about 200 chip bitmaps and 1,700 keyframe
+        // animations of 307 values each. The stack rebuild that ends the slot
+        // hold normally discards the overlay; whatever still holds it after
+        // that (a panel kept alive past its close) keeps only the empty layer.
+        // A dust held still for a render (`speed` 0) stays.
+        let release = max(duration, PreviewMotionTables.shared.dust.hold) + 0.25
+        DispatchQueue.main.asyncAfter(deadline: .now() + release) { [weak layer, weak last = layer.sublayers?.last] in
+            // A later dust in the same layer replaced these chips.
+            guard let layer, layer.speed != 0, let last, layer.sublayers?.last === last else { return }
+            CATransaction.begin(); CATransaction.setDisableActions(true)
+            layer.sublayers = nil
+            layer.removeAllAnimations()
+            CATransaction.commit()
+        }
         return duration
     }
 

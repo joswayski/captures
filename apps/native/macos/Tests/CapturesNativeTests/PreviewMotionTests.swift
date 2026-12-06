@@ -140,6 +140,25 @@ final class PreviewMotionTests: XCTestCase {
         try waitUntil { !controller.isPanelVisible }
     }
 
+    /// A dissolved card's chips, with their bitmaps and keyframes, go once the
+    /// slot hold has passed, even while something still holds the overlay (a
+    /// closed panel that AppKit has not let go of).
+    func testDustChipsAreReleasedAfterTheHoldWhenTheOverlayOutlivesTheStack() throws {
+        _ = NSApplication.shared
+        try XCTSkipIf(NativeMotion.reduceMotion, "Reduce Motion removes cards at once")
+        try XCTSkipIf(MTLCreateSystemDefaultDevice() == nil, "Dust needs Metal")
+        let controller = try presentedController(ids: ["only"])
+        defer { controller.close() }
+        // Held here as the lingering panel would hold it.
+        let view = try XCTUnwrap(controller.previewView)
+        controller.dismiss("only", exit: .dust)
+        XCTAssertGreaterThan(view.dustChipCount, 0, "exercise real dust, not the fallback")
+        try waitUntil { !controller.isTransitioning }
+        XCTAssertNil(controller.previewView, "the empty stack closed its panel")
+        RunLoop.current.run(until: Date().addingTimeInterval(0.5))
+        XCTAssertEqual(view.dustChipCount, 0)
+    }
+
     func testDelayedDeletesKeepTheBatchUntilSurvivorsSettleWithoutARebuildJump() throws {
         _ = NSApplication.shared
         try XCTSkipIf(NativeMotion.reduceMotion, "Reduce Motion removes cards at once")
