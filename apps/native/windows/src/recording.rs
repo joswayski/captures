@@ -46,6 +46,8 @@ const WM_FRAME: u32 = WM_APP + 33;
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const OUTPUT_TIMER: usize = 42;
 const COMPARE_TIMER: usize = 43;
+/// After `release_surfaces`: frees what the compositor still held then.
+const RELEASE_TIMER: usize = 46;
 
 thread_local! {
     static WINDOWS: RefCell<Vec<Recording>> = const { RefCell::new(Vec::new()) };
@@ -335,6 +337,9 @@ pub struct Recording {
     pick_folder: bool,
     closing: bool,
     close_ready: bool,
+    /// Minimized or hidden: the layer surfaces and the preview's bitmap
+    /// are released until the window shows again.
+    released: bool,
     events: Vec<Event>,
 }
 
@@ -439,6 +444,7 @@ impl Recording {
             pick_folder: false,
             closing: false,
             close_ready: false,
+            released: false,
             events: Vec::new(),
         })
     }
@@ -1691,7 +1697,51 @@ impl Recording {
         unsafe { self.g.dcomp.as_ref().expect("composition").Commit() }
     }
 
+    /// Minimized or hidden: let go of every layer surface and the preview's
+    /// bitmap, and the memory the device kept for them. The decoded frame
+    /// stays, so `restore_surfaces` redraws everything as it was.
+    fn release_surfaces(&mut self) {
+        if self.released || self.g.dcomp.is_none() {
+            return;
+        }
+        self.released = true;
+        for layer in &mut self.layers {
+            if layer.surface.take().is_some() {
+                let _ = unsafe { layer.visual.SetContent(None) };
+            }
+        }
+        self.preview.release_bitmap();
+        self.dirty = [true; COUNT];
+        self.g.release_unused();
+        unsafe {
+            SetTimer(
+                Some(self.hwnd),
+                RELEASE_TIMER,
+                crate::editor::RELEASE_SETTLE_MS,
+                None,
+            )
+        };
+    }
+
+    /// Shown again: redraw now, before the compositor shows the window. A
+    /// window shown while minimized waits for its restore.
+    fn restore_surfaces(&mut self) {
+        if self.released && !unsafe { IsIconic(self.hwnd) }.as_bool() {
+            self.released = false;
+            if let Err(error) = self.frame() {
+                eprintln!("recording frame: {error}");
+            }
+            if let Some(dcomp) = &self.g.dcomp {
+                let _ = unsafe { dcomp.WaitForCommitCompletion() };
+            }
+        }
+    }
+
     pub fn service(&mut self) -> (bool, Vec<Event>) {
+        // Nothing draws while released; `restore_surfaces` redraws it all.
+        if self.released {
+            return (false, std::mem::take(&mut self.events));
+        }
         // A fade runs, or Play's label flipped under its tooltip.
         let fading = self.tips_animating();
         if fading || (self.dirty[slot(Target::Play)] && self.tips_visible()) {
@@ -1869,15 +1919,28 @@ impl Recording {
             WM_FRAME => self.take_preview_frame(),
             WM_TIMER if wp.0 == OUTPUT_TIMER => self.apply_output_due(),
             WM_TIMER if wp.0 == COMPARE_TIMER => self.compare_due(),
+            WM_TIMER if wp.0 == RELEASE_TIMER => {
+                unsafe {
+                    let _ = KillTimer(Some(self.hwnd), RELEASE_TIMER);
+                }
+                if self.released {
+                    self.g.release_unused();
+                }
+            }
             WM_TIMER if wp.0 == tips::TIP_TIMER => self.tip_due(),
             // Its message alone wakes the loop, which services the fade.
             WM_TIMER if wp.0 == tips::FADE_TIMER => {}
             WM_WAKE => {}
-            WM_SIZE if wp.0 != SIZE_MINIMIZED as usize => {
+            WM_SIZE if wp.0 == SIZE_MINIMIZED as usize => self.release_surfaces(),
+            WM_SIZE => {
                 self.width = (lp.0 as u32 & 0xffff) as f32 / self.scale;
                 self.height = ((lp.0 as u32 >> 16) & 0xffff) as f32 / self.scale;
                 let _ = self.layout();
+                self.restore_surfaces();
             }
+            // Hidden (closing, or by another app): as minimized.
+            WM_SHOWWINDOW if wp.0 == 0 => self.release_surfaces(),
+            WM_SHOWWINDOW => self.restore_surfaces(),
             WM_SETTINGCHANGE | WM_THEMECHANGED => {
                 let settings =
                     captures_settings::load(&self.options.settings_file).unwrap_or_default();

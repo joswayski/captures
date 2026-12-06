@@ -804,6 +804,16 @@ impl Gfx {
         }
     }
 
+    /// A minimized window released its surfaces: free them now, and the
+    /// driver's memory it pooled for them (`Trim`, after `flush`'s
+    /// `ClearState`).
+    pub fn release_unused(&self) {
+        self.flush();
+        if let Ok(dxgi) = self.d3d.cast::<IDXGIDevice3>() {
+            unsafe { dxgi.Trim() };
+        }
+    }
+
     /// The device was removed or reset and must be recreated.
     pub fn lost(&self) -> bool {
         self.simulated_loss.get() || unsafe { self.d3d.GetDeviceRemovedReason() }.is_err()

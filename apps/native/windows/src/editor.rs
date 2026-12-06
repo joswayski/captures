@@ -140,6 +140,11 @@ const TIMER_MOTION: usize = 1;
 const TIMER_AUTOSAVE: usize = 2;
 const TIMER_PREVIEW: usize = 3;
 const TIMER_CLOSE: usize = 4;
+/// After `release_surfaces`: frees what the compositor still held then.
+const TIMER_RELEASE: usize = 6;
+/// The compositor lets go of released surfaces only after its next frames,
+/// so the device frees them only on a flush after that.
+pub(crate) const RELEASE_SETTLE_MS: u32 = 1000;
 /// How long a closed editor's hidden window waits for its draft flush before
 /// it is destroyed anyway, as shipping's `SCREENSHOT_EDITOR_DRAFT_CLOSE_FLUSH_MS`.
 /// The worker keeps going after that (see `wait_for_workers`).
@@ -532,6 +537,9 @@ pub struct Presented {
     pub source: Option<ExportSource>,
     /// New pixels, when they changed.
     pub pixels: Option<Pixels>,
+    /// The committed frame itself, shared with the session (no copy): it
+    /// rebuilds the image surface after the window released it.
+    pub frame: Arc<RgbaImage>,
 }
 
 enum Job {
@@ -708,10 +716,16 @@ pub struct Editor {
     jobs: Sender<Job>,
     outcomes: Receiver<Outcome>,
     pub presented: Option<Presented>,
-    /// The last pixels, for new surfaces and the offscreen renderer.
+    /// The offscreen renderer's pixels. A window keeps no copy: its image
+    /// surface holds them, rebuilt from `Presented::frame` when needed.
     image: Option<Image>,
-    /// The rectangle of `image` still to upload to the image surface.
-    upload: Option<(u32, u32, u32, u32)>,
+    /// The document's size in pixels, once the worker sent them.
+    image_size: Option<(u32, u32)>,
+    /// Pixels still to upload to the image surface, oldest first.
+    uploads: Vec<Pixels>,
+    /// Minimized or hidden: the composition surfaces are released until
+    /// the window shows again.
+    released: bool,
     pub viewport: Viewport,
     pub tool: &'static str,
     pub last_shape: usize,
@@ -1189,8 +1203,10 @@ fn present(session: &mut EditorSession, artifact_id: &str, published: &mut Publi
             }
         })
         .collect();
-    let pixels = publish(session.pixels(), None, published);
+    let frame = session.pixels();
+    let pixels = publish(frame.clone(), None, published);
     Presented {
+        frame,
         document: snapshot.document.clone(),
         layers,
         outlines: snapshot
@@ -1509,7 +1525,9 @@ impl Editor {
             outcomes,
             presented: None,
             image: None,
-            upload: None,
+            image_size: None,
+            uploads: Vec::new(),
+            released: false,
             viewport: Viewport::default(),
             tool: "v",
             last_shape: 0,
@@ -1949,7 +1967,7 @@ impl Editor {
                     && !self.saving
             }
             Target::SaveAsNew => self.exists(target) && !self.saving,
-            Target::Copy => self.image.is_some(),
+            Target::Copy => self.image_size.is_some(),
             Target::Change | Target::Prop(Prop::Filename | Prop::Export(export::Ex::Format)) => {
                 self.presented.is_some() && !self.saving
             }
@@ -2874,12 +2892,20 @@ impl Editor {
         self.need = true;
     }
 
-    /// Queue new pixels for the image surface.
-    /// Patch new pixels into `image` and widen the pending upload to them.
+    /// Queue new pixels for the image surface; the offscreen renderer
+    /// patches them into `image` instead.
     fn take_pixels(&mut self, pixels: Pixels) {
         self.need = true;
-        let damage = patch(&mut self.image, pixels);
-        self.upload = Some(self.upload.map_or(damage, |pending| union(pending, damage)));
+        let size = (pixels.width, pixels.height);
+        if self.dcomp.is_none() {
+            patch(&mut self.image, pixels);
+        } else if pixels.damage.is_some() && self.image_size == Some(size) {
+            self.uploads.push(pixels);
+        } else {
+            // Whole pixels replace everything queued before them.
+            self.uploads = vec![pixels];
+        }
+        self.image_size = Some(size);
     }
 
     fn arm_autosave(&mut self) {
@@ -5573,7 +5599,7 @@ impl Editor {
             return Ok(());
         };
         unsafe {
-            let bitmap = bitmap(dc, pixels, (0, 0, pixels.width, pixels.height))?;
+            let bitmap = bitmap(dc, &pixels.bgra, (pixels.width, pixels.height))?;
             let target: &ID2D1RenderTarget = dc;
             let dest = rect(
                 (x * scale).round(),
@@ -5622,6 +5648,10 @@ impl Editor {
     }
 
     fn frame(&mut self) -> Result<()> {
+        // Nothing draws while released; `restore_surfaces` redraws it all.
+        if self.released {
+            return Ok(());
+        }
         self.prepare()?;
         let Some(dcomp) = self.dcomp.clone() else {
             return Ok(());
@@ -5677,11 +5707,9 @@ impl Editor {
                     let parent = node.parent.map_or((0., 0.), |p| origin[p]);
                     if node.kind == Kind::Image {
                         // Zoom and pan: a transform on the document-sized surface.
-                        if let Some(pixels) = &self.image {
-                            let (sx, sy) = (
-                                snapped[i].0 / pixels.width as f32,
-                                snapped[i].1 / pixels.height as f32,
-                            );
+                        if let Some((width, height)) = self.image_size {
+                            let (sx, sy) =
+                                (snapped[i].0 / width as f32, snapped[i].1 / height as f32);
                             visual.SetOffsetX2(0.)?;
                             visual.SetOffsetY2(0.)?;
                             // IDCompositionVisual's 2D overload, not Visual3's 4×4 one.
@@ -5840,21 +5868,40 @@ impl Editor {
         }
     }
 
-    /// Upload new pixels: a new surface when the size changed, else only
-    /// the changed rectangle.
+    /// Upload queued pixels: a new surface when there is none or the size
+    /// changed, else only each changed rectangle. A new surface without
+    /// whole pixels queued is rebuilt from the committed frame.
     fn upload_image(&mut self) -> Result<()> {
-        let (Some(pending), Some(pixels)) = (self.upload.take(), &self.image) else {
-            return Ok(());
-        };
         let i = self.image_node;
-        let Some(visual) = self.visuals[i].clone() else {
-            self.upload = Some(pending);
+        let (Some(size), Some(visual)) = (self.image_size, self.visuals[i].clone()) else {
             return Ok(());
         };
-        let size = (pixels.width, pixels.height);
         let fresh = self.surfaces[i]
             .as_ref()
             .is_none_or(|(_, have)| *have != size);
+        if !fresh && self.uploads.is_empty() {
+            return Ok(());
+        }
+        let mut uploads = std::mem::take(&mut self.uploads);
+        if fresh && uploads.first().is_none_or(|first| first.damage.is_some()) {
+            // Damage alone can't fill a new surface; the committed frame
+            // already holds every committed change.
+            let Some(frame) = self
+                .presented
+                .as_ref()
+                .map(|p| &p.frame)
+                .filter(|f| f.dimensions() == size)
+            else {
+                self.uploads = uploads;
+                return Ok(());
+            };
+            uploads = vec![Pixels {
+                width: size.0,
+                height: size.1,
+                bgra: convert(frame, (0, 0, size.0, size.1)),
+                damage: None,
+            }];
+        }
         if fresh {
             // A plain surface: partial updates to a tiled virtual surface left
             // a stale 1 px seam along old update edges on hardware (pass 14).
@@ -5864,43 +5911,74 @@ impl Editor {
             self.nodes[i].props = true;
             self.need = true;
         }
-        let (x, y, w, h) = if fresh {
-            (0, 0, size.0, size.1)
-        } else {
-            pending
-        };
-        if w == 0 || h == 0 {
-            return Ok(());
-        }
         let surface = self.surfaces[i].as_ref().expect("surface").0.clone();
-        unsafe {
-            let update = RECT {
-                left: x as i32,
-                top: y as i32,
-                right: (x + w) as i32,
-                bottom: (y + h) as i32,
-            };
-            let mut offset = POINT::default();
-            let dc: ID2D1DeviceContext = surface.BeginDraw(Some(&update), &mut offset)?;
-            dc.SetDpi(96., 96.);
-            dc.SetTransform(&Matrix3x2::identity());
-            let (ox, oy) = (offset.x as f32, offset.y as f32);
-            let area = rect(ox, oy, ox + w as f32, oy + h as f32);
-            dc.PushAxisAlignedClip(&area, D2D1_ANTIALIAS_MODE_ALIASED);
-            dc.Clear(Some(&D2D1_COLOR_F::default()));
-            let result = bitmap(&dc, pixels, (x, y, w, h)).map(|bitmap| {
-                let target: &ID2D1RenderTarget = &dc;
-                target.DrawBitmap(
-                    &bitmap,
-                    Some(&area),
-                    1.,
-                    D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
-                    None,
-                );
-            });
-            dc.PopAxisAlignedClip();
-            surface.EndDraw()?;
-            result
+        for pixels in &uploads {
+            let (x, y, w, h) = pixels.damage.unwrap_or((0, 0, size.0, size.1));
+            if w == 0 || h == 0 {
+                continue;
+            }
+            unsafe {
+                let update = RECT {
+                    left: x as i32,
+                    top: y as i32,
+                    right: (x + w) as i32,
+                    bottom: (y + h) as i32,
+                };
+                let mut offset = POINT::default();
+                let dc: ID2D1DeviceContext = surface.BeginDraw(Some(&update), &mut offset)?;
+                dc.SetDpi(96., 96.);
+                dc.SetTransform(&Matrix3x2::identity());
+                let (ox, oy) = (offset.x as f32, offset.y as f32);
+                let area = rect(ox, oy, ox + w as f32, oy + h as f32);
+                dc.PushAxisAlignedClip(&area, D2D1_ANTIALIAS_MODE_ALIASED);
+                dc.Clear(Some(&D2D1_COLOR_F::default()));
+                let result = bitmap(&dc, &pixels.bgra, (w, h)).map(|bitmap| {
+                    let target: &ID2D1RenderTarget = &dc;
+                    target.DrawBitmap(
+                        &bitmap,
+                        Some(&area),
+                        1.,
+                        D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
+                        None,
+                    );
+                });
+                dc.PopAxisAlignedClip();
+                surface.EndDraw()?;
+                result?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Minimized or hidden: let go of every composition surface, the image
+    /// surface included, and the memory the device kept for them. Nothing
+    /// is lost: `frame` redraws them all when the window shows again.
+    fn release_surfaces(&mut self) {
+        if self.released || self.dcomp.is_none() {
+            return;
+        }
+        self.released = true;
+        for (i, slot) in self.surfaces.iter_mut().enumerate() {
+            if slot.take().is_some() {
+                if let Some(visual) = &self.visuals[i] {
+                    let _ = unsafe { visual.SetContent(None) };
+                }
+                self.nodes[i].dirty = true;
+            }
+        }
+        // The rebuilt image surface starts from the committed frame.
+        self.uploads.clear();
+        self.g.release_unused();
+        unsafe { SetTimer(Some(self.hwnd), TIMER_RELEASE, RELEASE_SETTLE_MS, None) };
+    }
+
+    /// Shown again: redraw now, before the compositor shows the window. A
+    /// window shown while minimized waits for its restore.
+    fn restore_surfaces(&mut self) {
+        if self.released && !unsafe { IsIconic(self.hwnd) }.as_bool() {
+            self.released = false;
+            self.relayout = true;
+            self.present();
         }
     }
 
@@ -6087,18 +6165,32 @@ impl Editor {
             WM_SYSCOMMAND if wp.0 & 0xfff0 == SC_KEYMENU as usize && lp.0 == 0 => {
                 return Some(LRESULT(0));
             }
+            WM_SIZE if wp.0 == SIZE_MINIMIZED as usize => self.release_surfaces(),
             WM_SIZE => {
                 if lp.0 & 0xffff != 0 && (lp.0 >> 16) & 0xffff != 0 {
+                    // A restore redraws what minimizing released.
+                    self.released = false;
                     self.relayout = true;
                     self.present();
                 }
             }
+            // Hidden (closing, or by another app): as minimized.
+            WM_SHOWWINDOW if wp.0 == 0 => self.release_surfaces(),
+            WM_SHOWWINDOW => self.restore_surfaces(),
             // Only the run loop clears `woken`.
             WM_APP_WAKE => {}
             WM_APP_OUTCOME => {
                 let outcomes: Vec<Outcome> = self.outcomes.try_iter().collect();
                 for outcome in outcomes {
                     self.receive(outcome);
+                }
+            }
+            WM_TIMER if wp.0 == TIMER_RELEASE => {
+                unsafe {
+                    let _ = KillTimer(Some(self.hwnd), TIMER_RELEASE);
+                }
+                if self.released {
+                    self.g.release_unused();
                 }
             }
             WM_TIMER if wp.0 == TIMER_CLOSE => {
@@ -6750,21 +6842,17 @@ fn cover(a: Rect, b: Rect) -> Rect {
     Rect::new(x0, y0, x1 - x0, y1 - y0)
 }
 
-fn bitmap(
-    dc: &ID2D1DeviceContext,
-    pixels: &Image,
-    (x, y, w, h): (u32, u32, u32, u32),
-) -> Result<ID2D1Bitmap1> {
-    let pitch = pixels.width * 4;
-    let start = (y * pitch + x * 4) as usize;
+/// Packed premultiplied BGRA rows as a bitmap.
+fn bitmap(dc: &ID2D1DeviceContext, bgra: &[u8], (w, h): (u32, u32)) -> Result<ID2D1Bitmap1> {
+    debug_assert_eq!(bgra.len(), w as usize * h as usize * 4);
     unsafe {
         dc.CreateBitmap(
             D2D_SIZE_U {
                 width: w,
                 height: h,
             },
-            Some(pixels.bgra[start..].as_ptr() as *const _),
-            pitch,
+            Some(bgra.as_ptr() as *const _),
+            w * 4,
             &D2D1_BITMAP_PROPERTIES1 {
                 pixelFormat: D2D1_PIXEL_FORMAT {
                     format: DXGI_FORMAT_B8G8R8A8_UNORM,

@@ -158,6 +158,14 @@ pub(super) struct Preview {
     pub position_ms: u64,
 }
 
+impl Preview {
+    /// Drop the GPU copy of the frame; the next paint makes a new one.
+    pub fn release_bitmap(&self) {
+        self.bitmap.borrow_mut().take();
+        self.stale.set(false);
+    }
+}
+
 impl Recording {
     pub fn target_label(&self, target: Target) -> &'static str {
         if target == Target::Play && self.preview.playing {

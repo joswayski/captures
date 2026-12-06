@@ -270,7 +270,7 @@ impl Editor {
         let Some(after) = after else {
             return;
         };
-        self.compare.bitmap = bitmap(&self.g.dc, &after, (0, 0, after.width, after.height)).ok();
+        self.compare.bitmap = bitmap(&self.g.dc, &after.bgra, (after.width, after.height)).ok();
         self.events.push(Event::Structure);
     }
 
