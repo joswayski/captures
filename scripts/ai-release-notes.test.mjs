@@ -321,6 +321,52 @@ test("quiet ranges skip the API; missing key, missing baseline and excessive met
   assert.equal(calls, 0);
 });
 
+test("Claude writes the notes first and Gemini steps in when it cannot", async () => {
+  const f = fixture();
+  const after = f.commit({ "crates/core/src/lib.rs": "capture" }, "Improve capture");
+  const answer = JSON.stringify({ highlights: [highlight(after)] });
+  const thinking = { type: "thinking", thinking: "secret reasoning", signature: "opaque" };
+  const claudeReplies = [
+    async () =>
+      Response.json({
+        stop_reason: "end_turn",
+        content: [thinking, { type: "text", text: answer }],
+      }),
+    async () =>
+      Response.json({
+        stop_reason: "max_tokens",
+        content: [{ type: "text", text: answer.slice(0, 20) }],
+      }),
+    async () => new Response('{"type":"error","error":{"type":"billing_error"}}', { status: 400 }),
+  ];
+  for (const [index, claude] of claudeReplies.entries()) {
+    const urls = [];
+    const options = {
+      cwd: f.cwd,
+      env: { ...env, ANTHROPIC_API_KEY: "anthropic-key" },
+      fetch: async (url, request) => {
+        urls.push(url);
+        if (!url.startsWith("https://api.anthropic.com/")) return reply([highlight(after)]);
+        const body = JSON.parse(request.body);
+        assert.equal(url, "https://api.anthropic.com/v1/messages");
+        assert.equal(request.headers["x-api-key"], "anthropic-key");
+        assert.equal(body.model, "claude-opus-5-5");
+        assert.equal(body.output_config.effort, "medium");
+        assert.equal(body.output_config.format.type, "json_schema");
+        assert.match(body.messages[0].content, new RegExp(after));
+        return claude();
+      },
+      warn: () => assert.fail("a provider answered"),
+    };
+    assert.equal(
+      await aiReleaseNotes(f.base, after, fallback, options),
+      "## What's Changed\n* Keep your capture handy — You can reopen your last screenshot.\n",
+    );
+    // A truncated answer or an exhausted balance hands the same request to Gemini.
+    assert.equal(urls.length, index === 0 ? 1 : 2);
+  }
+});
+
 test("OpenRouter writes the notes when Gemini fails or answers invalidly", async () => {
   const f = fixture();
   const after = f.commit({ "crates/core/src/lib.rs": "capture" }, "Improve capture");

@@ -256,6 +256,10 @@ jobs:
         id: draft
         env:
           GH_TOKEN: ${{ github.token }}
+          # Claude writes the notes when its key is set; Gemini, then OpenRouter, step in when it cannot.
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          CLAUDE_MODEL: ${{ vars.CAPTURES_RELEASE_NOTES_CLAUDE_MODEL }}
+          CLAUDE_EFFORT: ${{ vars.CAPTURES_RELEASE_NOTES_CLAUDE_EFFORT }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           GEMINI_MODEL: ${{ vars.CAPTURES_RELEASE_NOTES_MODEL }}
           GEMINI_THINKING_LEVEL: ${{ vars.CAPTURES_RELEASE_NOTES_THINKING_LEVEL }}

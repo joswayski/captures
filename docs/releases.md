@@ -386,8 +386,8 @@ Release notes are generated from only the commits in the release range that
 match the same installed-app scope check. This keeps skipped website and API
 changes from appearing later in the next real desktop update message.
 
-During draft preparation, `scripts/ai-release-notes.mjs` asks Gemini for up to
-five short, user-facing highlights. It follows Caper's casual, lightly witty editorial
+During draft preparation, `scripts/ai-release-notes.mjs` asks Claude (Gemini when no
+Anthropic key is set) for up to five short, user-facing highlights. It follows Caper's casual, lightly witty editorial
 prompt and Gemini request configuration, but writes the existing release body,
 not a separate highlights feed. Packaging and the updater reuse that body.
 Each highlight lists the platforms it applies to, limited to the native hosts its
@@ -398,6 +398,14 @@ the label. When every highlight is for another OS, the notice says so and links
 "See all changes on GitHub" to the release page. Older installed apps show
 every highlight with its label.
 
+Set the repository Actions secret `ANTHROPIC_API_KEY`
+(`gh secret set ANTHROPIC_API_KEY --repo joswayski/captures`), an Anthropic
+Console API key, to write the notes with `claude-opus-5-5` at `medium` effort;
+optional variables `CAPTURES_RELEASE_NOTES_CLAUDE_MODEL` and
+`CAPTURES_RELEASE_NOTES_CLAUDE_EFFORT` (`low`, `medium`, `high`, `xhigh` or
+`max`) override them. When Claude fails, such as when its credits run out, or
+its answer fails validation, Gemini gets the same prompt.
+
 Set the repository Actions secret `GEMINI_API_KEY`: a Gemini API key from
 Google AI Studio whose project uses the paid tier. Optional repository
 variables `CAPTURES_RELEASE_NOTES_MODEL` and
@@ -406,7 +414,7 @@ override `gemini-4-hydrogen` and `medium`.
 
 The optional repository secret `OPENROUTER_API_KEY`
 (`gh secret set OPENROUTER_API_KEY --repo joswayski/captures`) adds a fallback:
-when Gemini fails, such as when its credits run out, or its answer fails
+when Claude and Gemini fail, such as when its credits run out, or its answer fails
 validation, the same prompt goes to free OpenRouter models
 (`particle-ai/particle-1:free`, `nvidia/nemotron-3.5-super-vl:free`,
 `baidu/ernie-5.5-flash-preview:free`, `openrouter/free`) in order with the same
@@ -414,8 +422,8 @@ schema and checks. The variable `CAPTURES_RELEASE_NOTES_FALLBACK_MODEL`
 overrides that list with one or a comma-separated list of OpenRouter model IDs
 whose providers support structured outputs. Generation uses structured JSON
 output, 32,768 output tokens shared with thinking, and a five-minute timeout.
-It sends filtered source diffs and commit messages to Google (or OpenRouter on
-fallback), never capture files or installed-app data. There is no AI request
+It sends filtered source diffs and commit messages to Anthropic (Google or
+OpenRouter on fallback), never capture files or installed-app data. There is no AI request
 from the desktop app.
 
 Evidence uses the exact previous-release-to-target first-parent range. Only

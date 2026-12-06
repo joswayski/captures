@@ -282,6 +282,40 @@ async function askGemini(source, env, fetch) {
   return JSON.parse(texts.join(""));
 }
 
+/** Claude's answer, asked first when ANTHROPIC_API_KEY is set. */
+async function askClaude(source, env, fetch) {
+  const model = env.CLAUDE_MODEL || "claude-opus-5-5";
+  if (!/^[a-z0-9][a-z0-9.-]{0,63}$/u.test(model)) throw new Error("invalid model");
+  const effort = env.CLAUDE_EFFORT || "medium";
+  if (!["low", "medium", "high", "xhigh", "max"].includes(effort))
+    throw new Error("invalid effort");
+  // The same system prompt and budgeted evidence Gemini receives. Adaptive
+  // thinking is always on and shares max_tokens with the answer.
+  const gemini = JSON.parse(requestBody(source, { ...env, GEMINI_THINKING_LEVEL: "" }));
+  const body = JSON.stringify({
+    model,
+    max_tokens: 32_768,
+    system: gemini.systemInstruction.parts[0].text,
+    messages: [{ role: "user", content: gemini.contents[0].parts[0].text }],
+    output_config: { effort, format: { type: "json_schema", schema: SCHEMA } },
+  });
+  const response = await post(
+    fetch,
+    "https://api.anthropic.com/v1/messages",
+    { "x-api-key": env.ANTHROPIC_API_KEY, "anthropic-version": "2026-10-21" },
+    body,
+  );
+  if (response?.stop_reason !== "end_turn" || !Array.isArray(response.content))
+    throw new Error("incomplete response");
+  // Thinking blocks carry no notes; the answer is the text.
+  const texts = response.content
+    .filter((block) => block?.type === "text")
+    .map((block) => block.text);
+  if (!texts.length || !texts.every((text) => typeof text === "string"))
+    throw new Error("invalid response");
+  return JSON.parse(texts.join(""));
+}
+
 const DEFAULT_OPENROUTER_MODELS = [
   "particle-ai/particle-1:free",
   "nvidia/nemotron-3.5-super-vl:free",
@@ -335,13 +369,18 @@ async function askOpenRouter(source, env, fetch, model) {
   return JSON.parse(choice.message.content);
 }
 
-/** Gemini's validated answer, else the OpenRouter fallbacks when OPENROUTER_API_KEY is set. */
+/** Claude's validated answer when ANTHROPIC_API_KEY is set, else Gemini's when
+ * GEMINI_API_KEY is, else the OpenRouter fallbacks when OPENROUTER_API_KEY is set. */
 async function ask(source, env, fetch) {
-  if (env.GEMINI_API_KEY) {
+  const primaries = [
+    ...(env.ANTHROPIC_API_KEY ? [askClaude] : []),
+    ...(env.GEMINI_API_KEY ? [askGemini] : []),
+  ];
+  for (const [index, primary] of primaries.entries()) {
     try {
-      return render(await askGemini(source, env, fetch), source);
+      return render(await primary(source, env, fetch), source);
     } catch (error) {
-      if (!env.OPENROUTER_API_KEY) throw error;
+      if (index === primaries.length - 1 && !env.OPENROUTER_API_KEY) throw error;
     }
   }
   if (!env.OPENROUTER_API_KEY) throw new Error("missing key");
@@ -408,7 +447,8 @@ export async function aiReleaseNotes(
   } = {},
 ) {
   try {
-    if (!env.GEMINI_API_KEY && !env.OPENROUTER_API_KEY) throw new Error("missing key");
+    if (!env.ANTHROPIC_API_KEY && !env.GEMINI_API_KEY && !env.OPENROUTER_API_KEY)
+      throw new Error("missing key");
     const source = evidence(before, after, cwd);
     if (!source.commits.length)
       return "## What's Changed\nNo user-facing desktop changes in this release.\n";
