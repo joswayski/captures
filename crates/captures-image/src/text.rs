@@ -95,6 +95,9 @@ type MeasureStyleKey = (String, u32, bool, bool);
 const MAX_MEASURED: usize = 8192;
 /// Bounds retained glyph raster masks per font system; cleared when full.
 const MAX_RASTER_GLYPHS: usize = 1024;
+/// Bounds the bytes of those masks too: a glyph at the 512 px maximum size
+/// holds hundreds of KB, and every size and subpixel offset is its own entry.
+const MAX_RASTER_BYTES: usize = 16 << 20;
 
 /// No named fallbacks: after the requested family, cosmic-text tries every
 /// face in database order, which [`TextRenderer::with_fallback`] controls.
@@ -411,7 +414,15 @@ impl TextRenderer {
         } else {
             (fonts, raster)
         };
-        if raster.image_cache.len() >= MAX_RASTER_GLYPHS {
+        if raster.image_cache.len() >= MAX_RASTER_GLYPHS
+            || raster
+                .image_cache
+                .values()
+                .flatten()
+                .map(|image| image.data.len())
+                .sum::<usize>()
+                > MAX_RASTER_BYTES
+        {
             raster.image_cache.clear();
         }
         if outline_width.is_some() && raster.outline_command_cache.len() >= MAX_RASTER_GLYPHS {
