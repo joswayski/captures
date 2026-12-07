@@ -6384,3 +6384,111 @@ fn incremental_gesture_previews_match_full_render_pixel_for_pixel() {
     assert_eq!(*preview.pixels, *reference.pixels());
     reference.execute(Request::Undo).unwrap();
 }
+
+/// Hosts keep showing the last preview frame while the next one renders, so
+/// each frame is painted into the one before it. That frame still shows the
+/// dragged layer where it was two moves ago, including under a layer above,
+/// and every frame must still equal a whole render.
+#[test]
+fn gesture_previews_painted_into_an_older_frame_match_full_renders() {
+    use captures_app::editor::{ClosedShapeCreate, ClosedShapeKind, ElementStyle};
+
+    let data = tempfile::tempdir().unwrap();
+    let image = RgbaImage::from_fn(480, 320, |x, y| {
+        Rgba([
+            (x % 256) as u8,
+            ((y * 3) % 256) as u8,
+            ((x ^ y) % 256) as u8,
+            255,
+        ])
+    });
+    let capture =
+        captures_app::persist_screenshot(&data.path().join("history"), &image, CaptureMode::Region)
+            .unwrap();
+    let open = || {
+        EditorSession::open(OpenRequest {
+            drafts_root: data.path().join("editor-drafts"),
+            history_root: data.path().join("history"),
+            artifact_id: capture.entry.id.clone(),
+            source_artifact_id: None,
+        })
+        .unwrap()
+    };
+    let shape =
+        |shape, start: (f64, f64), end: (f64, f64), color: &str| Request::CreateClosedShape {
+            create: ClosedShapeCreate {
+                shape,
+                start: Point {
+                    x: start.0,
+                    y: start.1,
+                },
+                end: Point { x: end.0, y: end.1 },
+                style: ElementStyle {
+                    color: color.into(),
+                    fill: Some(format!("{color}80")),
+                    stroke_width: 4.,
+                    stroke_enabled: Some(true),
+                    ..Default::default()
+                },
+                opacity: 100.,
+            },
+        };
+    let mut editor = open();
+    let mut reference = open();
+    for session in [&mut editor, &mut reference] {
+        // The dragged rectangle, then an ellipse above it near the bottom left.
+        session
+            .execute(shape(
+                ClosedShapeKind::Rectangle,
+                (20., 20.),
+                (80., 60.),
+                "#ef4444",
+            ))
+            .unwrap();
+        session
+            .execute(shape(
+                ClosedShapeKind::Ellipse,
+                (20., 200.),
+                (60., 240.),
+                "#38bdf8",
+            ))
+            .unwrap();
+    }
+    let id = editor.snapshot().document.elements[1].base().id.clone();
+    let reference_id = reference.snapshot().document.elements[1].base().id.clone();
+    let drag = |id: &str, (delta_x, delta_y): (f64, f64)| Request::Layer {
+        id: id.to_owned(),
+        edit: LayerEdit::DragMove {
+            delta_x,
+            delta_y,
+            display_scale: 1.,
+        },
+    };
+    // Over the ellipse, right of it, up and away (the ellipse is then only
+    // under the frame from two moves back), then further right twice.
+    let moves = [
+        (0., 170.),
+        (200., 170.),
+        (200., 20.),
+        (300., 20.),
+        (300., 60.),
+        (360., 100.),
+    ];
+    let mut shown = None;
+    for (step, delta) in moves.into_iter().enumerate() {
+        let preview = editor
+            .preview_drawing_with_geometry(drag(&id, delta))
+            .unwrap();
+        assert!(preview.damage.is_some(), "step {step} is incremental");
+        reference.execute(drag(&reference_id, delta)).unwrap();
+        assert!(
+            *preview.pixels == *reference.pixels(),
+            "step {step} matches a whole render"
+        );
+        reference.execute(Request::Undo).unwrap();
+        // Like a host, show this frame until the next one replaces it.
+        shown = Some(preview.pixels);
+    }
+    editor.execute(drag(&id, (360., 100.))).unwrap();
+    assert!(Arc::ptr_eq(&editor.pixels(), shown.as_ref().unwrap()));
+}
