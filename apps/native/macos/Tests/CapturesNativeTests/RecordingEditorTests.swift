@@ -596,14 +596,14 @@ final class RecordingEditorTests: XCTestCase {
         let original = try comparison(for: initial)
         let wrongRevision = RecordingEditorComparison(revision: initial.snapshot.revision + 1,
             positionMilliseconds: original.positionMilliseconds,
-            export: original.export, before: original.before, after: original.after)
+            export: original.export, after: original.after)
         worker.completeComparison(.success(wrongRevision))
         XCTAssertNil(compare.afterImage, "wrong accepted revision is rejected")
         try retry()
         var changedExport = original.export; changedExport["quality"] = "high"
         let wrongExport = RecordingEditorComparison(revision: original.revision,
             positionMilliseconds: original.positionMilliseconds,
-            export: changedExport, before: original.before, after: original.after)
+            export: changedExport, after: original.after)
         worker.completeComparison(.success(wrongExport))
         XCTAssertNil(compare.afterImage, "wrong accepted preview export is rejected")
         try retry()
@@ -746,9 +746,8 @@ final class RecordingEditorTests: XCTestCase {
         XCTAssertEqual(result.positionMilliseconds, beforePosition)
         XCTAssertEqual(try JSONSerialization.data(withJSONObject: result.export,
                                                    options: [.sortedKeys]), acceptedExport)
-        XCTAssertEqual(result.before.width, result.after.width)
-        XCTAssertEqual(result.before.height, result.after.height)
-        XCTAssertNotNil(result.before.dataProvider?.data)
+        XCTAssertGreaterThan(result.after.width, 0)
+        XCTAssertGreaterThan(result.after.height, 0)
         XCTAssertNotNil(result.after.dataProvider?.data)
         XCTAssertEqual(try Data(contentsOf: fixture.source), original)
         XCTAssertTrue(FileManager.default.fileExists(atPath: fixture.source.path))
@@ -759,7 +758,6 @@ final class RecordingEditorTests: XCTestCase {
         RecordingEditorComparison(revision: presentation.snapshot.revision,
             positionMilliseconds: position ?? presentation.snapshot.positionMilliseconds,
             export: presentation.snapshot.export,
-            before: try solidImage(red: 210, green: 35, blue: 40),
             after: try solidImage(red: 30, green: 60, blue: 215))
     }
 

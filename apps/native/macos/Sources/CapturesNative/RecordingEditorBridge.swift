@@ -75,7 +75,8 @@ struct RecordingEditorComparison {
     let revision: UInt64
     let positionMilliseconds: UInt64
     let export: [String: Any]
-    let before: CGImage
+    /// Only After is shown: the editor's own frame is the Before side, so the
+    /// session's decoded Before frame is not kept (13-33 MB per comparison).
     let after: CGImage
 }
 
@@ -557,23 +558,17 @@ final class NativeRecordingEditorSession {
               let height = (value["height"] as? NSNumber)?.intValue else {
             throw AppBridgeError.invalidResponse
         }
-        guard let beforeOwner = captures_recording_editor_comparison_before_frame_v1(owner) else {
-            throw AppBridgeError.invalidResponse
-        }
-        let before = NativeRecordingEditorFrame(handle: beforeOwner)
         guard let afterOwner = captures_recording_editor_comparison_after_frame_v1(owner) else {
             throw AppBridgeError.invalidResponse
         }
         let after = NativeRecordingEditorFrame(handle: afterOwner)
         let afterOpaque = (export["format"] as? String) != "gif"
-        let beforeImage = try before.image(opaque: isOpaque)
         let afterImage = try after.image(opaque: afterOpaque)
-        guard beforeImage.width == width, beforeImage.height == height,
-              afterImage.width == width, afterImage.height == height else {
+        guard afterImage.width == width, afterImage.height == height else {
             throw AppBridgeError.invalidResponse
         }
         return RecordingEditorComparison(revision: revision, positionMilliseconds: position,
-                                         export: export, before: beforeImage, after: afterImage)
+                                         export: export, after: afterImage)
     }
 
     func playback(positionMilliseconds: UInt64, soundEnabled: Bool,
