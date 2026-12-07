@@ -1501,6 +1501,15 @@ final class RecordingEditorController: NSObject, NSWindowDelegate, NSTextFieldDe
         trimTimeline.endDrag(); cropOverlay.endDrag(); pausePlayback()
     }
     func windowDidMiniaturize(_ notification: Notification) { pausePlayback() }
+    /// The full-size source frame Adjust crop decoded (33 MB at 4K) is kept
+    /// so adjusting again opens at once, but not while nobody can see the
+    /// window: miniaturized, hidden or fully covered. The next Adjust crop
+    /// decodes it again, showing “Loading frame…” as on first use.
+    func windowDidChangeOcclusionState(_ notification: Notification) {
+        if !window.occlusionState.contains(.visible), !cropAdjustmentActive, sourceFrameCancel == nil {
+            sourceFrameCache = nil
+        }
+    }
     func controlTextDidChange(_ notification: Notification) {
         if notification.object as? NSTextField === filenameField {
             // Editing the name clears a prior filename error, as shipping does.

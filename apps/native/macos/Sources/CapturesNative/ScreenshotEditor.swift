@@ -2436,12 +2436,14 @@ final class ScreenshotEditorController: NSObject, NSWindowDelegate, NSTableViewD
     /// mini preview drag exports the saved edits.
     var draftSaved: (String) -> Void = { _ in }
     private var pendingCanvas: (artifactID: String, image: NSImage)?
+    private var canvasMiniaturized = false
+    private var swappingCanvasImage = false
     private var canvasScaling = false
 
     /// Scale each shown frame for the card off the main thread, one at a
     /// time; frames shown meanwhile collapse into the newest.
     private func canvasShown(_ image: NSImage?) {
-        guard let image, let artifactID = state.artifactID,
+        guard !swappingCanvasImage, let image, let artifactID = state.artifactID,
               needsCanvasThumbnail(artifactID) else { return }
         pendingCanvas = (artifactID, image)
         publishCanvas()
@@ -2637,6 +2639,55 @@ final class ScreenshotEditorController: NSObject, NSWindowDelegate, NSTableViewD
     }
 
     func windowDidResize(_ notification: Notification) { layoutEditor() }
+
+    /// While miniaturized, the canvas shows the frame scaled to the pixels it
+    /// covers, so Core Animation and the window server let go of their
+    /// full-size copies (33 MB each for a 4K canvas) and the Dock tile looks
+    /// the same. The comparison's After image goes too. Restoring shows the
+    /// committed frame again; the document itself never changes.
+    func windowDidMiniaturize(_ notification: Notification) {
+        canvasMiniaturized = true
+        showMiniaturizedCanvas()
+    }
+
+    func windowDidDeminiaturize(_ notification: Notification) {
+        canvasMiniaturized = false
+        if let editedImage, preview.image !== editedImage,
+           !drawOverlay.pixelPreviewVisible, !selectionOverlay.pixelPreviewVisible {
+            swapCanvasImage(editedImage)
+        }
+        publishComparison()
+    }
+
+    private func showMiniaturizedCanvas() {
+        compareView?.afterImage = nil
+        guard let editedImage, preview.image === editedImage,
+              let image = editedImage.cgImage(forProposedRect: nil, context: nil, hints: nil) else { return }
+        let shown = presentedImageRect, scale = window.backingScaleFactor
+        let pixels = CGSize(width: (shown.width * scale).rounded(), height: (shown.height * scale).rounded())
+        guard pixels.width >= 1, pixels.height >= 1,
+              pixels.width < CGFloat(image.width), pixels.height < CGFloat(image.height) else { return }
+        let opaque = image.alphaInfo == .noneSkipLast || image.alphaInfo == .noneSkipFirst
+            || image.alphaInfo == .none
+        guard let context = CGContext(data: nil, width: Int(pixels.width), height: Int(pixels.height),
+                                      bitsPerComponent: 8, bytesPerRow: 0,
+                                      space: image.colorSpace ?? CGColorSpace(name: CGColorSpace.sRGB)!,
+                                      bitmapInfo: (opaque ? CGImageAlphaInfo.noneSkipLast
+                                                          : CGImageAlphaInfo.premultipliedLast).rawValue)
+        else { return }
+        context.interpolationQuality = .high
+        context.draw(image, in: CGRect(origin: .zero, size: pixels))
+        guard let scaled = context.makeImage() else { return }
+        swapCanvasImage(NSImage(cgImage: scaled, size: editedImage.size))
+    }
+
+    /// Show `image` without treating it as a new frame for the mini preview
+    /// card: it is the committed frame at another size.
+    private func swapCanvasImage(_ image: NSImage) {
+        swappingCanvasImage = true
+        preview.image = image
+        swappingCanvasImage = false
+    }
 
     /// The default 1000×780 content is taller than some displays' visible
     /// frames. Shrink to the screen up front (never below the minimum size) so
@@ -8143,6 +8194,9 @@ final class ScreenshotEditorController: NSObject, NSWindowDelegate, NSTableViewD
         preview.image = editedImage
         cancelViewportPan()
         viewportCanvasSize = NSSize(width: presentation.image.width, height: presentation.image.height)
+        // An edit that lands while miniaturized (one queued before) keeps
+        // the small canvas.
+        if canvasMiniaturized { showMiniaturizedCanvas() }
         drawOverlay.canvasSize = NSSize(width: snapshot.width, height: snapshot.height)
         selectionOverlay.canvasSize = drawOverlay.canvasSize
         // A staged crop does not survive a change of canvas size.
