@@ -782,8 +782,11 @@ final class OnboardingView: NSView {
         return (Self.ctaSpread * opacity, opacity)
     }
 
+    private let pulsePark = OcclusionPark()
+
     private func stopPulse() {
         pulseTimer?.invalidate(); pulseTimer = nil; pulseStarted = nil
+        pulsePark.cancel()
     }
 
     deinit { pulseTimer?.invalidate() }
@@ -805,14 +808,22 @@ final class OnboardingView: NSView {
         }
         guard !NativeMotion.reduceMotion else { stopPulse(); return }
         if pulseTimer == nil {
+            pulsePark.cancel()
             let timer = Timer(timeInterval: 1.0 / 60, repeats: true) { [weak self] timer in
                 guard let self, self.ctaPulsing else {
                     timer.invalidate()
                     self?.stopPulse()
                     return
                 }
-                guard self.window?.occlusionState.contains(.visible) == true,
-                      !self.isHiddenOrHasHiddenAncestor else { return }
+                // System Settings covers this window while permission is
+                // granted: park until it shows again, then redraw, which
+                // starts the timer at the pose `pulseStarted` gives.
+                if let window = self.window, !window.occlusionState.contains(.visible) {
+                    timer.invalidate(); self.pulseTimer = nil
+                    self.pulsePark.park(on: window) { [weak self] in self?.needsDisplay = true }
+                    return
+                }
+                guard !self.isHiddenOrHasHiddenAncestor else { return }
                 self.setNeedsDisplay(self.primaryButton.frame.insetBy(dx: -Self.ctaSpread - 1,
                                                                       dy: -Self.ctaSpread - 1))
             }

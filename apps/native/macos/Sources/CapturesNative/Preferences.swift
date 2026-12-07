@@ -434,7 +434,13 @@ class PreferenceHoverButton: NSButton {
 /// Shipping `.preferences-nav nav button`: left-aligned, hover and active fills.
 final class PreferenceNavButton: PreferenceHoverButton {
     private let tokens: Tokens
-    var active = false { didSet { setAccessibilitySelected(active); needsDisplay = true } }
+    // Scrolling sets every button's `active` on each event; redraw only on a change.
+    var active = false {
+        didSet {
+            guard active != oldValue else { return }
+            setAccessibilitySelected(active); needsDisplay = true
+        }
+    }
 
     init(_ label: String, frame: NSRect, tokens: Tokens, onPress: @escaping () -> Void) {
         self.tokens = tokens

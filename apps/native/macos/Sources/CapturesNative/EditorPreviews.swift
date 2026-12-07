@@ -329,11 +329,13 @@ final class NativeEdgeEffectClock {
     private(set) var started: CFTimeInterval?
     var reducedMotion: () -> Bool = { NativeMotion.reduceMotion }
 
+    private let park = OcclusionPark()
+
     init(view: NSView) { self.view = view }
 
     deinit { timer?.invalidate() }
 
-    var isAnimating: Bool { timer != nil }
+    var isAnimating: Bool { timer != nil || park.isParked }
 
     /// Seconds since the effect started, or 0 while idle.
     var elapsed: Double { started.map { CACurrentMediaTime() - $0 } ?? 0 }
@@ -343,12 +345,22 @@ final class NativeEdgeEffectClock {
         guard running else { started = nil; stop(); return }
         if started == nil { started = CACurrentMediaTime() }
         guard timer == nil, view?.window != nil, !reducedMotion() else { return }
+        park.cancel()
         let timer = Timer(timeInterval: 1.0 / 60, repeats: true) { [weak self] timer in
             guard let self, let view = self.view, let window = view.window, !self.reducedMotion() else {
                 timer.invalidate()
                 self?.stop(); return
             }
-            guard window.occlusionState.contains(.visible), !view.isHiddenOrHasHiddenAncestor else { return }
+            guard window.occlusionState.contains(.visible) else {
+                // Keep `started`, so the loop resumes in phase.
+                timer.invalidate(); self.timer = nil
+                self.park.park(on: window) { [weak self] in
+                    guard let self, self.started != nil else { return }
+                    self.update(running: true)
+                }
+                return
+            }
+            guard !view.isHiddenOrHasHiddenAncestor else { return }
             view.needsDisplay = true
         }
         RunLoop.main.add(timer, forMode: .common)
@@ -357,6 +369,7 @@ final class NativeEdgeEffectClock {
 
     func stop() {
         timer?.invalidate(); timer = nil
+        park.cancel()
     }
 }
 
@@ -565,7 +578,8 @@ final class EditorTrimPreviewView: NSView {
         }
     }
     /// True while the breathing hint schedules redraws.
-    var isAnimating: Bool { trimTimer != nil }
+    var isAnimating: Bool { trimTimer != nil || trimPark.isParked }
+    private let trimPark = OcclusionPark()
 
     init(tokens: Tokens) {
         self.tokens = tokens
@@ -587,12 +601,18 @@ final class EditorTrimPreviewView: NSView {
 
     private func startAnimatingIfNeeded() {
         guard trimPreview != nil, trimTimer == nil, window != nil, !reducedMotion() else { return }
+        trimPark.cancel()
         let timer = Timer(timeInterval: 1.0 / 60, repeats: true) { [weak self] timer in
             guard let self, self.trimPreview != nil, let window = self.window, !self.reducedMotion() else {
                 timer.invalidate()
                 self?.stopAnimating(); return
             }
-            guard window.occlusionState.contains(.visible), !self.isHiddenOrHasHiddenAncestor else { return }
+            guard window.occlusionState.contains(.visible) else {
+                timer.invalidate(); self.trimTimer = nil
+                self.trimPark.park(on: window) { [weak self] in self?.startAnimatingIfNeeded() }
+                return
+            }
+            guard !self.isHiddenOrHasHiddenAncestor else { return }
             self.needsDisplay = true
         }
         RunLoop.main.add(timer, forMode: .common)
@@ -601,6 +621,7 @@ final class EditorTrimPreviewView: NSView {
 
     private func stopAnimating() {
         trimTimer?.invalidate(); trimTimer = nil
+        trimPark.cancel()
     }
 
     func project(_ rect: CGRect) -> CGRect {
@@ -916,7 +937,8 @@ final class EditorCtaHalo: NSView {
         }
     }
     /// True while the halo schedules redraws.
-    var isAnimating: Bool { haloTimer != nil }
+    var isAnimating: Bool { haloTimer != nil || haloPark.isParked }
+    private let haloPark = OcclusionPark()
 
     init(tokens: Tokens) {
         self.tokens = tokens
@@ -932,7 +954,12 @@ final class EditorCtaHalo: NSView {
 
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
-        if window == nil { haloTimer?.invalidate(); haloTimer = nil } else { startPulseIfNeeded() }
+        if window == nil {
+            haloTimer?.invalidate(); haloTimer = nil
+            haloPark.cancel()
+        } else {
+            startPulseIfNeeded()
+        }
     }
 
     /// Place the halo around `button` (same superview).
@@ -950,13 +977,19 @@ final class EditorCtaHalo: NSView {
 
     private func startPulseIfNeeded() {
         guard pulsing, haloTimer == nil, window != nil, !reducedMotion() else { return }
+        haloPark.cancel()
         let timer = Timer(timeInterval: 1.0 / 60, repeats: true) { [weak self] timer in
             guard let self, self.pulsing, let window = self.window, !self.reducedMotion() else {
                 timer.invalidate()
                 self?.haloTimer = nil
                 return
             }
-            guard window.occlusionState.contains(.visible), !self.isHiddenOrHasHiddenAncestor else { return }
+            guard window.occlusionState.contains(.visible) else {
+                timer.invalidate(); self.haloTimer = nil
+                self.haloPark.park(on: window) { [weak self] in self?.startPulseIfNeeded() }
+                return
+            }
+            guard !self.isHiddenOrHasHiddenAncestor else { return }
             self.needsDisplay = true
         }
         RunLoop.main.add(timer, forMode: .common)
@@ -965,6 +998,7 @@ final class EditorCtaHalo: NSView {
 
     private func stopPulse() {
         haloTimer?.invalidate(); haloTimer = nil; haloStarted = nil
+        haloPark.cancel()
     }
 
     override func draw(_ dirtyRect: NSRect) {

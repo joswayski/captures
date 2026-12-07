@@ -523,3 +523,32 @@ final class NativeBoolTransition {
         self.timer = timer
     }
 }
+
+/// Parks a display-rate animation timer while its window is covered,
+/// minimized, closed or on another Space, so the loop stops waking the app
+/// (60 times a second per timer) while nothing of it can be seen. `resume`
+/// runs once the window is visible again; loops pose from their start time,
+/// so the first frame after resuming is in phase.
+final class OcclusionPark {
+    private var token: NSObjectProtocol?
+
+    var isParked: Bool { token != nil }
+
+    func park(on window: NSWindow, resume: @escaping () -> Void) {
+        guard token == nil else { return }
+        token = NotificationCenter.default.addObserver(
+            forName: NSWindow.didChangeOcclusionStateNotification, object: window, queue: .main
+        ) { [weak self, weak window] _ in
+            guard let self, let window, window.occlusionState.contains(.visible) else { return }
+            self.cancel()
+            resume()
+        }
+    }
+
+    func cancel() {
+        if let token { NotificationCenter.default.removeObserver(token) }
+        token = nil
+    }
+
+    deinit { cancel() }
+}
