@@ -14,5 +14,9 @@ replaces it, which for a tray application can be hours.
    exactly as `image` serves its own encoding. Captures' screenshots are PNGs on
    disk, so a copy no longer decodes one and encodes it again.
 
-Neither is proposed upstream yet. Remove this copy and the Cargo patch when a
+3. Reading an image uses `image::ImageReader` instead of the deprecated
+   `image::io::Reader` alias, so the crate builds under CI's `-D warnings`
+   (path dependencies are not lint-capped like registry crates).
+
+Changes 1 and 2 are not proposed upstream yet. Remove this copy and the Cargo patch when a
 released version has both, or Captures stops using arboard on Linux.
