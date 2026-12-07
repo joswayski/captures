@@ -1156,6 +1156,12 @@ private final class NativeEditorSession {
         return try EditorDrawingPreview(image: frame.image(opaque: opaque), geometry: geometry)
     }
 
+    /// A previewed gesture ended without an edit: free the frames the
+    /// session kept for its next preview.
+    func endPreview() {
+        captures_editor_end_preview_v1(handle)
+    }
+
     func encode(_ options: [String: Any]) throws -> EditorOutputPresentation {
         let data = try JSONSerialization.data(withJSONObject: options, options: [.sortedKeys])
         var response: UnsafeMutablePointer<CChar>?
@@ -1291,6 +1297,9 @@ protocol EditorWorking: AnyObject {
                  completion: @escaping (Result<EditorPresentation, Error>) -> Void)
     func previewDrawing(_ object: [String: Any],
                         completion: @escaping (Result<EditorDrawingPreview, Error>) -> Void)
+    /// A previewed gesture ended without an edit (Escape, or released under
+    /// the drag threshold): free what the session kept for the next preview.
+    func endPreview()
     func encode(_ options: [String: Any],
                 completion: @escaping (Result<EditorOutputPresentation, Error>) -> Void)
     func saveNew(_ request: [String: Any],
@@ -1325,6 +1334,8 @@ extension EditorWorking {
               completion: @escaping (Result<EditorPresentation, Error>) -> Void) {
         open(historyRoot: historyRoot, draftsRoot: draftsRoot, artifactID: artifactID, completion: completion)
     }
+    /// Workers without a session (test fixtures) keep no preview frames.
+    func endPreview() {}
     /// Workers without a session (test fixtures) show no loupe.
     func wandLoupe(at point: CGPoint, completion: @escaping (NativeWandLoupe?) -> Void) {
         completion(nil)
@@ -1428,6 +1439,11 @@ final class EditorWorker: EditorWorking {
             }
             DispatchQueue.main.async { completion(result) }
         }
+    }
+
+    func endPreview() {
+        let storage = storage
+        Self.queue.async { storage.session?.endPreview() }
     }
 
     func wandLoupe(at point: CGPoint, completion: @escaping (NativeWandLoupe?) -> Void) {

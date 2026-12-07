@@ -1468,6 +1468,18 @@ pub unsafe extern "C" fn captures_editor_export_free_v1(export: *mut Vec<u8>) {
     }
 }
 
+/// A previewed gesture ended without an edit: free the frames its previews
+/// kept. The next preview builds them again.
+/// # Safety
+/// Null, or a live session not accessed concurrently.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn captures_editor_end_preview_v1(session: *mut EditorSession) {
+    // SAFETY: caller retains a live serialized session or passes null.
+    if let Some(session) = unsafe { session.as_mut() } {
+        session.end_preview();
+    }
+}
+
 /// Render drawing pixels without publishing an edit or writing a draft.
 /// # Safety
 /// Session is live and serialized, JSON is readable NUL-terminated UTF-8, and

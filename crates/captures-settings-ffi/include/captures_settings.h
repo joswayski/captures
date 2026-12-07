@@ -902,6 +902,9 @@ CapturesEditorFrame *captures_editor_decode_image_v1(const char *path, char **ou
  * the frame and geometry together on coalescing/cancellation. Failure returns NULL. */
 CapturesEditorFrame *captures_editor_preview_drawing_v1(CapturesEditorSession *session,
     const char *request_json, char **output);
+/* A previewed gesture ended without an edit: free the frames its previews kept
+ * on the session. Serialized on the session worker; null is ignored. */
+void captures_editor_end_preview_v1(CapturesEditorSession *session);
 
 /* Encode the current edited frame on the serialized session worker. No file or
  * clipboard I/O, no draft save, and no change to document/undo/redo/dirty state.

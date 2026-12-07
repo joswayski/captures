@@ -1407,7 +1407,9 @@ fn spawn_worker(
                             )
                         }),
                     ),
+                    // Sent when a previewed gesture ends without an edit.
                     Job::Refresh => {
+                        session.end_preview();
                         Outcome::Presented(Box::new(present(session, &id, &mut published)))
                     }
                     Job::CardReset => {

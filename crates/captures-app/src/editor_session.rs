@@ -532,6 +532,10 @@ pub struct EditorSession {
     gesture_preview: Option<GesturePreview>,
 }
 
+/// A previous preview frame and the canvas rectangle `(x, y, w, h)` where it
+/// is out of date (`None`: everywhere).
+type SpareFrame = (Arc<RgbaImage>, Option<(u32, u32, u32, u32)>);
+
 /// Retained state for incremental gesture previews (moving, resizing, rotating
 /// or curving an existing layer, or drawing a new shape/stroke on top).
 struct GesturePreview {
@@ -546,6 +550,11 @@ struct GesturePreview {
     /// Latest preview frame; reused in-place via `Arc::try_unwrap` across
     /// frames once the host drops its strong reference.
     pixels: Arc<RgbaImage>,
+    /// The frame before `pixels` and the canvas rectangle where the two
+    /// differ (`None`: anywhere). Hosts show `pixels` while they ask for the
+    /// next frame, so that frame is painted into this one's buffer once they
+    /// let go of it, instead of into a fresh full-canvas copy.
+    spare: Option<SpareFrame>,
     /// Canvas-clamped pixel footprint of the active element in `pixels`, so
     /// the next frame only repaints `union(last_rect, next_rect)`.
     last_rect: Option<(u32, u32, u32, u32)>,
@@ -2366,6 +2375,14 @@ impl EditorSession {
             .map(|frame| frame.pixels)
     }
 
+    /// A drawing or layer gesture ended without an edit: free what its
+    /// previews kept for the next one (up to three canvas-sized frames),
+    /// which would otherwise stay until the next request.
+    pub fn end_preview(&mut self) {
+        self.brush = None;
+        self.gesture_preview = None;
+    }
+
     pub fn preview_drawing_with_geometry(
         &mut self,
         request: Request,
@@ -2484,8 +2501,14 @@ impl EditorSession {
             .gesture_preview
             .take()
             .filter(|cache| cache.base == *current && cache.layer_index == layer_index);
-        let (below, working, prev_rect, is_first) = match retained {
-            Some(cache) => (cache.below, cache.pixels, cache.last_rect, false),
+        let (below, working, mut spare, prev_rect, is_first) = match retained {
+            Some(cache) => (
+                cache.below,
+                cache.pixels,
+                cache.spare,
+                cache.last_rect,
+                false,
+            ),
             None => {
                 // Continuing from the layers below is exact only when the
                 // whole render paints layer by layer onto an opaque
@@ -2535,7 +2558,7 @@ impl EditorSession {
                 if below.dimensions() != (canvas_w, canvas_h) {
                     return Ok(None);
                 }
-                (below, self.frame.pixels.clone(), old_rect, true)
+                (below, self.frame.pixels.clone(), None, old_rect, true)
             }
         };
 
@@ -2629,7 +2652,45 @@ impl EditorSession {
                         .as_ref()
                         .clone()
                 } else {
-                    Arc::try_unwrap(working).unwrap_or_else(|shared| (*shared).clone())
+                    match Arc::try_unwrap(working) {
+                        // The host let go of the last frame: paint over it.
+                        Ok(pixels) => {
+                            spare = None;
+                            pixels
+                        }
+                        // It still shows it: paint over the frame before,
+                        // brought up to date, and keep this one as the next
+                        // spare. An overlapped frame starts from `below`.
+                        Err(working) => {
+                            let reused = spare.take().and_then(|(buffer, stale)| {
+                                Arc::try_unwrap(buffer)
+                                    .ok()
+                                    .filter(|buffer| buffer.dimensions() == working.dimensions())
+                                    .map(|buffer| (buffer, stale))
+                            });
+                            let pixels = match reused {
+                                Some((buffer, _)) if overlapped => buffer,
+                                Some((mut buffer, Some((sx, sy, sw, sh)))) => {
+                                    let row_bytes = sw as usize * 4;
+                                    for row in sy..sy + sh {
+                                        let start =
+                                            (row as usize * canvas_w as usize + sx as usize) * 4;
+                                        buffer.as_mut()[start..start + row_bytes].copy_from_slice(
+                                            &working.as_raw()[start..start + row_bytes],
+                                        );
+                                    }
+                                    buffer
+                                }
+                                Some((mut buffer, None)) => {
+                                    buffer.as_mut().copy_from_slice(working.as_raw());
+                                    buffer
+                                }
+                                None => (*working).clone(),
+                            };
+                            spare = Some((working, (!overlapped).then_some((dx, dy, dw, dh))));
+                            pixels
+                        }
+                    }
                 };
                 if overlapped {
                     if !is_first {
@@ -2666,6 +2727,7 @@ impl EditorSession {
             layer_index,
             below,
             pixels: next_pixels.clone(),
+            spare,
             last_rect: new_rect,
             last_document: document.clone(),
             last_text_bounds: text_bounds.clone(),

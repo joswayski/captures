@@ -141,6 +141,9 @@ enum Job {
     /// Write the draft in the background, `DraftAutosave::DELAY` after an
     /// edit, as the Windows and macOS editors do.
     Autosave,
+    /// A previewed gesture ended without an edit: free the frames the
+    /// session kept for its next preview.
+    EndPreview,
     /// The shape, stroke or move being drawn for the capture's mini preview
     /// card, or (`None`) the session's pixels again; replies `Card`.
     CardPreview(Option<Request>),
@@ -665,6 +668,10 @@ pub fn build(
                             }
                             .map(|frame| captures_history::live_thumbnail(&frame)),
                         ),
+                        Job::EndPreview => {
+                            session.end_preview();
+                            continue;
+                        }
                         Job::Autosave => {
                             if let Err(error) = session.execute(Request::AutosaveDraft {
                                 updated_at_ms: now_ms(),
@@ -4524,6 +4531,7 @@ impl State {
 
     /// Drop a grip drag's preview and show the committed frame again.
     fn restore_frame(&self) {
+        let _ = self.jobs.send(Job::EndPreview);
         if self.gesture_frame.borrow_mut().take().is_some()
             && let Some(presented) = self.presented.borrow().as_ref()
         {

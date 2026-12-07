@@ -6128,6 +6128,13 @@ final class ScreenshotEditorController: NSObject, NSWindowDelegate, NSTableViewD
     private func cancelDrawingPreview(restoreImage: Bool = true) {
         drawingPreviewEpoch += 1
         drawingPreviewPending = nil
+        // A commit (`restoreImage: false`) adopts the session's last preview
+        // frame; a gesture that ends otherwise frees the frames kept for its
+        // next preview. One still under way (back under the drag threshold)
+        // keeps them for when it moves on.
+        if restoreImage, drawOverlay.startPoint == nil, selectionOverlay.startPoint == nil {
+            worker.endPreview()
+        }
         if restoreImage && (drawOverlay.pixelPreviewVisible || selectionOverlay.pixelPreviewVisible) {
             preview.image = editedImage
         }
