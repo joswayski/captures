@@ -536,6 +536,36 @@ pub struct EditorSession {
 /// is out of date (`None`: everywhere).
 type SpareFrame = (Arc<RgbaImage>, Option<(u32, u32, u32, u32)>);
 
+/// A buffer to paint the next preview into while the host still shows
+/// `shown`: the spare frame once nothing else holds it, brought up to date
+/// where it differs from `shown` (skipped when `overwrite`, as the caller
+/// repaints all of it), or else a copy of `shown`.
+fn reuse_spare(spare: Option<SpareFrame>, shown: &RgbaImage, overwrite: bool) -> RgbaImage {
+    let reused = spare.and_then(|(buffer, stale)| {
+        Arc::try_unwrap(buffer)
+            .ok()
+            .filter(|buffer| buffer.dimensions() == shown.dimensions())
+            .map(|buffer| (buffer, stale))
+    });
+    match reused {
+        Some((buffer, _)) if overwrite => buffer,
+        Some((mut buffer, Some((x, y, width, height)))) => {
+            let row_bytes = width as usize * 4;
+            for row in y..y + height {
+                let start = (row as usize * shown.width() as usize + x as usize) * 4;
+                buffer.as_mut()[start..start + row_bytes]
+                    .copy_from_slice(&shown.as_raw()[start..start + row_bytes]);
+            }
+            buffer
+        }
+        Some((mut buffer, None)) => {
+            buffer.as_mut().copy_from_slice(shown.as_raw());
+            buffer
+        }
+        None => shown.clone(),
+    }
+}
+
 /// Retained state for incremental gesture previews (moving, resizing, rotating
 /// or curving an existing layer, or drawing a new shape/stroke on top).
 struct GesturePreview {
@@ -599,6 +629,10 @@ struct BrushStroke {
     document: Document,
     source: String,
     frame: Option<DrawingPreview>,
+    /// The frame before `frame` and where the two differ, as for gesture
+    /// previews; `None` whenever `frame` came from anything but
+    /// `render_frame_region`.
+    spare: Option<SpareFrame>,
     /// True when `frame` is bit-identical to `prepare_frame(&document)` (either
     /// from a full render or from exact integer 1:1 region patches).
     frame_exact: bool,
@@ -843,6 +877,7 @@ fn render_frame_region(
     mut fonts: Option<&mut SessionFonts>,
     previous: Arc<RgbaImage>,
     damage: (u32, u32, u32, u32),
+    spare: &mut Option<SpareFrame>,
 ) -> Result<Option<PastedRegion>, String> {
     let (width, height) = previous.dimensions();
     if document.width != f64::from(width) || document.height != f64::from(height) {
@@ -965,16 +1000,26 @@ fn render_frame_region(
     let rendered = render_frame(&sub, render_assets, fonts)?;
     // Always a new allocation, so a host's `Weak` to `previous` never
     // matches the changed frame.
-    let mut pixels = Arc::try_unwrap(previous).unwrap_or_else(|shared| (*shared).clone());
+    // A host still showing `previous` keeps it shared: paint into the frame
+    // before it instead, and keep `previous` as the next spare.
+    let changed = (left, top, right - left, bottom - top);
+    let mut pixels = match Arc::try_unwrap(previous) {
+        Ok(pixels) => {
+            *spare = None;
+            pixels
+        }
+        Err(shown) => {
+            let pixels = reuse_spare(spare.take(), &shown, false);
+            *spare = Some((shown, Some(changed)));
+            pixels
+        }
+    };
     let row = (right - left) as usize * 4;
     for (y, from) in (top..bottom).zip(rendered.as_raw().chunks_exact(row)) {
         let to = (y as usize * width as usize + left as usize) * 4;
         pixels.as_mut()[to..to + row].copy_from_slice(from);
     }
-    Ok(Some((
-        Arc::new(pixels),
-        (left, top, right - left, bottom - top),
-    )))
+    Ok(Some((Arc::new(pixels), changed)))
 }
 
 /// A generous bound of everything `element` can paint, with its stroke,
@@ -1780,6 +1825,7 @@ impl EditorSession {
                             self.fonts.as_mut(),
                             pixels,
                             damage,
+                            &mut stroke.spare,
                         )? {
                             Some((pixels, _)) => DrawingPreview {
                                 pixels,
@@ -1949,6 +1995,7 @@ impl EditorSession {
                     document,
                     source,
                     frame: None,
+                    spare: None,
                     frame_exact: true,
                 }
             }
@@ -2006,6 +2053,7 @@ impl EditorSession {
                     self.fonts.as_mut(),
                     pixels,
                     damage,
+                    &mut stroke.spare,
                 )? {
                     Some((pixels, rect)) => (
                         DrawingPreview {
@@ -2017,16 +2065,22 @@ impl EditorSession {
                         },
                         stroke.frame_exact && exact_region,
                     ),
-                    None => (
-                        prepare_frame(&stroke.document, &assets, self.fonts.as_mut())?,
-                        true,
-                    ),
+                    None => {
+                        stroke.spare = None;
+                        (
+                            prepare_frame(&stroke.document, &assets, self.fonts.as_mut())?,
+                            true,
+                        )
+                    }
                 }
             }
-            _ => (
-                prepare_frame(&stroke.document, &assets, self.fonts.as_mut())?,
-                true,
-            ),
+            _ => {
+                stroke.spare = None;
+                (
+                    prepare_frame(&stroke.document, &assets, self.fonts.as_mut())?,
+                    true,
+                )
+            }
         };
         drop(assets);
         stroke.frame = Some(frame.clone());
@@ -2662,31 +2716,7 @@ impl EditorSession {
                         // brought up to date, and keep this one as the next
                         // spare. An overlapped frame starts from `below`.
                         Err(working) => {
-                            let reused = spare.take().and_then(|(buffer, stale)| {
-                                Arc::try_unwrap(buffer)
-                                    .ok()
-                                    .filter(|buffer| buffer.dimensions() == working.dimensions())
-                                    .map(|buffer| (buffer, stale))
-                            });
-                            let pixels = match reused {
-                                Some((buffer, _)) if overlapped => buffer,
-                                Some((mut buffer, Some((sx, sy, sw, sh)))) => {
-                                    let row_bytes = sw as usize * 4;
-                                    for row in sy..sy + sh {
-                                        let start =
-                                            (row as usize * canvas_w as usize + sx as usize) * 4;
-                                        buffer.as_mut()[start..start + row_bytes].copy_from_slice(
-                                            &working.as_raw()[start..start + row_bytes],
-                                        );
-                                    }
-                                    buffer
-                                }
-                                Some((mut buffer, None)) => {
-                                    buffer.as_mut().copy_from_slice(working.as_raw());
-                                    buffer
-                                }
-                                None => (*working).clone(),
-                            };
+                            let pixels = reuse_spare(spare.take(), &working, overlapped);
                             spare = Some((working, (!overlapped).then_some((dx, dy, dw, dh))));
                             pixels
                         }

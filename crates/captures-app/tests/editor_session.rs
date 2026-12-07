@@ -6058,8 +6058,12 @@ fn incremental_brush_previews_equal_full_renders() {
         let mut fresh = open();
         decorate(&mut fresh, placement);
         for mode in ["erase", "restore"] {
+            // Hold each preview until the next one replaces it, as hosts do,
+            // so previews paint into earlier, released frames.
+            let mut shown = None;
             for n in 1..=stroke.len() {
-                let incremental = editor.preview_drawing(brush(&stroke[..n], mode)).unwrap();
+                let incremental =
+                    &**shown.insert(editor.preview_drawing(brush(&stroke[..n], mode)).unwrap());
                 // Every preview extends the retained stroke; full renders
                 // to compare with are slow, so check every third and the last.
                 if n % 3 != 0 && n != stroke.len() {
