@@ -37,6 +37,8 @@ type DirectRecorder = crate::windows_wgc::WgcRecorder;
 type DirectRecorder = crate::x11_recorder::LinuxRecorder;
 
 const FIRST_FRAME_TIMEOUT: Duration = Duration::from_secs(3);
+/// How often the portal's first-frame wait and Region drain check for a stop.
+#[cfg(any(target_os = "linux", test))]
 const CONTROL_POLL_INTERVAL: Duration = Duration::from_millis(10);
 /// How often the frame receiver checks for a stop while no frame arrives
 /// (Windows Graphics Capture sends none while the screen is still). Frames
