@@ -28,13 +28,20 @@ const REQUEST: &str = "org.freedesktop.portal.Request";
 const SESSION: &str = "org.freedesktop.portal.Session";
 const CALL: Duration = Duration::from_secs(1);
 const CONSENT: Duration = Duration::from_secs(120);
-const POLL: Duration = Duration::from_millis(50);
+/// How long the worker waits for D-Bus traffic before rechecking its flags.
+/// `Worker::nudge` ends the wait at once, so this only bounds a lost nudge.
+/// The worker lives as long as the app; a 50 ms wait woke it 20 times a second.
+const WAIT: Duration = Duration::from_secs(1);
+const WAKE_PATH: &str = "/org/captures/ShortcutsWake";
+const WAKE_INTERFACE: &str = "org.captures.ShortcutsWake";
 type Response = (String, Result<(u32, PropMap), String>);
 
 pub(super) struct Worker {
     status: Arc<Mutex<PortalShortcutStatus>>,
     cancelled: Arc<AtomicBool>,
     commands: SyncSender<()>,
+    /// The worker connection's unique bus name, once it has one.
+    address: Arc<Mutex<Option<String>>>,
     worker: Option<JoinHandle<()>>,
 }
 
@@ -42,15 +49,18 @@ impl Worker {
     pub(super) fn start(desired: Bindings, dispatcher: Arc<Dispatcher>) -> Self {
         let status = Arc::new(Mutex::new(PortalShortcutStatus::Pending));
         let cancelled = Arc::new(AtomicBool::new(false));
+        let address = Arc::new(Mutex::new(None));
         let (commands, incoming) = mpsc::sync_channel(1);
         let worker_status = status.clone();
         let worker_cancelled = cancelled.clone();
+        let worker_address = address.clone();
         let worker = thread::spawn(move || {
             let result = run(
                 &desired,
                 &dispatcher,
                 &worker_status,
                 &worker_cancelled,
+                &worker_address,
                 incoming,
             );
             if let Err(error) = result {
@@ -69,7 +79,26 @@ impl Worker {
             status,
             cancelled,
             commands,
+            address,
             worker: Some(worker),
+        }
+    }
+
+    /// End the worker's D-Bus wait so it sees a command or cancellation now.
+    /// Its own connection cannot interrupt the wait it is blocked in, so a
+    /// short-lived connection sends it a signal addressed to it alone.
+    fn nudge(&self) {
+        let Some(address) = self.address.lock().unwrap().clone() else {
+            // Before it connects, the worker checks its flags between calls.
+            return;
+        };
+        let Ok(connection) = Connection::new_session() else {
+            return;
+        };
+        if let Ok(mut message) = dbus::Message::new_signal(WAKE_PATH, WAKE_INTERFACE, "Wake") {
+            message.set_destination(Some(address.into()));
+            let _ = connection.channel().send(message);
+            connection.channel().flush();
         }
     }
 
@@ -90,7 +119,11 @@ impl Worker {
             );
         }
         match self.commands.try_send(()) {
-            Ok(()) | Err(TrySendError::Full(())) => Ok(()),
+            Ok(()) => {
+                self.nudge();
+                Ok(())
+            }
+            Err(TrySendError::Full(())) => Ok(()),
             Err(TrySendError::Disconnected(())) => {
                 Err("The desktop shortcut session has ended".into())
             }
@@ -101,6 +134,7 @@ impl Worker {
 impl Drop for Worker {
     fn drop(&mut self) {
         self.cancelled.store(true, Ordering::Release);
+        self.nudge();
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
         }
@@ -121,12 +155,16 @@ fn run(
     dispatcher: &Arc<Dispatcher>,
     status: &Arc<Mutex<PortalShortcutStatus>>,
     cancelled: &AtomicBool,
+    address: &Mutex<Option<String>>,
     commands: Receiver<()>,
 ) -> Result<(), String> {
     if cancelled.load(Ordering::Acquire) {
         return Ok(());
     }
     let session = Session::open(desired, dispatcher, status)?;
+    // Published before the flags are next checked, so a `nudge` that finds no
+    // address leaves a cancellation the worker sees before it waits.
+    *address.lock().unwrap() = Some(session.connection.unique_name().to_string());
     session.pending(cancelled)?;
     let version: u32 = session
         .connection
@@ -198,7 +236,7 @@ fn run(
             }
             (dispatcher.wake)();
         }
-        session.connection.process(POLL).map_err(error)?;
+        session.connection.process(WAIT).map_err(error)?;
     }
     Ok(())
 }
@@ -405,7 +443,9 @@ impl Session {
                         };
                     }
                 }
-                self.connection.process(POLL).map_err(error)?;
+                self.connection
+                    .process(WAIT.min(deadline.saturating_duration_since(Instant::now())))
+                    .map_err(error)?;
             }
         })();
         if result.is_err() {
