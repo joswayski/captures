@@ -353,12 +353,13 @@ impl X11OutputGrabber {
         Some(rect)
     }
 
-    /// The output xcap identifies by `output` (its `Monitor::id`), or `None`
-    /// for formats other than 32 bits per pixel and on any error.
-    pub fn grab(&self, output: u32) -> Option<RgbaImage> {
-        let conn = &self.conn;
-        let mut rect = self.monitor_rect(output, false)?;
-        let reply = match conn
+    /// GetImage's reply as the server sent it, with the header removed:
+    /// `(depth, pixels)`. x11rb's parsed reply copies the pixels out of this
+    /// buffer into a new one (another 33 MB allocation and copy per 4K grab);
+    /// shifting them down in place gives the same bytes without it.
+    fn image(&self, rect: (i16, i16, u16, u16)) -> Option<(u8, Vec<u8>)> {
+        let mut raw = self
+            .conn
             .get_image(
                 ImageFormat::Z_PIXMAP,
                 self.root,
@@ -368,36 +369,47 @@ impl X11OutputGrabber {
                 rect.3,
                 u32::MAX,
             )
-            .ok()
-            .and_then(|cookie| cookie.reply().ok())
-        {
-            Some(reply) => reply,
+            .ok()?
+            .raw_reply()
+            .ok()?;
+        // Header: type (1 = reply), depth, sequence (2), length in 4-byte
+        // units (4, in the connection's native order), visual (4), 20 pad.
+        if raw.first() != Some(&1) {
+            return None;
+        }
+        let depth = *raw.get(1)?;
+        let length = usize::try_from(u32::from_ne_bytes(raw.get(4..8)?.try_into().ok()?))
+            .ok()?
+            .checked_mul(4)?;
+        if raw.len() < length.checked_add(32)? {
+            return None;
+        }
+        raw.copy_within(32..32 + length, 0);
+        raw.truncate(length);
+        Some((depth, raw))
+    }
+
+    /// The output xcap identifies by `output` (its `Monitor::id`), or `None`
+    /// for formats other than 32 bits per pixel and on any error.
+    pub fn grab(&self, output: u32) -> Option<RgbaImage> {
+        let conn = &self.conn;
+        let mut rect = self.monitor_rect(output, false)?;
+        let (depth, mut pixels) = match self.image(rect) {
+            Some(image) => image,
             None => {
                 rect = self.monitor_rect(output, true)?;
-                conn.get_image(
-                    ImageFormat::Z_PIXMAP,
-                    self.root,
-                    rect.0,
-                    rect.1,
-                    rect.2,
-                    rect.3,
-                    u32::MAX,
-                )
-                .ok()?
-                .reply()
-                .ok()?
+                self.image(rect)?
             }
         };
         let setup = conn.setup();
         let bits_per_pixel = setup
             .pixmap_formats
             .iter()
-            .find(|format| format.depth == reply.depth)?
+            .find(|format| format.depth == depth)?
             .bits_per_pixel;
-        if !matches!(reply.depth, 24 | 32) || bits_per_pixel != 32 {
+        if !matches!(depth, 24 | 32) || bits_per_pixel != 32 {
             return None;
         }
-        let mut pixels = reply.data;
         // xcap reads the byte order from the bitmap bit order; keep it so the
         // pixels stay identical on every server.
         if setup.bitmap_format_bit_order == ImageOrder::LSB_FIRST {
