@@ -38,6 +38,9 @@ type DirectRecorder = crate::x11_recorder::LinuxRecorder;
 
 const FIRST_FRAME_TIMEOUT: Duration = Duration::from_secs(3);
 const CONTROL_POLL_INTERVAL: Duration = Duration::from_millis(10);
+/// Longest sleep between recording ticks: one sleep per tick at 20 fps and
+/// above (not one per 10 ms), while Stop still waits at most 50 ms for it.
+pub(crate) const PACING_SLEEP_CAP: Duration = Duration::from_millis(50);
 /// After a Region selection, how long to wait for a frame without the selector.
 #[cfg(target_os = "linux")]
 const POST_SELECTION_FRAME_WAIT: Duration = Duration::from_millis(200);
@@ -895,7 +898,7 @@ fn record_frames(
     while !stop_requested.load(Ordering::Acquire) {
         let now = Instant::now();
         if now < next_frame_at {
-            thread::sleep((next_frame_at - now).min(CONTROL_POLL_INTERVAL));
+            thread::sleep((next_frame_at - now).min(PACING_SLEEP_CAP));
             continue;
         }
 

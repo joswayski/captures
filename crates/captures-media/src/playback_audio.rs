@@ -25,6 +25,9 @@ use crate::{
 const BUFFER_MILLISECONDS: u64 = 250;
 const PREROLL_MILLISECONDS: u64 = 100;
 const PRODUCER_POLL_INTERVAL: Duration = Duration::from_millis(2);
+/// How long the producer waits when the ring is full: about one output
+/// callback, so a full 250 ms ring wakes it ~100 times a second, not ~500.
+const PRODUCER_FULL_WAIT: Duration = Duration::from_millis(10);
 const OUTPUT_ERROR_NONE: u8 = 0;
 const OUTPUT_ERROR_DEVICE: u8 = 1;
 const OUTPUT_ERROR_BACKEND: u8 = 2;
@@ -490,7 +493,7 @@ pub(crate) fn push_samples(
         // the consumer subtracts what it pops.
         let count = producer.vacant_len().min(samples.len() - written);
         if count == 0 {
-            thread::sleep(PRODUCER_POLL_INTERVAL);
+            thread::sleep(PRODUCER_FULL_WAIT);
             continue;
         }
         control.pushed(count);

@@ -308,7 +308,7 @@ pub(crate) fn record_frames(
     while !stop_requested.load(Ordering::Acquire) {
         let now = Instant::now();
         if now < next_frame_at {
-            thread::sleep((next_frame_at - now).min(Duration::from_millis(10)));
+            thread::sleep((next_frame_at - now).min(crate::segment::PACING_SLEEP_CAP));
             continue;
         }
         let elapsed_ms = u64::try_from(started_at.elapsed().as_millis()).unwrap_or(u64::MAX);
