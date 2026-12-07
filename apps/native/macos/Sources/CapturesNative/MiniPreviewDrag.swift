@@ -232,6 +232,8 @@ final class MiniPreviewDragDemoView: NSView {
 
     deinit { timer?.invalidate() }
 
+    private let park = OcclusionPark()
+
     /// The tile and its cards are decorative; the tile button takes clicks.
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
 
@@ -242,15 +244,22 @@ final class MiniPreviewDragDemoView: NSView {
 
     private func updateTimer() {
         let run = animates && window != nil && !NativeMotion.reduceMotion
+        park.cancel()
         guard run != (timer != nil) else { return }
         timer?.invalidate(); timer = nil
         if run {
             let timer = Timer(timeInterval: 1.0 / 60, repeats: true) { [weak self] timer in
                 guard let self else { timer.invalidate(); return }
-                // Skip covered windows and tiles scrolled out of view; the
-                // shared epoch puts the next visible frame at the right pose.
-                guard self.window?.occlusionState.contains(.visible) == true,
-                      !self.isHiddenOrHasHiddenAncestor, !self.visibleRect.isEmpty else { return }
+                guard let window = self.window else { return }
+                // Park while the window is covered and skip tiles scrolled out
+                // of view; the shared epoch puts the next visible frame at the
+                // right pose.
+                guard window.occlusionState.contains(.visible) else {
+                    timer.invalidate(); self.timer = nil
+                    self.park.park(on: window) { [weak self] in self?.updateTimer() }
+                    return
+                }
+                guard !self.isHiddenOrHasHiddenAncestor, !self.visibleRect.isEmpty else { return }
                 self.render()
             }
             RunLoop.main.add(timer, forMode: .common)
