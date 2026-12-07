@@ -358,7 +358,10 @@ impl X11OutputGrabber {
     pub fn grab(&self, output: u32) -> Option<RgbaImage> {
         let conn = &self.conn;
         let mut rect = self.monitor_rect(output, false)?;
-        let reply = match conn
+        // The raw reply, not the parsed one: parsing copies the pixels into
+        // a second buffer, a fresh 33 MB allocation per 4K grab, up to 80
+        // times a second while recording.
+        let packet = match conn
             .get_image(
                 ImageFormat::Z_PIXMAP,
                 self.root,
@@ -369,9 +372,9 @@ impl X11OutputGrabber {
                 u32::MAX,
             )
             .ok()
-            .and_then(|cookie| cookie.reply().ok())
+            .and_then(|cookie| cookie.raw_reply().ok())
         {
-            Some(reply) => reply,
+            Some(packet) => packet,
             None => {
                 rect = self.monitor_rect(output, true)?;
                 conn.get_image(
@@ -384,20 +387,20 @@ impl X11OutputGrabber {
                     u32::MAX,
                 )
                 .ok()?
-                .reply()
+                .raw_reply()
                 .ok()?
             }
         };
+        let (depth, mut pixels) = image_reply_pixels(packet)?;
         let setup = conn.setup();
         let bits_per_pixel = setup
             .pixmap_formats
             .iter()
-            .find(|format| format.depth == reply.depth)?
+            .find(|format| format.depth == depth)?
             .bits_per_pixel;
-        if !matches!(reply.depth, 24 | 32) || bits_per_pixel != 32 {
+        if !matches!(depth, 24 | 32) || bits_per_pixel != 32 {
             return None;
         }
-        let mut pixels = reply.data;
         // xcap reads the byte order from the bitmap bit order; keep it so the
         // pixels stay identical on every server.
         if setup.bitmap_format_bit_order == ImageOrder::LSB_FIRST {
@@ -411,5 +414,57 @@ impl X11OutputGrabber {
             }
         }
         RgbaImage::from_raw(rect.2.into(), rect.3.into(), pixels)
+    }
+}
+
+/// A raw `GetImage` reply's depth and pixel data, in the reply's own buffer:
+/// the 32-byte header (type 1, depth, sequence, length in 4-byte units,
+/// visual, padding) is shifted out instead of copying the data elsewhere.
+fn image_reply_pixels(mut packet: Vec<u8>) -> Option<(u8, Vec<u8>)> {
+    const HEADER: usize = 32;
+    let header = packet.get(..HEADER)?;
+    if header[0] != 1 {
+        return None;
+    }
+    let depth = header[1];
+    let length = u32::from_ne_bytes(header[4..8].try_into().ok()?);
+    let data = usize::try_from(length).ok()?.checked_mul(4)?;
+    let end = HEADER.checked_add(data)?;
+    if packet.len() < end {
+        return None;
+    }
+    packet.copy_within(HEADER..end, 0);
+    packet.truncate(data);
+    Some((depth, packet))
+}
+
+#[cfg(test)]
+mod tests {
+    use x11rb::{protocol::xproto::GetImageReply, x11_utils::TryParse};
+
+    use super::image_reply_pixels;
+
+    #[test]
+    fn raw_image_replies_match_the_parsed_reply() {
+        let data: Vec<u8> = (0..24_u8).map(|byte| byte.wrapping_mul(37)).collect();
+        let mut packet = vec![1, 24, 7, 0];
+        packet.extend_from_slice(&u32::try_from(data.len() / 4).unwrap().to_ne_bytes());
+        packet.extend_from_slice(&[9; 24]);
+        packet.extend_from_slice(&data);
+        let (parsed, _) = GetImageReply::try_parse(&packet).unwrap();
+
+        assert_eq!(
+            image_reply_pixels(packet.clone()),
+            Some((parsed.depth, parsed.data))
+        );
+        // Errors, truncated data and short headers are rejected, not read.
+        let mut error = packet.clone();
+        error[0] = 0;
+        assert_eq!(image_reply_pixels(error), None);
+        assert_eq!(
+            image_reply_pixels(packet[..packet.len() - 4].to_vec()),
+            None
+        );
+        assert_eq!(image_reply_pixels(packet[..31].to_vec()), None);
     }
 }
