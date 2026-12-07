@@ -4402,6 +4402,9 @@ struct Previews {
     /// `live::copies()` when a card's capture was copied, so a later copy
     /// from an editor or History ends its "Copied to clipboard".
     copy: u64,
+    /// Show mini previews is off: the stack stays hidden, keeping its cards
+    /// for when previews come back, without a surface or timers.
+    off: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -4521,6 +4524,9 @@ pub fn show(
         if clipboard {
             previews.set_clipboard(&entry.id);
         }
+        // Previews are on (checked above), even before `settings_changed`
+        // hears it.
+        previews.off = false;
         previews.place_on_pointer_monitor()?;
         previews.render()?;
         previews.animate();
@@ -4685,7 +4691,9 @@ pub fn refresh_drag(id: &str) {
 }
 
 /// Settings changed elsewhere: redraw the stack in the saved appearance and
-/// accent.
+/// accent. Turning Show mini previews off hides it now, as GTK does; its
+/// cards stay for when previews come back, but the hidden stack gives up its
+/// surface and stops its pointer poll and frame clock.
 pub fn settings_changed(settings: &captures_settings::AppSettings) {
     PREVIEWS.with(|p| {
         let Ok(mut p) = p.try_borrow_mut() else {
@@ -4695,9 +4703,24 @@ pub fn settings_changed(settings: &captures_settings::AppSettings) {
         previews.drag_style = settings.mini_preview_drag_style;
         previews.tokens =
             crate::appearance::tokens(previews.options.appearance.as_deref(), settings);
+        let off = !settings.show_mini_previews;
+        if off != previews.off {
+            previews.off = off;
+            if off {
+                previews.set_passthrough(false);
+                previews.clock.stop();
+                previews.target = None;
+            } else if !previews.stack.cards.is_empty()
+                && let Err(error) = previews.place_window()
+            {
+                eprintln!("Could not show the mini previews again: {error}");
+            }
+            previews.sync_visibility();
+        }
         if let Err(error) = previews.render() {
             eprintln!("Could not restyle the mini previews: {error}");
         }
+        previews.animate();
     });
 }
 
@@ -4752,6 +4775,7 @@ impl Previews {
             dragging: None,
             drag_ready: None,
             copy: 0,
+            off: !settings.show_mini_previews,
         })
     }
 
@@ -4847,7 +4871,7 @@ impl Previews {
                 px.1 as i32,
                 SWP_NOACTIVATE,
             )?;
-            if px != self.px || self.target.is_none() {
+            if (px != self.px || self.target.is_none()) && !self.off {
                 let dcomp = self.g.dcomp.clone().ok_or_else(Error::empty)?;
                 let surface = self.g.surface(px.0, px.1)?;
                 let (target, visual) = match self.target.take() {
@@ -5173,7 +5197,7 @@ impl Previews {
     /// (a carry, a reorder, a file over the stack) only keep it running;
     /// frames come at the display's pace, not the pointer's.
     fn animate(&self) {
-        if self.moving() {
+        if self.moving() && !self.off {
             self.clock.start(self.monitor);
         }
     }

@@ -323,7 +323,9 @@ treating it as a native regression.
 When Show mini previews is on,
 each saved screenshot joins shipping's floating preview stack (`previews.rs`):
 a topmost, non-activating window placed with the shared `thumbnail_geometry`
-on the display under the pointer, hidden while New Capture is open. Cards show
+on the display under the pointer, hidden while New Capture is open. Turning
+the setting off hides the stack at once and keeps its cards for when it comes
+back, as GTK does; the hidden stack drops its surface and timers. Cards show
 the size chip and Copied to clipboard (until another app, an editor or History
 copies, when Copy returns); hover blurs and dims the image under
 Close and Delete (Delete alone dismisses an unsaved capture; a saved file goes

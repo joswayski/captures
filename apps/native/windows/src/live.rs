@@ -26,10 +26,10 @@ use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, EnumThreadWindows, GetClassNameW, HWND_MESSAGE, MB_ICONERROR, MB_OK, MSG,
-    MessageBoxW, PostMessageW, PostQuitMessage, PostThreadMessageW, RegisterClassW, SW_SHOWNORMAL,
-    SendMessageW, SetForegroundWindow, ShowWindow, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_CLOSE,
-    WM_SETTINGCHANGE, WNDCLASSW,
+    CreateWindowExW, EnumThreadWindows, GetClassNameW, HWND_MESSAGE, KillTimer, MB_ICONERROR,
+    MB_OK, MSG, MessageBoxW, PostMessageW, PostQuitMessage, PostThreadMessageW, RegisterClassW,
+    SW_SHOWNORMAL, SendMessageW, SetForegroundWindow, SetTimer, ShowWindow, WINDOW_EX_STYLE,
+    WINDOW_STYLE, WM_APP, WM_CLOSE, WM_SETTINGCHANGE, WNDCLASSW,
 };
 use windows::core::{BOOL, HSTRING, w};
 
@@ -77,6 +77,8 @@ struct Resident {
     shortcuts_suspended: bool,
     settings_modified: Option<SystemTime>,
     settings_checked: Instant,
+    /// A timer will look at the settings file again (`SETTINGS_CHECK`).
+    settings_recheck: bool,
     thread: u32,
     /// A message-only window that owns the clipboard for auto-copy.
     clipboard: Option<HWND>,
@@ -257,6 +259,7 @@ pub fn start(options: &Options, instance: Instance) {
             shortcuts_suspended: false,
             settings_modified: modified(options),
             settings_checked: Instant::now(),
+            settings_recheck: false,
             thread,
             clipboard: clipboard_window(),
             recovery: None,
@@ -383,6 +386,21 @@ fn focus(hwnd: HWND) {
     }
 }
 
+/// How often `service` looks at the settings file's modification time.
+const SETTINGS_CHECK: Duration = Duration::from_millis(250);
+
+/// `service`'s settings timer: the loop services the app after this.
+unsafe extern "system" fn recheck_settings(_: HWND, _: u32, timer: usize, _: u32) {
+    unsafe {
+        let _ = KillTimer(None, timer);
+    }
+    RESIDENT.with(|r| {
+        if let Some(r) = r.try_borrow_mut().ok().as_mut().and_then(|r| r.as_mut()) {
+            r.settings_recheck = false;
+        }
+    });
+}
+
 /// Handle tray events, forwarded launches and saved-shortcut changes. Call
 /// from the host loop outside any window borrow.
 pub fn service() {
@@ -390,11 +408,21 @@ pub fn service() {
         return;
     };
     recover_renderer(&options);
-    // Preferences saves in this process; any message wakes the loop after it.
+    // Preferences saves in this process, so the message that saved wakes
+    // the loop. Within `SETTINGS_CHECK` of the last look that message may
+    // be the last one for a while (a switch toggled by keyboard or UI
+    // Automation, or a click without moving after it), so a timer looks
+    // again once the interval is up.
     let changed = RESIDENT.with(|r| {
         let mut r = r.borrow_mut();
         let r = r.as_mut()?;
-        if r.settings_checked.elapsed() < Duration::from_millis(250) {
+        let elapsed = r.settings_checked.elapsed();
+        if elapsed < SETTINGS_CHECK {
+            if !r.settings_recheck {
+                r.settings_recheck = true;
+                let wait = (SETTINGS_CHECK - elapsed).as_millis() as u32 + 1;
+                unsafe { SetTimer(None, 0, wait, Some(recheck_settings)) };
+            }
             return None;
         }
         r.settings_checked = Instant::now();
