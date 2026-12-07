@@ -245,9 +245,21 @@ pub fn ids() -> Vec<String> {
                 e.iter()
                     .filter(|editor| !editor.closing)
                     .flat_map(Editor::present_ids)
+                    .map(str::to_owned)
                     .collect()
             })
             .unwrap_or_default()
+    })
+}
+
+/// Whether [`ids`] would return any, without collecting them.
+pub fn has_ids() -> bool {
+    EDITORS.with(|e| {
+        e.try_borrow().is_ok_and(|e| {
+            e.iter()
+                .filter(|editor| !editor.closing)
+                .any(|editor| editor.present_ids().next().is_some())
+        })
     })
 }
 
@@ -1909,14 +1921,19 @@ impl Editor {
 
     /// The captures this editor shows: its image layers' sources once the
     /// document is up, else the capture it is opening.
-    fn present_ids(&self) -> impl Iterator<Item = String> + '_ {
-        let opening = self.presented.is_none().then(|| self.artifact_id.clone());
+    fn present_ids(&self) -> impl Iterator<Item = &str> + '_ {
+        let opening = self
+            .presented
+            .is_none()
+            .then_some(self.artifact_id.as_str());
         let layers = self.presented.iter().flat_map(|p| {
             p.document
                 .elements
                 .iter()
                 .filter_map(|element| match element {
-                    captures_app::editor::Element::Image(image) => image.source_artifact_id.clone(),
+                    captures_app::editor::Element::Image(image) => {
+                        image.source_artifact_id.as_deref()
+                    }
                     _ => None,
                 })
         });
@@ -8097,7 +8114,7 @@ mod tests {
         assert!(top.is_image && !top.locked);
         assert_eq!(e.selected.as_deref(), Some(top.id.as_str()));
         assert_eq!(e.tool, "v");
-        let mut shown: Vec<String> = e.present_ids().collect();
+        let mut shown: Vec<String> = e.present_ids().map(str::to_owned).collect();
         shown.sort();
         let mut expected = vec![opened, dragged.entry.id];
         expected.sort();

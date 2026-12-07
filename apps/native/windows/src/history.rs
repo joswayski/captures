@@ -71,6 +71,8 @@ const WM_MOUSELEAVE: u32 = 0x02A3;
 const TIMER_MOTION: usize = 1;
 /// The nearest two-step delete deadline.
 const TIMER_CONFIRM: usize = 2;
+/// After `release_surfaces`: frees what the compositor still held then.
+const TIMER_RELEASE: usize = 4;
 const SEGMENTS: usize = 16;
 
 thread_local! {
@@ -586,6 +588,9 @@ pub struct History {
     /// A `WM_APP_WAKE` was posted since the loop last checked `need`.
     pub(crate) woken: bool,
     timer: bool,
+    /// Minimized or hidden: the node surfaces are released until the window
+    /// shows again. Decoded thumbnails stay cached for the redraw.
+    released: bool,
     pub events: Vec<Event>,
     /// Back to Preferences was activated; the loop opens it.
     pub open_preferences: bool,
@@ -700,6 +705,7 @@ impl History {
             relayout: true,
             woken: false,
             timer: false,
+            released: false,
             events: Vec::new(),
             open_preferences: false,
             open_editor: None,
@@ -3455,6 +3461,10 @@ impl History {
     }
 
     fn frame(&mut self) -> Result<()> {
+        // Nothing draws while released; `restore_surfaces` redraws it all.
+        if self.released {
+            return Ok(());
+        }
         self.prepare()?;
         let Some(dcomp) = self.dcomp.clone() else {
             return Ok(());
@@ -3602,6 +3612,46 @@ impl History {
         Ok(())
     }
 
+    /// Minimized or hidden: let go of every node surface and the memory the
+    /// device kept for them. The thumbnail cache stays, so `frame` redraws
+    /// every card complete when the window shows again.
+    fn release_surfaces(&mut self) {
+        let Some(dcomp) = self.dcomp.clone() else {
+            return;
+        };
+        if self.released {
+            return;
+        }
+        self.released = true;
+        for (surface, visual) in self.surfaces.iter_mut().zip(&self.visuals) {
+            if surface.take().is_some()
+                && let Some(visual) = visual
+            {
+                let _ = unsafe { visual.SetContent(None::<&IUnknown>) };
+            }
+        }
+        let _ = unsafe { dcomp.Commit() };
+        self.g.release_unused();
+        unsafe {
+            SetTimer(
+                Some(self.hwnd),
+                TIMER_RELEASE,
+                crate::editor::RELEASE_SETTLE_MS,
+                None,
+            )
+        };
+    }
+
+    /// Shown again: redraw now, before the compositor shows the window. A
+    /// window shown while minimized waits for its restore.
+    fn restore_surfaces(&mut self) {
+        if self.released && !unsafe { IsIconic(self.hwnd) }.as_bool() {
+            self.released = false;
+            self.relayout = true;
+            self.present();
+        }
+    }
+
     /// Draw and commit now, waiting for the compositor (resize).
     fn present(&mut self) {
         self.need = false;
@@ -3653,10 +3703,24 @@ impl History {
             WM_SYSCOMMAND if wp.0 & 0xfff0 == SC_KEYMENU as usize && lp.0 == 0 => {
                 return Some(LRESULT(0));
             }
+            WM_SIZE if wp.0 == SIZE_MINIMIZED as usize => self.release_surfaces(),
             WM_SIZE => {
                 if lp.0 & 0xffff != 0 && (lp.0 >> 16) & 0xffff != 0 {
+                    // A restore redraws what minimizing released.
+                    self.released = false;
                     self.relayout = true;
                     self.present();
+                }
+            }
+            // Hidden (by another app): as minimized.
+            WM_SHOWWINDOW if wp.0 == 0 => self.release_surfaces(),
+            WM_SHOWWINDOW => self.restore_surfaces(),
+            WM_TIMER if wp.0 == TIMER_RELEASE => {
+                unsafe {
+                    let _ = KillTimer(Some(self.hwnd), TIMER_RELEASE);
+                }
+                if self.released {
+                    self.g.release_unused();
                 }
             }
             // Only the run loop clears `woken`.

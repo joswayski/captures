@@ -39,6 +39,8 @@ const WM_MOUSELEAVE: u32 = 0x02A3;
 const TIMER_MOTION: usize = 1;
 /// A capture-bar link's row highlight ends (`PREFERENCE_HIGHLIGHT`).
 const TIMER_HIGHLIGHT: usize = 2;
+/// After `release_surfaces`: frees what the compositor still held then.
+const TIMER_RELEASE: usize = 3;
 const SEGMENTS: usize = 16;
 
 thread_local! {
@@ -136,6 +138,9 @@ pub struct Host {
     double_click: Option<(std::time::Instant, f32, f32)>,
     /// The left button went down on page copy.
     text_press: Option<TextPress>,
+    /// Minimized or hidden: the node surfaces are released until the window
+    /// shows again.
+    released: bool,
 }
 
 /// A press on page copy (`Scene::text_at`): moving past a few DIPs turns it
@@ -260,6 +265,7 @@ impl Host {
                 high_surrogate: None,
                 double_click: None,
                 text_press: None,
+                released: false,
             })
         }
     }
@@ -307,7 +313,49 @@ impl Host {
         }
     }
 
+    /// Minimized or hidden: let go of every node surface and the memory the
+    /// device kept for them. Nothing is lost: `frame` creates and draws them
+    /// all again when the window shows.
+    fn release_surfaces(&mut self) {
+        if self.released {
+            return;
+        }
+        self.released = true;
+        for (surface, visual) in self.surfaces.iter_mut().zip(&self.visuals) {
+            if surface.take().is_some() {
+                let _ = unsafe { visual.SetContent(None::<&IUnknown>) };
+            }
+        }
+        if let Some(dcomp) = &self.g.dcomp {
+            let _ = unsafe { dcomp.Commit() };
+        }
+        self.g.release_unused();
+        unsafe {
+            SetTimer(
+                Some(self.hwnd),
+                TIMER_RELEASE,
+                crate::editor::RELEASE_SETTLE_MS,
+                None,
+            )
+        };
+    }
+
+    /// Shown again: redraw now, before the compositor shows the window. A
+    /// window shown while minimized waits for its restore.
+    fn restore_surfaces(&mut self) {
+        if self.released && !unsafe { IsIconic(self.hwnd) }.as_bool() {
+            self.released = false;
+            self.layout = true;
+            self.present();
+        }
+    }
+
     fn frame(&mut self) -> Result<()> {
+        // Nothing draws while released; `restore_surfaces` redraws it all,
+        // and whatever this frame would have applied waits until then.
+        if self.released {
+            return Ok(());
+        }
         self.scene.demo_visible = self.on_screen();
         if std::mem::take(&mut self.scene.retheme) {
             // Custom colors changed; this frame lays out in the new palette.
@@ -855,10 +903,24 @@ impl Host {
             WM_SYSCOMMAND if wp.0 & 0xfff0 == SC_KEYMENU as usize && lp.0 == 0 => {
                 return Some(LRESULT(0));
             }
+            WM_SIZE if wp.0 == SIZE_MINIMIZED as usize => self.release_surfaces(),
             WM_SIZE => {
                 if lp.0 & 0xffff != 0 && (lp.0 >> 16) & 0xffff != 0 {
+                    // A restore redraws what minimizing released.
+                    self.released = false;
                     self.layout = true;
                     self.present();
+                }
+            }
+            // Hidden (by another app): as minimized.
+            WM_SHOWWINDOW if wp.0 == 0 => self.release_surfaces(),
+            WM_SHOWWINDOW => self.restore_surfaces(),
+            WM_TIMER if wp.0 == TIMER_RELEASE => {
+                unsafe {
+                    let _ = KillTimer(Some(self.hwnd), TIMER_RELEASE);
+                }
+                if self.released {
+                    self.g.release_unused();
                 }
             }
             // Only the loop clears `woken`, after the drain: clearing it here

@@ -322,6 +322,11 @@ pub fn show(live: Live) {
     }
 }
 
+/// The notice is up.
+pub fn visible() -> bool {
+    with_notice(|_| ()).is_some()
+}
+
 /// A notice button's step for the worker, once.
 pub fn take_step() -> Option<Step> {
     STATE.with(|s| s.borrow_mut().step.take())

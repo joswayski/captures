@@ -53,6 +53,11 @@ struct Resident {
     restart_quit_at: Option<Instant>,
     /// Automatic checks after the first, as shipping's five-minute interval.
     next_update_check: Instant,
+    /// The worker's status or `update_install` may have changed since the
+    /// Updates card, notice and tray last followed them.
+    update_changed: bool,
+    /// The other inputs they last followed: [`UpdateInputs`].
+    update_inputs: Option<UpdateInputs>,
     /// Open With files waiting to import, in arrival order.
     open_queue: VecDeque<PathBuf>,
     /// The import running on its worker.
@@ -241,6 +246,8 @@ pub fn start(options: &Options, instance: Instance) {
             update_install: false,
             restart_quit_at: None,
             next_update_check: Instant::now() + UPDATE_INTERVAL,
+            update_changed: true,
+            update_inputs: None,
             open_queue: VecDeque::new(),
             opening: None,
             health,
@@ -865,13 +872,17 @@ fn service_updates() {
         let mut r = r.borrow_mut();
         let r = r.as_mut()?;
         let worker = r.updates.as_mut()?;
-        worker.poll();
+        // `check`, `download` and `check_automatically` change the status
+        // without `poll` reporting it, so each counts as a change.
+        let mut changed = worker.poll() || step.is_some();
         let now = Instant::now();
         if now >= r.next_update_check {
             r.next_update_check = now + UPDATE_INTERVAL;
             // Also refreshes an Available or Staged offer to the newest release.
             worker.check_automatically();
+            changed = true;
         }
+        r.update_changed |= changed;
         match step {
             Some(crate::updates::Step::Check) => {
                 worker.check();
@@ -889,12 +900,62 @@ fn service_updates() {
         Some(r.update_install && matches!(worker.status(), CheckStatus::Staged { .. }))
     });
     if install == Some(true) {
+        // Changes `update_install`, the status, or the notice's error.
         install_update();
+        RESIDENT.with(|r| {
+            if let Some(r) = r.borrow_mut().as_mut() {
+                r.update_changed = true;
+            }
+        });
     }
-    if let Some(card) = update_card() {
-        crate::host::with_host(|h| h.set_update(card));
+    // This runs on every pass of the host loop, as often as it wakes:
+    // rebuild the card and notice status only when something they follow
+    // changed.
+    let inputs = UpdateInputs::now();
+    let due = RESIDENT.with(|r| {
+        let mut r = r.borrow_mut();
+        let r = r.as_mut()?;
+        let due = std::mem::take(&mut r.update_changed) || r.update_inputs != Some(inputs);
+        r.update_inputs = Some(inputs);
+        Some(due)
+    });
+    if due != Some(true) {
+        return;
+    }
+    if let Some(card) = update_card()
+        && crate::host::with_host(|h| h.set_update(card)).is_none()
+        // Busy, not closed (a new Preferences reads the card itself): retry.
+        && crate::host::exists()
+    {
+        RESIDENT.with(|r| {
+            if let Some(r) = r.borrow_mut().as_mut() {
+                r.update_changed = true;
+            }
+        });
     }
     sync_update_notice(false);
+}
+
+/// What the Updates card, notice and tray follow besides the worker's status
+/// and `update_install`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct UpdateInputs {
+    capture_active: bool,
+    /// Shipping's `open_captures_will_close`: a capture or editor is open.
+    will_close: bool,
+    /// The notice is up (its schedule and refresh depend on it).
+    notice: bool,
+}
+
+impl UpdateInputs {
+    fn now() -> Self {
+        let capture_active = crate::capture::active() || crate::recorder::active();
+        Self {
+            capture_active,
+            will_close: capture_active || crate::editor::has_ids() || crate::recording::has_ids(),
+            notice: crate::update_notice::visible(),
+        }
+    }
 }
 
 /// Hand the floating update notice the worker's status; `force` opens it
@@ -905,11 +966,11 @@ fn sync_update_notice(force: bool) {
         let r = r.as_ref()?;
         let worker = r.updates.as_ref()?;
         let current = captures_app::preview_channel::version()?;
-        let capture_active = crate::capture::active() || crate::recorder::active();
-        // Shipping's `open_captures_will_close`: a capture or editor is open.
-        let will_close = capture_active
-            || !crate::editor::ids().is_empty()
-            || !crate::recording::ids().is_empty();
+        let UpdateInputs {
+            capture_active,
+            will_close,
+            ..
+        } = UpdateInputs::now();
         let status = crate::update_notice::status(
             current,
             worker.status(),

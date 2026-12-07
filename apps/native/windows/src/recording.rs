@@ -76,6 +76,11 @@ pub fn ids() -> Vec<String> {
     })
 }
 
+/// Whether [`ids`] would return any, without collecting them.
+pub fn has_ids() -> bool {
+    WINDOWS.with(|w| w.try_borrow().is_ok_and(|w| w.iter().any(|w| !w.closing)))
+}
+
 /// Each open recording editor's artifact and window, for an update restart.
 pub fn handles() -> Vec<(String, HWND)> {
     WINDOWS.with(|w| {
