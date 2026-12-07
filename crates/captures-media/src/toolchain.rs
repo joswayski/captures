@@ -158,6 +158,7 @@ impl MediaPlayback {
     /// playback reuses already-faulted pages instead of allocating 3.7 MB/frame.
     pub fn recycle_buffer(&self, buffer: Vec<u8>) {
         if let Ok(mut state) = self.shared.state.lock()
+            && !self.shared.stop.load(Ordering::Acquire)
             && state.spare.len() < MAX_PLAYBACK_SPARE
         {
             state.spare.push(buffer);
@@ -183,7 +184,10 @@ pub struct PlaybackBufferRecycler {
 
 impl PlaybackBufferRecycler {
     pub fn recycle(&self, buffer: Vec<u8>) {
+        // A stopped playback reads no more frames; free the buffer instead.
+        // Checked under the lock, which `finish` takes to empty the pool.
         if let Ok(mut state) = self.shared.state.lock()
+            && !self.shared.stop.load(Ordering::Acquire)
             && state.spare.len() < MAX_PLAYBACK_SPARE
         {
             state.spare.push(buffer);
@@ -349,6 +353,13 @@ impl MediaPlayback {
             result = Err(MediaToolError::Process(
                 "playback frame reader panicked".to_owned(),
             ));
+        }
+        // Nothing reads frames once playback has stopped, but a host keeps
+        // the last shown frame, and with it a recycler that holds this pool,
+        // for as long as the paused editor stays open: up to four full frames.
+        if let Ok(mut state) = self.shared.state.lock() {
+            state.frame = None;
+            state.spare = Vec::new();
         }
         self.closed = true;
         result
@@ -4428,12 +4439,19 @@ mod tests {
             .unwrap();
         assert!(!timeout.timed_out(), "scripted decoder must reach EOF");
         drop(state);
-        assert_eq!(playback.next_frame().unwrap().unwrap().position_ms, 66);
+        let shown = playback.next_frame().unwrap().unwrap();
+        assert_eq!(shown.position_ms, 66);
         assert!(playback.next_frame().unwrap().is_none());
         assert!(playback.next_frame().unwrap().is_none());
         assert!(!cancel.is_cancelled());
         assert!(playback.closed);
         assert!(playback.reader.is_none());
+        // A paused host keeps its last frame and recycler; the finished pool
+        // must not keep spare frames alive through them.
+        playback.recycler().recycle(shown.into_pixels());
+        let state = playback.shared.state.lock().unwrap();
+        assert!(state.frame.is_none() && state.spare.is_empty());
+        drop(state);
 
         let (_directory, mut playback, _cancel) = scripted_playback("printf '12345678'");
         let first = match playback.next_frame() {
