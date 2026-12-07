@@ -498,9 +498,11 @@ impl Worker {
                             }
                             if copy {
                                 if session.requires_reopen() {
-                                    send(saved(Err("Couldn’t confirm the original was replaced. \
+                                    send(saved(Err(
+                                        "Couldn’t confirm the original was replaced. \
                                          Close and reopen the editor."
-                                        .into())));
+                                            .into(),
+                                    )));
                                     continue;
                                 }
                                 let (root, id, out) = (root.clone(), id.clone(), out.clone());
