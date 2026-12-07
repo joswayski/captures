@@ -434,9 +434,10 @@ accent outline and accent type, filled with accent and reading "Show in
 editor" on hover or focus, which brings that editor forward) and the card
 wears the 2 px accent ring; when the editor closes the pill shrinks back, the
 ring eases out over 0.55 s and the plain Edit stays visible for 3 s
-(`preview_chrome::EditorPresence`; the stack checks `editor::ids` and
-`recording::ids` every 250 ms, and right away when a recording editor opens
-or closes or after its own Edit). As on macOS, an editor shows
+(`preview_chrome::EditorPresence`; the stack reads `editor::ids` and
+`recording::ids` whenever an editor opens, closes or changes the captures it
+shows, and wakes once when a leave or linger ends; another app's copy arrives
+as `WM_CLIPBOARDUPDATE`, so resting cards poll nothing). As on macOS, an editor shows
 every capture with an image layer in it: a History or mini preview drag
 dropped into an editor keeps its capture (the file `drag.rs` prepared) on
 the new layer through the shared `import_sourced_images`, so that card reads

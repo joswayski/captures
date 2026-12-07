@@ -192,6 +192,7 @@ pub fn with_editor<R>(hwnd: HWND, f: impl FnOnce(&mut Editor) -> R) -> Option<R>
         let editor = e.iter_mut().find(|editor| editor.hwnd == hwnd)?;
         let result = f(editor);
         editor.wake();
+        editor.tell_presence();
         Some(result)
     })
 }
@@ -940,6 +941,8 @@ pub struct Editor {
     closing: bool,
     /// The flush finished or timed out; `wndproc` destroys the window.
     close_ready: bool,
+    /// [`Editor::presence_digest`] as the mini previews were last told.
+    presence_told: u64,
 }
 
 fn closed_kind(tool: &str) -> Option<ClosedShapeKind> {
@@ -1684,6 +1687,7 @@ impl Editor {
             events: Vec::new(),
             closing: false,
             close_ready: false,
+            presence_told: 0,
         };
         editor.build();
         editor
@@ -1940,6 +1944,39 @@ impl Editor {
                 })
         });
         opening.into_iter().chain(layers)
+    }
+
+    /// A digest of what [`ids`] reads from this editor: nothing once it is
+    /// closing, else [`Editor::present_ids`].
+    fn presence_digest(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        self.closing.hash(&mut hasher);
+        if !self.closing {
+            match &self.presented {
+                None => self.artifact_id.hash(&mut hasher),
+                Some(p) => {
+                    for element in &p.document.elements {
+                        if let captures_app::editor::Element::Image(image) = element
+                            && let Some(id) = &image.source_artifact_id
+                        {
+                            id.hash(&mut hasher);
+                        }
+                    }
+                }
+            }
+        }
+        hasher.finish()
+    }
+
+    /// Tell the mini previews when the captures this editor shows changed
+    /// (opened, a layer dragged in, removed or undone, closing), for their
+    /// "In editor" pills.
+    fn tell_presence(&mut self) {
+        let digest = self.presence_digest();
+        if std::mem::replace(&mut self.presence_told, digest) != digest {
+            crate::previews::sync_presence();
+        }
     }
 
     pub fn layer(&self, index: usize) -> Option<&LayerItem> {
@@ -7196,7 +7233,9 @@ pub fn open(options: &Options, artifact_id: &str) -> Result<()> {
         if options.scene == crate::Scene::Editor {
             editor.start_tool(options);
         }
+        editor.presence_told = editor.presence_digest();
         EDITORS.with(|e| e.borrow_mut().push(editor));
+        crate::previews::sync_presence();
         import::register_drop(hwnd);
         crate::live::show_opened(hwnd);
     }
@@ -7245,6 +7284,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 // draft; the worker finishes its queue after this window.
                 if let Some(mut editor) = closed {
                     editor.queue_close();
+                    crate::previews::sync_presence();
                 }
                 if !crate::host::exists()
                     && !crate::history::exists()
@@ -8110,7 +8150,10 @@ mod tests {
         let _opened = replies.next().unwrap();
         let outcome = replies.next().unwrap();
         assert!(matches!(outcome, Outcome::Imported(..)));
+        let before = e.presence_digest();
         e.receive(outcome);
+        // The dragged capture's card is told it is "In editor" now.
+        assert_ne!(e.presence_digest(), before);
         assert_eq!(e.layer_count(), 3);
         let top = e.layer(0).unwrap();
         assert!(top.is_image && !top.locked);

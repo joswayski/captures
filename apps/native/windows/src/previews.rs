@@ -45,8 +45,8 @@
 //!
 //! While an editor shows a card's capture, its Edit control is shipping's
 //! "In editor" pill with the accent card ring
-//! (`preview_chrome::EditorPresence`, polled from `editor::ids` and
-//! `recording::ids`); once the
+//! (`preview_chrome::EditorPresence`, read from `editor::ids` and
+//! `recording::ids` whenever an editor reports a change); once the
 //! editor closes the pill shrinks back and the Edit icon lingers for 3 s.
 
 use std::cell::{Cell, OnceCell, RefCell};
@@ -74,6 +74,9 @@ use windows::Win32::Graphics::DirectComposition::*;
 use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint, ValidateRect,
 };
+use windows::Win32::System::DataExchange::{
+    AddClipboardFormatListener, RemoveClipboardFormatListener,
+};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Accessibility::{UiaReturnRawElementProvider, UiaRootObjectId};
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
@@ -95,10 +98,15 @@ use captures_app::tray_notice::LogicalRect;
 const WM_MOUSELEAVE: u32 = 0x02A3;
 /// Polls the pointer while empty areas let clicks through.
 const POLL_TIMER: usize = 8;
-/// Checks which captures open editors show, for the "In editor" pills, and
-/// ends their leave and linger (editors do not notify the stack).
+/// Ends the cards' "In editor" leave and linger when due, and retries a
+/// clipboard check the resident app could not answer. Editors report what
+/// they show ([`sync_presence`]) and the clipboard its changes
+/// (`WM_CLIPBOARDUPDATE`), so nothing polls while cards rest.
 const PRESENCE_TIMER: usize = 9;
-const PRESENCE_INTERVAL_MS: u32 = 250;
+/// How soon a check the stack or the resident app was too busy for retries.
+const CLIPBOARD_RETRY_MS: u32 = 250;
+/// Posted by [`sync_presence`].
+const WM_APP_PRESENCE: u32 = WM_APP + 34;
 /// Posted when a worker finished a Save or Delete.
 const WM_APP_PREVIEW_DONE: u32 = WM_APP + 31;
 /// A card's file is ready: run the drag loop outside the borrow.
@@ -1007,13 +1015,28 @@ impl Stack {
                 .presence
                 .set_active(open.contains(&card.entry.id), now, reduced);
         }
+        self.sync_just_opened();
+        changed
+    }
+
+    /// Forget the Edit control a click opened its editor from once the
+    /// pointer and focus have left it, so hovering it again reads "Show in
+    /// editor".
+    fn sync_just_opened(&mut self) {
         if let Some(id) = &self.just_opened {
             let on = |hit: Option<Hit>| matches!(hit, Some(Hit::Edit(i)) if self.cards.get(i).is_some_and(|c| &c.entry.id == id));
             if !on(self.hot) && !on(self.focus) {
                 self.just_opened = None;
             }
         }
-        changed
+    }
+
+    /// Milliseconds until a card's "In editor" leave or linger ends.
+    fn next_presence_change(&self, now: f64) -> Option<f64> {
+        self.cards
+            .iter()
+            .filter_map(|card| card.presence.next_change_in_ms(now, self.reduced))
+            .reduce(f64::min)
     }
 
     /// How far a card's Edit control has grown into the "In editor" pill (0
@@ -4410,8 +4433,10 @@ pub fn ids() -> Vec<String> {
 pub fn close() {
     let previews = PREVIEWS.with(|p| p.try_borrow_mut().ok()?.take());
     if let Some(previews) = previews {
+        PRESENCE_WINDOW.set(0);
         unsafe {
             let _ = UiaReturnRawElementProvider(previews.hwnd, WPARAM(0), LPARAM(0), None);
+            let _ = RemoveClipboardFormatListener(previews.hwnd);
             crate::drag::revoke_target(previews.hwnd);
             let _ = DestroyWindow(previews.hwnd);
         }
@@ -4484,21 +4509,12 @@ pub fn show(
         let g = previews.g.clone();
         previews.stack.reduced = crate::appearance::reduced_motion();
         previews.stack.push(&g, entry.clone(), image.as_ref());
-        previews.stack.sync_presence(&open_editor_ids(), now_ms());
+        previews.sync_presence();
         if previews.stack.carried.is_none() && previews.reorder_press.take().is_some() {
             let _ = unsafe { ReleaseCapture() };
         }
         previews.prepare_card_drag(entry.id.clone(), image);
         previews.prune_prepared();
-        // Follows editors only while a card shows; `sync_presence` stops it.
-        unsafe {
-            SetTimer(
-                Some(previews.hwnd),
-                PRESENCE_TIMER,
-                PRESENCE_INTERVAL_MS,
-                None,
-            )
-        };
         if clipboard {
             previews.set_clipboard(&entry.id);
         }
@@ -4520,18 +4536,23 @@ fn open_editor_ids() -> Vec<String> {
     ids
 }
 
-/// Immediately refresh "In editor" presence from open editors when the stack is
-/// not already mutably borrowed (e.g., when a recording editor opens or closes).
+/// An editor opened, closed or changed which captures it shows: refresh the
+/// cards' "In editor" pills once the caller returns. Editors call this with
+/// their windows borrowed, when `editor::ids` and `recording::ids` read
+/// nothing, so the stack reads them from its own message.
 pub fn sync_presence() {
-    let before = panel_uia::watch(panel_uia::Window::Previews);
-    PREVIEWS.with(|p| {
-        if let Ok(mut p) = p.try_borrow_mut()
-            && let Some(previews) = p.as_mut()
-        {
-            previews.sync_presence();
+    let hwnd = PRESENCE_WINDOW.get();
+    if hwnd != 0 {
+        unsafe {
+            let _ = PostMessageW(Some(HWND(hwnd as _)), WM_APP_PRESENCE, WPARAM(0), LPARAM(0));
         }
-    });
-    panel_uia::raise(panel_uia::Window::Previews, before);
+    }
+}
+
+thread_local! {
+    /// The stack's window while it exists, for [`sync_presence`] to post to
+    /// whether or not the stack is borrowed.
+    static PRESENCE_WINDOW: Cell<isize> = const { Cell::new(0) };
 }
 
 /// The stack's parts for UI Automation, while it exists.
@@ -4683,6 +4704,9 @@ impl Previews {
         let g = Gfx::shared(&tokens)?;
         let hwnd = unsafe { window()? };
         crate::drag::register_target(hwnd, drag_over);
+        // Another app's copy ends "Copied to clipboard".
+        let _ = unsafe { AddClipboardFormatListener(hwnd) };
+        PRESENCE_WINDOW.set(hwnd.0 as isize);
         let (sender, results) = channel();
         Ok(Self {
             hwnd,
@@ -4857,6 +4881,7 @@ impl Previews {
         };
         self.stack.sync_cues();
         self.stack.sync_focus();
+        self.stack.sync_just_opened();
         self.stack.sync_hover(now_ms());
         self.stack.sync_minimize(now_ms());
         self.stack.sync_tips(&self.tokens, crate::tooltip::now_ms());
@@ -4963,7 +4988,7 @@ impl Previews {
                         if !self.stack.cards[index].presence.phase().present() {
                             self.stack.just_opened = Some(id.clone());
                         }
-                        self.stack.sync_presence(&open_editor_ids(), now_ms());
+                        self.sync_presence();
                         self.animate();
                     }
                     Err(error) => self.stack.cards[index].error = Some(error.message()),
@@ -5089,27 +5114,39 @@ impl Previews {
     }
 
     /// Follow the open editors: a card's pill grows when one shows it and
-    /// shrinks, then lingers as the Edit icon, when it closes.
+    /// shrinks, then lingers as the Edit icon, when it closes. Runs when an
+    /// editor reports a change, the clipboard changes, or a leave, linger or
+    /// clipboard retry falls due.
     fn sync_presence(&mut self) {
+        unsafe {
+            let _ = KillTimer(Some(self.hwnd), PRESENCE_TIMER);
+        }
         if self.stack.cards.is_empty() {
-            // The hidden stack would otherwise wake the app 4 times a second
-            // for the rest of the session; the next card restarts it.
-            unsafe {
-                let _ = KillTimer(Some(self.hwnd), PRESENCE_TIMER);
-            }
             return;
         }
         self.stack.reduced = crate::appearance::reduced_motion();
-        let mut changed = self.stack.sync_presence(&open_editor_ids(), now_ms());
+        let now = now_ms();
+        let mut changed = self.stack.sync_presence(&open_editor_ids(), now);
         // Another app replaced the copied capture: drop "Copied to
         // clipboard" and bring Copy back.
-        if self.stack.cards.iter().any(|card| card.clipboard)
-            && crate::live::owns_clipboard() == Some(false)
-        {
+        let copied = self.stack.cards.iter().any(|card| card.clipboard);
+        let owned = copied.then(crate::live::owns_clipboard).flatten();
+        if owned == Some(false) {
             for card in &mut self.stack.cards {
                 card.clipboard = false;
             }
             changed = true;
+        }
+        // Wake once the next leave or linger ends; ask the clipboard again
+        // shortly when the resident app was busy.
+        let retry =
+            (copied && owned.is_none() && crate::live::resident()).then_some(CLIPBOARD_RETRY_MS);
+        let due = self
+            .stack
+            .next_presence_change(now)
+            .map(|ms| ms.ceil() as u32 + 1);
+        if let Some(ms) = due.into_iter().chain(retry).min() {
+            unsafe { SetTimer(Some(self.hwnd), PRESENCE_TIMER, ms, None) };
         }
         if changed {
             let _ = self.render();
@@ -5736,6 +5773,7 @@ impl Previews {
             WM_APP_PREVIEW_FRAME => self.motion_tick(),
             WM_TIMER if _wp.0 == POLL_TIMER => self.poll(),
             WM_TIMER if _wp.0 == PRESENCE_TIMER => self.sync_presence(),
+            WM_APP_PRESENCE | WM_CLIPBOARDUPDATE => self.sync_presence(),
             _ => return None,
         }
         Some(LRESULT(0))
@@ -5970,6 +6008,10 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
     });
     if handled.is_some() {
         panel_uia::raise(panel_uia::Window::Previews, before);
+    } else if matches!(msg, WM_APP_PRESENCE | WM_CLIPBOARDUPDATE) {
+        // The stack was busy: check again shortly rather than miss it.
+        unsafe { SetTimer(Some(hwnd), PRESENCE_TIMER, CLIPBOARD_RETRY_MS, None) };
+        return LRESULT(0);
     }
     handled.unwrap_or_else(|| unsafe { DefWindowProcW(hwnd, msg, wp, lp) })
 }
