@@ -194,9 +194,12 @@ fn run_pipewire_loop(
         fn finish(mut self) -> XcapRecordingResult<()> {
             self.stop.store(true, Ordering::Release);
             match self.thread.take() {
-                Some(thread) => thread.join().map_err(|_| {
-                    XcapRecordingError::Audio("desktop audio writer thread panicked".to_owned())
-                })?,
+                Some(thread) => {
+                    thread.thread().unpark();
+                    thread.join().map_err(|_| {
+                        XcapRecordingError::Audio("desktop audio writer thread panicked".to_owned())
+                    })?
+                }
                 None => Ok(()),
             }
         }
@@ -205,6 +208,7 @@ fn run_pipewire_loop(
         fn drop(&mut self) {
             self.stop.store(true, Ordering::Release);
             if let Some(thread) = self.thread.take() {
+                thread.thread().unpark();
                 let _ = thread.join();
             }
         }
@@ -338,7 +342,8 @@ fn run_wav_writer(
             }
             last_checkpoint = Instant::now();
         }
-        thread::sleep(AUDIO_DRAIN_INTERVAL);
+        // Stopping unparks this thread, so it never waits out the interval.
+        thread::park_timeout(AUDIO_DRAIN_INTERVAL);
     }
     drain_pipewire_samples(
         &mut consumer,

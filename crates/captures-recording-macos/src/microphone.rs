@@ -23,7 +23,9 @@ use ringbuf::{
 use crate::{MacRecordingError, MacRecordingResult, native};
 
 const AUDIO_READY_TIMEOUT: Duration = Duration::from_secs(5);
-const AUDIO_DRAIN_INTERVAL: Duration = Duration::from_millis(20);
+// The ring holds at least 2 s of samples, so draining it ten times a second
+// keeps over 90% headroom without waking the writer 50 times a second.
+const AUDIO_DRAIN_INTERVAL: Duration = Duration::from_millis(100);
 const AUDIO_WRITER_BUFFER_BYTES: usize = 64 * 1024;
 
 type Writer = hound::WavWriter<BufWriter<File>>;

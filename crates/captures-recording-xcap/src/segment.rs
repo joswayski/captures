@@ -38,6 +38,10 @@ type DirectRecorder = crate::x11_recorder::LinuxRecorder;
 
 const FIRST_FRAME_TIMEOUT: Duration = Duration::from_secs(3);
 const CONTROL_POLL_INTERVAL: Duration = Duration::from_millis(10);
+/// How often the frame receiver checks for a stop while no frame arrives
+/// (Windows Graphics Capture sends none while the screen is still). Frames
+/// still wake it at once; a disconnected source ends it at once.
+const RECEIVER_POLL_INTERVAL: Duration = Duration::from_millis(50);
 /// After a Region selection, how long to wait for a frame without the selector.
 #[cfg(target_os = "linux")]
 const POST_SELECTION_FRAME_WAIT: Duration = Duration::from_millis(200);
@@ -649,6 +653,7 @@ impl XcapRecordingSegment {
                 Err(error) => {
                     let _ = recorder.stop();
                     stop_requested.store(true, Ordering::Release);
+                    encoder_worker.thread().unpark();
                     if let Some(worker) = capture_worker {
                         let _ = worker.join();
                     }
@@ -668,6 +673,7 @@ impl XcapRecordingSegment {
                 Err(error) => {
                     let _ = recorder.stop();
                     stop_requested.store(true, Ordering::Release);
+                    encoder_worker.thread().unpark();
                     if let Some(worker) = capture_worker {
                         let _ = worker.join();
                     }
@@ -703,6 +709,7 @@ impl XcapRecordingSegment {
 
     pub fn stop(mut self) -> XcapRecordingResult<RecordingSegmentInfo> {
         self.stop_requested.store(true, Ordering::Release);
+        self.wake_encoder();
         let recorder_result = self.recorder.take().map(CaptureRecorder::stop).transpose();
         let system_audio_result = self.system_audio.take().map(AudioSegment::stop).transpose();
         let microphone_result = self.microphone.take().map(AudioSegment::stop).transpose();
@@ -741,6 +748,7 @@ impl XcapRecordingSegment {
 
     fn abort(&mut self) {
         self.stop_requested.store(true, Ordering::Release);
+        self.wake_encoder();
         if let Some(recorder) = self.recorder.take() {
             let _ = recorder.stop();
         }
@@ -800,6 +808,13 @@ impl XcapRecordingSegment {
             .map_err(|_| XcapRecordingError::Worker("frame receiver worker panicked".to_owned()))
     }
 
+    /// The encoder parks between frames; wake it to see `stop_requested`.
+    fn wake_encoder(&self) {
+        if let Some(worker) = &self.encoder_worker {
+            worker.thread().unpark();
+        }
+    }
+
     fn join_encoder_worker(&mut self) -> XcapRecordingResult<WorkerOutcome> {
         self.encoder_worker
             .take()
@@ -825,7 +840,7 @@ fn receive_frames(
     source_matches_frame_rate: bool,
 ) {
     while !stop_requested.load(Ordering::Acquire) {
-        match receiver.recv_timeout(CONTROL_POLL_INTERVAL) {
+        match receiver.recv_timeout(RECEIVER_POLL_INTERVAL) {
             Ok(frame) => match frame_image(frame) {
                 Ok(image) => {
                     // A frame the encoder never took is lost only when the source
@@ -895,7 +910,8 @@ fn record_frames(
     while !stop_requested.load(Ordering::Acquire) {
         let now = Instant::now();
         if now < next_frame_at {
-            thread::sleep((next_frame_at - now).min(CONTROL_POLL_INTERVAL));
+            // Stopping unparks this thread; a spurious wake loops back here.
+            thread::park_timeout(next_frame_at - now);
             continue;
         }
 

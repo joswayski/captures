@@ -29,7 +29,9 @@ use crate::system_audio_linux::PipeWireSystemAudioSegment;
 
 const DEVICE_ID_PREFIX: &str = "microphone:";
 const AUDIO_READY_TIMEOUT: Duration = Duration::from_secs(5);
-pub(crate) const AUDIO_DRAIN_INTERVAL: Duration = Duration::from_millis(20);
+// The ring holds at least 2 s of samples, so draining it ten times a second
+// keeps over 90% headroom without waking the writer 50 times a second.
+pub(crate) const AUDIO_DRAIN_INTERVAL: Duration = Duration::from_millis(100);
 pub(crate) const AUDIO_WRITER_BUFFER_BYTES: usize = 64 * 1024;
 
 type Writer = hound::WavWriter<BufWriter<File>>;
