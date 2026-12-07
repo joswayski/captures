@@ -8,7 +8,7 @@ use std::{
     io::{Cursor, Read},
     path::{Path, PathBuf},
     sync::{
-        Arc,
+        Arc, Weak,
         atomic::{AtomicU32, Ordering},
     },
     time::{Duration, Instant},
@@ -546,6 +546,8 @@ struct GesturePreview {
     /// Latest preview frame; reused in-place via `Arc::try_unwrap` across
     /// frames once the host drops its strong reference.
     pixels: Arc<RgbaImage>,
+    /// The frame before `pixels`, for hosts that keep showing `pixels`.
+    spare: Option<SpareFrame>,
     /// Canvas-clamped pixel footprint of the active element in `pixels`, so
     /// the next frame only repaints `union(last_rect, next_rect)`.
     last_rect: Option<(u32, u32, u32, u32)>,
@@ -590,6 +592,8 @@ struct BrushStroke {
     document: Document,
     source: String,
     frame: Option<DrawingPreview>,
+    /// The frame before `frame`, for hosts that keep showing `frame`.
+    spare: Option<SpareFrame>,
     /// True when `frame` is bit-identical to `prepare_frame(&document)` (either
     /// from a full render or from exact integer 1:1 region patches).
     frame_exact: bool,
@@ -827,6 +831,55 @@ fn is_exact_region_image(document: &Document, index: usize) -> bool {
         && image.height == image.natural_height
 }
 
+/// A preview frame a host no longer shows, kept to paint a later preview
+/// into instead of allocating (and faulting in) a whole new frame.
+struct SpareFrame {
+    pixels: Arc<RgbaImage>,
+    /// The preview painted after `pixels`, which equals `pixels` outside
+    /// `changed` (`(x, y, width, height)`).
+    next: Weak<RgbaImage>,
+    changed: (u32, u32, u32, u32),
+}
+
+/// An owned copy of `shown` to paint the next preview into. A host that
+/// still shows `shown` keeps it shared (AppKit and GTK do until the next
+/// preview replaces it), so rather than clone it on every pointer move this
+/// reuses the frame before it once the host has let it go, copying in only
+/// what `shown` changed. Returns `shown` when it stayed shared, to be the
+/// spare for the preview after this one.
+fn preview_buffer(
+    shown: Arc<RgbaImage>,
+    spare: Option<SpareFrame>,
+) -> (RgbaImage, Option<Arc<RgbaImage>>) {
+    let shown = match Arc::try_unwrap(shown) {
+        Ok(owned) => return (owned, None),
+        Err(shown) => shown,
+    };
+    let reused = spare
+        .filter(|spare| {
+            Weak::as_ptr(&spare.next) == Arc::as_ptr(&shown)
+                && spare.pixels.dimensions() == shown.dimensions()
+        })
+        .and_then(|spare| {
+            Arc::try_unwrap(spare.pixels)
+                .ok()
+                .map(|pixels| (pixels, spare.changed))
+        });
+    let pixels = match reused {
+        Some((mut pixels, (x, y, width, height))) => {
+            let row = width as usize * 4;
+            for line in y..y + height {
+                let start = (line as usize * shown.width() as usize + x as usize) * 4;
+                pixels.as_mut()[start..start + row]
+                    .copy_from_slice(&shown.as_raw()[start..start + row]);
+            }
+            pixels
+        }
+        None => (*shown).clone(),
+    };
+    (pixels, Some(shown))
+}
+
 fn render_frame_region(
     document: &Document,
     index: usize,
@@ -834,6 +887,7 @@ fn render_frame_region(
     mut fonts: Option<&mut SessionFonts>,
     previous: Arc<RgbaImage>,
     damage: (u32, u32, u32, u32),
+    spare: &mut Option<SpareFrame>,
 ) -> Result<Option<PastedRegion>, String> {
     let (width, height) = previous.dimensions();
     if document.width != f64::from(width) || document.height != f64::from(height) {
@@ -956,16 +1010,20 @@ fn render_frame_region(
     let rendered = render_frame(&sub, render_assets, fonts)?;
     // Always a new allocation, so a host's `Weak` to `previous` never
     // matches the changed frame.
-    let mut pixels = Arc::try_unwrap(previous).unwrap_or_else(|shared| (*shared).clone());
+    let (mut pixels, shown) = preview_buffer(previous, spare.take());
     let row = (right - left) as usize * 4;
     for (y, from) in (top..bottom).zip(rendered.as_raw().chunks_exact(row)) {
         let to = (y as usize * width as usize + left as usize) * 4;
         pixels.as_mut()[to..to + row].copy_from_slice(from);
     }
-    Ok(Some((
-        Arc::new(pixels),
-        (left, top, right - left, bottom - top),
-    )))
+    let pixels = Arc::new(pixels);
+    let changed = (left, top, right - left, bottom - top);
+    *spare = shown.map(|shown| SpareFrame {
+        pixels: shown,
+        next: Arc::downgrade(&pixels),
+        changed,
+    });
+    Ok(Some((pixels, changed)))
 }
 
 /// A generous bound of everything `element` can paint, with its stroke,
@@ -1771,6 +1829,7 @@ impl EditorSession {
                             self.fonts.as_mut(),
                             pixels,
                             damage,
+                            &mut stroke.spare,
                         )? {
                             Some((pixels, _)) => DrawingPreview {
                                 pixels,
@@ -1940,6 +1999,7 @@ impl EditorSession {
                     document,
                     source,
                     frame: None,
+                    spare: None,
                     frame_exact: true,
                 }
             }
@@ -1997,6 +2057,7 @@ impl EditorSession {
                     self.fonts.as_mut(),
                     pixels,
                     damage,
+                    &mut stroke.spare,
                 )? {
                     Some((pixels, rect)) => (
                         DrawingPreview {
@@ -2477,8 +2538,14 @@ impl EditorSession {
             .gesture_preview
             .take()
             .filter(|cache| cache.base == *current && cache.layer_index == layer_index);
-        let (below, working, prev_rect, is_first) = match retained {
-            Some(cache) => (cache.below, cache.pixels, cache.last_rect, false),
+        let (below, working, prev_rect, mut spare, is_first) = match retained {
+            Some(cache) => (
+                cache.below,
+                cache.pixels,
+                cache.last_rect,
+                cache.spare,
+                false,
+            ),
             None => {
                 // Continuing from the layers below is exact only when the
                 // whole render paints layer by layer onto an opaque
@@ -2528,7 +2595,7 @@ impl EditorSession {
                 if below.dimensions() != (canvas_w, canvas_h) {
                     return Ok(None);
                 }
-                (below, self.frame.pixels.clone(), old_rect, true)
+                (below, self.frame.pixels.clone(), old_rect, None, true)
             }
         };
 
@@ -2616,13 +2683,14 @@ impl EditorSession {
                     None
                 };
                 let since = Arc::downgrade(&working);
-                let mut pixels = if is_first {
+                let (mut pixels, shown) = if is_first {
                     // The committed frame stays as it is.
-                    (*if overlapped { &below } else { &working })
+                    let pixels = (*if overlapped { &below } else { &working })
                         .as_ref()
-                        .clone()
+                        .clone();
+                    (pixels, None)
                 } else {
-                    Arc::try_unwrap(working).unwrap_or_else(|shared| (*shared).clone())
+                    preview_buffer(working, spare.take())
                 };
                 if overlapped {
                     if !is_first {
@@ -2638,14 +2706,19 @@ impl EditorSession {
                             .copy_from_slice(&below.as_raw()[start..start + row_bytes]);
                     }
                 }
-                let pixels = crate::editor_render::paint_elements_over(
+                let pixels = Arc::new(crate::editor_render::paint_elements_over(
                     painted,
                     pixels,
                     &self.assets,
                     text_ctx,
-                )?;
+                )?);
+                spare = shown.map(|shown| SpareFrame {
+                    pixels: shown,
+                    next: Arc::downgrade(&pixels),
+                    changed: (dx, dy, dw, dh),
+                });
                 (
-                    Arc::new(pixels),
+                    pixels,
                     Some(PreviewDamage {
                         since,
                         rect: (dx, dy, dw, dh),
@@ -2659,6 +2732,7 @@ impl EditorSession {
             layer_index,
             below,
             pixels: next_pixels.clone(),
+            spare,
             last_rect: new_rect,
             last_document: document.clone(),
             last_text_bounds: text_bounds.clone(),

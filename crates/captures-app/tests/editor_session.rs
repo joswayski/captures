@@ -6056,8 +6056,12 @@ fn incremental_brush_previews_equal_full_renders() {
         let mut fresh = open();
         decorate(&mut fresh, placement);
         for mode in ["erase", "restore"] {
+            // Hold each preview until the next one replaces it, as AppKit
+            // and GTK do, so previews paint into earlier, released frames.
+            let mut shown = None;
             for n in 1..=stroke.len() {
-                let incremental = editor.preview_drawing(brush(&stroke[..n], mode)).unwrap();
+                let incremental =
+                    &**shown.insert(editor.preview_drawing(brush(&stroke[..n], mode)).unwrap());
                 // Every preview extends the retained stroke; full renders
                 // to compare with are slow, so check every third and the last.
                 if n % 3 != 0 && n != stroke.len() {
@@ -6214,9 +6218,11 @@ fn incremental_gesture_previews_match_full_render_pixel_for_pixel() {
     let rect_id = editor.snapshot().document.elements[1].base().id.clone();
     let arrow_id = editor.snapshot().document.elements[2].base().id.clone();
     let text_id = editor.snapshot().document.elements[3].base().id.clone();
+    let ellipse_id = editor.snapshot().document.elements[4].base().id.clone();
     let ref_rect_id = reference.snapshot().document.elements[1].base().id.clone();
     let ref_arrow_id = reference.snapshot().document.elements[2].base().id.clone();
     let ref_text_id = reference.snapshot().document.elements[3].base().id.clone();
+    let ref_ellipse_id = reference.snapshot().document.elements[4].base().id.clone();
 
     // 1. Multi-step DragMove of the shadowed text layer (underneath the top
     //    ellipse!) across the canvas and past the right edge, then back.
@@ -6272,6 +6278,38 @@ fn incremental_gesture_previews_match_full_render_pixel_for_pixel() {
         "committing an identical DragMove should adopt cached preview pixels"
     );
     assert_eq!(*editor.pixels(), *reference.pixels());
+
+    // A DragMove of the top layer paints in place. Holding each preview
+    // until the next replaces it, as AppKit and GTK do, makes later previews
+    // paint into earlier frames the session gets back.
+    let mut shown = None;
+    for (step, (dx, dy)) in [
+        (-60., -40.),
+        (-150., 20.),
+        (-90., 70.),
+        (40., -90.),
+        (-20., 10.),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let preview = shown.insert(
+            editor
+                .preview_drawing_with_geometry(make_move(&ellipse_id, dx, dy))
+                .unwrap(),
+        );
+        assert!(preview.damage.is_some());
+        reference
+            .execute(make_move(&ref_ellipse_id, dx, dy))
+            .unwrap();
+        assert_eq!(
+            *preview.pixels,
+            *reference.pixels(),
+            "top-layer DragMove step {step} differs"
+        );
+        reference.execute(Request::Undo).unwrap();
+    }
+    drop(shown);
 
     // 2. Rotate + Resize previews on the shadowed rectangle.
     let rect_edits = [
