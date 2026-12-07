@@ -562,7 +562,11 @@ enum Job {
         options: ExportOptions,
         mode: CaptureMode,
     },
-    Copy,
+    /// Encode the image to copy; `dib` also builds `CF_DIB` up front, when
+    /// no resident app can render it on paste.
+    Copy {
+        dib: bool,
+    },
     Autosave,
     /// Closing: write the draft, then report `Outcome::Flushed`.
     Flush,
@@ -603,7 +607,7 @@ enum Outcome {
     Presented(Box<Presented>),
     Preview(std::result::Result<Previewed, String>),
     Saved(std::result::Result<(SavePlan, SavedExport), String>),
-    Copied(std::result::Result<(Vec<u8>, Vec<u8>), String>),
+    Copied(std::result::Result<(Vec<u8>, Option<Vec<u8>>), String>),
     Failed(String),
     /// `Job::Autosave` wrote the draft to disk.
     DraftSaved,
@@ -1452,11 +1456,11 @@ fn spawn_worker(
                         });
                         continue;
                     }
-                    Job::Copy => {
+                    Job::Copy { dib: with_dib } => {
                         let pixels = session.pixels();
                         Outcome::Copied(
                             captures_history::encode_png(&pixels)
-                                .map(|png| (png, dib(&pixels)))
+                                .map(|png| (png, with_dib.then(|| dib(&pixels))))
                                 .map_err(|error| error.to_string()),
                         )
                     }
@@ -2588,7 +2592,9 @@ impl Editor {
                 }
             }
             Target::Copy => {
-                let _ = self.jobs.send(Job::Copy);
+                let _ = self.jobs.send(Job::Copy {
+                    dib: !crate::live::can_defer_copy(),
+                });
             }
             Target::SaveAsNew => {
                 let on = !self.pressed(Target::SaveAsNew).unwrap_or(false);
@@ -2916,12 +2922,12 @@ impl Editor {
                     Err(error) => self.set_notice(Some((error, true))),
                 }
             }
-            Outcome::Copied(result) => match result.and_then(|(png, dib)| {
-                set_clipboard(self.hwnd, &png, &dib).map_err(|e| e.message().to_string())
-            }) {
-                Ok(()) => self.set_notice(Some(("Copied image".into(), false))),
-                Err(error) => self.set_notice(Some((format!("Couldn’t copy: {error}"), true))),
-            },
+            Outcome::Copied(result) => {
+                match result.and_then(|(png, dib)| copy(self.hwnd, png, dib)) {
+                    Ok(()) => self.set_notice(Some(("Copied image".into(), false))),
+                    Err(error) => self.set_notice(Some((format!("Couldn’t copy: {error}"), true))),
+                }
+            }
             Outcome::DraftSaved => {
                 crate::previews::refresh_drag(&self.artifact_id);
                 return;
@@ -7090,8 +7096,23 @@ fn hex_color(value: &str) -> D2D1_COLOR_F {
     }
 }
 
+/// Copy an encoded image. Without `dib`, the resident app's clipboard window
+/// offers it and renders `PNG` and `CF_DIB` only when an app pastes, so a 4K
+/// copy no longer holds a 33 MB DIB in this process until another app takes
+/// the clipboard; with `dib` (no resident app), both go on the clipboard now.
+pub(crate) fn copy(
+    hwnd: HWND,
+    png: Vec<u8>,
+    dib: Option<Vec<u8>>,
+) -> std::result::Result<(), String> {
+    match dib {
+        Some(dib) => set_clipboard(hwnd, &png, &dib).map_err(|e| e.message().to_string()),
+        None => crate::live::copy_png_bytes(png),
+    }
+}
+
 /// Put the image on the clipboard as `PNG` and `CF_DIB`.
-pub(crate) fn set_clipboard(hwnd: HWND, png: &[u8], dib: &[u8]) -> Result<()> {
+fn set_clipboard(hwnd: HWND, png: &[u8], dib: &[u8]) -> Result<()> {
     use windows::Win32::System::DataExchange::*;
     use windows::Win32::System::Memory::*;
     const CF_DIB: u32 = 8;

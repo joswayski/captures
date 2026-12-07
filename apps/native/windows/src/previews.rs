@@ -4399,6 +4399,9 @@ struct Previews {
     dragging: Option<String>,
     /// The prepared file, waiting for the drag loop outside the borrow.
     drag_ready: Option<Arc<crate::drag::Payload>>,
+    /// `live::copies()` when a card's capture was copied, so a later copy
+    /// from an editor or History ends its "Copied to clipboard".
+    copy: u64,
 }
 
 #[derive(Clone, Copy)]
@@ -4748,10 +4751,12 @@ impl Previews {
             reorder_press: None,
             dragging: None,
             drag_ready: None,
+            copy: 0,
         })
     }
 
     fn set_clipboard(&mut self, id: &str) {
+        self.copy = crate::live::copies();
         for card in &mut self.stack.cards {
             card.clipboard = card.entry.id == id;
         }
@@ -5127,10 +5132,12 @@ impl Previews {
         self.stack.reduced = crate::appearance::reduced_motion();
         let now = now_ms();
         let mut changed = self.stack.sync_presence(&open_editor_ids(), now);
-        // Another app replaced the copied capture: drop "Copied to
-        // clipboard" and bring Copy back.
+        // Another copy, here or in another app, replaced the copied
+        // capture: drop "Copied to clipboard" and bring Copy back.
         let copied = self.stack.cards.iter().any(|card| card.clipboard);
-        let owned = copied.then(crate::live::owns_clipboard).flatten();
+        let owned = copied
+            .then(|| crate::live::owns_clipboard(self.copy))
+            .flatten();
         if owned == Some(false) {
             for card in &mut self.stack.cards {
                 card.clipboard = false;

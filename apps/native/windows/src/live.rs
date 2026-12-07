@@ -26,10 +26,10 @@ use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DestroyWindow, EnumThreadWindows, GetClassNameW, HWND_MESSAGE, MB_ICONERROR,
-    MB_OK, MSG, MessageBoxW, PostMessageW, PostQuitMessage, PostThreadMessageW, RegisterClassW,
-    SW_SHOWNORMAL, SendMessageW, SetForegroundWindow, ShowWindow, WINDOW_EX_STYLE, WINDOW_STYLE,
-    WM_APP, WM_CLOSE, WM_SETTINGCHANGE, WNDCLASSW,
+    CreateWindowExW, EnumThreadWindows, GetClassNameW, HWND_MESSAGE, MB_ICONERROR, MB_OK, MSG,
+    MessageBoxW, PostMessageW, PostQuitMessage, PostThreadMessageW, RegisterClassW, SW_SHOWNORMAL,
+    SendMessageW, SetForegroundWindow, ShowWindow, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_CLOSE,
+    WM_SETTINGCHANGE, WNDCLASSW,
 };
 use windows::core::{BOOL, HSTRING, w};
 
@@ -119,8 +119,8 @@ thread_local! {
     /// the GTK and wgpu hosts. Kept outside `RESIDENT` so Feedback can read
     /// it from any window borrow.
     static CRASH: RefCell<Option<Arc<captures_app::crash::Session>>> = const { RefCell::new(None) };
-    /// The PNG behind this app's clipboard formats while it owns the clipboard.
-    static CLIPBOARD_PNG: RefCell<Option<Vec<u8>>> = const { RefCell::new(None) };
+    /// How many copies `copy_png_bytes` offered, to tell them apart.
+    static COPIES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 /// The live app's crash diagnostics, for Send Feedback's review card.
@@ -258,30 +258,7 @@ pub fn start(options: &Options, instance: Instance) {
             settings_modified: modified(options),
             settings_checked: Instant::now(),
             thread,
-            clipboard: unsafe {
-                let instance = GetModuleHandleW(None).ok().map(Into::into);
-                RegisterClassW(&WNDCLASSW {
-                    lpfnWndProc: Some(clipboard_proc),
-                    hInstance: instance.unwrap_or_default(),
-                    lpszClassName: w!("CapturesClipboard"),
-                    ..Default::default()
-                });
-                CreateWindowExW(
-                    WINDOW_EX_STYLE(0),
-                    w!("CapturesClipboard"),
-                    None,
-                    WINDOW_STYLE(0),
-                    0,
-                    0,
-                    0,
-                    0,
-                    Some(HWND_MESSAGE),
-                    None,
-                    instance,
-                    None,
-                )
-            }
-            .ok(),
+            clipboard: clipboard_window(),
             recovery: None,
         })
     });
@@ -338,8 +315,9 @@ pub fn stop() {
     }
     // Destroying the clipboard owner renders its pending formats
     // (`WM_RENDERALLFORMATS`), so a copied capture still pastes after exit.
+    // Its thread destroys it; sending waits until it has.
     if let Some(owner) = RESIDENT.with(|r| r.borrow().as_ref().and_then(|r| r.clipboard)) {
-        let _ = unsafe { DestroyWindow(owner) };
+        unsafe { SendMessageW(owner, WM_CLOSE, None, None) };
     }
     RESIDENT.with(|r| r.borrow_mut().take());
 }
@@ -1414,6 +1392,56 @@ fn captured(options: &Options, artifact: captures_app::Artifact) {
     crate::previews::show(options, &artifact.entry, &artifact.preview_path, copied);
 }
 
+/// The PNG behind this app's clipboard formats while it owns the clipboard.
+/// The clipboard window's thread renders them from it.
+static CLIPBOARD_PNG: std::sync::Mutex<Option<Arc<Vec<u8>>>> = std::sync::Mutex::new(None);
+
+/// The message-only window that owns the clipboard for [`copy_png`], on a
+/// thread of its own: rendering `CF_DIB` decodes the PNG, 50–75 ms for a 4K
+/// capture, and an app that reads every copy as it happens (WSLg's clipboard
+/// sync, clipboard managers) asks right away, which on the UI thread stalled
+/// whatever was animating there.
+fn clipboard_window() -> Option<HWND> {
+    use windows::Win32::UI::WindowsAndMessaging::{DispatchMessageW, GetMessageW};
+    let (sender, window) = channel();
+    std::thread::Builder::new()
+        .name("clipboard".into())
+        .spawn(move || unsafe {
+            let instance = GetModuleHandleW(None).ok().map(Into::into);
+            RegisterClassW(&WNDCLASSW {
+                lpfnWndProc: Some(clipboard_proc),
+                hInstance: instance.unwrap_or_default(),
+                lpszClassName: w!("CapturesClipboard"),
+                ..Default::default()
+            });
+            let hwnd = CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                w!("CapturesClipboard"),
+                None,
+                WINDOW_STYLE(0),
+                0,
+                0,
+                0,
+                0,
+                Some(HWND_MESSAGE),
+                None,
+                instance,
+                None,
+            )
+            .ok();
+            let _ = sender.send(hwnd.map(|hwnd| hwnd.0 as isize));
+            if hwnd.is_some() {
+                let mut msg = MSG::default();
+                while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
+                    DispatchMessageW(&msg);
+                }
+            }
+        })
+        .ok()?;
+    let hwnd = window.recv().ok().flatten()?;
+    Some(HWND(hwnd as *mut _))
+}
+
 /// Put a PNG on the clipboard as PNG and `CF_DIB`, owned by the resident
 /// app's clipboard window. Both are rendered when an app asks for them
 /// (`WM_RENDERFORMAT`): clipboard data set up front stays allocated in this
@@ -1421,24 +1449,46 @@ fn captured(options: &Options, artifact: captures_app::Artifact) {
 /// was a 32 MB DIB plus the PNG, and decoding the DIB took about 50 ms on
 /// the UI thread before the mini preview showed.
 pub fn copy_png(path: &std::path::Path) -> std::result::Result<(), String> {
+    clipboard_owner().ok_or("The clipboard is unavailable")?;
+    copy_png_bytes(std::fs::read(path).map_err(|e| e.to_string())?)
+}
+
+/// The resident app's clipboard window, which renders [`copy_png`]'s formats.
+fn clipboard_owner() -> Option<HWND> {
+    RESIDENT.with(|r| r.try_borrow().ok()?.as_ref()?.clipboard)
+}
+
+/// Whether [`copy_png_bytes`] can offer a copy (the resident app runs).
+pub fn can_defer_copy() -> bool {
+    clipboard_owner().is_some()
+}
+
+/// [`copy_png`] for an encoded PNG already in memory (an edited image).
+pub fn copy_png_bytes(png: Vec<u8>) -> std::result::Result<(), String> {
     use windows::Win32::System::DataExchange::{
         CloseClipboard, EmptyClipboard, IsClipboardFormatAvailable, OpenClipboard,
         RegisterClipboardFormatW, SetClipboardData,
     };
-    let owner = RESIDENT
-        .with(|r| r.borrow().as_ref().and_then(|r| r.clipboard))
-        .ok_or("The clipboard is unavailable")?;
-    let png = std::fs::read(path).map_err(|e| e.to_string())?;
+    let owner = clipboard_owner().ok_or("The clipboard is unavailable")?;
     image::ImageReader::new(std::io::Cursor::new(&png))
         .with_guessed_format()
         .map_err(|e| e.to_string())?
         .into_dimensions()
         .map_err(|e| e.to_string())?;
     unsafe {
-        OpenClipboard(Some(owner)).map_err(|e| e.message().to_string())?;
+        // An app may still hold the clipboard open while the clipboard
+        // thread renders the last copy for it.
+        let mut tries = 0;
+        while let Err(error) = OpenClipboard(Some(owner)) {
+            tries += 1;
+            if tries == 20 {
+                return Err(error.message().to_string());
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
         let png_format = RegisterClipboardFormatW(w!("PNG"));
         let result = EmptyClipboard().map(|()| {
-            CLIPBOARD_PNG.with(|p| *p.borrow_mut() = Some(png));
+            *CLIPBOARD_PNG.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(png));
             // A delayed format returns a NULL handle even when it is
             // offered, which windows-rs reports as an error, so check that
             // both formats are on the clipboard instead.
@@ -1449,44 +1499,59 @@ pub fn copy_png(path: &std::path::Path) -> std::result::Result<(), String> {
         });
         let _ = CloseClipboard();
         match result {
-            Ok(true) => Ok(()),
+            Ok(true) => {
+                COPIES.set(COPIES.get() + 1);
+                Ok(())
+            }
             Ok(false) => Err("The clipboard did not take the screenshot".into()),
             Err(e) => Err(e.message().to_string()),
         }
     }
 }
 
-/// Whether the clipboard still holds what `copy_png` last offered: another
-/// app's copy, or clearing the clipboard, takes ownership from the resident
-/// clipboard window. `None` while that cannot be checked right now.
-pub fn owns_clipboard() -> Option<bool> {
+/// Whether the clipboard still holds `copy`, a [`copies`] count taken right
+/// after it was offered: another app's copy, or clearing the clipboard,
+/// takes ownership from the resident clipboard window, and an editor or
+/// History copy replaces it. `None` while that cannot be checked right now.
+pub fn owns_clipboard(copy: u64) -> Option<bool> {
     let owner = RESIDENT.with(|r| Some(r.try_borrow().ok()?.as_ref()?.clipboard))?;
     let current = unsafe { windows::Win32::System::DataExchange::GetClipboardOwner() };
-    Some(owner.is_some_and(|owner| current.is_ok_and(|current| current == owner)))
+    Some(
+        COPIES.get() == copy
+            && owner.is_some_and(|owner| current.is_ok_and(|current| current == owner)),
+    )
+}
+
+/// How many copies [`copy_png_bytes`] has offered.
+pub fn copies() -> u64 {
+    COPIES.get()
 }
 
 /// `CF_DIB`, which the `windows` crate leaves to `Win32_System_Ole`.
 const CF_DIB: u32 = 8;
 
-/// One delayed format from the PNG `copy_png` offered. The clipboard is
-/// open, by the app asking or by `WM_RENDERALLFORMATS`.
+/// One delayed format from the PNG `copy_png` offered, on the clipboard
+/// window's thread. The clipboard is open, by the app asking or by
+/// `WM_RENDERALLFORMATS`.
 fn render_clipboard(format: u32) {
     use windows::Win32::Foundation::{GlobalFree, HANDLE};
     use windows::Win32::System::DataExchange::{RegisterClipboardFormatW, SetClipboardData};
     use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
-    let bytes = CLIPBOARD_PNG.with(|p| {
-        let png = p.borrow();
-        let png = png.as_ref()?;
-        if format == CF_DIB {
-            let image = image::load_from_memory(png).ok()?.into_rgba8();
-            Some(crate::editor::dib(&image))
-        } else if format == unsafe { RegisterClipboardFormatW(w!("PNG")) } {
-            Some(png.clone())
-        } else {
-            None
+    let Some(png) = CLIPBOARD_PNG
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+    else {
+        return;
+    };
+    let bytes = if format == CF_DIB {
+        match image::load_from_memory(&png) {
+            Ok(image) => crate::editor::dib(&image.into_rgba8()),
+            Err(_) => return,
         }
-    });
-    let Some(bytes) = bytes else {
+    } else if format == unsafe { RegisterClipboardFormatW(w!("PNG")) } {
+        png.to_vec()
+    } else {
         return;
     };
     unsafe {
@@ -1511,7 +1576,7 @@ unsafe extern "system" fn clipboard_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: L
         CloseClipboard, GetClipboardOwner, OpenClipboard, RegisterClipboardFormatW,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
-        DefWindowProcW, WM_DESTROYCLIPBOARD, WM_RENDERALLFORMATS, WM_RENDERFORMAT,
+        DefWindowProcW, WM_DESTROY, WM_DESTROYCLIPBOARD, WM_RENDERALLFORMATS, WM_RENDERFORMAT,
     };
     match msg {
         WM_RENDERFORMAT => render_clipboard(wp.0 as u32),
@@ -1524,7 +1589,9 @@ unsafe extern "system" fn clipboard_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: L
                 let _ = CloseClipboard();
             }
         },
-        WM_DESTROYCLIPBOARD => CLIPBOARD_PNG.with(|p| *p.borrow_mut() = None),
+        WM_DESTROYCLIPBOARD => *CLIPBOARD_PNG.lock().unwrap_or_else(|e| e.into_inner()) = None,
+        // `stop` closed it: end its thread.
+        WM_DESTROY => unsafe { PostQuitMessage(0) },
         _ => return unsafe { DefWindowProcW(hwnd, msg, wp, lp) },
     }
     LRESULT(0)

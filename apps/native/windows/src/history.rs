@@ -316,8 +316,9 @@ enum Done {
     /// A recovery finished: its draft serial and any warning.
     Recovered(u32, std::result::Result<Option<String>, String>),
     Discarded(u32, std::result::Result<(), String>),
-    /// Copy image read and encoded the capture (PNG and `CF_DIB`).
-    Copied(u32, std::result::Result<(Vec<u8>, Vec<u8>), String>),
+    /// Copy image read the capture's PNG, and built `CF_DIB` when no
+    /// resident app renders it on paste.
+    Copied(u32, std::result::Result<(Vec<u8>, Option<Vec<u8>>), String>),
     /// A thumbnail drag's file and image are ready.
     DragReady(u32, std::result::Result<crate::drag::Payload, String>),
 }
@@ -1279,6 +1280,7 @@ impl History {
             .unwrap_or(0);
         self.events.push(Event::Name(Target::Action(serial, i)));
         let (root, sender, hwnd) = (self.root.clone(), self.sender.clone(), self.hwnd.0 as isize);
+        let dib = !crate::live::can_defer_copy();
         std::thread::spawn(move || {
             let done = match action {
                 // Shipping `save_recording_artifact`: a permanent copy in the
@@ -1320,9 +1322,9 @@ impl History {
                         },
                     )
                 }
-                // The full-size capture as PNG and `CF_DIB`, like the mini
-                // preview's Copy; the UI thread owns the clipboard.
-                CardAction::Copy => Done::Copied(serial, clipboard_image(&root, &id)),
+                // The full-size capture, like the mini preview's Copy; the UI
+                // thread puts it on the clipboard.
+                CardAction::Copy => Done::Copied(serial, clipboard_image(&root, &id, dib)),
                 _ => Done::Shown(
                     serial,
                     match saved {
@@ -1496,8 +1498,8 @@ impl History {
             Done::Discarded(serial, result) => self.recovery_done(serial, result.map(|()| None)),
             Done::Copied(serial, result) => {
                 let copied = result.and_then(|(png, dib)| {
-                    crate::editor::set_clipboard(self.hwnd, &png, &dib)
-                        .map_err(|e| format!("Couldn’t copy the image: {}", e.message()))
+                    crate::editor::copy(self.hwnd, png, dib)
+                        .map_err(|e| format!("Couldn’t copy the image: {e}"))
                 });
                 let error = copied.err();
                 let failed = error.is_some();
@@ -3907,11 +3909,13 @@ fn post(hwnd: isize, msg: u32) {
     }
 }
 
-/// A screenshot's full-size PNG and its `CF_DIB` (off the UI thread).
+/// A screenshot's full-size PNG, with its `CF_DIB` when `dib` (off the UI
+/// thread).
 fn clipboard_image(
     root: &std::path::Path,
     id: &str,
-) -> std::result::Result<(Vec<u8>, Vec<u8>), String> {
+    dib: bool,
+) -> std::result::Result<(Vec<u8>, Option<Vec<u8>>), String> {
     let png = captures_history::entry_directory(root, id)
         .and_then(|dir| {
             Ok(std::fs::read(
@@ -3919,11 +3923,13 @@ fn clipboard_image(
             )?)
         })
         .map_err(|error| format!("Couldn’t copy the image: {error}"))?;
+    if !dib {
+        return Ok((png, None));
+    }
     let image = image::load_from_memory(&png)
         .map_err(|error| format!("Couldn’t copy the image: {error}"))?
         .into_rgba8();
-    let dib = crate::editor::dib(&image);
-    Ok((png, dib))
+    Ok((png, Some(crate::editor::dib(&image))))
 }
 
 /// Entries with whether their media is missing (I/O, off the UI thread).
