@@ -1180,15 +1180,166 @@ pub fn draw_surface(
     bleed_px: f32,
     f: impl FnOnce(&ID2D1DeviceContext) -> Result<()>,
 ) -> Result<()> {
+    draw_surface_part(surface, size, scale, bleed_px, None, f)
+}
+
+/// [`draw_surface`] limited to the pixels in `part`: the closure still paints
+/// the whole surface, clipped to `part`, and the surface keeps its other
+/// pixels. A part that changed alone then matches a whole redraw at a
+/// fraction of the fill and composition cost.
+pub fn draw_surface_part(
+    surface: &IDCompositionSurface,
+    size: (u32, u32),
+    scale: (f32, f32),
+    bleed_px: f32,
+    part: Option<RECT>,
+    f: impl FnOnce(&ID2D1DeviceContext) -> Result<()>,
+) -> Result<()> {
+    let Some(clip) = part_clip(size, part) else {
+        return Ok(());
+    };
     unsafe {
         let mut offset = POINT::default();
-        let dc: ID2D1DeviceContext = surface.BeginDraw(None, &mut offset)?;
+        let dc: ID2D1DeviceContext =
+            surface.BeginDraw(part.map(|_| &clip as *const _), &mut offset)?;
+        // `offset` is where `clip`'s top-left corner lands in the atlas.
+        let origin = ((offset.x - clip.left) as f32, (offset.y - clip.top) as f32);
+        let result = paint_clipped(&dc, origin, clip, scale, bleed_px, f);
+        surface.EndDraw()?;
+        result
+    }
+}
+
+/// `part` inside a surface of `size` pixels (all of it for `None`); `None`
+/// when that is empty.
+fn part_clip(size: (u32, u32), part: Option<RECT>) -> Option<RECT> {
+    let whole = RECT {
+        left: 0,
+        top: 0,
+        right: size.0 as i32,
+        bottom: size.1 as i32,
+    };
+    let clip = part.map_or(whole, |p| RECT {
+        left: p.left.clamp(0, whole.right),
+        top: p.top.clamp(0, whole.bottom),
+        right: p.right.clamp(0, whole.right),
+        bottom: p.bottom.clamp(0, whole.bottom),
+    });
+    (clip.right > clip.left && clip.bottom > clip.top).then_some(clip)
+}
+
+/// A bitmap standing in for a composition surface in tests: it keeps its
+/// pixels between draws like a surface does outside a partial update.
+#[cfg(test)]
+pub struct TestSurface {
+    target: ID2D1Bitmap1,
+    size: (u32, u32),
+}
+
+#[cfg(test)]
+impl TestSurface {
+    fn props(options: D2D1_BITMAP_OPTIONS) -> D2D1_BITMAP_PROPERTIES1 {
+        D2D1_BITMAP_PROPERTIES1 {
+            pixelFormat: D2D1_PIXEL_FORMAT {
+                format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+            },
+            dpiX: 96.,
+            dpiY: 96.,
+            bitmapOptions: options,
+            colorContext: std::mem::ManuallyDrop::new(None),
+        }
+    }
+
+    pub fn new(g: &Gfx, size: (u32, u32)) -> Self {
+        let target = unsafe {
+            g.dc.CreateBitmap(
+                D2D_SIZE_U {
+                    width: size.0,
+                    height: size.1,
+                },
+                None,
+                0,
+                &Self::props(D2D1_BITMAP_OPTIONS_TARGET),
+            )
+            .unwrap()
+        };
+        Self { target, size }
+    }
+
+    /// [`draw_surface_part`] on this bitmap.
+    pub fn draw(
+        &self,
+        g: &Gfx,
+        scale: f32,
+        part: Option<RECT>,
+        f: impl FnOnce(&ID2D1DeviceContext) -> Result<()>,
+    ) {
+        let Some(clip) = part_clip(self.size, part) else {
+            return;
+        };
+        unsafe {
+            g.dc.SetTarget(&self.target);
+            g.dc.BeginDraw();
+            let painted = paint_clipped(&g.dc, (0., 0.), clip, (scale, scale), 0., f);
+            g.dc.EndDraw(None, None).unwrap();
+            g.dc.SetTarget(None);
+            painted.unwrap();
+        }
+    }
+
+    /// The premultiplied BGRA rows, without padding.
+    pub fn pixels(&self, g: &Gfx) -> Vec<u8> {
+        let (w, h) = self.size;
+        unsafe {
+            let read =
+                g.dc.CreateBitmap(
+                    D2D_SIZE_U {
+                        width: w,
+                        height: h,
+                    },
+                    None,
+                    0,
+                    &Self::props(D2D1_BITMAP_OPTIONS_CPU_READ | D2D1_BITMAP_OPTIONS_CANNOT_DRAW),
+                )
+                .unwrap();
+            read.CopyFromBitmap(None, &self.target, None).unwrap();
+            let mapped = read.Map(D2D1_MAP_OPTIONS_READ).unwrap();
+            let mut out = Vec::with_capacity((w * h * 4) as usize);
+            for row in 0..h as usize {
+                let start = mapped.bits.add(row * mapped.pitch as usize);
+                out.extend_from_slice(std::slice::from_raw_parts(start, w as usize * 4));
+            }
+            read.Unmap().unwrap();
+            out
+        }
+    }
+}
+
+/// Clear `clip` (surface pixels) and paint into it, the surface's origin at
+/// `origin` in `dc`: the drawing [`draw_surface_part`] does on a composition
+/// surface, shared with tests that check a part against a whole redraw on a
+/// bitmap.
+fn paint_clipped(
+    dc: &ID2D1DeviceContext,
+    origin: (f32, f32),
+    clip: RECT,
+    scale: (f32, f32),
+    bleed_px: f32,
+    f: impl FnOnce(&ID2D1DeviceContext) -> Result<()>,
+) -> Result<()> {
+    unsafe {
         dc.SetDpi(96., 96.);
         dc.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
         // Atlased surfaces share a texture: clip to ours before clearing.
-        dc.SetTransform(&Matrix3x2::translation(offset.x as f32, offset.y as f32));
+        dc.SetTransform(&Matrix3x2::translation(origin.0, origin.1));
         dc.PushAxisAlignedClip(
-            &rect(0., 0., size.0 as f32, size.1 as f32),
+            &rect(
+                clip.left as f32,
+                clip.top as f32,
+                clip.right as f32,
+                clip.bottom as f32,
+            ),
             D2D1_ANTIALIAS_MODE_ALIASED,
         );
         dc.Clear(Some(&D2D1_COLOR_F::default()));
@@ -1197,13 +1348,23 @@ pub fn draw_surface(
             M12: 0.,
             M21: 0.,
             M22: scale.1,
-            M31: offset.x as f32 + bleed_px,
-            M32: offset.y as f32 + bleed_px,
+            M31: origin.0 + bleed_px,
+            M32: origin.1 + bleed_px,
         });
-        let result = f(&dc);
+        let result = f(dc);
         dc.PopAxisAlignedClip();
-        surface.EndDraw()?;
         result
+    }
+}
+
+/// The surface pixels covering `r` (DIPs, as painted at `scale`), grown by
+/// one pixel for antialiasing.
+pub fn pixel_bounds(r: D2D_RECT_F, scale: f32) -> RECT {
+    RECT {
+        left: (r.left * scale).floor() as i32 - 1,
+        top: (r.top * scale).floor() as i32 - 1,
+        right: (r.right * scale).ceil() as i32 + 1,
+        bottom: (r.bottom * scale).ceil() as i32 + 1,
     }
 }
 

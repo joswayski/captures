@@ -663,6 +663,8 @@ pub struct Menu {
     /// The bar's opacity leg `(to, from, since_ms)`: it fades to
     /// `MENU_YIELD_OPACITY` while a region drag covers it.
     panel_fade: (f64, f64, f64),
+    /// Where the last paint drew Start recording's ping, at its full swell.
+    ping_rect: std::cell::Cell<Option<Rect>>,
 }
 
 /// The chip's frame with its title and hint lines.
@@ -758,6 +760,7 @@ impl Menu {
             panel_drag: None,
             toggle_slides: [None; 3],
             panel_fade: (1., 1., f64::NEG_INFINITY),
+            ping_rect: std::cell::Cell::new(None),
         }
     }
 
@@ -1233,7 +1236,15 @@ impl Menu {
     }
 
     /// True while a motion runs and the window must keep painting.
+    #[cfg(test)]
     fn animating(&self, t: &Tokens) -> bool {
+        let (ping, others) = self.motions(t);
+        ping || others
+    }
+
+    /// Whether Start recording's ping repeats, and whether any other motion
+    /// runs (only the ping moving lets a frame redraw just its pixels).
+    fn motions(&self, t: &Tokens) -> (bool, bool) {
         let now = self.clock;
         let running = |since: Option<f64>, motion: Motion| {
             since.is_some_and(|since| {
@@ -1255,12 +1266,12 @@ impl Menu {
                     .flatten()
                     .any(|&(_, _, since)| tween.running(now - since, false))
             });
-        self.guidance
+        let others = self
+            .guidance
             .as_ref()
             .is_some_and(|(_, chip)| chip.animating(now))
             || running(self.record_since, Motion::CaptureMenuOptionsArrive)
             || running(self.open_since.map(|(_, at)| at), Motion::PopoverIn)
-            || pinging
             || toggling
             // The feedback's end re-keys the chip.
             || self.feedback.1.is_some()
@@ -1268,7 +1279,8 @@ impl Menu {
                 .resolve(t)
                 .is_some_and(|tween| tween.running(now - self.panel_fade.2, self.reduced))
             || self.feedback_pending
-            || self.tooltip.animating(t, now)
+            || self.tooltip.animating(t, now);
+        (pinging, others)
     }
 
     /// A capture shortcut with the bar up (shared `busy_route`, shipping's
@@ -2009,6 +2021,7 @@ impl Menu {
         frozen: Option<&ID2D1Bitmap1>,
     ) -> Result<()> {
         self.sync_motion(t);
+        self.ping_rect.set(None);
         let layout = self.layout(g, t)?;
         let (w, h) = self.size;
         let full = rect(0., 0., w, h);
@@ -2282,6 +2295,8 @@ impl Menu {
                 // and fades while Start recording is enabled.
                 if let Some(ping) = self.ping_pose(t).filter(|_| *enabled) {
                     let center = (x + 8., cy);
+                    self.ping_rect
+                        .set(Some(rect(x - 2., cy - 10., x + 18., cy + 10.)));
                     with_pose(dc, &ping, center, || {
                         let ping = rect(x + 3., cy - 5., x + 13., cy + 5.);
                         gfx::fill_round(dc, ping, 5., t.color_alpha("theme-signal", 0.7))
@@ -3067,6 +3082,12 @@ struct Overlay {
     /// Microphones enumerating off the UI thread.
     microphones: Option<Receiver<Vec<(String, String)>>>,
     frame_timer: bool,
+    /// The last frame showed a motion other than the ping mid-flight, so the
+    /// next one redraws everything.
+    moving: bool,
+    /// The last frame drew the ping (it is invisible for the last quarter of
+    /// each cycle).
+    ping_shown: bool,
 }
 
 /// Enumerate microphones once the menu first shows Record (shipping
@@ -3553,6 +3574,8 @@ impl Capture {
                 surface,
                 microphones,
                 frame_timer: false,
+                moving: true,
+                ping_shown: true,
             };
             load_microphones(&mut overlay, &self.wake);
             overlay.render(&self.tokens)?;
@@ -3804,7 +3827,7 @@ impl Capture {
             },
             WM_ERASEBKGND => return Some(LRESULT(1)),
             WM_TIMER if wp.0 == FRAME_TIMER => {
-                let _ = overlay.render(&self.tokens);
+                let _ = overlay.tick(&self.tokens);
             }
             WM_MOUSEMOVE => {
                 let (x, y) = point(lp, overlay.scale);
@@ -4067,6 +4090,19 @@ impl Overlay {
     }
 
     fn render(&mut self, t: &Tokens) -> Result<()> {
+        self.draw(t, false)
+    }
+
+    /// A frame timer tick. While Start recording's ping is the only motion,
+    /// in this frame and the last, only its pixels change, so only they are
+    /// redrawn (not the display-sized snapshot, shade, bar and shadows), and
+    /// nothing is while it is invisible. Every input and state change still
+    /// redraws everything through [`Overlay::render`].
+    fn tick(&mut self, t: &Tokens) -> Result<()> {
+        self.draw(t, true)
+    }
+
+    fn draw(&mut self, t: &Tokens, tick: bool) -> Result<()> {
         let Self {
             menu,
             g,
@@ -4074,15 +4110,27 @@ impl Overlay {
             surface,
             px,
             scale,
+            moving,
+            ping_shown,
             ..
         } = self;
         menu.clock = crate::tooltip::now_ms();
         menu.reduced = crate::appearance::reduced_motion();
-        gfx::draw_surface(surface, *px, (*scale, *scale), 0., |dc| {
+        let ping_only = tick && !*moving && menu.motions(t) == (true, false);
+        let part = menu.ping_rect.get().filter(|_| ping_only);
+        let shown = menu.ping_pose(t).is_some_and(|pose| pose.opacity > 0.);
+        if part.is_some() && !shown && !*ping_shown {
+            return Ok(());
+        }
+        let part = part.map(|r| gfx::pixel_bounds(r, *scale));
+        gfx::draw_surface_part(surface, *px, (*scale, *scale), 0., part, |dc| {
             menu.paint(dc, g, t, frozen.as_ref())
         })?;
+        *ping_shown = shown;
         // Repaint at about 60 fps only while a motion runs.
-        let animating = menu.animating(t);
+        let (ping, others) = menu.motions(t);
+        *moving = others;
+        let animating = ping || others;
         unsafe {
             if animating != self.frame_timer {
                 if animating {
@@ -4708,6 +4756,78 @@ mod tests {
         m.sync_motion(&t);
         assert_eq!(m.options_pose(&t), Pose::REST);
         assert!(!m.animating(&t));
+    }
+
+    /// A frame that redraws only Start recording's ping leaves the overlay
+    /// exactly as a whole redraw at the same time would, at 150% over a
+    /// snapshot, through the ping's whole cycle.
+    #[test]
+    fn ping_frames_match_whole_frames() {
+        let t = Tokens::variant("dark", "mustard");
+        let g = Gfx::new(&t, false).unwrap();
+        let scale = 1.5;
+        let mut m = menu(Target::Display, false);
+        m.mode = MenuMode::Recording;
+        m.reduced = false;
+        let px = (
+            (m.size.0 * scale).ceil() as u32,
+            (m.size.1 * scale).ceil() as u32,
+        );
+        let snapshot: Vec<u8> = (0..px.0 * px.1)
+            .flat_map(|i| {
+                let (x, y) = (i % px.0, i / px.0);
+                [
+                    (x * 255 / px.0) as u8,
+                    (y * 255 / px.1) as u8,
+                    (x ^ y) as u8,
+                    255,
+                ]
+            })
+            .collect();
+        let frozen = unsafe {
+            g.dc.CreateBitmap(
+                D2D_SIZE_U {
+                    width: px.0,
+                    height: px.1,
+                },
+                Some(snapshot.as_ptr().cast()),
+                px.0 * 4,
+                &D2D1_BITMAP_PROPERTIES1 {
+                    pixelFormat: D2D1_PIXEL_FORMAT {
+                        format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                        alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                    },
+                    dpiX: 96.,
+                    dpiY: 96.,
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+        };
+        let parts = gfx::TestSurface::new(&g, px);
+        let whole = gfx::TestSurface::new(&g, px);
+        let paint = |m: &mut Menu, surface: &gfx::TestSurface, part| {
+            surface.draw(&g, scale, part, |dc| m.paint(dc, &g, &t, Some(&frozen)));
+        };
+        // Record mounts and its row arrives; once that settles, the ping
+        // is the only motion.
+        m.clock = 0.;
+        paint(&mut m, &parts, None);
+        m.clock = 2_000.;
+        assert_eq!(m.motions(&t), (true, false));
+        paint(&mut m, &parts, None);
+        let ping = m.ping_rect.get().expect("the ping is drawn");
+        for clock in [
+            2_016., 2_150., 2_400., 2_700., 2_950., 3_050., 3_190., 3_333.,
+        ] {
+            m.clock = clock;
+            assert_eq!(m.motions(&t), (true, false));
+            paint(&mut m, &parts, Some(gfx::pixel_bounds(ping, scale)));
+            paint(&mut m, &whole, None);
+            let (a, b) = (parts.pixels(&g), whole.pixels(&g));
+            let differ = a.chunks(4).zip(b.chunks(4)).filter(|(a, b)| a != b).count();
+            assert_eq!(differ, 0, "{differ} pixels differ at {clock} ms");
+        }
     }
 
     #[test]

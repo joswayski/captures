@@ -24,6 +24,7 @@ use captures_recording::{
 };
 use captures_recording_platform::worker::{Command, Event, Worker};
 use windows::Win32::Foundation::*;
+use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
 use windows::Win32::Graphics::DirectComposition::*;
 use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint, ScreenToClient,
@@ -430,12 +431,23 @@ impl Recorder {
     /// The frame timer: repaint only while the dot pulses or when what the
     /// controls show changed since the last paint. Paused, failed and
     /// reduced-motion controls otherwise redrew identical pixels 20 times a
-    /// second while the encoder competes for the CPU.
+    /// second while the encoder competes for the CPU. While only the pulse
+    /// moved, only the dot's pixels are redrawn: the card behind it, the text
+    /// and buttons are as the last paint left them.
     fn frame_tick(&mut self) {
         self.update();
         let pulsing = hud::present(&self.hud.input).pulsing && !crate::appearance::reduced_motion();
-        if self.shown && (pulsing || self.drawn.as_ref() != Some(&drawn(&self.hud))) {
+        if !self.shown {
+            return;
+        }
+        if self.drawn.as_ref() != Some(&drawn(&self.hud)) {
             let _ = self.render();
+        } else if pulsing {
+            let fading = self
+                .hud
+                .tooltip
+                .animating(&self.tokens, crate::tooltip::now_ms());
+            let _ = self.render_part((!fading).then(controls::pulse_rect));
         }
     }
 
@@ -462,6 +474,11 @@ impl Recorder {
     }
 
     fn render(&mut self) -> Result<()> {
+        self.render_part(None)
+    }
+
+    /// Repaint `part` (DIPs) of the controls, or all of them.
+    fn render_part(&mut self, part: Option<D2D_RECT_F>) -> Result<()> {
         let reduced = crate::appearance::reduced_motion();
         let pulse = if reduced {
             0.
@@ -477,7 +494,8 @@ impl Recorder {
             scale,
             ..
         } = self;
-        gfx::draw_surface(surface, *px, (*scale, *scale), 0., |dc| {
+        let part = part.map(|r| gfx::pixel_bounds(r, *scale));
+        gfx::draw_surface_part(surface, *px, (*scale, *scale), 0., part, |dc| {
             hud.paint(dc, g, tokens, pulse)
         })?;
         self.drawn = Some(drawn(&self.hud));

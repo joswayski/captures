@@ -36,6 +36,14 @@ const CARD: Rect = D2D_RECT_F {
     right: 424.,
     bottom: 76.,
 };
+/// The status row's center line and the dot's center (`.recording-hud-status`).
+const STATUS_Y: f32 = CARD.top + 1. + 6. + 13. + 2. + 19.;
+const DOT: (f32, f32) = (CARD.left + 1. + 8. + 5.5, STATUS_Y);
+
+/// Everything the pulsing dot and its halo paint (their largest, at rest).
+pub fn pulse_rect() -> Rect {
+    rect(DOT.0 - 9., DOT.1 - 9., DOT.0 + 9., DOT.1 + 9.)
+}
 
 /// The HUD's accessible parts in shipping DOM order.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -308,7 +316,7 @@ impl Hud {
         x += strong.width;
         gfx::text(dc, &trail, x, row - trail.height / 2., ink)?;
         // `.recording-hud-status`: dot, time and the uppercased state.
-        let cy = CARD.top + 1. + 6. + 13. + 2. + 19.;
+        let cy = STATUS_Y;
         let left = CARD.left + 1. + 8.;
         let dot = t.color(view.dot_token);
         let (scale, opacity) = if view.pulsing {
@@ -317,7 +325,7 @@ impl Hud {
         } else {
             (1., 1.)
         };
-        let (dx, r) = (left + 5.5, 5. * scale);
+        let (dx, r) = (DOT.0, 5. * scale);
         if view.dot_halo {
             let halo = rect(
                 dx - r - 4. * scale,
@@ -675,6 +683,37 @@ mod tests {
         // Every part is inside the window.
         for (_, r) in h.parts() {
             assert!(r.left >= 0. && r.top >= 0. && r.right <= SIZE.0 && r.bottom <= SIZE.1);
+        }
+    }
+
+    /// A frame that redraws only the pulsing dot leaves the controls exactly
+    /// as a whole redraw with the same pulse would, at 150%.
+    #[test]
+    fn pulse_frames_match_whole_frames() {
+        let t = crate::appearance::tokens(Some("dark"), &Default::default());
+        let g = Gfx::new(&t, false).unwrap();
+        let mut h = Hud::new(true);
+        h.input.state = RecordingState::Recording;
+        h.input.busy = false;
+        h.input.has_microphone = true;
+        h.elapsed_ms = 94_000;
+        h.level = 0.4;
+        h.hover = Some(Control::Stop);
+        assert!(h.view().pulsing && h.view().dot_halo);
+        let scale = 1.5;
+        let px = (
+            (SIZE.0 * scale).ceil() as u32,
+            (SIZE.1 * scale).ceil() as u32,
+        );
+        let (parts, whole) = (gfx::TestSurface::new(&g, px), gfx::TestSurface::new(&g, px));
+        parts.draw(&g, scale, None, |dc| h.paint(dc, &g, &t, 0.));
+        let part = Some(gfx::pixel_bounds(pulse_rect(), scale));
+        for pulse in [0.05, 0.2, 0.5, 0.75, 0.97] {
+            parts.draw(&g, scale, part, |dc| h.paint(dc, &g, &t, pulse));
+            whole.draw(&g, scale, None, |dc| h.paint(dc, &g, &t, pulse));
+            let (a, b) = (parts.pixels(&g), whole.pixels(&g));
+            let differ = a.chunks(4).zip(b.chunks(4)).filter(|(a, b)| a != b).count();
+            assert_eq!(differ, 0, "{differ} pixels differ at pulse {pulse}");
         }
     }
 
