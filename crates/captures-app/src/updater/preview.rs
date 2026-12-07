@@ -82,7 +82,6 @@ impl InstallTarget {
 }
 
 pub struct Client {
-    http: reqwest::blocking::Client,
     endpoints: Vec<Url>,
     key: PublicKey,
     mldsa_key: Option<MldsaPublicKey>,
@@ -245,17 +244,7 @@ impl Client {
                 Ok(url)
             })
             .collect::<Result<Vec<_>, Error>>()?;
-        let http = http_client(Policy::custom(|attempt| {
-            if attempt.previous().len() >= 5
-                || validate_url(attempt.url(), cfg!(test) && is_loopback(attempt.url())).is_err()
-            {
-                attempt.error("unsafe update redirect")
-            } else {
-                attempt.follow()
-            }
-        }))?;
         Ok(Self {
-            http,
             endpoints,
             key: PublicKey::decode(key).map_err(|_| Error::Signature)?,
             mldsa_key: None,
@@ -278,10 +267,27 @@ impl Client {
         self.installation.installable()
     }
 
+    /// A client per check, kept only by the `Pending` update it finds: a
+    /// blocking client keeps a runtime thread alive as long as it lives, and
+    /// checks five minutes apart never reuse its pooled connections (90 s idle
+    /// timeout) anyway.
+    fn http() -> Result<reqwest::blocking::Client, Error> {
+        http_client(Policy::custom(|attempt| {
+            if attempt.previous().len() >= 5
+                || validate_url(attempt.url(), cfg!(test) && is_loopback(attempt.url())).is_err()
+            {
+                attempt.error("unsafe update redirect")
+            } else {
+                attempt.follow()
+            }
+        }))
+    }
+
     pub fn check(&self, cancel: &CancelToken) -> Result<Option<Pending>, Error> {
+        let http = Self::http()?;
         let mut last_error = Error::Network(None);
         for endpoint in &self.endpoints {
-            let bytes = match fetch_metadata(&self.http, endpoint, MAX_MANIFEST_BYTES, cancel) {
+            let bytes = match fetch_metadata(&http, endpoint, MAX_MANIFEST_BYTES, cancel) {
                 Ok(bytes) => bytes,
                 Err(Error::Cancelled) => return Err(Error::Cancelled),
                 Err(error) => {
@@ -333,7 +339,7 @@ impl Client {
                     size: patch.as_ref().map_or(size, |patch| patch.size),
                     changelog: stacked_changelog(manifest.changelog, &self.current, &version),
                 },
-                http: self.http.clone(),
+                http,
                 url,
                 signature: asset.signature.clone(),
                 key: self.key.clone(),
