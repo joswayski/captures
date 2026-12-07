@@ -252,6 +252,59 @@ fn layer_order_visibility_locking_opacity_and_background_are_retained() {
 }
 
 #[test]
+fn opaque_backgrounds_render_every_pixel_opaque_for_premultiplied_hosts() {
+    // Hosts hand frames to the GPU as premultiplied when this holds, so a
+    // single translucent pixel would be shown with the wrong colour.
+    let translucent = pixel_image(2, 1, &[[200, 30, 90, 40], [0, 0, 0, 0]]);
+    let assets = assets(&[("translucent", translucent)]);
+    let mut elements = Vec::new();
+    for (index, mode) in [
+        "source-over",
+        "multiply",
+        "screen",
+        "overlay",
+        "darken",
+        "lighten",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut layer = image(mode, "translucent", 2., 1.);
+        layer.base.x = index as f64;
+        layer.base.opacity = 60.;
+        layer.base.blend_mode = mode.into();
+        elements.push(Element::Image(layer));
+    }
+    elements.push(Element::Shape(shape("ring", "ellipse", (1., 1.), (7., 4.))));
+    // Wider than every layer, as an expanded canvas is.
+    let mut doc = document(9., 5., elements);
+
+    for (background, opaque) in [
+        (None, false),
+        (Some("#1234"), false),
+        (Some("#f7f7f580"), false),
+        (Some("not a colour"), false),
+        (Some("#f7f7f5"), true),
+        (Some(" #ABCF "), true),
+        (Some("#102030ff"), true),
+    ] {
+        doc.background = background.map(Into::into);
+        assert_eq!(
+            captures_app::editor_render::has_opaque_background(&doc),
+            opaque,
+            "{background:?}"
+        );
+        if opaque {
+            let rendered = render(&doc, &assets).unwrap();
+            assert!(
+                rendered.pixels().all(|pixel| pixel.0[3] == 255),
+                "{background:?}"
+            );
+        }
+    }
+}
+
+#[test]
 fn all_shipping_blend_modes_match_independent_channel_equations() {
     let foreground = [192, 96, 32, 255];
     let source = RgbaImage::from_pixel(1, 1, Rgba(foreground));

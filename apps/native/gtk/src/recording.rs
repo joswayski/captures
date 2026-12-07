@@ -201,10 +201,26 @@ fn texture_of(pixels: &RgbaImage) -> gdk::Texture {
     .upcast()
 }
 
+/// Decoded video frames are opaque; GIF frames may be transparent.
+fn opaque_frames(mime_type: &str) -> bool {
+    !mime_type.contains("gif")
+}
+
+/// Opaque frames are declared premultiplied (the same bytes when alpha is
+/// 255), so GSK uploads them as they are instead of converting a straight
+/// alpha copy of every frame on the UI thread.
+fn frame_format(opaque: bool) -> gdk::MemoryFormat {
+    if opaque {
+        gdk::MemoryFormat::R8g8b8a8Premultiplied
+    } else {
+        gdk::MemoryFormat::R8g8b8a8
+    }
+}
+
 /// A texture over a playback frame without copying it: playback hands every
 /// frame over in a fresh, never-mutated `Arc`, and copying 8 MB (1080p) per
 /// frame on the main thread showed up at 60 FPS.
-fn shared_texture_of(pixels: Arc<RgbaImage>) -> gdk::Texture {
+fn shared_texture_of(pixels: Arc<RgbaImage>, opaque: bool) -> gdk::Texture {
     struct Shared(Arc<RgbaImage>);
     impl AsRef<[u8]> for Shared {
         fn as_ref(&self) -> &[u8] {
@@ -215,14 +231,14 @@ fn shared_texture_of(pixels: Arc<RgbaImage>) -> gdk::Texture {
     gdk::MemoryTexture::new(
         width as i32,
         height as i32,
-        gdk::MemoryFormat::R8g8b8a8,
+        frame_format(opaque),
         &glib::Bytes::from_owned(Shared(pixels)),
         width as usize * 4,
     )
     .upcast()
 }
 
-fn recycled_texture_of(pixels: RecycledPixels) -> gdk::Texture {
+fn recycled_texture_of(pixels: RecycledPixels, opaque: bool) -> gdk::Texture {
     let (width, height) = pixels
         .pixels
         .as_ref()
@@ -231,7 +247,7 @@ fn recycled_texture_of(pixels: RecycledPixels) -> gdk::Texture {
     gdk::MemoryTexture::new(
         width as i32,
         height as i32,
-        gdk::MemoryFormat::R8g8b8a8,
+        frame_format(opaque),
         &glib::Bytes::from_owned(pixels),
         width as usize * 4,
     )
@@ -1537,6 +1553,13 @@ impl State {
             .map_or(1, |presented| presented.duration_ms)
     }
 
+    fn opaque_frames(&self) -> bool {
+        self.presented
+            .borrow()
+            .as_ref()
+            .is_some_and(|presented| opaque_frames(&presented.mime_type))
+    }
+
     fn receive(self: &Rc<Self>, outcome: Outcome) {
         match outcome {
             Outcome::Opened(presented, original, defaults) => {
@@ -1570,7 +1593,9 @@ impl State {
                 self.notify(&error, true);
             }
             Outcome::SourceFrame(revision, frame) => {
-                *self.source_frame.borrow_mut() = Some((revision, shared_texture_of(frame)));
+                let opaque = self.opaque_frames();
+                *self.source_frame.borrow_mut() =
+                    Some((revision, shared_texture_of(frame, opaque)));
                 self.sync_crop_handles();
                 self.w.preview.queue_draw();
             }
@@ -1597,8 +1622,10 @@ impl State {
                     let current = self.presented.borrow().as_ref().map(|p| p.revision);
                     match result {
                         Ok((revision, before, after)) if Some(revision) == current => {
-                            *self.compare_before.borrow_mut() = Some(shared_texture_of(before));
-                            *self.compare.texture.borrow_mut() = Some(shared_texture_of(after));
+                            *self.compare_before.borrow_mut() =
+                                Some(shared_texture_of(before, false));
+                            *self.compare.texture.borrow_mut() =
+                                Some(shared_texture_of(after, false));
                             self.compare_revision.set(Some(revision));
                         }
                         Ok(_) => {}
@@ -1677,7 +1704,10 @@ impl State {
             .as_ref()
             .is_none_or(|old| old.revision != presented.revision);
         if changed && self.playing.borrow().is_none() {
-            *self.frame.borrow_mut() = Some(shared_texture_of(Arc::clone(&presented.frame)));
+            *self.frame.borrow_mut() = Some(shared_texture_of(
+                Arc::clone(&presented.frame),
+                opaque_frames(&presented.mime_type),
+            ));
             self.w.preview.queue_draw();
             self.fit_preview();
         }
@@ -1937,7 +1967,7 @@ impl State {
             return;
         }
         self.playhead.set(position);
-        *self.frame.borrow_mut() = Some(recycled_texture_of(pixels));
+        *self.frame.borrow_mut() = Some(recycled_texture_of(pixels, self.opaque_frames()));
         self.w.preview.queue_draw();
         self.w.track.queue_draw();
     }

@@ -1511,18 +1511,28 @@ fn set_class(widget: &impl IsA<gtk::Widget>, class: &str, on: bool) {
 /// several milliseconds per 4K frame on the UI thread, for every stroke
 /// preview frame and committed edit.
 fn texture_of(pixels: impl Into<Arc<RgbaImage>>) -> gdk::Texture {
+    texture_with(pixels.into(), false)
+}
+
+/// `opaque` frames are declared premultiplied (the same bytes when alpha is
+/// 255), so GSK uploads them as they are instead of converting a straight
+/// alpha copy of every 4K frame on the UI thread.
+fn texture_with(pixels: Arc<RgbaImage>, opaque: bool) -> gdk::Texture {
     struct Pixels(Arc<RgbaImage>);
     impl AsRef<[u8]> for Pixels {
         fn as_ref(&self) -> &[u8] {
             self.0.as_raw()
         }
     }
-    let pixels = pixels.into();
     let (width, height) = pixels.dimensions();
     gdk::MemoryTexture::new(
         width as i32,
         height as i32,
-        gdk::MemoryFormat::R8g8b8a8,
+        if opaque {
+            gdk::MemoryFormat::R8g8b8a8Premultiplied
+        } else {
+            gdk::MemoryFormat::R8g8b8a8
+        },
         &glib::Bytes::from_owned(Pixels(pixels)),
         width as usize * 4,
     )
@@ -2344,7 +2354,10 @@ impl State {
                     .as_ref()
                     .is_none_or(|old| !Arc::ptr_eq(&old.pixels, &presented.pixels));
                 if changed_pixels || had_preview {
-                    self.show_frame(&presented.pixels);
+                    self.show_frame(
+                        &presented.pixels,
+                        captures_app::editor_render::has_opaque_background(&presented.document),
+                    );
                 }
                 let old_count = self
                     .presented
@@ -2437,7 +2450,15 @@ impl State {
                     // Only a gesture still in progress shows its preview; the
                     // committed result replaces it once the worker publishes.
                     Ok(frame) if stroking => {
-                        self.show_frame(&frame.pixels);
+                        // A brush stroke previews the candidate, whose
+                        // background the session clears to transparent.
+                        let opaque = !matches!(*self.gesture.borrow(), Some(Gesture::Brush(_)))
+                            && self.presented.borrow().as_ref().is_some_and(|presented| {
+                                captures_app::editor_render::has_opaque_background(
+                                    &presented.document,
+                                )
+                            });
+                        self.show_frame(&frame.pixels, opaque);
                         *self.gesture_frame.borrow_mut() = Some(frame);
                         self.canvas.queue_draw();
                     }
@@ -4506,15 +4527,18 @@ impl State {
         if self.gesture_frame.borrow_mut().take().is_some()
             && let Some(presented) = self.presented.borrow().as_ref()
         {
-            self.show_frame(&presented.pixels);
+            self.show_frame(
+                &presented.pixels,
+                captures_app::editor_render::has_opaque_background(&presented.document),
+            );
         }
         self.canvas.queue_draw();
     }
 
     /// Upload a frame for the canvas and hand a card-sized preview to the mini
     /// preview when its card is visible.
-    fn show_frame(&self, pixels: &Arc<RgbaImage>) {
-        let texture = texture_of(Arc::clone(pixels));
+    fn show_frame(&self, pixels: &Arc<RgbaImage>, opaque: bool) {
+        let texture = texture_with(Arc::clone(pixels), opaque);
         if (self.card_shown.borrow())() {
             let generation = self.card_thumb_generation.get().wrapping_add(1);
             self.card_thumb_generation.set(generation);

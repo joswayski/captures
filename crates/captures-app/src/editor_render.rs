@@ -1083,6 +1083,20 @@ fn unsupported_layer(kind: &str, id: &str) -> String {
     format!("visible {kind} layer {id} is not supported by the image renderer")
 }
 
+/// Whether every pixel `render` produces for `document` is opaque: an opaque
+/// background fills the whole canvas, and every blend mode keeps an opaque
+/// backdrop opaque. Hosts can then hand frames to the GPU as premultiplied
+/// without converting them, since opaque straight and premultiplied pixels
+/// are the same bytes.
+#[must_use]
+pub fn has_opaque_background(document: &Document) -> bool {
+    document
+        .background
+        .as_deref()
+        .and_then(|color| parse_color(color, "editor background").ok())
+        .is_some_and(|color| color.0[3] == 255)
+}
+
 fn parse_color(value: &str, description: &str) -> Result<Rgba<u8>, String> {
     let error = || format!("unsupported {description} color {value}");
     let hex = value.trim().strip_prefix('#').ok_or_else(&error)?;

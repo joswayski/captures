@@ -1052,6 +1052,9 @@ final class NativeEditorLayerClipboard {
 
 private final class NativeEditorSession {
     private let handle: OpaquePointer
+    /// The last presented document's `hasOpaqueBackground`. Read and written
+    /// only on the worker's serial queue, as every session call is.
+    private var opaqueBackground = false
 
     private init(handle: OpaquePointer) { self.handle = handle }
     deinit { captures_editor_free_v1(handle) }
@@ -1115,6 +1118,7 @@ private final class NativeEditorSession {
             throw AppBridgeError.invalidResponse
         }
         let frame = NativeEditorFrame(handle: handle)
+        opaqueBackground = snapshot.hasOpaqueBackground
         return EditorPresentation(snapshot: snapshot,
                                   image: try frame.image(opaque: snapshot.hasOpaqueBackground))
     }
@@ -1145,7 +1149,11 @@ private final class NativeEditorSession {
         guard let response else { throw AppBridgeError.invalidResponse }
         let geometry = try AppBridge.decode(Data(bytes: response, count: strlen(response)))
         guard let frame else { throw AppBridgeError.invalidResponse }
-        return try EditorDrawingPreview(image: frame.image(), geometry: geometry)
+        // Opaque like the committed frame, so Core Animation shows each drag
+        // step without a premultiplied 4K copy. Erase/Restore previews the
+        // candidate, whose background the session clears to transparent.
+        let opaque = opaqueBackground && (object["operation"] as? String) != "paint_image_background"
+        return try EditorDrawingPreview(image: frame.image(opaque: opaque), geometry: geometry)
     }
 
     func encode(_ options: [String: Any]) throws -> EditorOutputPresentation {
