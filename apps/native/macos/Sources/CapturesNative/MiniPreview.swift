@@ -1389,12 +1389,21 @@ final class MiniPreviewCardView: NSView, NSDraggingSource {
         refreshChrome()
     }
 
+    /// AppKit sends no `mouseEntered` to a card built under a resting
+    /// pointer, as every card is after a Close or Delete rebuilds the stack;
+    /// the stack tells it where the pointer is instead.
+    fileprivate func adoptPointer(inside: Bool) {
+        guard pointerInside != inside else { return }
+        pointerInside = inside
+        refreshChrome(animated: false)
+    }
+
     /// Pointer hover (once unlocked) or key-window focus within keeps chrome up.
-    fileprivate func refreshChrome() {
+    fileprivate func refreshChrome(animated: Bool = true) {
         guard !isExiting else { return }
         // A card carried up the stack or out of it shows no chrome.
         let away = dragPose != nil || carrying || fileDragStarted
-        setChromeVisible(!away && ((pointerInside && !isHoverLocked()) || hasKeyFocusWithin))
+        setChromeVisible(!away && ((pointerInside && !isHoverLocked()) || hasKeyFocusWithin), animated: animated)
     }
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
@@ -2778,6 +2787,18 @@ final class MiniPreviewView: NSView {
             let point = convert(window.mouseLocationOutsideOfEventStream, from: nil)
             samplePointer(bounds.contains(point) ? point : nil)
         }
+    }
+
+    /// Mark the card under the pointer as hovered in a freshly built stack.
+    /// Its chrome still waits for a held stale-pointer lock to release.
+    /// `sample` (this view's coordinates) stands in for the pointer in tests.
+    func adoptPointer(at sample: NSPoint? = nil) {
+        guard let point = sample ?? window.map({ convert($0.mouseLocationOutsideOfEventStream, from: nil) })
+        else { return }
+        var view = bounds.contains(point) ? hitTest(superview.map { convert(point, to: $0) } ?? point) : nil
+        while let current = view, current !== self, !(current is MiniPreviewCardView) { view = current.superview }
+        let hovered = view as? MiniPreviewCardView
+        cards.values.forEach { $0.adoptPointer(inside: $0 === hovered) }
     }
 
     /// Feed a pointer sample in this view's coordinates (nil when outside).
@@ -4227,6 +4248,9 @@ final class MiniPreviewController {
             // The rebuilt cards keep a stale-pointer lock, sampled afresh in
             // the new panel's coordinates.
             if view.isCardHoverLocked { next.previewView.lockCardHover() }
+            // A pointer that moved onto another card while the exit played
+            // keeps that card hovered in the rebuilt stack.
+            next.previewView.adoptPointer()
         }
         previous?.previewView.cancelTransients()
         previous?.close()

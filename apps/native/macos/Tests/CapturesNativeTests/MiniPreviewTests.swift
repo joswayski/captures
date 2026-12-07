@@ -2468,6 +2468,35 @@ final class MiniPreviewTests: XCTestCase {
         XCTAssertFalse(view.isCardHoverLocked)
     }
 
+    /// A Close or Delete rebuilds the stack with new card views, which get no
+    /// `mouseEntered` under a pointer that already rests on one of them.
+    func testRebuiltStackAdoptsTheCardUnderThePointer() throws {
+        _ = NSApplication.shared
+        let panel = fixturePanel(ids: ["older", "newer"],
+                                 images: ["older": solidImage(.white), "newer": solidImage(.systemBlue)])
+        defer { panel.close() }
+        let view = panel.previewView
+        let older = try XCTUnwrap(view.card(for: "older"))
+        let newer = try XCTUnwrap(view.card(for: "newer"))
+        let overOlder = view.convert(NSPoint(x: older.bounds.midX, y: older.bounds.midY), from: older)
+
+        view.adoptPointer(at: overOlder)
+        XCTAssertTrue(older.mediaHovered)
+        XCTAssertFalse(newer.mediaHovered)
+        XCTAssertEqual(Set(view.visibleCardActionTitles), ["Delete", "Edit", "Copy", "Save file"])
+
+        // A held stale-pointer lock still waits for the pointer to move.
+        view.adoptPointer(at: NSPoint(x: -10, y: -10))
+        XCTAssertFalse(older.mediaHovered)
+        view.lockCardHover(releaseIfPointerOutside: false)
+        view.adoptPointer(at: overOlder)
+        XCTAssertFalse(older.mediaHovered)
+        XCTAssertEqual(view.visibleCardActionTitles, [])
+        view.samplePointer(overOlder)
+        view.samplePointer(NSPoint(x: overOlder.x, y: overOlder.y + 5))
+        XCTAssertTrue(older.mediaHovered)
+    }
+
     func testEditorPresencePinsInEditorPillAndRingThenLingers() throws {
         _ = NSApplication.shared
         let present = UInt32(CAPTURES_EDITOR_PHASE_PRESENT)
