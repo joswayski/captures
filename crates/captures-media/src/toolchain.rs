@@ -1805,6 +1805,7 @@ impl MediaToolchain {
             ffmpeg: self.ffmpeg.clone(),
             input: input.to_owned(),
             filter,
+            decoder_threads: playback_decoder_threads(probe.frames_per_second),
         };
         let first = match processes.spawn(
             &mut video.command(timing.start_ms(0), timing.duration_ms(0)),
@@ -3515,11 +3516,25 @@ fn read_playback_diagnostics(stderr: &mut ChildStderr) -> io::Result<Vec<u8>> {
     read_bounded_diagnostics(stderr, PLAYBACK_MAX_DIAGNOSTIC_BYTES)
 }
 
+/// Decoder threads for playback, or `None` for FFmpeg's default (cores + 1,
+/// up to 16). Each frame thread holds its own full-size frames: a 4K60 source
+/// peaked at 684 MB with 17 threads and 296 MB with 5, with identical output
+/// (H.264 decoding is bit-exact at any thread count). Four threads decode
+/// display-rate sources faster than playback's 30 FPS needs; sources above
+/// 60 FPS, or of unknown rate, keep the default so playback keeps up with
+/// every frame `fps` must read before dropping it.
+fn playback_decoder_threads(source_frames_per_second: Option<u16>) -> Option<u8> {
+    source_frames_per_second
+        .filter(|&rate| rate <= 60)
+        .map(|_| 4)
+}
+
 /// Builds the raw-RGBA video decoder command for one lap.
 struct PlaybackVideoCommand {
     ffmpeg: PathBuf,
     input: PathBuf,
     filter: String,
+    decoder_threads: Option<u8>,
 }
 
 impl PlaybackVideoCommand {
@@ -3528,6 +3543,9 @@ impl PlaybackVideoCommand {
         command.args(["-hide_banner", "-loglevel", "error"]);
         if start_ms > 0 {
             command.args(["-ss", &seconds(start_ms)]);
+        }
+        if let Some(threads) = self.decoder_threads {
+            command.args(["-threads", &threads.to_string()]);
         }
         command
             .args(["-an", "-sn", "-dn", "-i"])

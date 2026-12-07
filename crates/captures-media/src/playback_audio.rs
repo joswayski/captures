@@ -25,6 +25,11 @@ use crate::{
 const BUFFER_MILLISECONDS: u64 = 250;
 const PREROLL_MILLISECONDS: u64 = 100;
 const PRODUCER_POLL_INTERVAL: Duration = Duration::from_millis(2);
+/// Wait while the ring is full. The 250 ms ring stays at least 240 ms ahead
+/// of the device, and playback's clock comes from the device callback, so
+/// this only sets how often a playing preview wakes: 100 times a second
+/// instead of 500.
+const FULL_RING_POLL_INTERVAL: Duration = Duration::from_millis(10);
 const OUTPUT_ERROR_NONE: u8 = 0;
 const OUTPUT_ERROR_DEVICE: u8 = 1;
 const OUTPUT_ERROR_BACKEND: u8 = 2;
@@ -490,7 +495,7 @@ pub(crate) fn push_samples(
         // the consumer subtracts what it pops.
         let count = producer.vacant_len().min(samples.len() - written);
         if count == 0 {
-            thread::sleep(PRODUCER_POLL_INTERVAL);
+            thread::sleep(FULL_RING_POLL_INTERVAL);
             continue;
         }
         control.pushed(count);
