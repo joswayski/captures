@@ -8,7 +8,7 @@ enum AppBridgeError: LocalizedError, Equatable {
 
     var errorDescription: String? {
         switch self {
-        case .invalidResponse: return "The capture service returned an invalid response."
+        case .invalidResponse: return "Something went wrong. Try again."
         case .backend(let message): return message
         }
     }

@@ -111,7 +111,7 @@ pub const DISCARDING: &str = "Discarding…";
 pub const DISCARD: &str = "Discard";
 pub const DISCARD_CONFIRM: &str = "Discard permanently?";
 /// Shown for a bundle the shared recovery cannot read.
-pub const RECOVERY_UNAVAILABLE: &str = "This bundle cannot be recovered.";
+pub const RECOVERY_UNAVAILABLE: &str = "This recording can’t be recovered.";
 
 /// Shipping `recordingErrorMessage`: drop repeated "Error:", "Background
 /// task failed:" and "Recording failed:" prefixes, capitalise a leading

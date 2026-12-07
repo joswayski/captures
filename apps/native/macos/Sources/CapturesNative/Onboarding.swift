@@ -15,7 +15,7 @@ func permissionRestartArguments(options: Options, pendingMedia: [String]) -> [St
 /// State-independent setup copy from `captures_app::onboarding` (shared
 /// with the wgpu host and identical to the shipping Tauri window).
 struct OnboardingCopy: Equatable {
-    let eyebrow, title, lede, checking, screenTitle, microphoneTitle, optional: String
+    let title, lede, checking, screenTitle, microphoneTitle, optional: String
     let opening, restarting, finishing, refresh, start: String
     let recoveryTitle, recoveryLede, recoveryDone: String
     /// Shipping `PERMISSION_POLL_MS` and `SETTINGS_AWAY_MS`, in seconds.
@@ -33,7 +33,7 @@ struct OnboardingCopy: Equatable {
             guard let value = copy[key] as? String else { throw SettingsStoreError.invalidResponse }
             return value
         }
-        eyebrow = try text("eyebrow"); title = try text("title"); lede = try text("lede")
+        title = try text("title"); lede = try text("lede")
         checking = try text("checking"); screenTitle = try text("screen_title")
         microphoneTitle = try text("microphone_title"); optional = try text("optional")
         opening = try text("opening"); restarting = try text("restarting")
@@ -520,7 +520,7 @@ final class OnboardingCardsView: NSView {
 }
 
 /// First-run setup (and, with `done`, permission recovery) laid out like the
-/// shipping Tauri window: app mark, eyebrow, title, lede, permission cards,
+/// shipping Tauri window: app mark, title, lede, permission cards,
 /// and a right-aligned action row. First-run setup polls and restarts after
 /// System Settings like shipping, so it has no Refresh button; recovery keeps
 /// Refresh status as its secondary action.
@@ -531,7 +531,6 @@ final class OnboardingView: NSView {
     private let done: (() -> Void)?
     private let strings = OnboardingCopy.current
     private let mark: OnboardingGlyphView
-    private let eyebrow: NSTextField
     private let title = NSTextField(wrappingLabelWithString: "")
     private let lede = NSTextField(wrappingLabelWithString: "")
     private let cards: OnboardingCardsView
@@ -548,7 +547,6 @@ final class OnboardingView: NSView {
          done: (() -> Void)? = nil) {
         self.tokens = tokens; self.controller = controller; self.done = done
         mark = OnboardingGlyphView(.appMark, tokens: tokens)
-        eyebrow = NSTextField(labelWithString: OnboardingCopy.current.eyebrow.uppercased())
         cards = OnboardingCardsView(tokens: tokens)
         screenRow = OnboardingPermissionRow(glyph: .screen, title: OnboardingCopy.current.screenTitle,
                                             optional: nil, tokens: tokens)
@@ -562,11 +560,6 @@ final class OnboardingView: NSView {
         refreshButton.actionBlock = { [weak self] in self?.controller.check() }
         primaryButton.actionBlock = { [weak self] in self?.primary() }
         primaryButton.solid = true
-        eyebrow.font = .capturesUI(ofSize: tokens.number("text-2xs"), weight: .semibold)
-        eyebrow.textColor = tokens.color("text-subtle")
-        eyebrow.attributedStringValue = NSAttributedString(string: eyebrow.stringValue, attributes: [
-            .kern: 0.6, .font: NSFont.capturesUI(ofSize: tokens.number("text-2xs"), weight: .semibold),
-            .foregroundColor: tokens.color("text-subtle")])
         title.font = .capturesUI(ofSize: tokens.number("text-2xl"), weight: .semibold)
         title.textColor = tokens.color("text")
         title.setAccessibilityRole(.staticText)
@@ -587,7 +580,7 @@ final class OnboardingView: NSView {
             title.stringValue = strings.recoveryTitle; lede.stringValue = strings.recoveryLede
         } else {
             title.stringValue = strings.title; lede.stringValue = strings.lede
-            addSubview(mark); addSubview(eyebrow)
+            addSubview(mark)
         }
         // Shipping `.onboarding-lede { line-height: 1.5 }`.
         let leading = NSMutableParagraphStyle()
@@ -721,7 +714,6 @@ final class OnboardingView: NSView {
         var items: [(NSView, CGFloat, CGFloat)] = [] // view, height, gap after
         if done == nil {
             items.append((mark as NSView, 40, tokens.number("s-2") + gap))
-            items.append((eyebrow as NSView, ceil(eyebrow.intrinsicContentSize.height), gap))
         }
         // Shipping `.onboarding-lede { max-width: 54ch }`.
         let ch = ("0" as NSString).size(withAttributes: [.font: lede.font as Any]).width
@@ -749,8 +741,7 @@ final class OnboardingView: NSView {
         let total = items.reduce(actionsHeight) { $0 + $1.1 + $1.2 }
         var y = max(tokens.number(short ? "s-6" : done == nil ? "s-9" : "s-7"), (bounds.height - total) / 2)
         for (view, height, after) in items {
-            let w = view === mark ? 40 : view === eyebrow ? Self.labelWidth(eyebrow)
-                : view === lede ? ledeWidth : width
+            let w = view === mark ? 40 : view === lede ? ledeWidth : width
             view.frame = NSRect(x: x, y: y, width: w, height: height)
             y += height + after
         }

@@ -6,7 +6,7 @@ enum SettingsStoreError: LocalizedError {
     case backend(String)
     var errorDescription: String? {
         switch self {
-        case .invalidResponse: return "The settings service returned an invalid response."
+        case .invalidResponse: return "Captures couldn’t read its settings. Try again."
         case .backend(let message): return message
         }
     }

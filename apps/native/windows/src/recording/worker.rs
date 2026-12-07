@@ -498,8 +498,8 @@ impl Worker {
                             }
                             if copy {
                                 if session.requires_reopen() {
-                                    send(saved(Err("Recording replacement is indeterminate; \
-                                         close and reopen this editor."
+                                    send(saved(Err("Couldn’t confirm the original was replaced. \
+                                         Close and reopen the editor."
                                         .into())));
                                     continue;
                                 }

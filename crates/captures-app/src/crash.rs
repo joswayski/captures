@@ -22,11 +22,11 @@ impl Review {
         }
         let has_exception_evidence = preview.has_exception_evidence();
         let title = if has_exception_evidence {
-            "Previous session exception evidence"
+            "Captures quit unexpectedly"
         } else {
-            "Previous session did not close normally"
+            "Captures didn’t close normally last time"
         };
-        let explanation = "Review the local summary before sharing it. A forced stop or power loss is not proof of a crash. Nothing has been sent. Captures, logs and environment variables are not attached.";
+        let explanation = "This can also happen after a force quit or power loss. Nothing has been sent. Review the details before sending them; your captures and logs are never included.";
         let mut summary = format!("{title}\n");
         if let Some(panic) = preview.rust_panic {
             summary.push_str("\nRedacted Rust panic:\n");
@@ -89,7 +89,7 @@ impl Session {
     pub fn dismiss(&self) -> Result<(), String> {
         self.evidence
             .dismiss_previous()
-            .map_err(|_| "Previous-session evidence could not be dismissed.".into())
+            .map_err(|_| "Couldn’t dismiss the crash report.".into())
     }
 
     pub fn clean_exit(&self) -> Result<(), String> {
@@ -515,7 +515,7 @@ mod tests {
         })
         .unwrap();
         assert!(!review.has_exception_evidence);
-        assert_eq!(review.title, "Previous session did not close normally");
+        assert_eq!(review.title, "Captures didn’t close normally last time");
         assert!(
             review
                 .summary

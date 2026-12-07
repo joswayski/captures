@@ -45,7 +45,7 @@ A cross-platform screen capture utility for macOS, Windows, and Linux.
 
 ## Download
 
-Native apps for macOS (AppKit), Windows (Win32), and Linux (GTK4):
+Captures runs on macOS, Windows, and Linux:
 
 | Platform | Download |
 | --- | --- |
@@ -58,7 +58,7 @@ Native apps for macOS (AppKit), Windows (Win32), and Linux (GTK4):
 - **macOS:** Open the disk image and launch Captures. If it is running from the disk image, Captures offers to move itself to Applications. Once it runs from Applications, it ejects the disk image and offers to move the downloaded `.dmg` to the Trash. Dragging Captures to Applications yourself still works.
 - **Windows:** The installer is not Authenticode-signed yet, so SmartScreen may warn on first install.
 - **AppImage:** Replace your existing copy (normally `~/.local/bin/Captures.AppImage`) and mark it executable (`chmod +x`).
-- **Release notes:** Highlights are generated during the release build from source changes only; the desktop app never sends captures or app data to generate them. The update notice shows only the highlights for your platform.
+- **Release notes:** The update notice lists the changes for your platform.
 - **Upgrading from older builds:** Earlier installs update automatically and import existing settings read-only. See [docs/releases.md](docs/releases.md) for backup and recovery details.
 
 ## Features
@@ -69,7 +69,7 @@ Native apps for macOS (AppKit), Windows (Win32), and Linux (GTK4):
 - **Built-in screenshot editor:** Annotate with bold or regular text labels (placed text is ready to drag, with a quick bar for font, size, and alignment; images, shapes, and drawings get one for rotate, flip, and opacity), arrows, shapes, freehand drawings, drop shadows, rotation, crop, canvas expansion, eraser, clipboard image paste (`Cmd`/`Ctrl`+`V`), and PNG/JPEG/WebP export with live before/after compression previews. Unsaved edits restore if you reopen.
 - **Built-in recording editor:** Trim, crop, resize, adjust audio, estimate output file size, and compare compression quality before saving.
 - **Open existing files:** Open PNG, JPEG, WebP, GIF, MP4, and WebM files directly with Captures from Finder, File Explorer, or your file manager.
-- **Mini previews & 30-day history:** Copy, save, or drag recent captures straight into other apps, drag a preview up or down (or out and back onto the stack) to reorder it, collapse previews into a movable corner stack, and browse, copy, or drag directly from 30-day history filtered by screenshots, video, or GIF. A screenshot's preview follows its open editor as you draw, and dragging it or its History card out carries your unsaved edits. Preferences shows a looping preview of each style for what a preview's spot shows while you drag it out: Dock gap (the default), Frosted imprint, or Quiet well.
+- **Mini previews & 30-day history:** Copy, save, or drag recent captures straight into other apps, drag a preview up or down (or out and back onto the stack) to reorder it, collapse previews into a movable corner stack, and browse, copy, or drag directly from 30-day history filtered by screenshots, video, or GIF. A screenshot's preview follows its open editor as you draw, and dragging it or its History card out carries your unsaved edits. In Preferences, choose what a preview's spot shows while you drag it out: Dock gap (the default), Frosted imprint, or Quiet well.
 - **Customizable & private:** Light, dark, or system appearance, accent colors, customizable shortcuts, searchable Preferences (`Cmd`/`Ctrl`+`F`), optional launch on login, and optional in-app feedback (never includes your captures). After an unexpected quit, Captures may send a redacted crash diagnostic (app version, OS, and crash summary; never captures or home-directory paths).
 
 ## Optional cloud accounts (in development)

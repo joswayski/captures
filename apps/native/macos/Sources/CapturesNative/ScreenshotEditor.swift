@@ -3905,7 +3905,7 @@ final class ScreenshotEditorController: NSObject, NSWindowDelegate, NSTableViewD
         softness.frame = NSRect(x: 0, y: 218, width: width, height: EditorMarkedSlider.height)
         softness.changed = { [weak self] _ in self?.refreshDrawToolPreview() }
         content.addSubview(softness); brushSoftness = softness
-        drawHelper = panelLabel("Other tools create one annotation layer on release.",
+        drawHelper = panelLabel("Each shape or stroke becomes its own layer.",
                                 frame: NSRect(x: 0, y: 408, width: width, height: 42), muted: true,
                                 parent: content)
         // Only the brush sliders move down while the preview shows above them;
@@ -6282,7 +6282,7 @@ final class ScreenshotEditorController: NSObject, NSWindowDelegate, NSTableViewD
                     current.finishRequested = nil
                     current.nextTool = nil
                     self.inlineTextInput = current
-                    self.showError("Couldn’t start inline text input: invalid shared response. Press Escape to retry.")
+                    self.showError("Couldn’t start editing text. Press Escape to try again.")
                     self.showInlineTextEditor()
                     self.updateControls()
                     return
@@ -6358,7 +6358,7 @@ final class ScreenshotEditorController: NSObject, NSWindowDelegate, NSTableViewD
                     current.finishRequested = nil
                     current.nextTool = nil
                     self.inlineTextInput = current
-                    self.showError("Inline text preview returned a stale token. Press Escape to retry.")
+                    self.showError("Couldn’t update the text. Press Escape to try again.")
                     self.showInlineTextEditor(); self.updateControls()
                     return
                 }
@@ -6433,7 +6433,7 @@ final class ScreenshotEditorController: NSObject, NSWindowDelegate, NSTableViewD
                     current.finishRequested = nil
                     current.nextTool = nil
                     self.inlineTextInput = current
-                    self.showError("Inline text finish returned an active token. Press Escape to retry.")
+                    self.showError("Couldn’t finish editing text. Press Escape to try again.")
                     self.showInlineTextEditor(); self.updateControls()
                     return
                 }

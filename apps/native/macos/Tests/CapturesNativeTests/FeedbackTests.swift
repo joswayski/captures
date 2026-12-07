@@ -211,7 +211,7 @@ final class FeedbackTests: XCTestCase {
     func testCrashReviewCardCopiesAddsAndDismissesLocally() throws {
         _ = NSApplication.shared
         let preview = try XCTUnwrap(CrashPreview([
-            "title": "Previous session did not close normally",
+            "title": "Captures didn’t close normally last time",
             "explanation": "A forced stop or power loss is not proof of a crash. Nothing has been sent.",
             "summary": (1...14).map { "line \($0): Captures 0.1.0 · macos 26.0 · aarch64 · unclean exit" }
                 .joined(separator: "\n"),

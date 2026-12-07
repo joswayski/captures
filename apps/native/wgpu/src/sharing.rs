@@ -419,7 +419,7 @@ impl Form {
             if let Some(w) = &self.worker {
                 w.cancel();
             }
-            self.status = "Cancelling… Current HTTP request may take up to two minutes.".into();
+            self.status = "Cancelling… This can take up to two minutes.".into();
         }
         if self.fixture {
             ui.label("Rendering fixture — sign-in and uploads disabled.");

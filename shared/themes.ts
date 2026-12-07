@@ -42,12 +42,12 @@ export const COLOR_THEMES = [
   {
     id: "mono",
     name: "Mono",
-    description: "Vercel-like black and white",
+    description: "Black and white",
   },
   {
     id: "custom",
     name: "Custom",
-    description: "Build your own RGB palette",
+    description: "Pick your own colors",
   },
 ] as const;
 

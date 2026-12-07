@@ -102,7 +102,6 @@ enum Done {
 struct Lay {
     left: f32,
     shell: f32,
-    eyebrow: (Text, f32),
     title: (Text, f32),
     intro: (Text, f32),
     meta_card: D2D_RECT_F,
@@ -119,7 +118,6 @@ struct Lay {
     message_text: Text,
     message_placeholder: Text,
     contact_label: (Text, f32),
-    badge: Text,
     contact_box: D2D_RECT_F,
     help: (Text, f32),
     note: Option<(Text, D2D_RECT_F, &'static str, Option<&'static str>)>,
@@ -458,15 +456,6 @@ impl Feedback {
         let mut y = n("s-9");
 
         // `.feedback-header`
-        let eyebrow = g.text_sized(
-            t,
-            &copy::EYEBROW.to_uppercase(),
-            n("text-2xs"),
-            "weight-semibold",
-            Some("tracking-wide"),
-        )?;
-        let eyebrow_y = y;
-        y += eyebrow.height + n("s-2");
         let title = g.text(t, Style::RecordingTitle, copy::TITLE, shell)?;
         let title_y = y;
         y += title.height + n("s-4");
@@ -630,15 +619,8 @@ impl Feedback {
         cy += 1. + n("s-5");
 
         let contact_label = g.text(t, Style::Button, copy::CONTACT_LABEL, inner)?;
-        let badge = g.text_sized(
-            t,
-            &copy::OPTIONAL_BADGE.to_uppercase(),
-            n("text-2xs"),
-            "weight-medium",
-            Some("tracking-wide"),
-        )?;
         let contact_label_y = cy;
-        cy += contact_label.height.max(badge.height + 2.) + n("s-3");
+        cy += contact_label.height + n("s-3");
         self.contact
             .relayout(g, t, (inner - 2. - 2. * n("s-5")).max(1.))?;
         let contact_h = n("h-lg").max(2. + 2. * n("s-4") + self.contact.line_height());
@@ -715,7 +697,6 @@ impl Feedback {
         let lay = Lay {
             left,
             shell,
-            eyebrow: (eyebrow, eyebrow_y),
             title: (title, title_y),
             intro: (intro, intro_y),
             meta_card,
@@ -731,7 +712,6 @@ impl Feedback {
             message_text,
             message_placeholder,
             contact_label: (contact_label, contact_label_y),
-            badge,
             contact_box,
             help: (help, help_y),
             note,
@@ -1157,7 +1137,6 @@ impl Feedback {
         let c = |name: &str| t.color(name);
         let n = |name: &str| t.n(name);
         let left = lay.left;
-        gfx::text(dc, &lay.eyebrow.0, left, lay.eyebrow.1, c("text-subtle"))?;
         gfx::text(dc, &lay.title.0, left, lay.title.1, c("text"))?;
         gfx::text(dc, &lay.intro.0, left, lay.intro.1, c("text-subtle"))?;
 
@@ -1270,34 +1249,12 @@ impl Feedback {
             }
         }
 
-        let (label, ly) = (&lay.contact_label.0, lay.contact_label.1);
-        let line = label.height.max(lay.badge.height + 2.);
         gfx::text(
             dc,
-            label,
+            &lay.contact_label.0,
             x,
-            ly + (line - label.height) / 2.,
+            lay.contact_label.1,
             c("text-muted"),
-        )?;
-        let bx = x + label.width + n("s-2");
-        let badge = rect(
-            bx,
-            ly + (line - lay.badge.height - 2.) / 2.,
-            bx + lay.badge.width + 2. * n("s-3"),
-            ly + (line + lay.badge.height + 2.) / 2.,
-        );
-        gfx::fill_round(
-            dc,
-            badge,
-            (badge.bottom - badge.top) / 2.,
-            c("surface-sunken"),
-        )?;
-        gfx::text(
-            dc,
-            &lay.badge,
-            bx + n("s-3"),
-            badge.top + 1.,
-            c("text-subtle"),
         )?;
         let r = lay.contact_box;
         field(Target::Contact, r)?;

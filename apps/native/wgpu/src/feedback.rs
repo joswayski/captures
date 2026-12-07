@@ -1,8 +1,8 @@
-//! Shipping `Feedback.tsx` in its own window: the "Captures" eyebrow, heading
-//! and intro, an "Included automatically" details card, a settings card with
-//! category radio cards, message and optional contact, and a right-aligned
-//! footer with the status to the left of Send. Copy, placeholders and limits
-//! come from `captures_app::feedback`; sending from `captures-feedback`.
+//! Shipping `Feedback.tsx` in its own window: the heading and intro, an
+//! "Included automatically" details card, a settings card with category
+//! radio cards, message and optional contact, and a right-aligned footer
+//! with the status to the left of Send. Copy, placeholders and limits come
+//! from `captures_app::feedback`; sending from `captures-feedback`.
 use std::{
     collections::BTreeMap,
     sync::{
@@ -342,14 +342,7 @@ impl Feedback {
                     self.result = None;
                 }
                 rule(ui, t, t.number("s-5"));
-                let label = ui
-                    .horizontal(|ui| {
-                        let label = field_label(ui, t, copy::CONTACT_LABEL);
-                        ui.add_space(t.number("s-2"));
-                        optional_badge(ui, t);
-                        label
-                    })
-                    .inner;
+                let label = field_label(ui, t, copy::CONTACT_LABEL);
                 ui.add_space(t.number("s-3"));
                 let id = ui.make_persistent_id("feedback-contact");
                 let frame = field_frame(ui, t, id);
@@ -642,15 +635,8 @@ impl FeedbackWindow {
     }
 }
 
-/// `.feedback-header`: eyebrow, heading and the 56ch intro.
+/// `.feedback-header`: heading and the 56ch intro.
 fn header(ui: &mut egui::Ui, t: &Tokens) {
-    ui.label(
-        RichText::new(copy::EYEBROW.to_uppercase())
-            .font(crate::ui_fonts::semibold(ui, t.number("text-2xs")))
-            .extra_letter_spacing(t.number("text-2xs") * 0.04)
-            .color(t.color("text-subtle")),
-    );
-    ui.add_space(t.number("s-2"));
     ui.label(
         RichText::new(copy::TITLE)
             .font(crate::ui_fonts::semibold(ui, t.number("text-2xl")))
@@ -681,41 +667,6 @@ fn field_label(ui: &mut egui::Ui, t: &Tokens, text: &str) -> egui::Response {
             .size(t.number("text-sm"))
             .color(t.color("text-muted")),
     )
-}
-
-/// `.feedback-optional`: an uppercase pill beside the Contact label.
-fn optional_badge(ui: &mut egui::Ui, t: &Tokens) {
-    let size = t.number("text-2xs");
-    let galley = ui.painter().layout_no_wrap(
-        copy::OPTIONAL_BADGE.to_uppercase(),
-        FontId::proportional(size),
-        t.color("text-subtle"),
-    );
-    let tracking = size * 0.04 * copy::OPTIONAL_BADGE.chars().count() as f32;
-    let (rect, _) = ui.allocate_exact_size(
-        vec2(
-            galley.size().x + tracking + t.number("s-3") * 2.,
-            galley.size().y + 2.,
-        ),
-        Sense::hover(),
-    );
-    ui.painter()
-        .rect_filled(rect, rect.height() / 2., t.color("surface-sunken"));
-    let job = egui::text::LayoutJob::single_section(
-        copy::OPTIONAL_BADGE.to_uppercase(),
-        egui::TextFormat {
-            font_id: FontId::proportional(size),
-            color: t.color("text-subtle"),
-            extra_letter_spacing: size * 0.04,
-            ..Default::default()
-        },
-    );
-    let galley = ui.painter().layout_job(job);
-    ui.painter().galley(
-        rect.center() - galley.size() / 2.,
-        galley,
-        t.color("text-subtle"),
-    );
 }
 
 /// `.ui-input` frame for the message and contact fields.

@@ -1529,7 +1529,7 @@ final class Workbench: NSObject, NSApplicationDelegate, NSTableViewDataSource, N
             }
         }
         do { try crashDiagnostics?.markClean() }
-        catch { presentHostError(title: "Diagnostics Couldn’t Close", message: "Capture data is safe, but the previous-session marker could not be updated.") }
+        catch { presentHostError(title: "Diagnostics Couldn’t Close", message: "Your captures are safe, but Captures couldn’t clear the crash report.") }
         if let instanceWakeObserver {
             NotificationCenter.default.removeObserver(instanceWakeObserver)
             self.instanceWakeObserver = nil
@@ -2648,7 +2648,7 @@ final class Workbench: NSObject, NSApplicationDelegate, NSTableViewDataSource, N
         // card, as on Windows and Linux, until it is dismissed.
         feedbackController?.setReview(crashDiagnostics?.preview) { [weak self] in
             do { try self?.crashDiagnostics?.dismiss() } catch {
-                throw AppBridgeError.backend("Couldn’t dismiss diagnostics. The previous-session evidence was retained.")
+                throw AppBridgeError.backend("Couldn’t dismiss the crash report. Try again.")
             }
         }
         // Shipping opens feedback in its own window, not over Preferences.

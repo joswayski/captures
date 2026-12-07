@@ -2562,7 +2562,7 @@ fn preview_size_segmented(ui: &mut egui::Ui, tokens: &Tokens, view: &mut View) {
                 },
             )
             .on_hover_text(if actual {
-                "One decoded image pixel per screen point. Scroll to see overflow; playback may use a reduced-size frame."
+                "Show at actual size. Scroll to see the rest."
             } else {
                 "Fit the decoded frame within the preview."
             });
@@ -3022,7 +3022,7 @@ fn show_trim_timeline(
             .text(
                 track.center(),
                 egui::Align2::CENTER_CENTER,
-                "Loading source thumbnails…",
+                "Loading timeline…",
                 egui::FontId::proportional(tokens.number("text-sm")),
                 tokens.color("text-muted"),
             );
@@ -3986,7 +3986,7 @@ fn show_preview_card(
         if p.export.max_size_bytes.is_some() {
             caption.label(text(
                 tokens,
-                "First-attempt preview. Size-limited saves may reduce resolution, frame rate or audio quality.",
+                "With a size limit, the saved file may have lower resolution, frame rate or audio quality.",
                 "text-xs",
                 "text-faint",
             ));
@@ -4031,7 +4031,7 @@ fn show_timeline_card(
                         if retry.clicked() {
                             view.request_thumbnails(tx);
                         }
-                        ui.label(text(tokens, "Source thumbnails unavailable.", "text-xs", "text-subtle"));
+                        ui.label(text(tokens, "Timeline unavailable.", "text-xs", "text-subtle"));
                     }
                 });
             });

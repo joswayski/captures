@@ -1934,7 +1934,7 @@ final class RecordingEditorTests: XCTestCase {
             .compactMap { $0 as? RecordingTrimTimeline }.first)
         let retry = try button("Retry", in: controller.root)
         let loop = try checkbox("Loop recording preview", in: controller.root)
-        XCTAssertEqual(timeline.thumbnailStateDescription, "Source thumbnails unavailable")
+        XCTAssertEqual(timeline.thumbnailStateDescription, "Timeline unavailable")
         XCTAssertFalse(retry.isHiddenOrHasHiddenAncestor)
         XCTAssertTrue(loop.isEnabled)
         XCTAssertTrue(try playhead(in: controller.root).isEnabled,
@@ -1943,7 +1943,7 @@ final class RecordingEditorTests: XCTestCase {
 
         worker.deferThumbnails = true
         retry.performClick(nil)
-        XCTAssertEqual(timeline.thumbnailStateDescription, "Loading source thumbnails…")
+        XCTAssertEqual(timeline.thumbnailStateDescription, "Loading timeline…")
         // Like shipping, thumbnails grey nothing: Loop only changes local
         // playback, and staged edits apply once the worker is free.
         XCTAssertTrue(loop.isEnabled)
@@ -1958,12 +1958,12 @@ final class RecordingEditorTests: XCTestCase {
         let cancel = try button("Cancel thumbnails", in: controller.root)
         cancel.performClick(nil)
         XCTAssertTrue(try XCTUnwrap(worker.observedThumbnailCancel).isCancelled)
-        XCTAssertEqual(timeline.thumbnailStateDescription, "Cancelling source thumbnails…")
+        XCTAssertEqual(timeline.thumbnailStateDescription, "Cancelling…")
         worker.completeThumbnails(.failure(AppBridgeError.backend("operation cancelled")))
         pump(until: { worker.requests.last?["operation"] as? String == "seek" })
         XCTAssertEqual(worker.requests.last?["position_ms"] as? UInt64, 700,
                        "the seek made during thumbnails runs once they finish")
-        XCTAssertEqual(timeline.thumbnailStateDescription, "Source thumbnails cancelled")
+        XCTAssertEqual(timeline.thumbnailStateDescription, "Timeline loading cancelled")
         XCTAssertFalse(retry.isHiddenOrHasHiddenAncestor)
         XCTAssertTrue(loop.isEnabled)
         XCTAssertTrue(try playhead(in: controller.root).isEnabled)
@@ -1978,7 +1978,7 @@ final class RecordingEditorTests: XCTestCase {
         controller.present(artifact: recordingArtifact(id: "another-recording"),
                            historyRoot: "/History", outputDirectory: "/Exports")
         XCTAssertEqual(worker.thumbnailCalls, 4)
-        XCTAssertEqual(timeline.thumbnailStateDescription, "Loading source thumbnails…",
+        XCTAssertEqual(timeline.thumbnailStateDescription, "Loading timeline…",
                        "a new item clears the prior recording's retained strip")
         worker.completeThumbnails(.success(fakeTimelineImage()))
         XCTAssertEqual(timeline.thumbnailStateDescription,
@@ -2925,7 +2925,7 @@ final class RecordingEditorTests: XCTestCase {
         let retry = try button("Retry", in: controller.root)
         let failure = try XCTUnwrap(descendants(in: controller.root)
             .compactMap { $0 as? NSTextField }
-            .first { $0.stringValue == "Source thumbnails unavailable." })
+            .first { $0.stringValue == "Timeline unavailable." })
 
         for size in [NSSize(width: 960, height: 600), NSSize(width: 760, height: 540)] {
             controller.window.setContentSize(size)

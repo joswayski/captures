@@ -2932,14 +2932,7 @@ popover.captures-menu.canvas-bg-menu > contents {
   padding: var(--s-9) var(--s-8) var(--s-11);
   background: var(--surface-canvas);
 }
-.captures .eyebrow {
-  color: var(--text-subtle);
-  font-size: var(--text-2xs);
-  font-weight: var(--weight-semibold);
-  letter-spacing: var(--eyebrow-tracking);
-}
 .captures .feedback-title {
-  margin-top: var(--s-2);
   font-size: var(--text-2xl);
   font-weight: var(--weight-semibold);
   letter-spacing: var(--recording-title-tracking);
@@ -3006,15 +2999,6 @@ popover.captures-menu.canvas-bg-menu > contents {
   color: var(--text-subtle);
   font-size: var(--text-xs);
   line-height: var(--lh-snug-xs);
-}
-.captures .feedback-optional {
-  padding: 1px var(--s-3);
-  border-radius: var(--r-pill);
-  color: var(--text-subtle);
-  background: var(--surface-sunken);
-  font-size: var(--text-2xs);
-  font-weight: var(--weight-medium);
-  letter-spacing: var(--eyebrow-tracking);
 }
 .captures textview.feedback-message {
   /* Shipping's `rows={7}` at `--leading-snug`: its 148px minimum loses to

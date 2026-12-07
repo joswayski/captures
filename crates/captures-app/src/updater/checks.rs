@@ -841,7 +841,7 @@ impl CheckWorker {
         });
         p.status_message = match self.status {
             CheckStatus::Verifying { .. } => Some("Validating the signed package in temporary storage…".into()),
-            CheckStatus::Cancelling { .. } => Some("Waiting for pending I/O and temporary cleanup…".into()),
+            CheckStatus::Cancelling { .. } => Some("Cleaning up…".into()),
             CheckStatus::Staged { .. } if self.install_request_enabled => Some("Restart installs this development update after capture work and drafts finish. The previous package and a data snapshot stay available until startup is confirmed.".into()),
             CheckStatus::Staged { .. } => Some("Package verified in temporary storage. Nothing installed or executed. Recheck or quit removes it.".into()),
             _ => p.status_message,
@@ -1168,7 +1168,7 @@ impl CheckWorker {
                 downloaded, total, ..
             } => format!("Downloading {downloaded} of {total} bytes"),
             CheckStatus::Verifying { .. } => "Verifying package…".into(),
-            CheckStatus::Cancelling { .. } => "Cancelling; waiting for I/O…".into(),
+            CheckStatus::Cancelling { .. } => "Cancelling…".into(),
             CheckStatus::Staged { release, .. } => {
                 format!("Development package {} verified", release.version)
             }

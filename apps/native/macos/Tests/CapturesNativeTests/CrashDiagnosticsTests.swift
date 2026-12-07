@@ -14,7 +14,7 @@ private final class CrashTransport: CrashDiagnosticsTransport {
 
 final class CrashDiagnosticsTests: XCTestCase {
     private let retained: [String: Any] = [
-        "title": "Previous session did not close normally",
+        "title": "Captures didn’t close normally last time",
         "explanation": "A forced stop or power loss is not proof of a crash. Nothing has been sent.",
         "summary": "Visible local summary",
         "unclean_exit": true,

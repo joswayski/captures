@@ -528,7 +528,7 @@ def preferences(binary, scratch):
         press(cobalt)
         wait(lambda: has_state(cobalt, Atspi.StateType.CHECKED), "Cobalt to be checked")
         wait(lambda: saved_value("theme") == "cobalt", "Cobalt to save")
-        press(wait(lambda: find(app, "radio button", "Custom: Build your own RGB palette"),
+        press(wait(lambda: find(app, "radio button", "Custom: Pick your own colors"),
                    "the Custom chip")[0])
         hex_field = wait(lambda: [n for role in ("text", "entry")
                                   for n in find(app, role, "Accent hex value")], "Accent hex")[0]
@@ -2813,7 +2813,7 @@ def crash_review(binary, scratch):
         form = wait(lambda: [n for n, (_, name) in nodes(app) if name == "Send Feedback"],
                     "Send Feedback with the review")[0]
         wait(lambda: [n for n, (role, name) in nodes(form) if role == "heading"
-                      and node_text(n, name) == "Previous session did not close normally"],
+                      and node_text(n, name) == "Captures didn’t close normally last time"],
              "the review title")
         assert_accessible(form, "Send Feedback")
         message = [n for n, (role, name) in nodes(form) if name == "Message"
@@ -2821,7 +2821,7 @@ def crash_review(binary, scratch):
         assert Atspi.Text.get_text(message, 0, -1) == "", "the review was added unasked"
         press(find(form, "push button", "Add to message")[0])
         wait(lambda: Atspi.Text.get_text(message, 0, -1).startswith(
-            "Previous session did not close normally\n"), "the summary in the message")
+            "Captures didn’t close normally last time\n"), "the summary in the message")
         press(find(form, "push button", "Dismiss diagnostics")[0])
         wait(lambda: not find(form, "push button", "Dismiss diagnostics"), "the review to close")
     finally:
@@ -3028,7 +3028,7 @@ def recording_controls(binary, scratch):
             app = wait(lambda: application(process.pid), "recording app")
             pause = button(app, "Pause recording")
             assert_accessible(app, "Recording HUD")
-            microphone = find(app, "push button", "Microphone unavailable because no microphone was selected")[0]
+            microphone = find(app, "push button", "No microphone selected")[0]
             assert not has_state(microphone, Atspi.StateType.SENSITIVE)
             hud = DESKTOP.window("^Captures Recording Controls$", process.pid)
 

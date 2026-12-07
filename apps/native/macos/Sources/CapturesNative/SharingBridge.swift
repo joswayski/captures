@@ -162,7 +162,7 @@ final class SharingModel {
         guard isLive, busy, let transport else { return }
         do {
             _ = try transport.request(["operation": "cancel"])
-            status = "Cancelling… Current HTTP request may take up to two minutes."
+            status = "Cancelling… This can take up to two minutes."
         } catch { failure = error.localizedDescription; status = failure! }
         didChange?()
     }

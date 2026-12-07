@@ -18,14 +18,12 @@ pub const WINDOW_MIN_HEIGHT: f32 = 460.0;
 /// `.feedback-shell { max-width: 640px }`.
 pub const SHELL_MAX_WIDTH: f32 = 640.0;
 
-pub const EYEBROW: &str = "Captures";
 pub const TITLE: &str = "Send feedback";
 pub const INTRO: &str = "Tell us what broke, what is missing, or what you wish worked better. Captures sends what you type here plus the app and system details listed below.";
 
 pub const CATEGORY_LABEL: &str = "Category";
 pub const MESSAGE_LABEL: &str = "Message";
 pub const CONTACT_LABEL: &str = "Contact";
-pub const OPTIONAL_BADGE: &str = "optional";
 pub const CONTACT_PLACEHOLDER: &str = "X handle, GitHub username, email…";
 pub const CONTACT_HELP: &str = "Optional — we may use this if we need to ask a follow-up question.";
 
@@ -119,14 +117,12 @@ pub fn copy() -> Value {
         "window_min_width": WINDOW_MIN_WIDTH,
         "window_min_height": WINDOW_MIN_HEIGHT,
         "shell_max_width": SHELL_MAX_WIDTH,
-        "eyebrow": EYEBROW,
         "title": TITLE,
         "intro": INTRO,
         "category_label": CATEGORY_LABEL,
         "categories": CATEGORIES,
         "message_label": MESSAGE_LABEL,
         "contact_label": CONTACT_LABEL,
-        "optional_badge": OPTIONAL_BADGE,
         "contact_placeholder": CONTACT_PLACEHOLDER,
         "contact_help": CONTACT_HELP,
         "meta_title": META_TITLE,

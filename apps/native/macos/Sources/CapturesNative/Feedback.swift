@@ -293,7 +293,6 @@ final class FeedbackController: NSObject, NSTextViewDelegate, NSTextFieldDelegat
     let messagePlaceholder = FeedbackPassthroughLabel(labelWithString: "")
     let versionValue = NSTextField(wrappingLabelWithString: FeedbackCopy.text("loading"))
     let systemValue = NSTextField(wrappingLabelWithString: FeedbackCopy.text("loading"))
-    private let eyebrow = NSTextField(labelWithString: FeedbackCopy.text("eyebrow").uppercased())
     private let heading = NSTextField(labelWithString: FeedbackCopy.text("title"))
     private let intro = NSTextField(wrappingLabelWithString: FeedbackCopy.text("intro"))
     private let formCard = Surface()
@@ -306,7 +305,6 @@ final class FeedbackController: NSObject, NSTextViewDelegate, NSTextFieldDelegat
     /// `NSScrollView`'s own layer styling does not draw reliably.
     private let messageBox = Surface()
     private let contactLabel = NSTextField(labelWithString: FeedbackCopy.text("contact_label"))
-    private let optionalBadge = NSTextField(labelWithString: FeedbackCopy.text("optional_badge").uppercased())
     private let contactHelp = NSTextField(wrappingLabelWithString: FeedbackCopy.text("contact_help"))
     private let metaTitle = NSTextField(labelWithString: FeedbackCopy.text("meta_title"))
     private let versionLabel = NSTextField(labelWithString: FeedbackCopy.text("app_version_label"))
@@ -378,7 +376,7 @@ final class FeedbackController: NSObject, NSTextViewDelegate, NSTextFieldDelegat
     // MARK: Structure
 
     private func build() {
-        for view in [eyebrow, heading, intro, metaCard, reviewCard, formCard, statusBox] as [NSView] { document.addSubview(view) }
+        for view in [heading, intro, metaCard, reviewCard, formCard, statusBox] as [NSView] { document.addSubview(view) }
         buildReview()
         formCard.addSubview(categoryLabel)
         categoryGroup.setAccessibilityElement(true)
@@ -419,9 +417,6 @@ final class FeedbackController: NSObject, NSTextViewDelegate, NSTextFieldDelegat
         messageBox.addSubview(messageGrip)
         formCard.addSubview(messageBox)
         formCard.addSubview(contactLabel)
-        optionalBadge.alignment = .center; optionalBadge.wantsLayer = true
-        optionalBadge.setAccessibilityElement(false)
-        formCard.addSubview(optionalBadge)
         let cell = FeedbackFieldCell(textCell: "")
         cell.isEditable = true; cell.isSelectable = true; cell.isScrollable = true
         cell.usesSingleLineMode = true; cell.wraps = false
@@ -576,21 +571,9 @@ final class FeedbackController: NSObject, NSTextViewDelegate, NSTextFieldDelegat
             label.font = .capturesUI(ofSize: tokens.number(size), weight: weight)
             label.textColor = tokens.color(color)
         }
-        style(eyebrow, size: "text-2xs", color: "text-subtle", weight: .semibold)
-        eyebrow.attributedStringValue = NSAttributedString(string: FeedbackCopy.text("eyebrow").uppercased(), attributes: [
-            .font: NSFont.capturesUI(ofSize: tokens.number("text-2xs"), weight: .semibold),
-            .foregroundColor: tokens.color("text-subtle"), .kern: tokens.number("text-2xs") * 0.04,
-        ])
         style(heading, size: "text-2xl", color: "text", weight: .semibold)
         style(intro, size: "text-sm", color: "text-subtle")
         for label in [categoryLabel, messageLabel, contactLabel] { style(label, size: "text-sm", color: "text-muted", weight: .medium) }
-        style(optionalBadge, size: "text-2xs", color: "text-subtle", weight: .medium)
-        let centred = NSMutableParagraphStyle(); centred.alignment = .center
-        optionalBadge.attributedStringValue = NSAttributedString(string: FeedbackCopy.text("optional_badge").uppercased(), attributes: [
-            .font: NSFont.capturesUI(ofSize: tokens.number("text-2xs"), weight: .medium), .paragraphStyle: centred,
-            .foregroundColor: tokens.color("text-subtle"), .kern: tokens.number("text-2xs") * 0.04,
-        ])
-        optionalBadge.layer?.backgroundColor = tokens.color("surface-sunken").cgColor
         style(contactHelp, size: "text-sm", color: "text-subtle")
         style(metaTitle, size: "text-md", color: "text", weight: .medium)
         for label in [versionLabel, systemLabel] { style(label, size: "text-sm", color: "text-subtle") }
@@ -667,8 +650,6 @@ final class FeedbackController: NSObject, NSTextViewDelegate, NSTextFieldDelegat
         let shell = min(width - s("s-8") * 2, FeedbackCopy.number("shell_max_width"))
         let x = (width - shell) / 2
         var y = s("s-9")
-        eyebrow.frame = NSRect(x: x, y: y, width: shell, height: height(eyebrow, width: shell))
-        y = eyebrow.frame.maxY + s("s-2")
         heading.frame = NSRect(x: x, y: y, width: shell, height: height(heading, width: shell))
         y = heading.frame.maxY + s("s-4")
         let zero = ("0" as NSString).size(withAttributes: [.font: intro.font ?? NSFont.capturesUI(ofSize: s("text-sm"))]).width
@@ -742,15 +723,6 @@ final class FeedbackController: NSObject, NSTextViewDelegate, NSTextFieldDelegat
         rules[1].frame = NSRect(x: pad, y: cy, width: inner, height: 1)
         cy += 1 + s("s-5")
         contactLabel.frame = NSRect(x: pad, y: cy, width: inner, height: height(contactLabel, width: inner))
-        // A label draws its text 2 pt in from its frame.
-        let labelText = ceil(contactLabel.attributedStringValue.size().width) + 2
-        let badgeSize = optionalBadge.attributedStringValue.size()
-        // Shipping `.feedback-optional`: 1 px × `--s-3` padding, `--s-2` after the label.
-        let badgeHeight = ceil(badgeSize.height) + 2
-        optionalBadge.frame = NSRect(x: pad + labelText + s("s-2"),
-            y: contactLabel.frame.midY - badgeHeight / 2,
-            width: ceil(badgeSize.width) + s("s-3") * 2, height: badgeHeight)
-        optionalBadge.layer?.cornerRadius = badgeHeight / 2
         cy = contactLabel.frame.maxY + s("s-3")
         contact.frame = NSRect(x: pad, y: cy, width: inner, height: s("h-lg"))
         cy = contact.frame.maxY + s("s-3")

@@ -132,10 +132,9 @@ impl Session {
 
 // Shipping setup copy (apps/desktop/ui/src/Onboarding.tsx). Both native hosts
 // render these strings; keep them identical to the Tauri window.
-pub const EYEBROW: &str = "Welcome to Captures";
 pub const LEDE: &str = "Captures only reads the pixels you choose to capture. Nothing is uploaded, \
 and nothing leaves this computer unless you send it somewhere.";
-pub const CHECKING: &str = "Checking the access available on this computer…";
+pub const CHECKING: &str = "Checking permissions…";
 pub const SCREEN_TITLE: &str = "Screen capture";
 pub const MICROPHONE_TITLE: &str = "Microphone";
 pub const OPTIONAL: &str = "Optional";
@@ -167,7 +166,6 @@ pub const SETTINGS_AWAY_MS: u64 = 2_500;
 /// State-independent setup copy, available before the first permission check.
 #[derive(Clone, Copy, Debug, Serialize)]
 pub struct Copy {
-    pub eyebrow: &'static str,
     pub title: &'static str,
     pub lede: &'static str,
     pub checking: &'static str,
@@ -188,7 +186,6 @@ pub struct Copy {
 
 pub const fn copy() -> Copy {
     Copy {
-        eyebrow: EYEBROW,
         title: setup_title_for_os(),
         lede: LEDE,
         checking: CHECKING,
@@ -289,7 +286,7 @@ fn screen_description(
         _ if required => {
             "Allow your operating system to share the part of the screen you choose to capture."
         }
-        _ => "Screen capture is available without an additional setup step.",
+        _ => "No setup needed.",
     }
 }
 

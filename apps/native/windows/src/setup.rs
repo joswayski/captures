@@ -267,13 +267,6 @@ impl Setup {
 
         // `.onboarding-copy`
         let mark = 40.;
-        let eyebrow = g.text_sized(
-            t,
-            &copy.eyebrow.to_uppercase(),
-            n("text-2xs"),
-            "weight-semibold",
-            Some("tracking-wide"),
-        )?;
         let presentation = self.presentation.as_ref();
         let title_text = presentation.map_or(copy.title, |p| p.title);
         let title = g.text(t, Style::RecordingTitle, title_text, inner)?;
@@ -286,8 +279,6 @@ impl Setup {
         let copy_gap = n("s-3");
         let copy_height = mark
             + n("s-2")
-            + copy_gap
-            + eyebrow.height
             + copy_gap
             + title.height
             + lede.as_ref().map_or(0., |l| copy_gap + l.height);
@@ -364,8 +355,6 @@ impl Setup {
             c("theme-accent-ink"),
         )?;
         y += mark + n("s-2") + copy_gap;
-        gfx::text(dc, &eyebrow, left, y, c("text-subtle"))?;
-        y += eyebrow.height + copy_gap;
         gfx::text(dc, &title, left, y, c("text"))?;
         let title_rect = rect(left, y, left + title.width, y + title.height);
         y += title.height;

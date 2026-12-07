@@ -49,7 +49,7 @@ pub fn build(
     measure_ch(tokens);
     let text = copy::copy();
 
-    // `.onboarding-copy`: the accent mark, eyebrow, title and lede.
+    // `.onboarding-copy`: the accent mark, title and lede.
     let header = gtk::Box::new(gtk::Orientation::Vertical, 0);
     header.add_css_class("onboarding-copy");
     let mark = gtk::Box::new(gtk::Orientation::Vertical, 0);
@@ -61,7 +61,6 @@ pub fn build(
     glyph.set_vexpand(true);
     mark.append(&glyph);
     header.append(&mark);
-    header.append(&label(&text.eyebrow.to_uppercase(), "eyebrow"));
     let title = label(text.title, "onboarding-title");
     title.set_accessible_role(gtk::AccessibleRole::Heading);
     header.append(&title);

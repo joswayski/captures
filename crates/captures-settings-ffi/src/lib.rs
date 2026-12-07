@@ -938,7 +938,7 @@ mod tests {
             serde_json::from_slice(unsafe { CStr::from_ptr(pointer) }.to_bytes()).unwrap();
         unsafe { captures_settings_free_v1(pointer) };
         assert_eq!(result["ok"], true);
-        assert_eq!(result["copy"]["eyebrow"], "Welcome to Captures");
+        assert!(result["copy"].get("eyebrow").is_none());
         assert_eq!(result["copy"]["lede"], captures_app::onboarding::LEDE);
         assert_eq!(result["copy"]["refresh"], "Refresh status");
         assert_eq!(result["copy"]["poll_interval_ms"], 1_500);

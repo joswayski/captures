@@ -142,8 +142,8 @@ final class OnboardingTests: XCTestCase {
                 view.appearance = NSAppearance(named: appearance == "dark" ? .darkAqua : .aqua)
                 view.layoutSubtreeIfNeeded()
                 let primary = view.primaryButton
-                // Single-line labels get their full cell width, so the eyebrow,
-                // row titles and Optional badge are never clipped.
+                // Single-line labels get their full cell width, so the row
+                // titles and Optional badge are never clipped.
                 var labels: [NSTextField] = []
                 func collect(_ parent: NSView) {
                     for child in parent.subviews {
@@ -152,13 +152,13 @@ final class OnboardingTests: XCTestCase {
                     }
                 }
                 collect(view)
-                XCTAssertTrue(labels.contains { $0.stringValue == "WELCOME TO CAPTURES" })
                 XCTAssertTrue(labels.contains { $0.stringValue == "Optional" })
                 for label in labels where !label.isHiddenOrHasHiddenAncestor {
                     XCTAssertGreaterThanOrEqual(label.frame.width, ceil(try XCTUnwrap(label.cell).cellSize.width),
                                                 "\(label.stringValue) is clipped")
                 }
-                XCTAssertTrue(view.subviews.contains { ($0 as? NSTextField)?.stringValue == "WELCOME TO CAPTURES" })
+                XCTAssertFalse(view.subviews.contains { ($0 as? NSTextField)?.stringValue == "WELCOME TO CAPTURES" },
+                               "the title follows the app mark without an eyebrow")
                 XCTAssertTrue(view.subviews.contains {
                     ($0 as? NSTextField)?.stringValue.hasPrefix("Captures only reads the pixels you choose to capture.") == true
                 })
@@ -184,7 +184,7 @@ final class OnboardingTests: XCTestCase {
                 default:
                     XCTAssertEqual(primary.title, "Start capturing")
                     XCTAssertFalse(primary.isEnabled)
-                    XCTAssertEqual(view.screenRow.detail.stringValue, "Checking the access available on this computer…")
+                    XCTAssertEqual(view.screenRow.detail.stringValue, "Checking permissions…")
                     XCTAssertTrue(view.subviews.contains { box in !box.isHidden && box.subviews.contains { label in
                         (label as? NSTextField)?.stringValue == "Settings are read-only. Fix access and retry." } })
                     XCTAssertFalse(allButtons(view).contains { !$0.isHidden && $0.title == "Refresh status" })
@@ -235,7 +235,6 @@ final class OnboardingTests: XCTestCase {
 
     func testSharedCopyMatchesTheShippingSetupWindow() throws {
         let copy = OnboardingCopy.current
-        XCTAssertEqual(copy.eyebrow, "Welcome to Captures")
         XCTAssertEqual(copy.title, "Required permissions")
         XCTAssertEqual(copy.lede, "Captures only reads the pixels you choose to capture. Nothing is uploaded, and nothing leaves this computer unless you send it somewhere.")
         XCTAssertEqual(copy.refresh, "Refresh status")

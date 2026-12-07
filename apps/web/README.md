@@ -25,7 +25,7 @@ See [channel operations](../../docs/releases.md#public-channel-automatically-tra
 - Tailwind CSS v4
 
 The homepage is server-rendered so the first HTML already includes the matching
-download and any "still cooking" release status. Latest changes are
+download and marks changes that are "not in the download yet". Latest changes are
 still baked in at build time.
 
 ## Develop
@@ -48,7 +48,7 @@ recent `main` commits from the GitHub API, drops dependency bumps, and
 embeds the latest ten product changes in the homepage payload. The server picks
 the installer from the request `User-Agent` and `Sec-CH-UA-*` headers,
 and looks up release publishing status from the GitHub API (cached in memory for
-one hour) so "still cooking" is in the first HTML. Client-side JavaScript still
+one hour) so "not in the download yet" is in the first HTML. Client-side JavaScript still
 handles clipboard feedback and relative times.
 
 Start the production server with:

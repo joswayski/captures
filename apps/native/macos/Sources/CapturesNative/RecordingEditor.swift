@@ -199,7 +199,7 @@ final class RecordingTrimTimeline: NSView {
     private var playbackPositionMilliseconds: UInt64?
     private var acceptedPositionMilliseconds: UInt64?
     private var cachedHandleTime: (value: UInt64, duration: UInt64, text: NSString)?
-    private(set) var thumbnailStateDescription = "Source thumbnails not loaded"
+    private(set) var thumbnailStateDescription = "Timeline not loaded"
     private let playheadView: RecordingTimelinePlayheadView
     private lazy var startHandle = RecordingTrimHandle(edge: .start, timeline: self)
     private lazy var endHandle = RecordingTrimHandle(edge: .end, timeline: self)
@@ -305,21 +305,21 @@ final class RecordingTrimTimeline: NSView {
 
     func showThumbnailLoading() {
         thumbnailImage = nil
-        thumbnailStateDescription = "Loading source thumbnails…"
+        thumbnailStateDescription = "Loading timeline…"
         setAccessibilityValueDescription(thumbnailStateDescription)
         needsDisplay = true
     }
 
     func showThumbnailCancelling() {
-        thumbnailStateDescription = "Cancelling source thumbnails…"
+        thumbnailStateDescription = "Cancelling…"
         setAccessibilityValueDescription(thumbnailStateDescription)
         needsDisplay = true
     }
 
     func showThumbnailFailure(cancelled: Bool) {
         thumbnailImage = nil
-        thumbnailStateDescription = cancelled ? "Source thumbnails cancelled"
-            : "Source thumbnails unavailable"
+        thumbnailStateDescription = cancelled ? "Timeline loading cancelled"
+            : "Timeline unavailable"
         setAccessibilityValueDescription(thumbnailStateDescription)
         needsDisplay = true
     }
@@ -334,7 +334,7 @@ final class RecordingTrimTimeline: NSView {
 
     func clearThumbnails() {
         thumbnailImage = nil
-        thumbnailStateDescription = "Source thumbnails not loaded"
+        thumbnailStateDescription = "Timeline not loaded"
         setAccessibilityValueDescription(thumbnailStateDescription)
         needsDisplay = true
     }
@@ -1115,7 +1115,7 @@ final class RecordingEditorController: NSObject, NSWindowDelegate, NSTextFieldDe
     private let previewCanvas = Surface()
     private let preview = NSImageView()
     private let previewNote = NSTextField(labelWithString:
-        "First-attempt preview. Size-limited saves may reduce resolution, frame rate or audio quality.")
+        "With a size limit, the saved file may have lower resolution, frame rate or audio quality.")
     let compareView: CompressionCompareView
     private let showComparisonLabel = NSTextField(labelWithString: CompressionCompareCopy.copy.showCaption)
     private var showComparisonButton: CaptureButton!
@@ -1145,7 +1145,7 @@ final class RecordingEditorController: NSObject, NSWindowDelegate, NSTextFieldDe
     private let timeLabel = NSTextField(labelWithString: "")
     private let trimPanel = Surface()
     private let trimRangeLabel = NSTextField(labelWithString: "")
-    private let thumbnailStatusLabel = NSTextField(labelWithString: "Source thumbnails unavailable.")
+    private let thumbnailStatusLabel = NSTextField(labelWithString: "Timeline unavailable.")
     private let trimStartLabel = NSTextField(labelWithString: "Start (ms)")
     private let trimEndLabel = NSTextField(labelWithString: "End (ms)")
     private let trimStart = TokenNumberField()
@@ -1639,7 +1639,7 @@ final class RecordingEditorController: NSObject, NSWindowDelegate, NSTextFieldDe
         previewFitButton.cornerRadius = tokens.number("h-sm") / 2
         previewActualButton.cornerRadius = tokens.number("h-sm") / 2
         previewFitButton.toolTip = "Fit the decoded frame within the preview."
-        previewActualButton.toolTip = "One decoded image pixel per screen point. Scroll to see overflow; playback may use a reduced-size frame."
+        previewActualButton.toolTip = "Show at actual size. Scroll to see the rest."
         previewScroll.drawsBackground = false; previewScroll.borderType = .noBorder
         previewScroll.scrollerStyle = .overlay; previewScroll.autohidesScrollers = true
         previewScroll.useTokenScrollers(tokens)
@@ -3402,7 +3402,7 @@ final class RecordingEditorController: NSObject, NSWindowDelegate, NSTextFieldDe
         thumbnailRetryAvailable = false
         trimTimeline.showThumbnailLoading()
         status.textColor = tokens.color("text-muted")
-        status.stringValue = "Generating immutable source timeline thumbnails…"
+        status.stringValue = "Loading timeline…"
         updateControls(); layout()
         worker.thumbnails(cancel: cancel) { [weak self] result in
             guard let self, self.generation == current,
@@ -3413,16 +3413,16 @@ final class RecordingEditorController: NSObject, NSWindowDelegate, NSTextFieldDe
                 self.trimTimeline.showThumbnails(image)
                 self.thumbnailRetryAvailable = false
                 self.status.textColor = self.tokens.color("text-muted")
-                self.status.stringValue = "Source thumbnails ready."
+                self.status.stringValue = ""
             case .failure(let error):
                 let cancelled = cancel.isCancelled
                 self.trimTimeline.showThumbnailFailure(cancelled: cancelled)
                 self.thumbnailRetryAvailable = true
                 if cancelled {
                     self.status.textColor = self.tokens.color("text-muted")
-                    self.status.stringValue = "Source thumbnails cancelled. Editing remains available."
+                    self.status.stringValue = "Timeline loading cancelled."
                 } else {
-                    self.showError("Source thumbnails unavailable: \(error.localizedDescription). Editing remains available.")
+                    self.showError("Couldn’t load the timeline: \(error.localizedDescription).")
                 }
             }
             self.updateControls(); self.layout()
@@ -3436,10 +3436,10 @@ final class RecordingEditorController: NSObject, NSWindowDelegate, NSTextFieldDe
         if thumbnailCancel === activeCancel {
             trimTimeline.showThumbnailCancelling()
             status.textColor = tokens.color("text-muted")
-            status.stringValue = "Cancelling source thumbnail generation…"
+            status.stringValue = "Cancelling…"
         } else if sourceFrameCancel === activeCancel {
             status.textColor = tokens.color("text-muted")
-            status.stringValue = "Cancelling full-source crop frame…"
+            status.stringValue = "Cancelling…"
         }
     }
 
@@ -3564,7 +3564,7 @@ final class RecordingEditorController: NSObject, NSWindowDelegate, NSTextFieldDe
                 // Refreshed thumbnails keep shipping's save toast visible.
                 self.generateThumbnails(completion: { [weak self] in
                     guard let self, self.generation == current,
-                          self.status.stringValue == "Source thumbnails ready." else { return }
+                          self.status.stringValue.isEmpty else { return }
                     self.status.textColor = self.tokens.color("positive-text")
                     self.status.stringValue = saved
                 })
@@ -3809,7 +3809,7 @@ final class RecordingEditorController: NSObject, NSWindowDelegate, NSTextFieldDe
         let current = generation
         busy = true; activeCancel = cancel; sourceFrameCancel = cancel
         status.textColor = tokens.color("text-muted")
-        status.stringValue = "Loading immutable full-source crop frame…"
+        status.stringValue = "Loading frame…"
         updateControls()
         worker.sourceFrame(cancel: cancel) { [weak self] result in
             guard let self, self.generation == current,
@@ -3818,7 +3818,7 @@ final class RecordingEditorController: NSObject, NSWindowDelegate, NSTextFieldDe
             guard !cancel.isCancelled else {
                 self.cropAdjustmentPriorImage = nil
                 self.status.textColor = self.tokens.color("text-muted")
-                self.status.stringValue = "Full-source crop frame cancelled. Editing remains available."
+                self.status.stringValue = "Crop cancelled."
                 self.updateControls()
                 return
             }
@@ -3830,14 +3830,14 @@ final class RecordingEditorController: NSObject, NSWindowDelegate, NSTextFieldDe
                       value.image.height == snapshot.height,
                       let source = self.sourceDimensions(snapshot) else {
                     self.cropAdjustmentPriorImage = nil
-                    self.showError("The full-source crop frame no longer matches this recording position.")
+                    self.showError("The frame changed while loading. Try cropping again.")
                     self.updateControls(); return
                 }
                 self.sourceFrameCache = value
                 self.beginCropAdjustment(with: value, source: source)
             case .failure(let error):
                 self.cropAdjustmentPriorImage = nil
-                self.showError("Full-source crop frame unavailable: \(error.localizedDescription). Editing remains available.")
+                self.showError("Couldn’t load the frame for cropping: \(error.localizedDescription).")
             }
             self.updateControls()
         }

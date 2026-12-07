@@ -9,7 +9,6 @@ const CAPER_INVITE_URL = "https://caper.chat/invite/pIXKAZFUp8";
 const AUTHOR_URL = "https://josevalerio.com";
 const CONTACT_EMAIL = "jose@captur.es";
 const PREVIEW_DOWNLOAD_BASE = `${REPO_URL}/releases/download/preview`;
-const COOKING_TOOLTIP = "Still building. This change may not be in the download yet.";
 
 const PREVIEW_DOWNLOADS = [
   {
@@ -174,18 +173,14 @@ function LatestChangesList({
       aria-labelledby="latest-changes-heading"
       className="mt-14 border-t border-border pt-10"
     >
-      <h2
-        id="latest-changes-heading"
-        className="text-[0.6875rem] font-medium uppercase tracking-[0.14em] text-accent-readable"
-      >
-        Development updates
+      <h2 id="latest-changes-heading" className="text-base font-medium text-ink">
+        Latest changes
       </h2>
 
       <ol className="mt-6 space-y-5">
         {latestChanges.map((change) => {
           const cooking =
             cookingShas.includes(change.sha) && isWithinCookingWindow(change.committedAt, now);
-          const cookingTipId = `cooking-tip-${change.sha.slice(0, 12)}`;
           return (
             <li key={change.sha}>
               <a
@@ -203,15 +198,7 @@ function LatestChangesList({
                 {cooking ? (
                   <>
                     <span aria-hidden="true"> · </span>
-                    <span className="cooking-status" tabIndex={0} aria-describedby={cookingTipId}>
-                      <span className="cooking-emoji" aria-hidden="true">
-                        🍳
-                      </span>{" "}
-                      still cooking
-                      <span id={cookingTipId} role="tooltip" className="cooking-tooltip">
-                        {COOKING_TOOLTIP}
-                      </span>
-                    </span>
+                    not in the download yet
                   </>
                 ) : null}
               </p>

@@ -66,9 +66,8 @@ pub fn build(
     let space = |name: &str| tokens.number(name) as i32;
     measure_ch(tokens);
 
-    // `.feedback-header`: eyebrow, title and intro.
+    // `.feedback-header`: title and intro.
     let header = gtk::Box::new(gtk::Orientation::Vertical, 0);
-    header.append(&label(&copy::EYEBROW.to_uppercase(), "eyebrow"));
     let title = label(copy::TITLE, "feedback-title");
     title.set_accessible_role(gtk::AccessibleRole::Heading);
     header.append(&title);
@@ -166,14 +165,8 @@ pub fn build(
     form_card.append(&message_field);
 
     let contact_field = field();
-    // `margin-left: var(--s-2)` after the label's trailing space.
-    let contact_title = gtk::Box::new(gtk::Orientation::Horizontal, space("s-4"));
     let contact_label = label(copy::CONTACT_LABEL, "field-label");
-    contact_title.append(&contact_label);
-    let optional = label(&copy::OPTIONAL_BADGE.to_uppercase(), "feedback-optional");
-    optional.set_valign(gtk::Align::Center);
-    contact_title.append(&optional);
-    contact_field.append(&contact_title);
+    contact_field.append(&contact_label);
     let contact = gtk::Entry::new();
     contact.add_css_class("feedback-contact");
     contact.set_placeholder_text(Some(copy::CONTACT_PLACEHOLDER));

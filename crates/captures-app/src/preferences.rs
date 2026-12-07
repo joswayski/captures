@@ -20,7 +20,7 @@ pub const SECTIONS: [Section; 8] = [
         id: "general",
         title: "General",
         description: if crate::preview_channel::version().is_some() {
-            "Keep Captures ready when you need it."
+            "How Captures starts."
         } else {
             "Startup and app behavior for this native development profile."
         },
@@ -28,7 +28,7 @@ pub const SECTIONS: [Section; 8] = [
     Section {
         id: "appearance",
         title: "Appearance",
-        description: "One look across every Captures window. Capture overlays stay dark so they read on any desktop.",
+        description: "Applies to every Captures window except the capture overlay, which stays dark.",
     },
     Section {
         id: "capture",
@@ -54,7 +54,7 @@ pub const SECTIONS: [Section; 8] = [
         id: "updates",
         title: "Updates",
         description: if crate::preview_channel::version().is_some() {
-            "Check for the latest signed update."
+            "Check for a newer version of Captures."
         } else {
             "Signed updates are not available to native development builds yet."
         },
@@ -126,7 +126,7 @@ pub const ROWS: [Row; 28] = [
     Row {
         key: "theme",
         title: "Accent color",
-        description: "Used for the capture action, selection, and focus. Status colors keep their meaning.",
+        description: "Used for the capture button, selections, and focus.",
     },
     Row {
         key: "output_directory",
@@ -191,7 +191,7 @@ pub const ROWS: [Row; 28] = [
     Row {
         key: "recording.video_format",
         title: "Recording format",
-        description: "Recordings are captured as H.264 MP4. GIF and WebM are converted when you save or export.",
+        description: "",
     },
     Row {
         key: "recording.video_fps",
@@ -256,7 +256,7 @@ pub const ROWS: [Row; 28] = [
     Row {
         key: "hide_update_notices",
         title: "Hide update pop-ups",
-        description: "New versions won’t pop up a notice on their own, so they stay out of screen recordings. Check for Updates and this card still show them.",
+        description: "New versions won’t open a notice on their own. Check for Updates and this section still show them.",
     },
 ];
 
@@ -332,12 +332,12 @@ pub const THEMES: [Theme; 10] = [
     Theme {
         id: "mono",
         name: "Mono",
-        description: "Vercel-like black and white",
+        description: "Black and white",
     },
     Theme {
         id: "custom",
         name: "Custom",
-        description: "Build your own RGB palette",
+        description: "Pick your own colors",
     },
 ];
 
@@ -371,7 +371,7 @@ pub struct CustomThemeCopy {
 
 pub const CUSTOM_THEME: CustomThemeCopy = CustomThemeCopy {
     title: "Custom colors",
-    description: "Open either RGB picker or enter a hex value. Supporting shades stay readable.",
+    description: "Pick colors or enter hex values.",
     reset: "Reset colors",
     fields: [
         (
@@ -727,7 +727,7 @@ mod tests {
         assert_eq!(THEMES.len(), 2 * THEME_COLUMNS);
         assert_eq!(
             theme_accessibility_label(&THEMES[8]),
-            "Mono: Vercel-like black and white"
+            "Mono: Black and white"
         );
         assert_eq!(mini_preview_placement_name("top_right"), "Top right");
         assert_eq!(mini_preview_placement_name("nope"), "Bottom left");

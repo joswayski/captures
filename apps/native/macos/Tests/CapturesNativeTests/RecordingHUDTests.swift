@@ -67,7 +67,7 @@ final class RecordingHUDTests: XCTestCase {
             XCTAssertEqual(fill.frame.width, 0)
             XCTAssertFalse(microphone.isEnabled)
             XCTAssertEqual(microphone.accessibilityLabel(),
-                "Microphone unavailable because no microphone was selected")
+                "No microphone selected")
             XCTAssertNil(microphone.toolTip, "the styled HUD tooltip replaces the system one")
             let buttons = hud.subviews.compactMap { $0 as? CaptureButton }
             XCTAssertEqual(buttons.filter(\.signal).compactMap { $0.accessibilityLabel() },

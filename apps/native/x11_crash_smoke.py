@@ -123,10 +123,10 @@ def main():
                     click("Copy summary")
                     summary = run("xclip", "-selection", "clipboard", "-o").decode()
                     if has_panic:
-                        assert "Previous session exception evidence" in summary
+                        assert "Captures quit unexpectedly" in summary
                         assert "~/fixture.rs" in summary and "diagnostic-person" not in summary
                     else:
-                        assert "Previous session did not close normally" in summary
+                        assert "Captures didn’t close normally last time" in summary
                         assert "no panic or OS exception was confirmed" in summary
                     assert attempts.empty(), "review/copy attempted network access"
                     run("import", "-window", window, str(output / f"crash-review-{case}-{appearance}.png"))

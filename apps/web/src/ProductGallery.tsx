@@ -41,11 +41,8 @@ export default function ProductGallery() {
 
   return (
     <section aria-labelledby={headingId} className="product-gallery mt-16">
-      <h2
-        id={headingId}
-        className="text-[0.6875rem] font-medium uppercase tracking-[0.14em] text-accent-readable"
-      >
-        A look at Captures
+      <h2 id={headingId} className="sr-only">
+        Screenshots
       </h2>
 
       <div className="mt-5 flex flex-col gap-6 sm:gap-5">

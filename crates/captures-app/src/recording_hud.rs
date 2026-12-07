@@ -18,9 +18,8 @@ pub const RETRY_RECORDING: &str = "Retry recording";
 pub const RESTART_RECORDING: &str = "Restart recording";
 /// Shipping `recordingErrorMessage` fallback for an empty error.
 pub const DEFAULT_ERROR: &str = "The recording could not be completed.";
-pub const MICROPHONE_UNAVAILABLE: &str =
-    "Microphone unavailable because no microphone was selected";
-pub const HIDE_UNAVAILABLE: &str = "Hide unavailable because no tray restore path is available";
+pub const MICROPHONE_UNAVAILABLE: &str = "No microphone selected";
+pub const HIDE_UNAVAILABLE: &str = "Can’t hide without a tray icon to bring the controls back";
 
 /// Shipping `.recording-hud-actions > .recording-tooltip > [role="tooltip"]`:
 /// `top: calc(100% + 6px)` below the button.

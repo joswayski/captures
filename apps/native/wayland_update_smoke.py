@@ -440,7 +440,7 @@ def acquisition(args, root, env, bus, pointer, fixture, evidence, host_class=Hos
                     host.activate("Package verification")
                     progress(0)
                     host.notice_action(primary=True)
-                    wait(lambda: copy_is("Cancelling; waiting for I/O…"), "cancel stays busy during held I/O")
+                    wait(lambda: copy_is("Cancelling…"), "cancel stays busy during held I/O")
                     assert not host.copy()["enabled"] and not host.copy()["acquisition"]["enabled"]
                     facts["held_cancel"] = host.copy()
                     host.notice_action()

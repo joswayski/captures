@@ -1233,7 +1233,7 @@ final class LiveCaptureController: NSObject {
                     nextY += 52
                 }
             } else {
-                let message = draft.reason ?? "This bundle cannot be recovered."
+                let message = draft.reason ?? "This recording can’t be recovered."
                 let reason = NSTextField(wrappingLabelWithString: message)
                 reason.font = .capturesUI(ofSize: tokens.number("text-sm")); reason.textColor = tokens.color("danger-text")
                 reason.toolTip = message

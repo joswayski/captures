@@ -406,7 +406,7 @@ impl RecordingEditorSession {
 
     fn ensure_active(&self) -> Result<(), String> {
         if self.invalidated {
-            Err("Recording replacement is indeterminate; close and reopen this editor.".into())
+            Err("Couldn’t confirm the original was replaced. Close and reopen the editor.".into())
         } else {
             Ok(())
         }
@@ -922,7 +922,7 @@ impl RecordingEditorSession {
         let unchanged = ReplaceOriginalError::unchanged;
         if self.invalidated {
             return Err(ReplaceOriginalError::indeterminate(
-                "Recording replacement is indeterminate; close and reopen this editor.",
+                "Couldn’t confirm the original was replaced. Close and reopen the editor.",
             ));
         }
         if cancel.is_cancelled() {
@@ -1488,10 +1488,7 @@ fn validate_preview_export(export: &ExportSpec) -> Result<(), String> {
         return Err("WebM preview is unavailable because WebM export is not supported.".into());
     }
     if export.max_size_bytes.is_some() {
-        return Err(
-            "Size-budget previews are unavailable because the successful retry is not known before encoding."
-                .into(),
-        );
+        return Err("Previews aren’t available with a size limit.".into());
     }
     Ok(())
 }

@@ -42,9 +42,9 @@ const ICON: f32 = 22.;
 const ACTIONS_WIDTH: f32 = 132.;
 
 /// Title and lede, left-aligned like `.onboarding-copy`. First-run setup
-/// (`welcome`) adds the app mark and the "Welcome to Captures" eyebrow;
-/// permission recovery uses the plain heading. A short setup window omits
-/// the lede (`None`), as shipping's `@media (max-height: 600px)` does.
+/// (`welcome`) adds the app mark; permission recovery uses the plain
+/// heading. A short setup window omits the lede (`None`), as shipping's
+/// `@media (max-height: 600px)` does.
 pub fn header(ui: &mut egui::Ui, t: &Tokens, title: &str, lede: Option<&str>, welcome: bool) {
     // `<header aria-labelledby="onboarding-setup-title">`; the mark is
     // `aria-hidden` (it has no AccessKit node).
@@ -59,14 +59,6 @@ fn header_contents(ui: &mut egui::Ui, t: &Tokens, title: &str, lede: Option<&str
         let (rect, _) = ui.allocate_exact_size(Vec2::splat(40.), egui::Sense::hover());
         app_mark(ui.painter(), t, rect);
         ui.add_space(t.number("s-2"));
-        ui.label(
-            RichText::new(shared::EYEBROW.to_uppercase())
-                .size(t.number("text-2xs"))
-                .color(t.color("text-subtle"))
-                .extra_letter_spacing(0.6)
-                .strong(),
-        );
-        ui.add_space(-t.number("s-2"));
     }
     let heading = ui.label(
         RichText::new(title)
