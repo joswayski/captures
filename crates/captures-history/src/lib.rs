@@ -467,9 +467,6 @@ pub fn fast_thumbnail(image: &RgbaImage, width: u32, height: u32) -> RgbaImage {
         FilterType as ResizeFilter, PixelType, ResizeAlg, ResizeOptions, Resizer,
         images::{Image, ImageRef},
     };
-    thread_local! {
-        static RESIZER: std::cell::RefCell<Resizer> = std::cell::RefCell::new(Resizer::new());
-    }
     let width = width.max(1);
     let height = height.max(1);
     if image.width() == 0 || image.height() == 0 {
@@ -492,16 +489,14 @@ pub fn fast_thumbnail(image: &RgbaImage, width: u32, height: u32) -> RgbaImage {
         let options = ResizeOptions::new()
             .resize_alg(ResizeAlg::Convolution(ResizeFilter::Box))
             .use_alpha(!opaque);
-        let resized = RESIZER.with(|cell| {
-            let mut resizer = cell.borrow_mut();
-            let ok = resizer.resize(&src, &mut dst, &options).is_ok();
-            // Avoid retaining huge internal scratch buffers after unusually large images (>4K).
-            if u64::from(image.width()) * u64::from(image.height()) > 3840 * 2160 {
-                resizer.reset_internal_buffers();
-            }
-            ok
-        });
-        if resized && let Some(out) = RgbaImage::from_raw(width, height, dst_buf) {
+        // A new resizer each time: one kept per thread held its scratch
+        // buffers (a premultiplied copy of a translucent source, 33 MB at 4K)
+        // on every thread that ever scaled one, such as each open editor's
+        // thumbnail worker. Allocating them again costs about 3 ms on a 4K
+        // translucent source and nothing measurable on an opaque one.
+        if Resizer::new().resize(&src, &mut dst, &options).is_ok()
+            && let Some(out) = RgbaImage::from_raw(width, height, dst_buf)
+        {
             return out;
         }
     }
