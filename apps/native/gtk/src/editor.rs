@@ -3224,8 +3224,12 @@ impl State {
     /// Show the comparison's widgets and badges for the current state.
     fn refresh_compare(&self) {
         let visible = self.compare_visible();
-        if !visible {
-            self.compare.texture.borrow_mut().take();
+        if !visible && self.compare.texture.borrow_mut().take().is_some() {
+            // The estimate no longer has an After side to show: Show encodes
+            // one again instead of skipping as an unchanged comparison.
+            if let Some(key) = self.estimate_key.borrow_mut().as_mut() {
+                key.2 = false;
+            }
         }
         let estimate = self.estimate.get();
         let suppressed = self.compare_suppressed_now();
