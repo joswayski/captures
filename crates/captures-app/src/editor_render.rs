@@ -1138,6 +1138,34 @@ pub(crate) fn prune_oriented_asset_cache() {
     cache.retain(|(weak, _, _)| weak.strong_count() > 0);
 }
 
+/// Drop cached rotated/flipped copies of `assets` (one session's images) that
+/// no visible layer of `document` draws, such as the earlier steps of four
+/// clockwise rotations. Each is a full-size copy, held until the session
+/// closed; undoing back to one orients it again (deterministically).
+pub(crate) fn retain_oriented_assets_in_use(
+    document: &Document,
+    assets: &BTreeMap<String, Arc<RgbaImage>>,
+) {
+    let in_use: Vec<(*const RgbaImage, ImageOrientation)> = document
+        .elements
+        .iter()
+        .filter_map(|element| match element {
+            Element::Image(image) if image.base.visible => assets
+                .get(&image.src)
+                .map(|asset| (Arc::as_ptr(asset), image.resolved_orientation())),
+            _ => None,
+        })
+        .collect();
+    let owned: Vec<*const RgbaImage> = assets.values().map(Arc::as_ptr).collect();
+    let mut cache = ORIENTED_ASSET_CACHE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    cache.retain(|(weak, orientation, _)| {
+        weak.strong_count() > 0
+            && (!owned.contains(&weak.as_ptr()) || in_use.contains(&(weak.as_ptr(), *orientation)))
+    });
+}
+
 /// Apply `orientation` directly without touching the full-resolution oriented
 /// asset cache (used for thumbnails and cache misses).
 pub(crate) fn orient_image(asset: &RgbaImage, orientation: ImageOrientation) -> RgbaImage {

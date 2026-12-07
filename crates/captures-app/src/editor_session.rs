@@ -2262,8 +2262,15 @@ impl EditorSession {
                 (id, true)
             }
         };
-        let frame =
-            render_text_input_frame(&document, &layer_id, &self.assets, self.fonts.as_mut())?;
+        let frame = if is_new {
+            // The new layer is the only change and the preview hides it, so
+            // the current frame already has the preview's pixels: share it
+            // instead of compositing the whole canvas again and holding a
+            // second full-size copy while the user types.
+            prepare_geometry(&document, self.frame.pixels.clone(), self.fonts.as_mut())?
+        } else {
+            render_text_input_frame(&document, &layer_id, &self.assets, self.fonts.as_mut())?
+        };
         self.text_input = Some(TransientTextInput {
             input_id,
             layer_id,
@@ -3000,6 +3007,12 @@ impl EditorSession {
             clipboard.paste_count.fetch_add(1, Ordering::Relaxed);
         }
         self.prune_unreferenced_assets();
+        if !metadata_only {
+            crate::editor_render::retain_oriented_assets_in_use(
+                self.history.current(),
+                &self.assets,
+            );
+        }
         Ok(())
     }
 

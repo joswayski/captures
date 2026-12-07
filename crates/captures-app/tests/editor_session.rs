@@ -4190,6 +4190,8 @@ fn transient_new_text_previews_commit_as_one_history_step() {
     editor
         .execute(begin_new_text_input("typing-1", "", None))
         .unwrap();
+    // The hidden new layer leaves the canvas as it was.
+    assert_eq!(editor.pixels(), before_pixels);
     let active = serde_json::to_value(editor.snapshot()).unwrap();
     assert_eq!(active["active_text_input"]["input_id"], "typing-1");
     assert_eq!(active["active_text_input"]["is_new"], true);
