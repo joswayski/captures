@@ -99,19 +99,18 @@ pub fn register_fonts() {
     if std::fs::create_dir_all(&directory).is_err() {
         return;
     }
-    let fonts = captures_app::editor_fonts::bundled()
+    // Borrowed, not copied: the files are usually current already, and
+    // copying them meant about 6 MB of allocation on every launch.
+    let editor = captures_app::editor_fonts::bundled();
+    let fonts = editor
         .files
-        .into_iter()
-        .map(|(id, bytes)| (id, bytes.to_vec()))
-        .chain(
-            captures_app::ui_fonts::files()
-                .iter()
-                .map(|(id, bytes)| ((*id).to_owned(), (*bytes).to_vec())),
-        );
+        .iter()
+        .map(|(id, bytes)| (id.as_str(), bytes.as_ref()))
+        .chain(captures_app::ui_fonts::files().iter().copied());
     for (id, bytes) in fonts {
         let path = directory.join(format!("{id}.ttf"));
         let current = std::fs::metadata(&path).is_ok_and(|m| m.len() == bytes.len() as u64);
-        if !current && std::fs::write(&path, &bytes).is_err() {
+        if !current && std::fs::write(&path, bytes).is_err() {
             continue;
         }
         let Ok(file) = std::ffi::CString::new(path.to_string_lossy().as_bytes()) else {
