@@ -4578,7 +4578,12 @@ final class ScreenshotEditorTests: XCTestCase {
         }
         wait(for: [opened], timeout: 5)
 
-        var outputs: [String: EditorOutputPresentation] = [:]
+        // Copy's encode returns only the bytes; decode them here to check them.
+        func decoded(_ data: Data?) -> CGImage? {
+            guard let data, let source = CGImageSourceCreateWithData(data as CFData, nil) else { return nil }
+            return CGImageSourceCreateImageAtIndex(source, 0, nil)
+        }
+        var outputs: [String: Data] = [:]
         for format in ["png", "jpeg", "webp"] {
             let encoded = expectation(description: "encode \(format)")
             worker.encode(["format": format, "quality": "compress", "quality_value": 85,
@@ -4587,25 +4592,25 @@ final class ScreenshotEditorTests: XCTestCase {
             }
             wait(for: [encoded], timeout: 5)
         }
-        XCTAssertEqual(Array(outputs["png"]?.data.prefix(4) ?? Data()), [137, 80, 78, 71])
-        XCTAssertEqual(Array(outputs["jpeg"]?.data.prefix(2) ?? Data()), [255, 216])
-        XCTAssertEqual(String(data: outputs["webp"]?.data.subdata(in: 8..<12) ?? Data(),
+        XCTAssertEqual(Array(outputs["png"]?.prefix(4) ?? Data()), [137, 80, 78, 71])
+        XCTAssertEqual(Array(outputs["jpeg"]?.prefix(2) ?? Data()), [255, 216])
+        XCTAssertEqual(String(data: outputs["webp"]?.subdata(in: 8..<12) ?? Data(),
                               encoding: .ascii), "WEBP")
-        XCTAssertEqual(outputs["png"]?.image.width, 7); XCTAssertEqual(outputs["webp"]?.image.height, 3)
-        XCTAssertEqual(renderedAlphaRange(try XCTUnwrap(outputs["png"]?.image)), 255...255,
+        XCTAssertEqual(decoded(outputs["png"])?.width, 7); XCTAssertEqual(decoded(outputs["webp"])?.height, 3)
+        XCTAssertEqual(renderedAlphaRange(try XCTUnwrap(decoded(outputs["png"]))), 255...255,
                        "the default editor background composites transparent source pixels")
-        XCTAssertEqual(renderedAlphaRange(try XCTUnwrap(outputs["jpeg"]?.image)), 255...255,
+        XCTAssertEqual(renderedAlphaRange(try XCTUnwrap(decoded(outputs["jpeg"]))), 255...255,
                        "lossy output remains opaque")
         let resized = expectation(description: "encode asymmetric custom output")
         worker.encode(["format": "png", "quality": "preserve", "quality_value": 100, "png": [:],
                        "size": ["mode": "custom", "width": 5, "height": 2]]) { result in
-            let output = try? result.get()
-            XCTAssertEqual(output?.image.width, 5); XCTAssertEqual(output?.image.height, 2)
+            let output = decoded(try? result.get())
+            XCTAssertEqual(output?.width, 5); XCTAssertEqual(output?.height, 2)
             resized.fulfill()
         }
         wait(for: [resized], timeout: 5)
         worker.close(); EditorWorker.flush()
-        XCTAssertFalse(outputs["webp"]?.data.isEmpty ?? true,
+        XCTAssertFalse(outputs["webp"]?.isEmpty ?? true,
                        "copied export bytes remain valid after session close")
     }
 
@@ -9947,7 +9952,7 @@ private final class FakeEditorWorker: EditorWorking {
     var onClose: () -> Void = {}
     var terminationTextInputs: [EditorTerminationTextInput?] = []
     private var pendingCompletion: ((Result<EditorPresentation, Error>) -> Void)?
-    private var pendingEncodeCompletion: ((Result<EditorOutputPresentation, Error>) -> Void)?
+    private var pendingEncodeCompletion: ((Result<Data, Error>) -> Void)?
 
     init(snapshot: NativeEditorSnapshot) { self.snapshot = snapshot }
 
@@ -10015,7 +10020,7 @@ private final class FakeEditorWorker: EditorWorking {
     }
 
     func encode(_ options: [String: Any],
-                completion: @escaping (Result<EditorOutputPresentation, Error>) -> Void) {
+                completion: @escaping (Result<Data, Error>) -> Void) {
         encodes.append(options)
         if failEncode {
             completion(.failure(AppBridgeError.backend(failureMessage))); return
@@ -10023,13 +10028,13 @@ private final class FakeEditorWorker: EditorWorking {
         if deferEncodes {
             pendingEncodeCompletion = completion; return
         }
-        completion(.success(output()))
+        completion(.success(output().data))
     }
 
     func completePendingEncode() {
         let completion = pendingEncodeCompletion
         pendingEncodeCompletion = nil
-        completion?(failEncode ? .failure(AppBridgeError.backend(failureMessage)) : .success(output()))
+        completion?(failEncode ? .failure(AppBridgeError.backend(failureMessage)) : .success(output().data))
     }
 
     func saveNew(_ request: [String: Any],

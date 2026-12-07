@@ -5613,9 +5613,9 @@ final class ScreenshotEditorController: NSObject, NSWindowDelegate, NSTableViewD
                        "max_size_bytes": NSNull(), "png": ["max_colors": NSNull()]]) { [weak self] result in
             guard let self else { return }
             switch result {
-            case .success(let output):
+            case .success(let data):
                 guard self.state.completeOutput(generation: generation, artifactID: artifactID) else { return }
-                if self.writeClipboard(output.data) {
+                if self.writeClipboard(data) {
                     self.editorError = nil
                     self.confirmCopy()
                 } else {

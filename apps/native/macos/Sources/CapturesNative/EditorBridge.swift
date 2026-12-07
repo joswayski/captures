@@ -796,6 +796,20 @@ struct EditorOutputPresentation {
     /// response: copies the bytes, frees both and decodes the image.
     static func decode(exported: OpaquePointer?,
                        response: UnsafeMutablePointer<CChar>?) throws -> EditorOutputPresentation {
+        let encoded = try bytes(exported: exported, response: response)
+        guard let source = CGImageSourceCreateWithData(encoded as CFData, nil),
+              let image = CGImageSourceCreateImageAtIndex(source, 0, [
+                  kCGImageSourceShouldCacheImmediately: true,
+              ] as CFDictionary) else {
+            throw AppBridgeError.invalidResponse
+        }
+        return EditorOutputPresentation(data: encoded, image: image)
+    }
+
+    /// `decode` without decoding the image, for output that is only written
+    /// (Copy): saves a full-size decode and its frame-sized buffer.
+    static func bytes(exported: OpaquePointer?,
+                      response: UnsafeMutablePointer<CChar>?) throws -> Data {
         defer { captures_settings_free_v1(response) }
         guard let response else {
             captures_editor_export_free_v1(exported)
@@ -817,14 +831,7 @@ struct EditorOutputPresentation {
               let pointer = bytes.data, bytes.length == expectedLength else {
             throw AppBridgeError.invalidResponse
         }
-        let encoded = Data(bytes: pointer, count: bytes.length)
-        guard let source = CGImageSourceCreateWithData(encoded as CFData, nil),
-              let image = CGImageSourceCreateImageAtIndex(source, 0, [
-                  kCGImageSourceShouldCacheImmediately: true,
-              ] as CFDictionary) else {
-            throw AppBridgeError.invalidResponse
-        }
-        return EditorOutputPresentation(data: encoded, image: image)
+        return Data(bytes: pointer, count: bytes.length)
     }
 }
 
@@ -1162,13 +1169,13 @@ private final class NativeEditorSession {
         captures_editor_end_preview_v1(handle)
     }
 
-    func encode(_ options: [String: Any]) throws -> EditorOutputPresentation {
+    func encode(_ options: [String: Any]) throws -> Data {
         let data = try JSONSerialization.data(withJSONObject: options, options: [.sortedKeys])
         var response: UnsafeMutablePointer<CChar>?
         let exported = String(decoding: data, as: UTF8.self).withCString {
             captures_editor_encode_v1(handle, $0, &response)
         }
-        return try EditorOutputPresentation.decode(exported: exported, response: response)
+        return try EditorOutputPresentation.bytes(exported: exported, response: response)
     }
 
     /// Retain the current immutable frame without copying pixels.
@@ -1300,8 +1307,9 @@ protocol EditorWorking: AnyObject {
     /// A previewed gesture ended without an edit (Escape, or released under
     /// the drag threshold): free what the session kept for the next preview.
     func endPreview()
+    /// The edited frame's encoded bytes (Copy), without decoding them again.
     func encode(_ options: [String: Any],
-                completion: @escaping (Result<EditorOutputPresentation, Error>) -> Void)
+                completion: @escaping (Result<Data, Error>) -> Void)
     func saveNew(_ request: [String: Any],
                  completion: @escaping (Result<EditorSavePresentation, Error>) -> Void)
     func saveOriginal(_ request: [String: Any],
@@ -1455,10 +1463,10 @@ final class EditorWorker: EditorWorking {
     }
 
     func encode(_ options: [String: Any],
-                completion: @escaping (Result<EditorOutputPresentation, Error>) -> Void) {
+                completion: @escaping (Result<Data, Error>) -> Void) {
         let storage = storage
         Self.queue.async {
-            let result = Result { () throws -> EditorOutputPresentation in
+            let result = Result { () throws -> Data in
                 guard let session = storage.session else {
                     throw AppBridgeError.backend("The screenshot editor is closed.")
                 }
