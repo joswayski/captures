@@ -821,7 +821,7 @@ fn push_rounded_rectangle(path: &mut PathBuilder, rect: tiny_skia::Rect, radius:
 enum ShadowPaint<'a> {
     Fill(&'a Path),
     Stroke(&'a Path, &'a Stroke),
-    Bitmap(&'a Pixmap),
+    Bitmap(tiny_skia::PixmapRef<'a>),
 }
 
 fn expanded(bounds: Bounds, amount: f32) -> Bounds {
@@ -931,7 +931,7 @@ fn draw_shadow(
             raster.draw_pixmap(
                 0,
                 0,
-                source.as_ref(),
+                source,
                 &tiny_skia::PixmapPaint {
                     quality: tiny_skia::FilterQuality::Bilinear,
                     ..Default::default()
@@ -1154,7 +1154,16 @@ fn draw_layer(
         pixels,
     } = &layer.shape
     {
-        let bitmap = image_pixmap(pixels).ok_or("Image layer is too large")?;
+        // An opaque image's premultiplied bytes are its own bytes: borrow
+        // them instead of copying the whole image on every render.
+        let owned;
+        let bitmap = if opaque_row(pixels.as_raw()) {
+            tiny_skia::PixmapRef::from_bytes(pixels.as_raw(), pixels.width(), pixels.height())
+        } else {
+            owned = image_pixmap(pixels);
+            owned.as_ref().map(Pixmap::as_ref)
+        }
+        .ok_or("Image layer is too large")?;
         let transform = Transform::from_scale(
             *width / pixels.width() as f32,
             *height / pixels.height() as f32,
@@ -1167,7 +1176,7 @@ fn draw_layer(
                 layer,
                 source_bounds,
                 transform,
-                ShadowPaint::Bitmap(&bitmap),
+                ShadowPaint::Bitmap(bitmap),
                 layer.color[3],
                 shadow,
             )?;
@@ -1175,7 +1184,7 @@ fn draw_layer(
         canvas.draw_pixmap(
             0,
             0,
-            bitmap.as_ref(),
+            bitmap,
             &tiny_skia::PixmapPaint {
                 opacity: f32::from(layer.color[3]) / 255.0,
                 quality: tiny_skia::FilterQuality::Bilinear,
