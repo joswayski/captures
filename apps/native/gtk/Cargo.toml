@@ -13,6 +13,8 @@ publish = false
 [patch.crates-io]
 # Match the shipping/workbench X11 Escape-ungrab fix.
 global-hotkey = { path = "../../../crates/vendor/global-hotkey" }
+# 3.7.0 serving encoded PNG bytes without an RGBA copy; see its PATCHES.md.
+arboard = { path = "../../../crates/vendor/arboard" }
 
 [dependencies]
 gtk = { package = "gtk4", version = "0.9", features = ["v4_6"] }

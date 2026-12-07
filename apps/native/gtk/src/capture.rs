@@ -286,20 +286,35 @@ pub(crate) async fn copy_image(path: std::path::PathBuf) -> Result<Option<u64>, 
         .spawn(move || {
             let result = (|| {
                 use arboard::SetExtLinux as _;
-                let image = image::open(&path).map_err(|e| e.to_string())?.into_rgba8();
+                // A PNG (every capture) is served as it is: decoding it and
+                // encoding it again kept a full RGBA copy alive (33 MB at 4K)
+                // for as long as Captures held the clipboard.
+                let bytes = std::fs::read(&path).map_err(|e| e.to_string())?;
+                let png = bytes.starts_with(b"\x89PNG\r\n\x1a\n");
+                let image = if png {
+                    None
+                } else {
+                    Some(
+                        image::load_from_memory(&bytes)
+                            .map_err(|e| e.to_string())?
+                            .into_rgba8(),
+                    )
+                };
                 let mut clipboard = arboard::Clipboard::new().map_err(|e| e.to_string())?;
                 let _ = send.send(Step::Holding);
-                let width = image.width() as usize;
-                let height = image.height() as usize;
-                clipboard
-                    .set()
-                    .wait()
-                    .image(arboard::ImageData {
-                        width,
-                        height,
-                        bytes: std::borrow::Cow::Owned(image.into_raw()),
-                    })
-                    .map_err(|e| format!("Could not copy image: {e}"))
+                let set = clipboard.set().wait();
+                match image {
+                    None => set.png(bytes),
+                    Some(image) => {
+                        drop(bytes);
+                        set.image(arboard::ImageData {
+                            width: image.width() as usize,
+                            height: image.height() as usize,
+                            bytes: std::borrow::Cow::Owned(image.into_raw()),
+                        })
+                    }
+                }
+                .map_err(|e| format!("Could not copy image: {e}"))
             })();
             let _ = send.send(Step::Done(result));
             glib::MainContext::default().invoke(move || {
