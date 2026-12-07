@@ -2568,13 +2568,14 @@ def recording(binary, scratch):
         DESKTOP.point_into(DESKTOP.window("Captures Editor"), 300, 20)
         DESKTOP.key("Tab", "Prior", "Right")
         wait(lambda: Atspi.Value.get_current_value(start) == 1001, "Trim start at 1.001 s")
-        # Editor-wide keys from Play: End seeks to the trim end, Left steps
-        # back 33 ms and O trims the end there.
+        # Editor-wide keys from Play: End seeks to the last frame before the
+        # exclusive trim end (3.999 s, as on Windows), Left steps back 33 ms
+        # and O trims the end there.
         DESKTOP.key("shift+Tab", "End", "Left", "o")
-        wait(lambda: Atspi.Value.get_current_value(end) == 3967, "Trim end at 3.967 s")
+        wait(lambda: Atspi.Value.get_current_value(end) == 3966, "Trim end at 3.966 s")
         DESKTOP.key("Tab", "Tab", "End")
         wait(lambda: Atspi.Value.get_current_value(end) == 4000, "Trim end back at 4 s")
-        # The O trim left the playhead 33 ms before the end, where playback
+        # The O trim left the playhead 34 ms before the end, where playback
         # shows one frame and ends before a poll can see it. Home from Play
         # seeks to the trim start; Trim start taking focus from the Tab after
         # it shows the seek was handled.
