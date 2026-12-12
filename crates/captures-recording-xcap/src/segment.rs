@@ -609,6 +609,14 @@ impl XcapRecordingSegment {
             None
         };
         let video_started_at = Instant::now();
+        // The X11 reader grabs each frame shortly before the encoder takes it.
+        #[cfg(target_os = "linux")]
+        if let CaptureRecorder::Direct(direct) = &recorder {
+            direct.follow_encoder(
+                video_started_at,
+                Duration::from_secs_f64(1.0 / f64::from(frame_rate)),
+            );
+        }
         let encoder_worker = {
             let encoder_stop = stop_requested.clone();
             let latest_frame = latest_frame.clone();
@@ -847,11 +855,12 @@ fn receive_frames(
         match receiver.recv_timeout(RECEIVER_POLL_INTERVAL) {
             Ok(frame) => match frame_image(frame) {
                 Ok(image) => {
-                    // A frame the encoder never took is lost only when the source
-                    // is paced to the recording. Windows Graphics Capture and the
-                    // X11 poller deliver as fast as the display allows, so there
-                    // the encoder just uses the newest frame each tick; its own
-                    // late ticks are counted in `record_frames`.
+                    // A frame the encoder never took is lost only when the portal
+                    // stream, negotiated at the recording rate, replaces it.
+                    // Windows Graphics Capture delivers as fast as the display
+                    // allows and the X11 reader times its grabs to the encoder,
+                    // so there the encoder just uses the newest frame each tick;
+                    // its own late ticks are counted in `record_frames`.
                     let replaced = latest_frame.lock().replace(image);
                     if let Some(old) = replaced {
                         if source_matches_frame_rate {
