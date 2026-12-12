@@ -4140,7 +4140,12 @@ impl Overlay {
         unsafe {
             if animating != self.frame_timer {
                 if animating {
-                    SetTimer(Some(self.hwnd), FRAME_TIMER, 16, None);
+                    SetTimer(
+                        Some(self.hwnd),
+                        FRAME_TIMER,
+                        crate::gfx::MOTION_TIMER_MS,
+                        None,
+                    );
                 } else {
                     let _ = KillTimer(Some(self.hwnd), FRAME_TIMER);
                 }

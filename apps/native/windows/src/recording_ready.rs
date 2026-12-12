@@ -294,7 +294,7 @@ impl Notice {
         let (since, until) = self.clock();
         let reduced = crate::appearance::reduced_motion();
         let delay = if a.lifecycle_running(since, Some(until), reduced) {
-            16
+            crate::gfx::MOTION_TIMER_MS
         } else if reduced || until <= 0. {
             unsafe {
                 let _ = KillTimer(Some(self.hwnd), FRAME_TIMER);

@@ -488,7 +488,7 @@ impl Host {
         // they loop (`Scene::tick`); this frame may have brought them into
         // view.
         if self.scene.demos_animating() && !self.timer {
-            unsafe { SetTimer(Some(self.hwnd), TIMER_MOTION, 16, None) };
+            unsafe { SetTimer(Some(self.hwnd), TIMER_MOTION, gfx::MOTION_TIMER_MS, None) };
             self.timer = true;
         }
         if std::mem::take(&mut self.scene.caret_blink) {
@@ -711,7 +711,7 @@ impl Host {
         }
         if any && !self.timer {
             // Only to retire motions and follow a smooth scroll.
-            unsafe { SetTimer(Some(self.hwnd), TIMER_MOTION, 16, None) };
+            unsafe { SetTimer(Some(self.hwnd), TIMER_MOTION, gfx::MOTION_TIMER_MS, None) };
             self.timer = true;
         }
         Ok(())

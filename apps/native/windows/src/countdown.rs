@@ -59,7 +59,7 @@ impl Drop for Countdown {
 
 impl Countdown {
     /// Show the scrim in `hwnd`, a popup covering `display`, and start its
-    /// 16 ms frame timer.
+    /// frame timer.
     pub fn open(
         hwnd: HWND,
         display: &captures_capture::DisplayDescriptor,
@@ -99,7 +99,7 @@ impl Countdown {
             let _ = ShowWindow(hwnd, SW_SHOW);
             let _ = SetForegroundWindow(hwnd);
             let _ = SetFocus(Some(hwnd));
-            SetTimer(Some(hwnd), 1, 16, None);
+            SetTimer(Some(hwnd), 1, crate::gfx::MOTION_TIMER_MS, None);
             Ok(countdown)
         }
     }

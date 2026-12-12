@@ -229,7 +229,12 @@ impl Setup {
         if now != was {
             unsafe {
                 if now {
-                    SetTimer(Some(self.hwnd), PULSE_TIMER, 33, None);
+                    SetTimer(
+                        Some(self.hwnd),
+                        PULSE_TIMER,
+                        gfx::SLOW_MOTION_TIMER_MS,
+                        None,
+                    );
                 } else {
                     let _ = KillTimer(Some(self.hwnd), PULSE_TIMER);
                 }

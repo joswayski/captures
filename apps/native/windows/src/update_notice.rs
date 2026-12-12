@@ -1136,7 +1136,14 @@ impl Notice {
             })?;
             if !self.animating {
                 self.animating = true;
-                unsafe { SetTimer(Some(self.hwnd), ANIMATION_TIMER, 33, None) };
+                unsafe {
+                    SetTimer(
+                        Some(self.hwnd),
+                        ANIMATION_TIMER,
+                        gfx::SLOW_MOTION_TIMER_MS,
+                        None,
+                    )
+                };
             }
             self.position();
             return unsafe { dcomp.Commit() };
@@ -1192,7 +1199,12 @@ impl Notice {
             self.animating = animating;
             unsafe {
                 if animating {
-                    SetTimer(Some(self.hwnd), ANIMATION_TIMER, 33, None);
+                    SetTimer(
+                        Some(self.hwnd),
+                        ANIMATION_TIMER,
+                        gfx::SLOW_MOTION_TIMER_MS,
+                        None,
+                    );
                 } else {
                     let _ = KillTimer(Some(self.hwnd), ANIMATION_TIMER);
                 }

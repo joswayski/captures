@@ -508,7 +508,14 @@ impl Recorder {
         let now = crate::tooltip::now_ms();
         let changed = self.hud.tooltip.set(control, &self.tokens, now);
         if changed && self.hud.tooltip.animating(&self.tokens, now) {
-            unsafe { SetTimer(Some(self.hwnd), TOOLTIP_TIMER, 16, None) };
+            unsafe {
+                SetTimer(
+                    Some(self.hwnd),
+                    TOOLTIP_TIMER,
+                    crate::gfx::MOTION_TIMER_MS,
+                    None,
+                )
+            };
         }
         changed
     }

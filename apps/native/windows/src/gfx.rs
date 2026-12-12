@@ -2150,6 +2150,14 @@ pub fn icon(
 /// `captures_app::icons::polylines` does.
 pub const TRAILING_ICON: f32 = 15.;
 
+/// `SetTimer` period for motion painted on the CPU. Win32 timers fire on the
+/// 15.6 ms system tick: a 16 ms period waited two ticks (31 ms, 32 fps) and
+/// 33 ms three (47 ms, 21 fps), measured on Windows 11. A period up to one
+/// tick fires on every tick, about 64 fps.
+pub const MOTION_TIMER_MS: u32 = 10;
+/// Every second tick, about 32 fps, for slow motion such as a pulse.
+pub const SLOW_MOTION_TIMER_MS: u32 = 20;
+
 pub fn trailing_icon(
     dc: &ID2D1DeviceContext,
     factory: &ID2D1Factory1,

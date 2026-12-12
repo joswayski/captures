@@ -257,7 +257,7 @@ impl Recording {
         self.tips.fading = animating;
         unsafe {
             if animating {
-                SetTimer(Some(self.hwnd), FADE_TIMER, 16, None);
+                SetTimer(Some(self.hwnd), FADE_TIMER, gfx::MOTION_TIMER_MS, None);
             } else {
                 let _ = KillTimer(Some(self.hwnd), FADE_TIMER);
             }
