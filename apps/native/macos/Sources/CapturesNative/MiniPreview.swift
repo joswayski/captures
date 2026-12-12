@@ -1615,7 +1615,7 @@ final class MiniPreviewCardView: NSView, NSDraggingSource {
     }
 
     override func hitTest(_ point: NSPoint) -> NSView? {
-        guard !isExiting, let hit = super.hitTest(point) else { return nil }
+        guard !isExiting, !compact, let hit = super.hitTest(point) else { return nil }
         // The image and labels are decorative; receive their gestures on the
         // card. Buttons retain their own click handling.
         return actionButtons.contains(where: { hit === $0 && !$0.isHidden }) ? hit : self
@@ -1820,6 +1820,9 @@ private final class MiniPreviewExpandButton: NSButton {
     /// The carried pile's desktop pointer, nil when the carry ends.
     private let carry: (NSPoint?) -> Void
     private var tracking: NSTrackingArea?
+    var isPressed: Bool { press != nil }
+    /// Keeps AppKit tracking synced when the hit target resizes on fan enter/exit.
+    var assumedHovered = false
 
     init(frame: NSRect, count: Int, move: @escaping (NSPoint) -> Void,
          fan: @escaping (Bool) -> Void, carry: @escaping (NSPoint?) -> Void = { _ in },
@@ -1836,7 +1839,9 @@ private final class MiniPreviewExpandButton: NSButton {
     override func draw(_ dirtyRect: NSRect) {}
     override func updateTrackingAreas() {
         if let tracking { removeTrackingArea(tracking) }
-        let next = NSTrackingArea(rect: bounds, options: [.mouseEnteredAndExited, .activeAlways],
+        var options: NSTrackingArea.Options = [.mouseEnteredAndExited, .activeAlways]
+        if assumedHovered { options.insert(.assumeInside) }
+        let next = NSTrackingArea(rect: bounds, options: options,
                                   owner: self, userInfo: nil)
         addTrackingArea(next); tracking = next
         super.updateTrackingAreas()
@@ -1972,6 +1977,7 @@ final class MiniPreviewView: NSView {
     private var hoverLayouts: [String: CapturesPreviewCardLayout]
     private(set) var pileHovered = false
     private var pileExpandButton: MiniPreviewExpandButton?
+    private var pileFrontFrame: NSRect?
     private var collapseButton: MiniPreviewButton?
     private var clearButton: MiniPreviewButton?
     private var overflowCues: [MiniPreviewOverflowCue] = []
@@ -2146,7 +2152,9 @@ final class MiniPreviewView: NSView {
         if collapsed, let front = ids.compactMap({ id in
             layouts[id].map { (id, $0) }
         }).first(where: { $0.1.interactive }), let card = cards[front.0] {
-            let expand = MiniPreviewExpandButton(frame: card.frame, count: ids.count, move: move,
+            pileFrontFrame = card.frame
+            let expandFrame = pileExpandFrame(hovered: false) ?? card.frame
+            let expand = MiniPreviewExpandButton(frame: expandFrame, count: ids.count, move: move,
                 fan: { [weak self] hovered in self?.setPileHovered(hovered) },
                 carry: { [weak self] point in self?.carryPile(at: point) }) {
                 setCollapsed(false)
@@ -2732,6 +2740,7 @@ final class MiniPreviewView: NSView {
         guard event.type == .mouseExited, event.trackingArea === pointerTracking else { return }
         samplePointer(nil)
         updateCursor(at: nil)
+        if stackCollapsed, pileExpandButton?.isPressed != true { setPileHovered(false) }
     }
 
     /// True while this stack shows a hand, so leaving it restores the arrow
@@ -3166,9 +3175,22 @@ final class MiniPreviewView: NSView {
         }
     }
 
+    private func pileExpandFrame(hovered: Bool) -> NSRect? {
+        guard let front = pileFrontFrame else { return nil }
+        let extents = captures_preview_pile_hit_extents_v1(
+            artifactIDs.count, hovered, pileGravity, anchoredAtTop)
+        let above = CGFloat(extents.above), below = CGFloat(extents.below)
+        return NSRect(x: front.minX, y: front.minY - above,
+                      width: front.width, height: front.height + above + below)
+    }
+
     func setPileHovered(_ hovered: Bool) {
         guard hovered != pileHovered else { return }
         pileHovered = hovered
+        pileExpandButton?.assumedHovered = hovered
+        if let frame = pileExpandFrame(hovered: hovered) {
+            pileExpandButton?.frame = frame
+        }
         setSparkling(hovered)
         animatePile(hovered: hovered)
     }
@@ -3216,11 +3238,14 @@ final class MiniPreviewView: NSView {
             card.layer?.removeAnimation(forKey: "pile-fan-position")
             card.setFrameOrigin(pileOrigin(id, layout: layout, hovered: pileHovered))
         }
-        if let sparkles, let front = pileExpandButton {
+        if let frame = pileExpandFrame(hovered: pileHovered) {
+            pileExpandButton?.frame = frame
+        }
+        if let sparkles, let front = pileFrontFrame {
             let tables = PreviewMotionTables.shared
             let above = topAnchor ? tables.near : tables.reach
-            sparkles.setFrameOrigin(NSPoint(x: front.frame.minX - tables.side,
-                                           y: front.frame.minY - above))
+            sparkles.setFrameOrigin(NSPoint(x: front.minX - tables.side,
+                                           y: front.minY - above))
         }
         applyPilePoses(hovered: pileHovered, duration: 0)
         if carryReady { applyCarryPoses() }

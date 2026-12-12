@@ -448,6 +448,44 @@ pub fn collapsed_frame_height(count: usize) -> f64 {
     THUMBNAIL_CARD_HEIGHT + 2.0 * collapsed_padding(count)
 }
 
+/// Vertical extensions `(above, below)` past the front card for the collapsed
+/// pile's hit target (`.thumbnail-collapsed-hit-target`), in logical pixels.
+///
+/// Covers the projected rear cards at their resting (`hovered = false`) or
+/// fanned (`hovered = true`) pose, clamped inside [`collapsed_padding`], so
+/// hovering, dragging or clicking any peeking card reaches the pile without
+/// leaving an invisible dead zone past the top or bottom edge.
+pub fn collapsed_hit_target_extents(
+    count: usize,
+    hovered: bool,
+    gravity: f64,
+    top_anchor: bool,
+) -> (f64, f64) {
+    if count <= 1 {
+        return (0.0, 0.0);
+    }
+    let half_w = THUMBNAIL_WIDTH / 2.0;
+    let half_h = THUMBNAIL_CARD_HEIGHT / 2.0;
+    let max_extent = collapsed_padding(count);
+    let mut above = 0.0_f64;
+    let mut below = 0.0_f64;
+    for depth in 1..count {
+        let pose = pile_pose("", depth, hovered, gravity, top_anchor, (0.0, 0.0));
+        for &(u, v) in &[
+            (-half_w, -half_h),
+            (half_w, -half_h),
+            (-half_w, half_h),
+            (half_w, half_h),
+        ] {
+            let (_, py) = project_card_point(&pose.projection, u, v);
+            let y = pose.dy + py;
+            above = above.max((-half_h - y).max(0.0));
+            below = below.max((y - half_h).max(0.0));
+        }
+    }
+    (above.min(max_extent), below.min(max_extent))
+}
+
 /// Shipping `THUMBNAIL_STACK_LAYER_ROTATION_{MIN,MAX}_DEG`: loose-paper spin
 /// of each rear card, faded out toward the top and bottom screen edges.
 pub const STACK_LAYER_ROTATION_MIN_DEG: f64 = 2.7;
@@ -2099,5 +2137,46 @@ mod tests {
     #[test]
     fn shrinks_non_macos_thumbnail_windows_to_avoid_invisible_click_blockers() {
         assert_eq!(visible_window_height(400.0, Some(584.0), false), 400.0);
+    }
+
+    #[test]
+    fn collapsed_hit_target_extents_cover_peeking_cards_in_both_states() {
+        assert_eq!(
+            collapsed_hit_target_extents(0, false, 1.0, false),
+            (0.0, 0.0)
+        );
+        assert_eq!(
+            collapsed_hit_target_extents(1, true, 1.0, false),
+            (0.0, 0.0)
+        );
+
+        // Bottom-anchored: extends upward only, grows when fanned, stays within frame padding.
+        let (rest_up, rest_down) = collapsed_hit_target_extents(6, false, 1.0, false);
+        let (fan_up, fan_down) = collapsed_hit_target_extents(6, true, 1.0, false);
+        assert_eq!(rest_down, 0.0);
+        assert_eq!(fan_down, 0.0);
+        assert!(rest_up > 20.0 && fan_up > rest_up);
+        assert!(fan_up < collapsed_padding(6));
+
+        // Top-anchored: mirrors downward.
+        let (top_rest_up, top_rest_down) = collapsed_hit_target_extents(6, false, -1.0, true);
+        let (top_fan_up, top_fan_down) = collapsed_hit_target_extents(6, true, -1.0, true);
+        assert_eq!(top_rest_up, 0.0);
+        assert_eq!(top_fan_up, 0.0);
+        assert!((top_rest_down - rest_up).abs() < 1e-9);
+        assert!((top_fan_down - fan_up).abs() < 1e-9);
+
+        // Encloses the actual projected top edge of the deepest card at rest and fanned.
+        let half_h = THUMBNAIL_CARD_HEIGHT / 2.0;
+        let pose = collapsed_card_pose("oldest", 5, true, 1.0, false);
+        let (_, py) = project_card_point(&pose.projection, 0.0, -half_h);
+        let top_reach = -half_h - (pose.dy + py);
+        assert!(fan_up >= top_reach - 1e-9);
+
+        // Non-finite gravity falls back to bottom (+1).
+        assert_eq!(
+            collapsed_hit_target_extents(4, false, f64::NAN, false),
+            collapsed_hit_target_extents(4, false, 1.0, false)
+        );
     }
 }

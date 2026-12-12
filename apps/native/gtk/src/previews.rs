@@ -431,8 +431,21 @@ fn carry_pile(state: &Rc<State>) {
                 .expand_button()
                 .set_cursor_from_name(Some("grabbing"));
         }
+        let current = gesture
+            .start_point()
+            .and_then(|(sx, sy)| {
+                gesture.widget().and_then(|widget| {
+                    widget.compute_point(
+                        &state.window,
+                        &graphene::Point::new((sx + dx) as f32, (sy + dy) as f32),
+                    )
+                })
+            })
+            .map_or((press.0 + dx, press.1 + dy), |point| {
+                (f64::from(point.x()), f64::from(point.y()))
+            });
         at.set(Some((press, true)));
-        state.carry_to(press, (press.0 + dx, press.1 + dy));
+        state.carry_to(press, current);
     });
     let weak = Rc::downgrade(state);
     drag.connect_drag_end(move |_, _, _| {

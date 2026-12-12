@@ -408,6 +408,11 @@ bool captures_preview_pile_pose_v1(const char *id, size_t depth, bool hovered,
 bool captures_preview_pile_projection_v1(const char *id, size_t depth, bool hovered,
     double gravity, bool top_anchor, double output[9]);
 double captures_preview_pile_media_blur_v1(size_t depth, bool hovered);
+/* Vertical extensions (above, below) past the front card for the collapsed
+ * pile's hit target, in logical points. */
+typedef struct { double above, below; } CapturesPreviewPileHitExtents;
+CapturesPreviewPileHitExtents captures_preview_pile_hit_extents_v1(size_t count,
+    bool hovered, double gravity, bool top_anchor);
 /* A carried pile's rear-card pose with shipping's drag lean: the fanned pose
  * plus sway points of lean (see captures_preview_drag_sway_tick_v1). Writes
  * the flattened pose and the projective map. False leaves both unchanged. */

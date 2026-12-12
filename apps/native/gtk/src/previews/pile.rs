@@ -585,9 +585,7 @@ impl Pile {
                 expand();
             }
         });
-        *imp.expand.borrow_mut() = Some(expand);
-
-        // Hovering the collapsed pile fans it.
+        // Hovering the collapsed pile (front card or peeking rear cards) fans it.
         let hover = gtk::EventControllerMotion::new();
         let weak = pile.downgrade();
         hover.connect_enter(move |_, _, _| {
@@ -601,7 +599,8 @@ impl Pile {
                 pile.set_hovered(false);
             }
         });
-        pile.add_controller(hover);
+        expand.add_controller(hover);
+        *imp.expand.borrow_mut() = Some(expand);
         pile
     }
 
@@ -705,6 +704,7 @@ impl Pile {
             ..Carry::default()
         });
         imp.hovered.set(true);
+        self.update_cards();
         self.set_sparkling(false);
         self.animate();
     }
@@ -1558,6 +1558,8 @@ impl Pile {
         if !imp.collapsed.get() {
             return;
         }
+        self.update_cards();
+        self.queue_allocate();
         self.set_sparkling(hovered);
         let ids = self.depths();
         let cards: Vec<(&str, usize)> = ids.iter().map(|(id, d)| (id.as_str(), *d)).collect();
@@ -1832,6 +1834,11 @@ impl Pile {
                     .iter()
                     .any(|drag| drag.id == card.id && drag.model.ended() == Some(DragEnd::Dropped));
             card.root.set_can_target(!collapsed && !exiting);
+            if collapsed && imp.hovered.get() {
+                card.root.add_css_class("pile-hovered");
+            } else {
+                card.root.remove_css_class("pile-hovered");
+            }
             card.root.update_state(&[gtk::accessible::State::Hidden(
                 exiting || (collapsed && depth > 0),
             )]);
@@ -1861,6 +1868,7 @@ impl Pile {
                 return glib::ControlFlow::Continue;
             }
             pile.imp().ticking.set(false);
+            pile.queue_resize();
             pile.settle_blur();
             glib::ControlFlow::Break
         });
@@ -2196,9 +2204,18 @@ impl Pile {
             && expand.is_visible()
         {
             let front = (offset + preview::collapsed_padding(count)) as f32;
+            let (above, below) =
+                preview::collapsed_hit_target_extents(count, imp.hovered.get(), gravity, top);
+            let above = above as f32;
+            let below = below as f32;
             let transform =
-                gsk::Transform::new().translate(&graphene::Point::new(pad as f32, front));
-            expand.allocate(WIDTH as i32, HEIGHT as i32, -1, Some(transform));
+                gsk::Transform::new().translate(&graphene::Point::new(pad as f32, front - above));
+            expand.allocate(
+                WIDTH as i32,
+                (HEIGHT + above + below).ceil() as i32,
+                -1,
+                Some(transform),
+            );
         }
         if let Some(controls) = imp.controls.borrow().as_ref()
             && controls.is_visible()

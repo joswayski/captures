@@ -412,6 +412,65 @@ final class MiniPreviewTests: XCTestCase {
         XCTAssertTrue(panel.becomesKeyOnlyIfNeeded)
     }
 
+    func testCollapsedPileHitTargetCoversPeekingCards() throws {
+        _ = NSApplication.shared
+        let ids = ["c1", "c2", "c3", "c4", "c5", "c6"]
+        let images = Dictionary(uniqueKeysWithValues: ids.map { ($0, solidImage(.systemBlue)) })
+        for top in [false, true] {
+            var moves: [NSPoint] = []
+            var expanded = 0
+            let panel = fixturePanel(ids: ids, images: images, collapsed: true, topAnchor: top,
+                                     setCollapsed: { if !$0 { expanded += 1 } },
+                                     move: { moves.append($0) })
+            defer { panel.close() }
+            panel.setFrameOrigin(NSPoint(x: 300, y: 200))
+            let view = panel.previewView
+            let front = try XCTUnwrap(view.card(for: "c6"))
+            let document = try XCTUnwrap(front.superview)
+            let rest = captures_preview_pile_hit_extents_v1(ids.count, false, view.pileGravity, top)
+            let fanned = captures_preview_pile_hit_extents_v1(ids.count, true, view.pileGravity, top)
+            let restExtent = CGFloat(top ? rest.below : rest.above)
+            let fanExtent = CGFloat(top ? fanned.below : fanned.above)
+            XCTAssertGreaterThan(restExtent, 20)
+            XCTAssertGreaterThan(fanExtent, restExtent)
+
+            func pointInView(offsetFromEdge offset: CGFloat) -> NSPoint {
+                let y = top ? front.frame.maxY + offset : front.frame.minY - offset
+                return view.convert(NSPoint(x: front.frame.midX, y: y), from: document)
+            }
+
+            // At rest: peeking cards hit the expand target, empty space past the resting peek does not.
+            XCTAssertEqual(view.pointerCursor(at: pointInView(offsetFromEdge: restExtent * 0.5)), .pointingHand,
+                           "resting peeking cards must trigger the collapsed pile hover and pointer")
+            let midGap = (restExtent + fanExtent) * 0.5
+            XCTAssertNil(view.pointerCursor(at: pointInView(offsetFromEdge: midGap)),
+                         "empty air above the resting pile must not intercept hover")
+
+            // Once hovered: the hit target expands to cover the fanned peeking cards, never dropping the fan.
+            view.setPileHovered(true)
+            let fannedPoint = pointInView(offsetFromEdge: midGap)
+            XCTAssertEqual(view.pointerCursor(at: fannedPoint), .pointingHand,
+                           "fanned peeking cards must stay inside the expand target")
+            XCTAssertNil(view.pointerCursor(at: pointInView(offsetFromEdge: fanExtent + 4)),
+                         "empty air past the fanned pile stays outside the target")
+
+            // Dragging from a fanned rear card carries the pile without expanding it.
+            let target = try XCTUnwrap(view.hitTest(view.superview.map { view.convert(fannedPoint, to: $0) } ?? fannedPoint))
+            let windowPoint = view.convert(fannedPoint, to: nil)
+            func mouse(_ type: NSEvent.EventType, _ loc: NSPoint) throws -> NSEvent {
+                try XCTUnwrap(NSEvent.mouseEvent(with: type, location: loc, modifierFlags: [],
+                    timestamp: 1, windowNumber: panel.windowNumber, context: nil,
+                    eventNumber: 0, clickCount: 1, pressure: 1))
+            }
+            target.mouseDown(with: try mouse(.leftMouseDown, windowPoint))
+            let dragged = NSPoint(x: windowPoint.x + 24, y: windowPoint.y - 16)
+            target.mouseDragged(with: try mouse(.leftMouseDragged, dragged))
+            target.mouseUp(with: try mouse(.leftMouseUp, dragged))
+            XCTAssertEqual(moves.last, NSPoint(x: 324, y: 184), "dragging a fanned card moves the pile")
+            XCTAssertEqual(expanded, 0, "carrying from a fanned card must not expand the pile")
+        }
+    }
+
     func testCarriedPileLeansAfterItsGatherAndDropsTheLean() throws {
         _ = NSApplication.shared
         let ids = ["oldest", "middle", "newest"]

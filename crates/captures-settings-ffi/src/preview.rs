@@ -433,6 +433,26 @@ pub extern "C" fn captures_preview_pile_media_blur_v1(depth: usize, hovered: boo
     preview::collapsed_media_blur(depth, hovered)
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct CapturesPreviewPileHitExtents {
+    pub above: f64,
+    pub below: f64,
+}
+
+/// Vertical extensions `(above, below)` past the front card for the collapsed
+/// pile's hit target, in logical points.
+#[unsafe(no_mangle)]
+pub extern "C" fn captures_preview_pile_hit_extents_v1(
+    count: usize,
+    hovered: bool,
+    gravity: f64,
+    top_anchor: bool,
+) -> CapturesPreviewPileHitExtents {
+    let (above, below) = preview::collapsed_hit_target_extents(count, hovered, gravity, top_anchor);
+    CapturesPreviewPileHitExtents { above, below }
+}
+
 /// Shipping hover-fan transition delay in milliseconds for a pile card at
 /// `depth`: 16 ms per pose depth for its transform, shade and glow, or per
 /// slot depth for its media blur (`media`).
@@ -1913,6 +1933,11 @@ mod tests {
             assert_eq!(
                 captures_preview_pile_media_blur_v1(3, true),
                 preview::collapsed_media_blur(3, true)
+            );
+            let extents = captures_preview_pile_hit_extents_v1(6, true, 1., false);
+            assert_eq!(
+                (extents.above, extents.below),
+                preview::collapsed_hit_target_extents(6, true, 1., false)
             );
             assert_eq!(captures_preview_fan_delay_ms_v1(0, false), 0.);
             assert_eq!(

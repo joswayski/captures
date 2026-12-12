@@ -1825,9 +1825,29 @@ impl Stack {
         self.toolbar.shown() && !self.toolbar_moving() && self.progress() <= 0.
     }
 
-    /// The front card of the collapsed pile, the pile's hit target.
+    /// The front card of the collapsed pile.
     fn front_rect(&self) -> Option<Rect> {
         self.card_rect(self.cards.len().checked_sub(1)?)
+    }
+
+    /// The collapsed pile's hit target: the front card plus the vertical reach
+    /// of its peeking rear cards (`collapsed_hit_target_extents`), so hovering,
+    /// dragging or clicking any peeking card reaches the pile without leaving
+    /// it when it fans open.
+    fn pile_hit_rect(&self) -> Option<Rect> {
+        let front = self.front_rect()?;
+        let (above, below) = preview::collapsed_hit_target_extents(
+            self.cards.len(),
+            self.pile_hovered,
+            self.gravity,
+            self.top,
+        );
+        Some(rect(
+            front.left,
+            front.top - above as f32,
+            front.right,
+            front.bottom + below as f32,
+        ))
     }
 
     /// Minimize sits beside Clear all, `gap: var(--s-1)`; the right anchor's
@@ -1930,7 +1950,10 @@ impl Stack {
             return None;
         }
         if self.collapsed() {
-            return self.front_rect().filter(|r| inside(r)).map(|_| Hit::Expand);
+            return self
+                .pile_hit_rect()
+                .filter(|r| inside(r))
+                .map(|_| Hit::Expand);
         }
         if let Some((hit, _)) = self.cues().into_iter().find(|(_, r)| inside(r)) {
             return Some(hit);
@@ -2073,7 +2096,7 @@ impl Stack {
         let mut items = Vec::new();
         // The pile is one button; its cards leave the tree.
         if self.collapsed() {
-            if let Some(front) = self.front_rect() {
+            if let Some(target) = self.pile_hit_rect() {
                 let count = self.cards.len();
                 let name = if count == 1 {
                     "Expand preview".to_owned()
@@ -2084,7 +2107,7 @@ impl Stack {
                     Self::uia_key(Hit::Expand),
                     Role::Button,
                     name,
-                    front,
+                    target,
                 ));
             }
             return items;
@@ -6523,20 +6546,38 @@ mod tests {
         assert_eq!(s.hit(70., 382.), Some(Hit::Minimize));
         let right = stack(P::BottomRight, &[true, false]);
         assert_eq!(right.minimize_rect().right, right.clear_rect().left - 2.);
-        // Collapsed: only the front card answers, as Expand, and the tree is
-        // that one button.
+        // Collapsed: the front card and its peeking rear cards answer as
+        // Expand, and the tree is that one button.
         s.stack.set_collapsed(true);
         s.height = s.content_height();
         let front = s.front_rect().expect("front card");
-        let (x, y) = (front.left + 10., front.top + 10.);
-        assert_eq!(s.hit(x, y), Some(Hit::Expand));
-        assert!(s.pointer(Some((x, y))));
+        let (rest_up, _) = preview::collapsed_hit_target_extents(2, false, 1., false);
+        let (fan_up, _) = preview::collapsed_hit_target_extents(2, true, 1., false);
+        // Hovering the peeking rear card triggers the fan, then moving up into
+        // the fanned rear card keeps hover without dropping it.
+        let peek_y = front.top - (rest_up as f32) * 0.5;
+        let fanned_y = front.top - ((rest_up + fan_up) as f32) * 0.5;
+        assert_eq!(s.hit(front.left + 10., fanned_y), None);
+        assert_eq!(s.hit(front.left + 10., peek_y), Some(Hit::Expand));
+        assert!(s.pointer(Some((front.left + 10., peek_y))));
         assert!(s.pile_hovered && s.hovered.is_none());
+        assert_eq!(s.hit(front.left + 10., fanned_y), Some(Hit::Expand));
         assert_eq!(s.hit(40., front.top - 30.), None);
         let items = s.uia_items();
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].name, "Expand 2 previews");
         assert_eq!(Stack::uia_hit(items[0].key), Some(Hit::Expand));
+
+        // Top-anchored piles mirror the peeking hit area downward.
+        let mut top = stack(P::TopLeft, &[true, false, true, false]);
+        top.stack.set_collapsed(true);
+        top.height = top.content_height();
+        let top_front = top.front_rect().expect("top front card");
+        let (_, top_rest_down) = preview::collapsed_hit_target_extents(4, false, -1., true);
+        let top_peek_y = top_front.bottom + (top_rest_down as f32) * 0.5;
+        assert_eq!(top.hit(top_front.left + 10., top_peek_y), Some(Hit::Expand));
+        assert!(top.pointer(Some((top_front.left + 10., top_peek_y))));
+        assert!(top.pile_hovered);
     }
 
     #[test]
