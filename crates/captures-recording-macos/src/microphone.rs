@@ -22,7 +22,6 @@ use ringbuf::{
 
 use crate::{MacRecordingError, MacRecordingResult, native};
 
-const AUDIO_READY_TIMEOUT: Duration = Duration::from_secs(5);
 // The ring holds at least 2 s of samples, so draining it ten times a second
 // keeps over 90% headroom without waking the writer 50 times a second.
 const AUDIO_DRAIN_INTERVAL: Duration = Duration::from_millis(100);
@@ -90,7 +89,9 @@ impl MicrophoneSegment {
                 )
             })
             .map_err(microphone_error)?;
-        match ready_receiver.recv_timeout(AUDIO_READY_TIMEOUT) {
+        // Wait for the device however long it takes to open: a timeout would
+        // still have to join this thread, then fail the whole recording.
+        match ready_receiver.recv() {
             Ok(Ok(())) => Ok(Self {
                 control,
                 thread: Some(thread),
@@ -106,7 +107,6 @@ impl MicrophoneSegment {
                 Err(MacRecordingError::Microphone(message))
             }
             Err(error) => {
-                let _ = control.send(());
                 let _ = thread.join();
                 let _ = remove_audio_file(&path);
                 Err(microphone_error(error))
