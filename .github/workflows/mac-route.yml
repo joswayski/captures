@@ -8,10 +8,11 @@ name: Choose self-hosted runners
 # GitHub-hosted runners otherwise:
 #   - the repository variable (SELF_HOSTED_MAC for both of the Mac's outputs,
 #     SELF_HOSTED_WINDOWS or SELF_HOSTED_LINUX) is "on" (the kill switch),
-#   - the run is a push or manual run on main (never a nightly, pull request or
-#     fork; the runners' job-started hooks refuse anything else),
-#   - it is the first attempt (re-runs, including the fallback watchdog's,
-#     go to GitHub-hosted runners),
+#   - the run is a push or manual run on main, or (for the Mac only) a nightly
+#     on main (never a pull request or fork; the runners' job-started hooks
+#     refuse anything else),
+#   - it is not the fallback watchdog's re-run, which goes to GitHub-hosted
+#     runners (your own re-runs use the self-hosted machines),
 #   - a runner with that label is online, checked with MAC_RUNNER_STATUS_TOKEN
 #     (fine-grained token with read access to this repo's Administration).
 # This step never fails: any error means GitHub-hosted.
@@ -52,6 +53,7 @@ jobs:
           EVENT: ${{ github.event_name }}
           REF: ${{ github.ref }}
           ATTEMPT: ${{ github.run_attempt }}
+          TRIGGER: ${{ github.triggering_actor }}
           REPO: ${{ github.repository }}
           TOKEN: ${{ secrets.MAC_RUNNER_STATUS_TOKEN }}
         run: |
@@ -65,10 +67,11 @@ jobs:
             local output="$1" enabled="$2" label="$3" what="$4" use=false reason online
             if [[ "$enabled" != on ]]; then
               reason="its repository variable is not 'on'"
-            elif [[ "$EVENT" != push && "$EVENT" != workflow_dispatch ]] || [[ "$REF" != refs/heads/main ]]; then
-              reason="only pushes and manual runs on main use self-hosted runners"
-            elif (( ATTEMPT > 1 )); then
-              reason="re-runs use GitHub-hosted runners"
+            elif [[ "$EVENT" != push && "$EVENT" != workflow_dispatch && ( "$EVENT" != schedule || "$output" != mac ) ]] \
+              || [[ "$REF" != refs/heads/main ]]; then
+              reason="only pushes, manual runs and (on the Mac) nightlies on main use self-hosted runners"
+            elif (( ATTEMPT > 1 )) && [[ "$TRIGGER" == "github-actions[bot]" ]]; then
+              reason="the fallback watchdog's re-runs use GitHub-hosted runners"
             elif [[ -z "$TOKEN" ]]; then
               reason="secret MAC_RUNNER_STATUS_TOKEN is not set"
             elif ! online="$(jq --arg label "$label" \

@@ -2,8 +2,8 @@ name: Self-hosted Mac fallback
 
 # If a job has waited more than an hour for a self-hosted machine (the Mac or the
 # Windows PC) and no runner with its label is working through jobs (asleep,
-# closed, off, or online but stuck idle), cancel its run and re-run it. Re-runs
-# always go to GitHub-hosted runners (see mac-route.yml). Jobs only waiting their
+# closed, off, or online but stuck idle), cancel its run and re-run it. This
+# watchdog's re-runs go to GitHub-hosted runners (see mac-route.yml). Jobs only waiting their
 # turn behind a busy runner keep waiting: that hardware is the point. A run that a newer run of the same workflow on the
 # same branch already supersedes is only cancelled, so the re-run can never
 # displace newer work in a concurrency group.
@@ -47,7 +47,7 @@ jobs:
           echo "Labels with a busy self-hosted runner:${WORKING}"
           for status in queued in_progress; do
             gh api "repos/$REPO/actions/runs?status=$status&per_page=100" \
-              --jq '.workflow_runs[] | select(.run_attempt == 1) | "\(.id) \(.workflow_id) \(.head_branch)"'
+              --jq '.workflow_runs[] | select(.run_attempt == 1 or .triggering_actor.login != "github-actions[bot]") | "\(.id) \(.workflow_id) \(.head_branch)"'
           done | sort -u | while read -r run workflow branch; do
             stuck="$(gh api "repos/$REPO/actions/runs/$run/jobs?per_page=100" --jq '
               [.jobs[] | select(.status == "queued")
