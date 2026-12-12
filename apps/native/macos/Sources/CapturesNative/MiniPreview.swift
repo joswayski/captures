@@ -4238,11 +4238,14 @@ final class MiniPreviewController {
             }
             self.panel?.previewView.setFileDragging(false, for: id)
             let cancelledOnStack = !operation.contains(.copy) && self.panel?.dragTargetExited == true
+            // Only the frontmost window at the drop counts: a Captures window
+            // behind the app that took the file, or on another Space, must
+            // not bring the card back.
+            let ownWindow = NSApp.window(withWindowNumber:
+                NSWindow.windowNumber(at: point, belowWindowWithWindowNumber: 0))
             if self.panel?.frame.contains(point) == true, !cancelledOnStack {
                 self.landDragOut(id, at: point)
-            } else if operation.contains(.copy) && !NSApp.windows.contains(where: {
-                $0 !== self.panel && $0.isVisible && $0.frame.contains(point)
-            }) {
+            } else if operation.contains(.copy), ownWindow == nil || ownWindow === self.panel {
                 // The slot closes before the card leaves the stack.
                 if !self.endDragOut(id, dropped: true) { self.dismiss(id, exit: nil) }
             } else {

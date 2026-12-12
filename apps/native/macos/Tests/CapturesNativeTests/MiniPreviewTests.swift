@@ -808,12 +808,20 @@ final class MiniPreviewTests: XCTestCase {
                              operation: .copy)
         XCTAssertEqual(controller.presentedArtifactIDs, ["source"], "own-panel drops are rejected")
 
-        let ownWindow = NSWindow(contentRect: NSRect(x: 20_000, y: 20_000, width: 100, height: 100),
+        // On screen and on top: the drop asks which window is frontmost there.
+        let visible = try XCTUnwrap(NSScreen.screens.first).visibleFrame
+        let ownWindow = NSWindow(contentRect: NSRect(x: visible.minX + 40, y: visible.maxY - 140,
+                                                     width: 100, height: 100),
             styleMask: .borderless, backing: .buffered, defer: false)
         ownWindow.isReleasedWhenClosed = false; defer { ownWindow.close() }
+        ownWindow.level = .floating
         ownWindow.orderFrontRegardless()
-        current.1.finishDrag(at: NSPoint(x: ownWindow.frame.midX, y: ownWindow.frame.midY),
-                             operation: .copy)
+        XCTAssertFalse(current.0.frame.intersects(ownWindow.frame))
+        let centre = NSPoint(x: ownWindow.frame.midX, y: ownWindow.frame.midY)
+        try waitUntil {
+            NSWindow.windowNumber(at: centre, belowWindowWithWindowNumber: 0) == ownWindow.windowNumber
+        }
+        current.1.finishDrag(at: centre, operation: .copy)
         XCTAssertEqual(controller.presentedArtifactIDs, ["source"], "another app window keeps the card")
         current.1.finishDrag(at: NSPoint(x: -20_000, y: -20_000), operation: [])
         XCTAssertEqual(controller.presentedArtifactIDs, ["source"], "cancelled external drags keep the card")
