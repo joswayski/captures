@@ -149,7 +149,14 @@ fn demo_area(prefs: &Rc<Prefs>, style: MiniPreviewDragStyle) -> SnapshotArea {
             if ticking.replace(true) {
                 return;
             }
-            let (elapsed, ticking, origin) = (elapsed.clone(), ticking.clone(), origin.clone());
+            let (elapsed, still, ticking, origin) = (
+                elapsed.clone(),
+                still.clone(),
+                ticking.clone(),
+                origin.clone(),
+            );
+            // About half of each loop rests or holds: redraw only a changed frame.
+            let drawn = Cell::new(None);
             area.add_tick_callback(move |area, clock| {
                 if !demo_visible(area) {
                     ticking.set(false);
@@ -159,7 +166,10 @@ fn demo_area(prefs: &Rc<Prefs>, style: MiniPreviewDragStyle) -> SnapshotArea {
                 let start = origin.get().unwrap_or(now);
                 origin.set(Some(start));
                 elapsed.set(now - start);
-                area.queue_draw();
+                let frame = Some(drag_style::demo(style, now - start, still.get()));
+                if drawn.replace(frame) != frame {
+                    area.queue_draw();
+                }
                 glib::ControlFlow::Continue
             });
         })

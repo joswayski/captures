@@ -1001,6 +1001,9 @@ pub struct Scene {
     drag_area_h: f32,
     /// When the demos' loop started.
     demo_start: Instant,
+    /// Each tile's demo frame at the last tick, so a tick redraws only the
+    /// tiles that moved: about half of every loop rests or holds.
+    demo_frames: [Option<drag_style::Demo>; 3],
     /// Preferences shows on screen (visible, not minimized): the demos only
     /// loop then. The host keeps it current; offscreen renders hold them.
     pub demo_visible: bool,
@@ -1175,6 +1178,7 @@ impl Scene {
             drag_tiles: [0; 3],
             drag_area_h: 0.,
             demo_start: Instant::now(),
+            demo_frames: [None; 3],
             demo_visible: false,
             utility_copy: [0; 2],
             open_buttons: [none; 2],
@@ -1726,15 +1730,26 @@ impl Scene {
         tile.h > 0. && tile.y < view.y + view.h && tile.y + tile.h > view.y
     }
 
-    /// The next demo frame is due: the tiles redraw.
+    /// The next demo frame is due: the tiles whose frame changed redraw.
     fn advance_demos(&mut self) -> bool {
         let animating = self.demos_animating();
-        if animating {
-            for tile in self.drag_tiles {
-                self.nodes[tile].dirty = true;
+        if !animating {
+            // A held tile may redraw meanwhile, so resuming redraws them all.
+            self.demo_frames = [None; 3];
+            return false;
+        }
+        let elapsed = self.demo_start.elapsed().as_secs_f64() * 1000.;
+        for (index, style) in [DragStyle::Frosted, DragStyle::Dock, DragStyle::Well]
+            .into_iter()
+            .enumerate()
+        {
+            let frame = Some(drag_style::demo(style, elapsed, false));
+            if self.demo_frames[index] != frame {
+                self.demo_frames[index] = frame;
+                self.nodes[self.drag_tiles[index]].dirty = true;
             }
         }
-        animating
+        true
     }
 
     /// The selected Interface theme segment.

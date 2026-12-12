@@ -191,6 +191,9 @@ final class MiniPreviewDragDemoView: NSView {
     private let overlay: MiniPreviewDragOverlay
     private let ghost = CALayer()
     private var timer: Timer?
+    /// The frame (and height) last committed: about half of each loop rests
+    /// or holds, and those ticks commit nothing.
+    private var applied: (demo: CapturesPreviewDragDemo, height: CGFloat)?
     /// Every tile loops in step.
     private static let epoch = CACurrentMediaTime()
     private static let cachedScreenshots: [NSImage] = screenshots()
@@ -274,6 +277,8 @@ final class MiniPreviewDragDemoView: NSView {
         let demo = captures_preview_drag_demo_v1(style, animates ? elapsed : 0,
                                                  NativeMotion.reduceMotion || !animates)
         let height = bounds.height, w = metrics.demo_card_width, h = metrics.demo_card_height
+        if let applied, applied.height == height, Self.same(applied.demo, demo) { return }
+        applied = (demo, height)
         let tops = [demo.card_tops.0, demo.card_tops.1, demo.card_tops.2]
         let p = demo.pose
         CATransaction.begin(); CATransaction.setDisableActions(true)
@@ -309,6 +314,10 @@ final class MiniPreviewDragDemoView: NSView {
         ghost.position = CGPoint(x: demo.ghost_x + w / 2, y: height - demo.ghost_y - h / 2)
         ghost.opacity = Float(demo.ghost_opacity)
         CATransaction.commit()
+    }
+
+    private static func same(_ a: CapturesPreviewDragDemo, _ b: CapturesPreviewDragDemo) -> Bool {
+        withUnsafeBytes(of: a) { a in withUnsafeBytes(of: b) { b in a.elementsEqual(b) } }
     }
 
     /// Three tiny stand-in screenshots: a window with a title bar, a
