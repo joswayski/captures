@@ -1,6 +1,7 @@
 import { useEffect, useId, useRef, useState, type PointerEvent as ReactPointerEvent } from "react";
+import type { Picture } from "vite-imagetools";
 
-import type { ProductShot, ShotSources } from "./productShots";
+import type { ProductShot } from "./productShots";
 import {
   FIT_TRANSFORM,
   MAX_SCALE,
@@ -22,7 +23,7 @@ import {
 
 type ProductLightboxProps = {
   open: boolean;
-  sources: ShotSources;
+  picture: Picture;
   shot: ProductShot;
   onClose: () => void;
   suppressFocusRing?: boolean;
@@ -30,7 +31,7 @@ type ProductLightboxProps = {
 
 export default function ProductLightbox({
   open,
-  sources,
+  picture,
   shot,
   onClose,
   suppressFocusRing = false,
@@ -151,7 +152,7 @@ export default function ProductLightbox({
       observer.disconnect();
       imageEl.removeEventListener("load", updateSize);
     };
-  }, [open, sources]);
+  }, [open, picture]);
 
   useEffect(() => {
     if (!open) return;
@@ -181,7 +182,7 @@ export default function ProductLightbox({
 
     viewportEl.addEventListener("wheel", onWheel, { passive: false });
     return () => viewportEl.removeEventListener("wheel", onWheel);
-  }, [open, sources]);
+  }, [open, picture]);
 
   function handlePointerDown(event: ReactPointerEvent<HTMLDivElement>) {
     if (event.pointerType === "mouse" && event.button !== 0) return;
@@ -365,15 +366,19 @@ export default function ProductLightbox({
         onPointerCancel={handlePointerCancel}
         onLostPointerCapture={handlePointerCancel}
       >
+        {/* Full size for zooming, fetched only once the dialog shows. */}
         <picture>
-          <source type="image/avif" srcSet={sources.avif} />
+          <source type="image/avif" srcSet={picture.sources.avif} sizes={`${shot.width}px`} />
           <img
             ref={imageRef}
             className={settling ? "product-lightbox-image is-settling" : "product-lightbox-image"}
-            src={sources.jpg}
+            src={picture.img.src}
+            srcSet={picture.sources.jpeg}
+            sizes={`${shot.width}px`}
             alt={shot.alt}
             width={shot.width}
             height={shot.height}
+            loading="lazy"
             draggable={false}
             style={{ transform: `translate(${zoom.x}px, ${zoom.y}px) scale(${zoom.scale})` }}
           />

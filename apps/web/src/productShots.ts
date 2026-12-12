@@ -52,6 +52,3 @@ export const PRODUCT_SHOTS = [
 ] as const;
 
 export type ProductShot = (typeof PRODUCT_SHOTS)[number];
-
-/** Built URLs for a shot's `.avif` sibling and its JPEG fallback. */
-export type ShotSources = { avif: string; jpg: string };

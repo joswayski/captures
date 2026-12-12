@@ -4,9 +4,7 @@ Minimal work-in-progress page with a download for the visitor's OS
 (same stable `preview` release assets as the root README), a short product
 screenshot gallery (the stills in `docs/images/`, shared with the README; each
 shot shows in full: one large still with the rest in pairs below it, wider
-than the text column on desktop; tap one for a larger, zoomable view; browsers
-with AVIF load each still's same-size `.avif` sibling, about 60% smaller, so
-refresh both with `magick STILL.jpg -strip -quality 65 STILL.avif`), a
+than the text column on desktop; tap one for a larger, zoomable view), a
 View source link to [the repo](https://github.com/joswayski/captures), and
 recent changes from `main`.
 Phones, tablets, Chrome OS, and other systems without a matching installer see a
@@ -25,6 +23,10 @@ See [channel operations](../../docs/releases.md#public-channel-automatically-tra
 - Vite + Nitro, producing a Node server
 - TanStack Start server route for `/health`
 - Tailwind CSS v4
+- vite-imagetools (sharp), which turns each `docs/images/` still into 720 and
+  1080 px plus full-size AVIF and JPEG files at build time; the gallery's
+  `sizes` lets phones fetch the small AVIF, and the lightbox loads full size
+  only when opened
 
 The homepage is server-rendered so the first HTML already includes the matching
 download and marks changes that are "not in the download yet". Latest changes are

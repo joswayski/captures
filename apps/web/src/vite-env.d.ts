@@ -1,5 +1,10 @@
 /// <reference types="vite/client" />
 
+declare module "*&as=picture" {
+  const picture: import("vite-imagetools").Picture;
+  export default picture;
+}
+
 type LatestChange = {
   /** Full commit SHA (used to match Preview release status). */
   sha: string;

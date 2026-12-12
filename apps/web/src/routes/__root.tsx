@@ -25,6 +25,15 @@ export const Route = createRootRoute({
       { title: "Captures" },
     ],
     links: [
+      // The weights above the fold; fetched before layout asks for them, so
+      // the swap from the fallback font is less likely to shift the page.
+      ...["Regular", "Medium", "SemiBold"].map((weight) => ({
+        rel: "preload",
+        href: `/fonts/Figtree-${weight}.woff2`,
+        as: "font",
+        type: "font/woff2",
+        crossOrigin: "anonymous" as const,
+      })),
       { rel: "icon", type: "image/png", href: "/favicon.png" },
       { rel: "icon", type: "image/svg+xml", href: "/icon.svg" },
     ],

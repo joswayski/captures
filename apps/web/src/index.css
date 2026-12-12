@@ -344,10 +344,16 @@
     outline-offset: 3px;
   }
 
-  /* The AVIF <picture> wrappers stay out of layout; the <img> is the box. */
+  /* Lay out the <img> as the button's and lightbox viewport's own child; a
+     <source> only picks the file and would otherwise take a grid row. */
   .product-gallery-shot picture,
   .product-lightbox-viewport picture {
     display: contents;
+  }
+
+  .product-gallery-shot source,
+  .product-lightbox-viewport source {
+    display: none;
   }
 
   .product-gallery-shot img {

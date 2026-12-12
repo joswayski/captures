@@ -52,23 +52,6 @@ test("each product shot file exists and matches the declared JPEG size", () => {
   }
 });
 
-test("each product shot has a same-size AVIF the website serves first", () => {
-  for (const shot of PRODUCT_SHOTS) {
-    const file = shot.file.replace(/\.jpg$/u, ".avif");
-    const bytes = readFileSync(join(imagesDir, file));
-    assert.equal(bytes.toString("latin1", 4, 12), "ftypavif", `${file} is not an AVIF`);
-    // The image spatial extents ('ispe') box: version/flags, then width and height.
-    const ispe = bytes.indexOf("ispe", 0, "latin1");
-    assert.ok(ispe > 0, `${file} is missing its ispe box`);
-    assert.deepEqual(
-      { width: bytes.readUInt32BE(ispe + 8), height: bytes.readUInt32BE(ispe + 12) },
-      { width: shot.width, height: shot.height },
-      `${file} dimensions`,
-    );
-    assert.ok(bytes.length < readFileSync(join(imagesDir, shot.file)).length, `${file} size`);
-  }
-});
-
 function jpegSize(bytes: Buffer) {
   if (bytes[0] !== 0xff || bytes[1] !== 0xd8) {
     throw new Error("Not a JPEG");

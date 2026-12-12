@@ -27,6 +27,7 @@
     "tailwindcss": "^4.1.0",
     "typescript": "7.0.2",
     "vite": "8.3.3",
+    "vite-imagetools": "^12.0.2",
     "vitest": "5.0.3"
   }
 }

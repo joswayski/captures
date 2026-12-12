@@ -3,6 +3,7 @@ import react from "@vitejs/plugin-react";
 import tailwindcss from "@tailwindcss/vite";
 import { nitro } from "nitro/vite";
 import { defineConfig, searchForWorkspaceRoot } from "vite";
+import { imagetools } from "vite-imagetools";
 import { isDependencyUpdateTitle } from "./src/dependencyUpdates";
 
 const REPOSITORY = "joswayski/captures";
@@ -130,6 +131,7 @@ export default defineConfig(async () => {
       }),
       react(),
       tailwindcss(),
+      imagetools(),
       nitro({
         routeRules: {
           "/assets/**": {

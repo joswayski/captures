@@ -1,30 +1,45 @@
 import { useCallback, useId, useState, type MouseEvent } from "react";
+import type { Picture } from "vite-imagetools";
 
-import captureSelectionAvif from "../../../docs/images/capture-selection.avif";
-import captureSelection from "../../../docs/images/capture-selection.jpg";
-import collapsedMiniPreviewsAvif from "../../../docs/images/collapsed-mini-previews.avif";
-import collapsedMiniPreviews from "../../../docs/images/collapsed-mini-previews.jpg";
-import preferencesAvif from "../../../docs/images/preferences.avif";
-import preferences from "../../../docs/images/preferences.jpg";
-import screenshotEditorAvif from "../../../docs/images/screenshot-editor.avif";
-import screenshotEditor from "../../../docs/images/screenshot-editor.jpg";
-import videoEditorAvif from "../../../docs/images/video-editor.avif";
-import videoEditor from "../../../docs/images/video-editor.jpg";
+// Phones get 720 or 1080 px AVIF instead of the full-size JPEG; resized JPEGs
+// stay as the fallback. Widths stop at each still's own width.
+import captureSelection from "../../../docs/images/capture-selection.jpg?w=720;1080;1600&format=avif;jpg&as=picture";
+import collapsedMiniPreviews from "../../../docs/images/collapsed-mini-previews.jpg?format=avif;jpg&as=picture";
+import preferences from "../../../docs/images/preferences.jpg?w=720;1080;1200&format=avif;jpg&as=picture";
+import screenshotEditor from "../../../docs/images/screenshot-editor.jpg?w=720;1080;1440&format=avif;jpg&as=picture";
+import videoEditor from "../../../docs/images/video-editor.jpg?w=720;1080;1440&format=avif;jpg&as=picture";
 import ProductLightbox from "./ProductLightbox";
-import { PRODUCT_SHOTS, type ProductShot, type ShotSources } from "./productShots";
+import { PRODUCT_SHOTS, type ProductShot } from "./productShots";
 
-// Browsers with AVIF take the sibling `.avif` (about 60% fewer bytes than the
-// JPEG); the rest, and the README, keep the JPEG.
-const SHOT_SRC = {
-  "capture-selection.jpg": { avif: captureSelectionAvif, jpg: captureSelection },
-  "collapsed-mini-previews.jpg": { avif: collapsedMiniPreviewsAvif, jpg: collapsedMiniPreviews },
-  "preferences.jpg": { avif: preferencesAvif, jpg: preferences },
-  "screenshot-editor.jpg": { avif: screenshotEditorAvif, jpg: screenshotEditor },
-  "video-editor.jpg": { avif: videoEditorAvif, jpg: videoEditor },
-} as const satisfies Record<ProductShot["file"], ShotSources>;
+const SHOT_PICTURE = {
+  "capture-selection.jpg": captureSelection,
+  "collapsed-mini-previews.jpg": collapsedMiniPreviews,
+  "preferences.jpg": preferences,
+  "screenshot-editor.jpg": screenshotEditor,
+  "video-editor.jpg": videoEditor,
+} as const satisfies Record<ProductShot["file"], Picture>;
 
-/** The hero still's AVIF, preloaded by the homepage route. */
-export const HERO_AVIF = SHOT_SRC[PRODUCT_SHOTS[0].file].avif;
+/**
+ * The width a still is drawn at, so the browser fetches the smallest file
+ * that stays sharp. Mirrors `.product-gallery` in index.css: up to 64rem wide
+ * with 1.5rem margins, stacked below 40rem, and side by side above it with a
+ * 1.25rem gap, each still taking `share` of the row.
+ */
+function gallerySizes(share: number, columns: number) {
+  const gaps = (columns - 1) * 1.25;
+  const fraction = share.toFixed(3);
+  return [
+    `(min-width: 67rem) calc(${64 - gaps}rem * ${fraction})`,
+    `(min-width: 40rem) calc((100vw - ${3 + gaps}rem) * ${fraction})`,
+    "calc(100vw - 3rem)",
+  ].join(", ");
+}
+
+/** The hero's AVIF candidates and `sizes`, preloaded by the homepage route. */
+export const HERO_PRELOAD = {
+  imageSrcSet: SHOT_PICTURE[PRODUCT_SHOTS[0].file].sources.avif,
+  imageSizes: gallerySizes(1, 1),
+};
 
 /**
  * Anybase-style layout: the first still spans the gallery, the rest sit in
@@ -56,47 +71,57 @@ export default function ProductGallery() {
       </h2>
 
       <div className="mt-5 flex flex-col gap-6 sm:gap-5">
-        {rows.map((row) => (
-          <div key={row[0].shot.id} className="product-gallery-row">
-            {row.map(({ shot, index }) => (
-              <figure
-                key={shot.id}
-                className="product-gallery-item"
-                style={{ flexGrow: shot.width / shot.height }}
-              >
-                <button
-                  type="button"
-                  className="product-gallery-shot"
-                  aria-haspopup="dialog"
-                  aria-label={`Open larger view: ${shot.title}`}
-                  onClick={(event) => open(index, event)}
-                >
-                  <picture>
-                    <source type="image/avif" srcSet={SHOT_SRC[shot.file].avif} />
-                    <img
-                      src={SHOT_SRC[shot.file].jpg}
-                      alt={shot.alt}
-                      width={shot.width}
-                      height={shot.height}
-                      decoding="async"
-                      loading={index < 1 ? "eager" : "lazy"}
-                      draggable={false}
-                    />
-                  </picture>
-                </button>
-                <figcaption className="product-gallery-caption">
-                  <span className="block font-medium text-ink">{shot.title}</span>
-                  {shot.description}
-                </figcaption>
-              </figure>
-            ))}
-          </div>
-        ))}
+        {rows.map((row) => {
+          const rowAspect = row.reduce((sum, { shot }) => sum + shot.width / shot.height, 0);
+          return (
+            <div key={row[0].shot.id} className="product-gallery-row">
+              {row.map(({ shot, index }) => {
+                const picture = SHOT_PICTURE[shot.file];
+                const sizes = gallerySizes(shot.width / shot.height / rowAspect, row.length);
+                return (
+                  <figure
+                    key={shot.id}
+                    className="product-gallery-item"
+                    style={{ flexGrow: shot.width / shot.height }}
+                  >
+                    <button
+                      type="button"
+                      className="product-gallery-shot"
+                      aria-haspopup="dialog"
+                      aria-label={`Open larger view: ${shot.title}`}
+                      onClick={(event) => open(index, event)}
+                    >
+                      <picture>
+                        <source type="image/avif" srcSet={picture.sources.avif} sizes={sizes} />
+                        <img
+                          src={picture.img.src}
+                          srcSet={picture.sources.jpeg}
+                          sizes={sizes}
+                          alt={shot.alt}
+                          width={shot.width}
+                          height={shot.height}
+                          decoding="async"
+                          loading={index < 1 ? "eager" : "lazy"}
+                          fetchPriority={index < 1 ? "high" : undefined}
+                          draggable={false}
+                        />
+                      </picture>
+                    </button>
+                    <figcaption className="product-gallery-caption">
+                      <span className="block font-medium text-ink">{shot.title}</span>
+                      {shot.description}
+                    </figcaption>
+                  </figure>
+                );
+              })}
+            </div>
+          );
+        })}
       </div>
 
       <ProductLightbox
         open={openIndex !== null}
-        sources={SHOT_SRC[openShot.file]}
+        picture={SHOT_PICTURE[openShot.file]}
         shot={openShot}
         onClose={handleClose}
         suppressFocusRing={openedByPointer}
