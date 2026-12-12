@@ -550,6 +550,12 @@ impl Recording {
     }
 
     pub fn enabled(&self, target: Target) -> bool {
+        // Play and Save wait for the pending frame decode (`seek_timeline`).
+        !(self.timeline.pending && matches!(target, Target::Play | Target::Save))
+            && self.enabled_once_decoded(target)
+    }
+
+    fn enabled_once_decoded(&self, target: Target) -> bool {
         if self.closing || !self.shown(target) {
             return false;
         }
@@ -566,7 +572,6 @@ impl Recording {
             }
             Target::SystemVolume => !self.output.values.audio.mute_system_audio,
             Target::MicrophoneVolume => !self.output.values.audio.mute_microphone,
-            Target::Play | Target::Save if self.timeline.pending => false,
             Target::Play => self.presented.as_ref().is_some_and(|p| p.duration_ms > 0),
             Target::TrimStart | Target::TrimEnd => {
                 self.presented.as_ref().is_some_and(|p| p.duration_ms > 0)
@@ -593,19 +598,14 @@ impl Recording {
         }
     }
 
-    /// Each scrub or trim-handle step decodes a frame, and Play refuses while
-    /// that decode is pending. Keep Play's look steady for the whole timeline
-    /// drag instead of dimming it per step: `enabled` still refuses it, and
-    /// the release redraws it (`end_timeline_drag`).
-    fn play_steady_while_dragging(&self, target: Target) -> bool {
-        target == Target::Play
+    /// Each scrub or trim-handle step decodes a frame, and Play and Save
+    /// refuse while that decode is pending. Keep their look steady for the
+    /// whole timeline drag instead of dimming them per step: `enabled` still
+    /// refuses them, and the release redraws them (`end_timeline_drag`).
+    fn steady_while_dragging(&self, target: Target) -> bool {
+        matches!(target, Target::Play | Target::Save)
             && (self.timeline.scrubbing || self.timeline.drag.is_some())
-            && self.timeline.pending
-            && !self.closing
-            && !self.loading
-            && self.shown(target)
-            && self.usable_while_saving(target)
-            && self.presented.as_ref().is_some_and(|p| p.duration_ms > 0)
+            && self.enabled_once_decoded(target)
     }
 
     /// As in Tauri, a save disables only its own row: the filename, folder,
@@ -1560,7 +1560,7 @@ impl Recording {
                     && !(self.focus == Some(target) && self.focus_visible))
             {
                 0.
-            } else if !self.enabled(target) && !self.play_steady_while_dragging(target) {
+            } else if !self.enabled(target) && !self.steady_while_dragging(target) {
                 0.5
             } else {
                 1.

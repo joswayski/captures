@@ -79,7 +79,9 @@ use windows::core::{Error, Interface, Result};
 
 use crate::overlay::PointerOverlay;
 use crate::pointer::PointerSource;
-use crate::segment::{WorkerOutcome, XcapRecordingError, XcapRecordingResult};
+use crate::segment::{
+    WorkerOutcome, XcapRecordingError, XcapRecordingResult, skip_ended_ticks, wait_for_frame,
+};
 use crate::transform::FrameRect;
 use crate::windows_wgc::{GpuTexture, WgcRecorder};
 
@@ -306,10 +308,8 @@ pub(crate) fn record_frames(
         .map_err(failed)?;
     let mut next_frame_at = started_at + frame_interval;
     while !stop_requested.load(Ordering::Acquire) {
-        let now = Instant::now();
-        if now < next_frame_at {
-            // Stopping unparks this thread; a spurious wake loops back here.
-            thread::park_timeout(next_frame_at - now);
+        if Instant::now() < next_frame_at {
+            wait_for_frame(next_frame_at);
             continue;
         }
         let elapsed_ms = u64::try_from(started_at.elapsed().as_millis()).unwrap_or(u64::MAX);
@@ -320,14 +320,11 @@ pub(crate) fn record_frames(
             )
             .map_err(failed)?;
         next_frame_at += frame_interval;
-        let now = Instant::now();
-        if now > next_frame_at {
-            let missed = ((now - next_frame_at).as_secs_f64() / frame_interval.as_secs_f64())
-                .floor() as u64
-                + 1;
-            skipped_ticks = skipped_ticks.saturating_add(missed);
-            next_frame_at += frame_interval.mul_f64(missed as f64);
-        }
+        skipped_ticks = skipped_ticks.saturating_add(skip_ended_ticks(
+            &mut next_frame_at,
+            frame_interval,
+            Instant::now(),
+        ));
     }
     let duration_ms = u64::try_from(started_at.elapsed().as_millis())
         .unwrap_or(u64::MAX)

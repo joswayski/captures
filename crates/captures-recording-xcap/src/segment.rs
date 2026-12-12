@@ -44,6 +44,16 @@ const CONTROL_POLL_INTERVAL: Duration = Duration::from_millis(10);
 /// (Windows Graphics Capture sends none while the screen is still). Frames
 /// still wake it at once; a disconnected source ends it at once.
 const RECEIVER_POLL_INTERVAL: Duration = Duration::from_millis(50);
+/// How long before a frame is due the encoder stops parking and sleeps.
+/// On Windows `park_timeout` rounds up to a whole millisecond and then waits
+/// for the system timer, which by default ticks every 15.6 ms: a parked
+/// encoder started frames up to 16.6 ms late (median about 7 ms on Windows
+/// 11). `thread::sleep` uses a high-resolution timer there, within about
+/// 0.3 ms. Elsewhere parking is precise.
+#[cfg(target_os = "windows")]
+const PARK_SLACK: Duration = Duration::from_millis(20);
+#[cfg(not(target_os = "windows"))]
+const PARK_SLACK: Duration = Duration::ZERO;
 /// After a Region selection, how long to wait for a frame without the selector.
 #[cfg(target_os = "linux")]
 const POST_SELECTION_FRAME_WAIT: Duration = Duration::from_millis(200);
@@ -910,10 +920,8 @@ fn record_frames(
     let mut next_frame_at = started_at + frame_interval;
 
     while !stop_requested.load(Ordering::Acquire) {
-        let now = Instant::now();
-        if now < next_frame_at {
-            // Stopping unparks this thread; a spurious wake loops back here.
-            thread::park_timeout(next_frame_at - now);
+        if Instant::now() < next_frame_at {
+            wait_for_frame(next_frame_at);
             continue;
         }
 
@@ -937,14 +945,11 @@ fn record_frames(
         )?;
 
         next_frame_at += frame_interval;
-        let now = Instant::now();
-        if now > next_frame_at {
-            let missed = ((now - next_frame_at).as_secs_f64() / frame_interval.as_secs_f64())
-                .floor() as u64
-                + 1;
-            skipped_frames = skipped_frames.saturating_add(missed);
-            next_frame_at += frame_interval.mul_f64(missed as f64);
-        }
+        skipped_frames = skipped_frames.saturating_add(skip_ended_ticks(
+            &mut next_frame_at,
+            frame_interval,
+            Instant::now(),
+        ));
     }
 
     let duration_ms = u64::try_from(started_at.elapsed().as_millis())
@@ -958,6 +963,29 @@ fn record_frames(
             .saturating_add(skipped_frames)
             .saturating_add(info.skipped_frames),
     })
+}
+
+/// Waits toward the frame due at `due`; the caller loops until it is due.
+/// Stopping unparks the encoder, so a stop takes effect within `PARK_SLACK`.
+pub(crate) fn wait_for_frame(due: Instant) {
+    let left = due.saturating_duration_since(Instant::now());
+    if left > PARK_SLACK {
+        thread::park_timeout(left - PARK_SLACK);
+    } else {
+        thread::sleep(left);
+    }
+}
+
+/// After a frame encodes, moves `next` (the following tick) past the ticks
+/// that ended meanwhile and returns how many were skipped. A tick that is
+/// due but not over yet still encodes, a little late, instead of dropping:
+/// an encoder slightly slower than the frame rate then loses only the
+/// frames it cannot keep up with, not every other one.
+pub(crate) fn skip_ended_ticks(next: &mut Instant, interval: Duration, now: Instant) -> u64 {
+    let behind = now.saturating_duration_since(*next);
+    let ended = u32::try_from(behind.as_nanos() / interval.as_nanos().max(1)).unwrap_or(u32::MAX);
+    *next += interval * ended;
+    u64::from(ended)
 }
 
 /// Snapshot of the overlay drawn into the most recently encoded frame, used to
@@ -1229,6 +1257,7 @@ fn companion_audio_path(output_path: &Path, suffix: &str) -> PathBuf {
 mod tests {
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::sync::mpsc;
+    use std::time::{Duration, Instant};
 
     use captures_recording::{CaptureRect, MaxResolution, PortalRegionSelection};
     use image::{Rgba, RgbaImage};
@@ -1237,6 +1266,7 @@ mod tests {
 
     use super::{
         FrameRect, FrameTransform, portal_source_rect, receive_frames, select_while_draining,
+        skip_ended_ticks,
     };
 
     /// Each pixel encodes its own coordinates, so a shifted, transposed or
@@ -1429,5 +1459,29 @@ mod tests {
             assert_eq!(latest_frame.lock().take().unwrap().get_pixel(0, 0).0[0], 2);
             assert_eq!(dropped_frames.load(Ordering::Relaxed), expected_dropped);
         }
+    }
+
+    #[test]
+    fn only_ticks_that_ended_during_an_encode_are_dropped() {
+        let interval = Duration::from_millis(10);
+        let tick = Instant::now();
+        // (time after the next tick when the encode finished, ticks dropped,
+        // next tick to encode, in intervals after `tick`)
+        for (finished_ms, dropped, next) in
+            [(0, 0, 0), (3, 0, 0), (9, 0, 0), (10, 1, 1), (25, 2, 2)]
+        {
+            let mut next_tick = tick;
+            let now = tick + Duration::from_millis(finished_ms);
+            assert_eq!(
+                skip_ended_ticks(&mut next_tick, interval, now),
+                dropped,
+                "{finished_ms} ms late"
+            );
+            assert_eq!(next_tick, tick + interval * next, "{finished_ms} ms late");
+        }
+        // An encode that finished early leaves the next tick alone.
+        let mut next_tick = tick + interval;
+        assert_eq!(skip_ended_ticks(&mut next_tick, interval, tick), 0);
+        assert_eq!(next_tick, tick + interval);
     }
 }

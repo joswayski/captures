@@ -1814,6 +1814,17 @@ mod tests {
         assert_eq!(w.preview.position_ms, 4500);
         w.dirty[PREVIEW] = false;
 
+        // Play and Save refuse until the frame lands, but keep their look for
+        // the whole drag instead of dimming at every step.
+        for t in [Target::Play, Target::Save] {
+            assert!(!w.enabled(t), "{t:?} waits for the decode");
+            assert_eq!(w.opacity(slot(t)), 1., "{t:?} keeps its look");
+        }
+        // A Save with nothing new to save stays dimmed through the drag.
+        w.saved_fingerprint = Some((w.destination(), w.make_copy));
+        assert_eq!(w.opacity(slot(Target::Save)), 0.5);
+        w.saved_fingerprint = None;
+
         // Intermediate decoded frames paint live onto the preview stage without
         // snapping the playhead backward or clearing `pending`.
         let (mut src, src_profile) = fixture();

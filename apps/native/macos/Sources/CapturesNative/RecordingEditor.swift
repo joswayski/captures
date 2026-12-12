@@ -4264,8 +4264,14 @@ final class RecordingEditorController: NSObject, NSWindowDelegate, NSTextFieldDe
         updatePlaybackButtonFade()
         changeButton?.isEnabled = exportEditable
         let copy = savingCopy
-        saveButton?.isEnabled = available && valid && !stagedDiffers && !alreadySaved
-            && (copy ? !filenameField.stringValue.isEmpty : !cropAdjustmentActive)
+        // Like Play above: keep Save as it was for the whole timeline drag
+        // rather than flashing at each step; `onScrubEnd` refreshes it, and
+        // `saveNewCopy`/`replaceOriginal` still refuse while the worker is
+        // busy or the staged trim differs.
+        if !trimTimeline.scrubbing && !trimTimeline.trimming {
+            saveButton?.isEnabled = available && valid && !stagedDiffers && !alreadySaved
+                && (copy ? !filenameField.stringValue.isEmpty : !cropAdjustmentActive)
+        }
         // The accessible name says what Save does now.
         saveButton?.setAccessibilityLabel(copy ? "Save new copy" : "Replace original")
         saveButton?.toolTip = copy
