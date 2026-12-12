@@ -331,6 +331,8 @@ pub struct Editor {
 
 type PresenceChanged = Box<dyn Fn()>;
 type CompareSyncKey = (bool, Option<u64>, Option<u64>, bool, bool, bool);
+/// A settled estimate: the frame, options, comparison shown and generation.
+type EstimateJob = (Arc<RgbaImage>, ExportOptions, bool, u64);
 
 struct State {
     tokens: LiveTokens,
@@ -398,6 +400,9 @@ struct State {
     estimate_key: RefCell<Option<(std::sync::Weak<RgbaImage>, ExportOptions, bool)>>,
     estimate_generation: Cell<u64>,
     estimate_timer: RefCell<Option<glib::SourceId>>,
+    /// An encode is running; the newest settled estimate waits for it.
+    estimating: Cell<bool>,
+    estimate_next: RefCell<Option<EstimateJob>>,
     /// The History entry's file size, the Preserve baseline.
     original_bytes: Option<u64>,
     me: std::rc::Weak<State>,
@@ -1248,6 +1253,8 @@ pub fn build(
         estimate_key: RefCell::default(),
         estimate_generation: Cell::default(),
         estimate_timer: RefCell::default(),
+        estimating: Cell::default(),
+        estimate_next: RefCell::default(),
         original_bytes,
         me: me.clone(),
         renaming: RefCell::default(),
@@ -3161,51 +3168,70 @@ impl State {
         let mut estimate = self.estimate.get();
         estimate.pending = true;
         self.estimate.set(estimate);
-        let (pixels, original, me) = (pixels.clone(), self.original_bytes, self.me.clone());
+        let job = (pixels.clone(), options, comparing, generation);
+        let me = self.me.clone();
         let timer =
             glib::timeout_add_local_once(std::time::Duration::from_millis(250), move || {
                 let Some(state) = me.upgrade() else { return };
                 state.estimate_timer.borrow_mut().take();
-                drop(state);
-                glib::spawn_future_local(async move {
-                    let result = gtk::gio::spawn_blocking(move || {
-                        if !comparing {
-                            return editor_export::estimate_export_arc(&pixels, options, original)
-                                .map(|estimate| (estimate, None));
-                        }
-                        // One encode serves the comparison's After side and the
-                        // estimate; reuses the cached lossless PNG baseline or
-                        // encodes it in parallel on a cache miss.
-                        captures_app::compression_compare::encode_after_and_estimate(
-                            &pixels, options,
-                        )
-                        .map(|(after, estimate)| (estimate, Some(after)))
-                    })
-                    .await;
-                    let Some(state) = me.upgrade() else { return };
-                    if state.estimate_generation.get() != generation {
-                        return;
-                    }
-                    let (estimate_state, after) = match result {
-                        Ok(Ok((estimate, after))) => (
-                            EstimateState {
-                                bytes: Some(estimate.bytes),
-                                baseline_bytes: estimate.baseline_bytes,
-                                pending: false,
-                            },
-                            after,
-                        ),
-                        _ => (EstimateState::default(), None),
-                    };
-                    state.estimate.set(estimate_state);
-                    if let Some(after) = after {
-                        *state.compare.texture.borrow_mut() = Some(texture_of(after));
-                        state.canvas.queue_draw();
-                    }
-                    state.update_export();
-                });
+                *state.estimate_next.borrow_mut() = Some(job);
+                state.start_estimate();
             });
         *self.estimate_timer.borrow_mut() = Some(timer);
+    }
+
+    /// Encode the newest settled estimate off the UI thread, one at a time as
+    /// on Windows: one that settles while another encodes waits for it rather
+    /// than encoding alongside, and a superseded result is dropped.
+    fn start_estimate(&self) {
+        if self.estimating.get() {
+            return;
+        }
+        let Some((pixels, options, comparing, generation)) = self.estimate_next.take() else {
+            return;
+        };
+        if generation != self.estimate_generation.get() {
+            return;
+        }
+        self.estimating.set(true);
+        let (original, me) = (self.original_bytes, self.me.clone());
+        glib::spawn_future_local(async move {
+            let result = gtk::gio::spawn_blocking(move || {
+                if !comparing {
+                    return editor_export::estimate_export_arc(&pixels, options, original)
+                        .map(|estimate| (estimate, None));
+                }
+                // One encode serves the comparison's After side and the
+                // estimate; reuses the cached lossless PNG baseline or
+                // encodes it in parallel on a cache miss.
+                captures_app::compression_compare::encode_after_and_estimate(&pixels, options)
+                    .map(|(after, estimate)| (estimate, Some(after)))
+            })
+            .await;
+            let Some(state) = me.upgrade() else { return };
+            state.estimating.set(false);
+            if state.estimate_generation.get() != generation {
+                state.start_estimate();
+                return;
+            }
+            let (estimate_state, after) = match result {
+                Ok(Ok((estimate, after))) => (
+                    EstimateState {
+                        bytes: Some(estimate.bytes),
+                        baseline_bytes: estimate.baseline_bytes,
+                        pending: false,
+                    },
+                    after,
+                ),
+                _ => (EstimateState::default(), None),
+            };
+            state.estimate.set(estimate_state);
+            if let Some(after) = after {
+                *state.compare.texture.borrow_mut() = Some(texture_of(after));
+                state.canvas.queue_draw();
+            }
+            state.update_export();
+        });
     }
 
     /// Shipping `showCompressCompare`.

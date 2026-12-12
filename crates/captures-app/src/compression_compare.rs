@@ -157,6 +157,17 @@ pub fn encode(image: &RgbaImage, options: ExportOptions) -> Result<Vec<u8>, Stri
     captures_image::encode_export(image, options)
 }
 
+/// [`encode`] for a rendered frame, sharing its encodes with the size
+/// estimate, Save and Copy, as [`encode_after_and_estimate`] does.
+pub fn encode_arc(
+    image: &std::sync::Arc<RgbaImage>,
+    options: ExportOptions,
+) -> Result<Vec<u8>, String> {
+    let (bytes, _) = editor_export::encode_with_baseline(image, options)?;
+    editor_export::store_export(image, options, bytes.clone());
+    Ok(bytes)
+}
+
 /// [`encode`], decoded back to pixels for hosts that draw with their own
 /// textures, plus the encoded length.
 pub fn encode_after(image: &RgbaImage, options: ExportOptions) -> Result<(RgbaImage, u64), String> {

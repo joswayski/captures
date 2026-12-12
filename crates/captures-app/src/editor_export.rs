@@ -388,6 +388,15 @@ pub(crate) fn encoded_export(image: &RgbaImage, options: ExportOptions) -> Optio
     .then(|| bytes.clone())
 }
 
+/// `captures_image::encode_export(image, options)`, taken from the last
+/// estimate when it encoded this frame with these options.
+pub(crate) fn export_bytes(image: &RgbaImage, options: ExportOptions) -> Result<Vec<u8>, String> {
+    match encoded_export(image, options) {
+        Some(bytes) => Ok(bytes),
+        None => captures_image::encode_export(image, options),
+    }
+}
+
 /// Drop the encodes kept for Save, Copy and the autosave, as an editor closes.
 pub(crate) fn release_encodes() {
     LAST_LOSSLESS_PNG
@@ -466,7 +475,7 @@ pub fn estimate_export_arc(
             }
         }
     } else {
-        let bytes = captures_image::encode_export(image, options)?;
+        let bytes = export_bytes(image, options)?;
         let len = bytes.len() as u64;
         store_export(image, options, bytes);
         len
@@ -482,15 +491,16 @@ fn at_full_size(image: &RgbaImage, options: ExportOptions) -> bool {
 }
 
 /// Encode `image` as Save would, with the size of the lossless PNG that
-/// compression modes compare with. That PNG is encoded once per frame: PNG
-/// exports at full size compare with it, and the draft autosave writes it.
+/// compression modes compare with. Each is encoded once per frame: the size
+/// estimate and the comparison share the export, PNG exports at full size
+/// compare with the lossless PNG, and the draft autosave writes it.
 pub(crate) fn encode_with_baseline(
     image: &std::sync::Arc<RgbaImage>,
     options: ExportOptions,
 ) -> Result<(Vec<u8>, u64), String> {
     validate_options(options, image.width(), image.height())?;
     if let Some(baseline) = cached_lossless_png_bytes(image) {
-        return Ok((captures_image::encode_export(image, options)?, baseline));
+        return Ok((export_bytes(image, options)?, baseline));
     }
     if options.format == ExportFormat::Png && at_full_size(image, options) {
         let lossless = captures_history::encode_png(image).map_err(|error| error.to_string())?;

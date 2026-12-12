@@ -1788,10 +1788,7 @@ impl EditorSession {
     /// any files; hosts own file publication and clipboard operations.
     pub fn encode_export(&self, options: ExportOptions) -> Result<Vec<u8>, String> {
         self.require_finished_text_input()?;
-        match crate::editor_export::encoded_export(&self.frame.pixels, options) {
-            Some(bytes) => Ok(bytes),
-            None => captures_image::encode_export(&self.frame.pixels, options),
-        }
+        crate::editor_export::export_bytes(&self.frame.pixels, options)
     }
 
     /// Import one decoded image as a single undoable edit. Asset ownership,

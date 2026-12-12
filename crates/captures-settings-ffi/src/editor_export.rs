@@ -196,7 +196,7 @@ pub unsafe extern "C" fn captures_editor_frame_encode_v1(
         let options = serde_json::from_str::<ExportOptions>(unsafe { text(options_json) }?)
             .map_err(|error| error.to_string())?;
         let frame = unsafe { frame.as_ref() }.ok_or("editor frame is null")?;
-        captures_app::compression_compare::encode(frame, options)
+        captures_app::compression_compare::encode_arc(frame, options)
     }))
     .unwrap_or_else(|_| Err("internal panic".into()));
     let (handle, value) = match result {

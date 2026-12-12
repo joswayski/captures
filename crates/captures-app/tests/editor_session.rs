@@ -5860,7 +5860,7 @@ fn autosaved_render_is_the_current_frame_whichever_frame_the_host_estimated() {
 #[test]
 fn save_and_copy_write_a_fresh_encode_whichever_frame_and_options_were_estimated() {
     use captures_app::{
-        compression_compare::encode_after_and_estimate,
+        compression_compare::{encode_after_and_estimate, encode_arc},
         editor_export::{SavePlan, estimate_export_arc, publish},
     };
     use captures_image::{ExportFormat, ExportOptions, ExportQuality, ExportSize, PngOptions};
@@ -5909,6 +5909,10 @@ fn save_and_copy_write_a_fresh_encode_whichever_frame_and_options_were_estimated
 
     // An estimate of this frame with other options.
     estimate_export_arc(&editor.pixels(), compress, None).unwrap();
+    assert_eq!(
+        encode_arc(&editor.pixels(), jpeg).unwrap(),
+        fresh(&editor, jpeg)
+    );
     assert_eq!(editor.encode_export(jpeg).unwrap(), fresh(&editor, jpeg));
     assert_eq!(save(&editor, "b.jpg", jpeg), fresh(&editor, jpeg));
 
@@ -5919,6 +5923,8 @@ fn save_and_copy_write_a_fresh_encode_whichever_frame_and_options_were_estimated
         editor.encode_export(compress).unwrap(),
         fresh(&editor, compress)
     );
+    let compared = encode_arc(&editor.pixels(), compress).unwrap();
+    assert_eq!(compared, fresh(&editor, compress));
     let saved = save(&editor, "c.png", compress);
     assert_eq!(saved, fresh(&editor, compress));
     assert_eq!(estimate.bytes, saved.len() as u64);

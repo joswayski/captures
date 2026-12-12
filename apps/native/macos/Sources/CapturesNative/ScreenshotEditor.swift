@@ -2184,6 +2184,10 @@ final class ScreenshotEditorController: NSObject, NSWindowDelegate, NSTableViewD
     private var estimatePending = false
     private var estimateGeneration = 0
     private var estimateWork: DispatchWorkItem?
+    /// An estimate is encoding; the newest settled one waits for it here
+    /// instead of queueing behind every stale one.
+    private var estimateRunning = false
+    private var estimateQueued: Int?
     private var originalBytes: UInt64?
     private var fields: [NSTextField] = []
     /// Shipping's 700 ms draft autosave (`EditorChrome.metric("draft_autosave_ms")`).
@@ -2208,6 +2212,9 @@ final class ScreenshotEditorController: NSObject, NSWindowDelegate, NSTableViewD
     private(set) var comparisonPending = false
     private var comparisonGeneration = 0
     private var comparisonWork: DispatchWorkItem?
+    /// Like `estimateRunning` and `estimateQueued`, for the comparison.
+    private var comparisonRunning = false
+    private var comparisonQueued: Int?
     private var comparisonFailure: String?
     private(set) var comparisonDismissed = false
     private var cachedCompareBadgesKey: (UInt64?, UInt64?, Bool)?
@@ -5593,14 +5600,24 @@ final class ScreenshotEditorController: NSObject, NSWindowDelegate, NSTableViewD
 
     private func runComparison(generation: Int) {
         guard generation == comparisonGeneration, comparisonVisible else { return }
+        guard !comparisonRunning else { comparisonQueued = generation; return }
         let result = outputOptionsResult()
         guard let options = result.options, result.error == nil else {
             comparisonPending = false
             comparisonFailure = result.error ?? exportBarState?.error
             publishComparison(); return
         }
+        comparisonRunning = true
         worker.compare(options) { [weak self] result in
-            guard let self, generation == self.comparisonGeneration else { return }
+            guard let self else { return }
+            self.comparisonRunning = false
+            guard generation == self.comparisonGeneration else {
+                if let queued = self.comparisonQueued {
+                    self.comparisonQueued = nil
+                    self.runComparison(generation: queued)
+                }
+                return
+            }
             self.comparisonPending = false
             switch result {
             case .success(let output): self.comparisonOutput = output; self.comparisonFailure = nil
@@ -6017,6 +6034,9 @@ final class ScreenshotEditorController: NSObject, NSWindowDelegate, NSTableViewD
 
     private func runEstimate(generation: Int) {
         guard generation == estimateGeneration else { return }
+        // One encode at a time: the worker runs estimates in order, so five
+        // quick edits would otherwise encode five frames before the newest.
+        guard !estimateRunning else { estimateQueued = generation; return }
         let result = outputOptionsResult()
         guard let options = result.options, result.error == nil, exportBarState?.error == nil else {
             estimate = nil; estimatePending = false
@@ -6025,8 +6045,17 @@ final class ScreenshotEditorController: NSObject, NSWindowDelegate, NSTableViewD
         }
         var request: [String: Any] = ["options": options]
         request["original_bytes"] = originalBytes.map { $0 as Any } ?? NSNull()
+        estimateRunning = true
         worker.estimate(request) { [weak self] result in
-            guard let self, generation == self.estimateGeneration else { return }
+            guard let self else { return }
+            self.estimateRunning = false
+            guard generation == self.estimateGeneration else {
+                if let queued = self.estimateQueued {
+                    self.estimateQueued = nil
+                    self.runEstimate(generation: queued)
+                }
+                return
+            }
             self.estimatePending = false
             self.estimate = try? result.get()
             self.refreshExportBar()

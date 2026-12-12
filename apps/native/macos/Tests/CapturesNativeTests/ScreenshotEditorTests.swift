@@ -3425,6 +3425,37 @@ final class ScreenshotEditorTests: XCTestCase {
         XCTAssertNil(controller.compareView.afterImage)
     }
 
+    func testComparisonEncodesOneAtATimeThenOnlyTheNewestSettings() throws {
+        _ = NSApplication.shared
+        let worker = FakeEditorWorker(snapshot: snapshot(id: "shot"))
+        worker.deferCompares = true
+        let controller = ScreenshotEditorController(tokens: Tokens.variants["light-mustard"]!,
+                                                     worker: worker)
+        defer { controller.window.orderOut(nil) }
+        controller.present(artifact: artifact(id: "shot"), historyRoot: "/native/History")
+        try showOutput(in: controller.root)
+        let quality = try popup("Save quality", in: controller.root)
+        let preset = try popup("Compression quality", in: controller.root)
+        quality.selectItem(withTitle: "Compress"); _ = quality.sendAction(quality.action, to: quality.target)
+        waitUntil(timeout: 3) { worker.compares.count == 1 }
+        // Two settings settle while the first encode runs: neither starts.
+        for title in ["Tiny", "Smaller"] {
+            preset.selectItem(withTitle: title); _ = preset.sendAction(preset.action, to: preset.target)
+            RunLoop.current.run(until: Date().addingTimeInterval(0.5))
+        }
+        XCTAssertEqual(worker.compares.count, 1, "a settled comparison waits for the running encode")
+        XCTAssertTrue(controller.comparisonPending)
+        worker.completePendingCompare()
+        XCTAssertNil(controller.compareView.afterImage, "the superseded encode is never shown")
+        XCTAssertEqual(worker.compares.count, 2, "only the newest settings encode next")
+        XCTAssertEqual(worker.compares.last?["quality_value"] as? UInt64, 70)
+        worker.completePendingCompare()
+        XCTAssertFalse(controller.comparisonPending)
+        XCTAssertNotNil(controller.compareView.afterImage)
+        RunLoop.current.run(until: Date().addingTimeInterval(0.5))
+        XCTAssertEqual(worker.compares.count, 2)
+    }
+
     func testFirstSaveWritesNewFileInOutputFolderWithSharedOptionsWithoutChangingDraft() throws {
         _ = NSApplication.shared
         let worker = FakeEditorWorker(snapshot: snapshot(id: "shot", unsaved: true, draft: true))
