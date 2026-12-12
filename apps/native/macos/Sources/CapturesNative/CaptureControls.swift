@@ -798,6 +798,9 @@ final class CaptureControlsView: NSView {
     private var recordingSwitches: [RecordingSwitchButton] = []
     private var fieldLabels: [NSTextField] = []
     private var noteViews: [NSView] = []
+    /// Bumped whenever the note links are rebuilt, so the key view loop that
+    /// holds the old links is relinked.
+    private(set) var noteRevision = 0
     private let fpsMenu: ClosurePopUpButton
     private let resolutionMenu: ClosurePopUpButton
     private let microphoneMenu: ClosurePopUpButton
@@ -1340,6 +1343,7 @@ final class CaptureControlsView: NSView {
     /// Shipping `capture-selector-note`, centered on the panel's last row.
     private func layoutNote() {
         noteViews.forEach { $0.removeFromSuperview() }; noteViews = []
+        noteRevision &+= 1
         guard let menu = menuState else { return }
         let note = menu.note
         let noteParts: [(String, Bool)] = [(note.lead, false), (note.emphasis, true),
@@ -1745,6 +1749,7 @@ final class UnifiedCaptureSelectionView: NSView {
     private var regionGestureActive = false
     private var lastCanvasCursor: NSCursor?
     private var lastKeyViewTarget: UnifiedCaptureTarget?
+    private var lastNoteRevision: Int?
     /// The bar's target opacity (`CaptureMenuPolicy.menuOpacity`).
     private(set) var controlsOpacity: CGFloat = 1
     /// Window mode pointer is over the desktop or shell chrome.
@@ -2101,8 +2106,9 @@ final class UnifiedCaptureSelectionView: NSView {
 
     private func update() {
         controls.setCaptureEnabled(choice != nil)
-        if lastKeyViewTarget != target {
+        if lastKeyViewTarget != target || lastNoteRevision != controls.noteRevision {
             lastKeyViewTarget = target
+            lastNoteRevision = controls.noteRevision
             for view in windowTargetViews { view.isHidden = target != .window }
             relinkKeyViews()
         }
