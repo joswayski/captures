@@ -1243,8 +1243,9 @@ Collapse and expand fly the
 cards between the list and the compact pile, and the stack toolbar enters, leaves
 and clears with its shipping keyframes; the Collapse pill morphs over 240 ms.
 New cards fade an accent capture highlight, main-action glyphs pop when they
-change, the clipboard chip arrives with its bounce and a hovered pile sparkles.
-Reduce Motion skips every exit, flight, highlight and sparkle. The Close streak
+change and the clipboard chip arrives with its bounce. A hovered pile fans and
+glows; it has no sparkle dots. Reduce Motion skips every exit, flight and
+highlight. The Close streak
 steps through shipping's horizontal Gaussian filters on wgpu (AppKit uses Core
 Image motion blur); dust chips carry only the pre-blurred hover media, not their own
 dissolve blur.

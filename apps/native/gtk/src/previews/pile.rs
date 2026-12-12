@@ -293,10 +293,6 @@ mod imp {
         pub on_exited: RefCell<Option<Box<dyn Fn()>>>,
         /// A carried pile's gravity (`None`: ±1 from its corner).
         pub gravity: Cell<Option<f64>>,
-        /// Shipping's hit-target sparkles: the two layers' motion, the
-        /// accent dot colour, and when the hover that plays them began.
-        pub sparkle: RefCell<Option<(Animation, Animation, gtk::gdk::RGBA)>>,
-        pub sparkle_since: Cell<Option<f64>>,
         /// The stack toolbar's In, Out, Exit and Clear motion, and the one
         /// playing with its start.
         pub toolbar_motion: RefCell<Option<[Animation; 4]>>,
@@ -414,9 +410,6 @@ mod imp {
                 if let Some(id) = id {
                     obj.snapshot_dust(&id, snapshot);
                 }
-                if imp_is_expand(self, &widget) {
-                    obj.snapshot_sparkles(snapshot);
-                }
                 child = widget.next_sibling();
             }
             if let Some(carried) = held {
@@ -485,14 +478,6 @@ pub enum ToolbarPhase {
     Clear,
 }
 
-/// Whether `widget` is the collapsed pile's hit target.
-fn imp_is_expand(imp: &imp::Pile, widget: &gtk::Widget) -> bool {
-    imp.expand
-        .borrow()
-        .as_ref()
-        .is_some_and(|expand| expand.upcast_ref::<gtk::Widget>() == widget)
-}
-
 impl Pile {
     pub fn new(tokens: &Tokens, controls: &impl IsA<gtk::Widget>) -> Pile {
         let pile: Pile = glib::Object::new();
@@ -504,15 +489,6 @@ impl Pile {
             toolbar(Motion::PreviewToolbarExit),
             toolbar(Motion::PreviewToolbarClear),
         ]);
-        *imp.sparkle.borrow_mut() = Some((
-            Motion::PreviewPileSparkle
-                .resolve(tokens)
-                .expect("pile sparkle tokens"),
-            Motion::PreviewPileSparkleLate
-                .resolve(tokens)
-                .expect("pile sparkle tokens"),
-            tokens.rgba("theme-accent"),
-        ));
         *imp.motion.borrow_mut() = Some((
             Transition::PreviewStackFly
                 .resolve(tokens)
@@ -705,7 +681,6 @@ impl Pile {
         });
         imp.hovered.set(true);
         self.update_cards();
-        self.set_sparkling(false);
         self.animate();
     }
 
@@ -1537,7 +1512,6 @@ impl Pile {
         if !collapsed {
             imp.hovered.set(false);
             *imp.fan.borrow_mut() = StackFan::default();
-            self.set_sparkling(false);
         }
         self.start_toolbar(if collapsed {
             ToolbarPhase::Out
@@ -1560,7 +1534,6 @@ impl Pile {
         }
         self.update_cards();
         self.queue_allocate();
-        self.set_sparkling(hovered);
         let ids = self.depths();
         let cards: Vec<(&str, usize)> = ids.iter().map(|(id, d)| (id.as_str(), *d)).collect();
         let fan_tween = self.tweens().1;
@@ -1650,111 +1623,6 @@ impl Pile {
         }
         snapshot.pop();
         snapshot.restore();
-    }
-
-    /// Shipping plays the sparkles on a hovered collapsed pile, but not
-    /// while it is carried or with animations off.
-    fn set_sparkling(&self, on: bool) {
-        let imp = self.imp();
-        let on = on && !self.reduced() && imp.carry.get().since.is_none();
-        if on == imp.sparkle_since.get().is_some() {
-            return;
-        }
-        if !on {
-            imp.sparkle_since.set(None);
-            self.queue_draw();
-            return;
-        }
-        let started = self.now_ms();
-        imp.sparkle_since.set(Some(started));
-        self.add_tick_callback(move |pile, _| {
-            if pile.imp().sparkle_since.get() == Some(started) {
-                pile.queue_draw();
-                glib::ControlFlow::Continue
-            } else {
-                glib::ControlFlow::Break
-            }
-        });
-    }
-
-    /// `.thumbnail-collapsed-hit-target::before/::after`: each layer of
-    /// dots rises and fades over the pile, `PreviewPileSparkle` and its late
-    /// twin, with the layer's centre as the transform origin.
-    fn snapshot_sparkles(&self, snapshot: &gtk::Snapshot) {
-        let imp = self.imp();
-        let Some(since) = imp.sparkle_since.get() else {
-            return;
-        };
-        let Some((early, late, accent)) = *imp.sparkle.borrow() else {
-            return;
-        };
-        let Some(expand) = imp.expand.borrow().clone() else {
-            return;
-        };
-        let Some(bounds) = expand.compute_bounds(self) else {
-            return;
-        };
-        let layer = preview_motion::sparkle_layer(
-            (
-                f64::from(bounds.x()),
-                f64::from(bounds.y()),
-                f64::from(bounds.width()),
-                f64::from(bounds.height()),
-            ),
-            imp.top_anchor.get(),
-        );
-        let elapsed = self.now_ms() - since;
-        let centre = graphene::Point::new(
-            (layer.0 + layer.2 / 2.) as f32,
-            (layer.1 + layer.3 / 2.) as f32,
-        );
-        let white = gtk::gdk::RGBA::WHITE;
-        let layers: [(&Animation, &[preview_motion::SparkleDot]); 2] = [
-            (&early, &preview_motion::SPARKLES_EARLY),
-            (&late, &preview_motion::SPARKLES_LATE),
-        ];
-        for (animation, dots) in layers {
-            let pose = animation.pose_repeating(elapsed, false);
-            if pose.opacity <= 0. {
-                continue;
-            }
-            snapshot.save();
-            snapshot.translate(&centre);
-            snapshot.translate(&graphene::Point::new(0., pose.translate_y as f32));
-            snapshot.scale(pose.scale as f32, pose.scale as f32);
-            snapshot.translate(&graphene::Point::new(-centre.x(), -centre.y()));
-            snapshot.push_opacity(pose.opacity);
-            for dot in dots {
-                let (x, y) = preview_motion::sparkle_center(dot, layer);
-                let base = if dot.accent { accent } else { white };
-                let color = gtk::gdk::RGBA::new(
-                    base.red(),
-                    base.green(),
-                    base.blue(),
-                    base.alpha() * dot.alpha as f32,
-                );
-                let clear = gtk::gdk::RGBA::new(color.red(), color.green(), color.blue(), 0.);
-                let fade = dot.fade as f32;
-                let core = (dot.core / dot.fade) as f32;
-                let (x, y) = (x as f32, y as f32);
-                // `radial-gradient(circle, color 0 core, transparent fade)`.
-                snapshot.append_radial_gradient(
-                    &graphene::Rect::new(x - fade, y - fade, 2. * fade, 2. * fade),
-                    &graphene::Point::new(x, y),
-                    fade,
-                    fade,
-                    0.,
-                    1.,
-                    &[
-                        gsk::ColorStop::new(0., color),
-                        gsk::ColorStop::new(core, color),
-                        gsk::ColorStop::new(1., clear),
-                    ],
-                );
-            }
-            snapshot.pop();
-            snapshot.restore();
-        }
     }
 
     fn depths(&self) -> Vec<(String, usize)> {

@@ -244,13 +244,12 @@ enum NativeMotion {
 
     /// [`play(_:on:)`] for a bare layer. `down` is +1 when its superlayer's y
     /// axis points down. `startedAgo` resumes an animation that began earlier
-    /// (a rebuilt view keeps its card's highlight); `repeats` loops it after
-    /// its delay, like CSS `infinite`.
+    /// (a rebuilt view keeps its card's highlight).
     @discardableResult
     static func play(_ name: String, onLayer layer: CALayer, down: CGFloat, tokens: Tokens,
                      segment: ClosedRange<Double> = 0...1, holdEnd: Bool = false,
                      delay extraDelay: Double = 0, mirrorX: Bool = false,
-                     startedAgo: Double = 0, repeats: Bool = false,
+                     startedAgo: Double = 0,
                      key: String = NativeMotion.animationKey,
                      reduced: Bool = NativeMotion.reduceMotion,
                      preservePresentation: Bool = false) -> Double {
@@ -294,7 +293,6 @@ enum NativeMotion {
         group.beginTime = layer.convertTime(CACurrentMediaTime(), from: nil) + delay - startedAgo
         group.fillMode = holdEnd ? .both : .backwards
         group.isRemovedOnCompletion = !holdEnd
-        if repeats && !reduced { group.repeatCount = .infinity }
         layer.add(group, forKey: key)
         return max(0, delay + duration - startedAgo)
     }

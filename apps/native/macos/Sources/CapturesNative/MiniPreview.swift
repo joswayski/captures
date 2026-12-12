@@ -2013,9 +2013,6 @@ final class MiniPreviewView: NSView {
             count + (overlay.content.sublayers?.filter { $0.name != DustDissolve.neckName }.count ?? 0)
         }
     }
-    /// `.thumbnail-collapsed-hit-target::before/::after` sparkles.
-    private var sparkles: PreviewMotionOverlay?
-    private(set) var sparkling = false
     /// One shared glass tip for card icons and the stack toolbar.
     let tooltipView: GlassTooltipView
     private weak var tooltipOwner: MiniPreviewButton?
@@ -2160,35 +2157,6 @@ final class MiniPreviewView: NSView {
                 setCollapsed(false)
             }
             document.addSubview(expand); pileExpandButton = expand
-            // The sparkle layers reach over the fanned pile (`inset: -96px
-            // -10px -6px`, flipped for top-anchored stacks).
-            let tables = PreviewMotionTables.shared
-            let above = topAnchor ? tables.near : tables.reach
-            let below = topAnchor ? tables.reach : tables.near
-            let area = NSRect(x: card.frame.minX - tables.side, y: card.frame.minY - above,
-                              width: card.frame.width + tables.side * 2,
-                              height: card.frame.height + above + below)
-            let overlay = PreviewMotionOverlay(frame: area)
-            for (dots, index) in [(tables.early, 0), (tables.late, 1)] {
-                let group = CALayer()
-                group.frame = overlay.bounds
-                group.opacity = 0
-                group.name = index == 0 ? "early" : "late"
-                for dot in dots {
-                    let center = CGPoint(x: (area.width - 6) * dot.x + 3, y: (area.height - 6) * dot.y + 3)
-                    let color = dot.accent ? tokens.color("theme-accent") : NSColor.white
-                    for (radius, alpha) in [(dot.fade, dot.alpha * 0.35), (dot.core, dot.alpha)] {
-                        let circle = CALayer()
-                        circle.frame = CGRect(x: center.x - radius, y: center.y - radius,
-                                              width: radius * 2, height: radius * 2)
-                        circle.cornerRadius = radius
-                        circle.backgroundColor = color.withAlphaComponent(alpha).cgColor
-                        group.addSublayer(circle)
-                    }
-                }
-                overlay.content.addSublayer(group)
-            }
-            document.addSubview(overlay); sparkles = overlay
         }
 
         if !collapsed {
@@ -3159,22 +3127,6 @@ final class MiniPreviewView: NSView {
 
     func activatePileExpand() { pileExpandButton?.performClick(nil) }
 
-    /// Shipping `thumbnail-stack-sparkle`: two dot layers drift up over the
-    /// hovered pile, looping until the pointer leaves.
-    private func setSparkling(_ active: Bool) {
-        guard let groups = sparkles?.content.sublayers else { return }
-        sparkling = false
-        for group in groups {
-            group.removeAnimation(forKey: "preview-sparkle")
-            guard active else { continue }
-            let name = group.name == "early" ? "preview_pile_sparkle" : "preview_pile_sparkle_late"
-            if NativeMotion.play(name, onLayer: group, down: 1, tokens: tokens, repeats: true,
-                                 key: "preview-sparkle") > 0 {
-                sparkling = true
-            }
-        }
-    }
-
     private func pileExpandFrame(hovered: Bool) -> NSRect? {
         guard let front = pileFrontFrame else { return nil }
         let extents = captures_preview_pile_hit_extents_v1(
@@ -3191,7 +3143,6 @@ final class MiniPreviewView: NSView {
         if let frame = pileExpandFrame(hovered: hovered) {
             pileExpandButton?.frame = frame
         }
-        setSparkling(hovered)
         animatePile(hovered: hovered)
     }
 
@@ -3240,12 +3191,6 @@ final class MiniPreviewView: NSView {
         }
         if let frame = pileExpandFrame(hovered: pileHovered) {
             pileExpandButton?.frame = frame
-        }
-        if let sparkles, let front = pileFrontFrame {
-            let tables = PreviewMotionTables.shared
-            let above = topAnchor ? tables.near : tables.reach
-            sparkles.setFrameOrigin(NSPoint(x: front.minX - tables.side,
-                                           y: front.minY - above))
         }
         applyPilePoses(hovered: pileHovered, duration: 0)
         if carryReady { applyCarryPoses() }

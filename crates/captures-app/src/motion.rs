@@ -258,14 +258,6 @@ const CLIPBOARD_CHIP_ARRIVE: &[Keyframe] = &[
     frame(1., Pose::REST),
 ];
 const LABELS_REVEAL: &[Keyframe] = &[frame(0., Pose::hidden(4., 0.96)), frame(1., Pose::REST)];
-/// `thumbnail-stack-sparkle`. Shipping eases opacity through its 30 % key but
-/// the transform only from 0 to 100 %; the 30 % transform here is that eased
-/// value (`ease-out` at 0.3), so each segment lands on the shipping curve.
-const PILE_SPARKLE: &[Keyframe] = &[
-    frame(0., Pose::hidden(6., 0.96)),
-    frame(0.3, Pose::with(0.9, -18.56, 1.0126)),
-    frame(1., Pose::hidden(-22., 1.02)),
-];
 const TOOLBAR_IN: &[Keyframe] = &[
     frame(0., Pose::hidden(6., 0.9)),
     frame(0.35, Pose::hidden(6., 0.9)),
@@ -454,11 +446,6 @@ pub enum Motion {
     /// back in once it lands from the expanding pile, which hides them. Native
     /// only: shipping kept them on the compact cards.
     PreviewLabelsReveal,
-    /// `.thumbnail-collapsed-hit-target:hover::before`:
-    /// `thumbnail-stack-sparkle 1.8s var(--ease-out) infinite`.
-    PreviewPileSparkle,
-    /// `::after`: `thumbnail-stack-sparkle 2.2s var(--ease-out) 0.5s infinite`.
-    PreviewPileSparkleLate,
     /// `.thumbnail-stack-toolbar-entering`: `thumbnail-stack-toolbar-in 0.52s
     /// linear both` while the stack expands.
     PreviewToolbarIn,
@@ -517,7 +504,7 @@ pub enum Motion {
 }
 
 impl Motion {
-    pub const ALL: [Self; 36] = [
+    pub const ALL: [Self; 34] = [
         Self::UpdateNoticeIn,
         Self::UpdateNoticeRestartExit,
         Self::StartupNoticeIn,
@@ -538,8 +525,6 @@ impl Motion {
         Self::PreviewActionIconPop,
         Self::PreviewClipboardChipArrive,
         Self::PreviewLabelsReveal,
-        Self::PreviewPileSparkle,
-        Self::PreviewPileSparkleLate,
         Self::PreviewToolbarIn,
         Self::PreviewToolbarOut,
         Self::PreviewToolbarExit,
@@ -579,8 +564,6 @@ impl Motion {
             Self::PreviewActionIconPop => "preview_action_icon_pop",
             Self::PreviewClipboardChipArrive => "preview_clipboard_chip_arrive",
             Self::PreviewLabelsReveal => "preview_labels_reveal",
-            Self::PreviewPileSparkle => "preview_pile_sparkle",
-            Self::PreviewPileSparkleLate => "preview_pile_sparkle_late",
             Self::PreviewToolbarIn => "preview_toolbar_in",
             Self::PreviewToolbarOut => "preview_toolbar_out",
             Self::PreviewToolbarExit => "preview_toolbar_exit",
@@ -663,10 +646,6 @@ impl Motion {
                 Bezier([0.22, 0.65, 0.28, 1.]),
                 LABELS_REVEAL,
             ),
-            Self::PreviewPileSparkle => spec(Millis(1_800.), 0., Ease("ease-out"), PILE_SPARKLE),
-            Self::PreviewPileSparkleLate => {
-                spec(Millis(2_200.), 500., Ease("ease-out"), PILE_SPARKLE)
-            }
             Self::PreviewToolbarIn => spec(Millis(520.), 0., LINEAR, TOOLBAR_IN),
             Self::PreviewToolbarOut => spec(Dur("dur-4"), 0., Ease("ease-in-out"), TOOLBAR_OUT),
             // `linear` overall; the moving segment carries its own curve.

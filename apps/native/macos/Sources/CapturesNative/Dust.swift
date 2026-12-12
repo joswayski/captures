@@ -388,18 +388,15 @@ final class PreviewView: NSView {
     }
 }
 
-/// Preview stack exit timings, the dust pad and Delete's origin, and the pile
-/// sparkle tables from `captures_app::preview_motion` (the settings ABI's
+/// Preview stack exit timings, the dust pad and Delete's origin from
+/// `captures_app::preview_motion` (the settings ABI's
 /// `captures_preview_motion_tables_v1`). Times are seconds.
 struct PreviewMotionTables {
     struct Exit { let hold: Double; let settleDelay: Double }
-    struct Dot { let x, y, core, fade, alpha: CGFloat; let accent: Bool }
 
     let dismiss, dust, fallback: Exit
     let dustPad: CGFloat
     let deleteOriginFirstX, deleteOriginAfterCloseX, deleteOriginY: CGFloat
-    let reach, side, near: CGFloat
-    let early, late: [Dot]
 
     static let shared = load()
 
@@ -411,7 +408,6 @@ struct PreviewMotionTables {
             root = (try? JSONSerialization.jsonObject(with: Data(text.utf8))) as? [String: Any] ?? [:]
         }
         let exits = root["exits"] as? [String: Any] ?? [:]
-        let sparkles = root["sparkles"] as? [String: Any] ?? [:]
         let origin = exits["delete_origin"] as? [String: Any] ?? [:]
         func number(_ object: [String: Any], _ key: String) -> CGFloat {
             CGFloat((object[key] as? NSNumber)?.doubleValue ?? 0)
@@ -421,20 +417,11 @@ struct PreviewMotionTables {
             return Exit(hold: Double(number(value, "hold_ms")) / 1000,
                         settleDelay: Double(number(value, "settle_delay_ms")) / 1000)
         }
-        func dots(_ key: String) -> [Dot] {
-            (sparkles[key] as? [[String: Any]] ?? []).map { dot in
-                Dot(x: number(dot, "x"), y: number(dot, "y"), core: number(dot, "core"),
-                    fade: number(dot, "fade"), alpha: number(dot, "alpha"),
-                    accent: dot["accent"] as? Bool ?? false)
-            }
-        }
         return PreviewMotionTables(dismiss: exit("dismiss"), dust: exit("dust"),
             fallback: exit("delete_fallback"), dustPad: number(exits, "dust_pad"),
             deleteOriginFirstX: number(origin, "first_x"),
             deleteOriginAfterCloseX: number(origin, "after_close_x"),
-            deleteOriginY: number(origin, "y"),
-            reach: number(sparkles, "reach"), side: number(sparkles, "side"),
-            near: number(sparkles, "near"), early: dots("early"), late: dots("late"))
+            deleteOriginY: number(origin, "y"))
     }
 
     /// Shipping dust chips for a card (seeded, so a card always dissolves the
@@ -628,7 +615,7 @@ enum DustDissolve {
 }
 
 /// A decorative, input-transparent overlay whose layer uses y-down geometry
-/// (dust chips and pile sparkles).
+/// (dust chips).
 final class PreviewMotionOverlay: NSView {
     override var isFlipped: Bool { true }
     let content = CALayer()

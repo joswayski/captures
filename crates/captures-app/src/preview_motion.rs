@@ -1,7 +1,6 @@
 //! Preview-stack motion both native hosts share: card exits (the Close streak
 //! and the dust delete), survivors settling into the hole, the Clear all
-//! stagger, the stack toolbar's entrances and exits, dust particles and the
-//! collapsed pile's sparkles.
+//! stagger, the stack toolbar's entrances and exits, and dust particles.
 //!
 //! Ported from `apps/desktop/ui/src/lib/thumbnailLayout.ts`,
 //! `lib/thumbnailExit.ts`, the `ThumbnailCard` exit flow in `App.tsx` and
@@ -1239,93 +1238,6 @@ pub fn delete_frame_opacity(tokens: &impl MotionTokens, elapsed_ms: f64, reduced
         .map_or(0.0, |tween| tween.value(1.0, 0.0, elapsed_ms, reduced))
 }
 
-/// One sparkle dot of `.thumbnail-collapsed-hit-target::before/::after`: a
-/// radial gradient in a 6 pt tile placed at `x`/`y` percent of the layer.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
-pub struct SparkleDot {
-    /// 0…1 of the layer's width and height minus the 6 pt tile.
-    pub x: f64,
-    pub y: f64,
-    /// Solid core radius and fade-out radius, points.
-    pub core: f64,
-    pub fade: f64,
-    /// Accent (`--theme-accent`) or white.
-    pub accent: bool,
-    pub alpha: f64,
-}
-
-const fn dot(x: f64, y: f64, core: f64, fade: f64, accent: bool, alpha: f64) -> SparkleDot {
-    SparkleDot {
-        x,
-        y,
-        core,
-        fade,
-        accent,
-        alpha,
-    }
-}
-
-/// `::before`, animated by [`Motion::PreviewPileSparkle`].
-pub const SPARKLES_EARLY: [SparkleDot; 6] = [
-    dot(0.12, 0.62, 1.2, 2.0, true, 0.9),
-    dot(0.38, 0.18, 0.9, 1.6, false, 0.85),
-    dot(0.66, 0.40, 1.0, 1.8, true, 0.8),
-    dot(0.90, 0.72, 0.8, 1.5, false, 0.7),
-    dot(0.26, 0.06, 1.0, 1.8, true, 0.85),
-    dot(0.78, 0.24, 0.9, 1.6, false, 0.8),
-];
-/// `::after`, animated by [`Motion::PreviewPileSparkleLate`].
-pub const SPARKLES_LATE: [SparkleDot; 5] = [
-    dot(0.24, 0.84, 1.0, 1.8, false, 0.8),
-    dot(0.55, 0.66, 1.2, 2.0, true, 0.85),
-    dot(0.80, 0.88, 0.9, 1.6, true, 0.7),
-    dot(0.46, 0.12, 1.0, 1.8, false, 0.75),
-    dot(0.08, 0.30, 1.1, 1.9, true, 0.8),
-];
-/// The sparkle layer reaches this far over the fanned pile, past the sides
-/// and past the near edge (`inset: -96px -10px -6px`, flipped when top-anchored).
-pub const SPARKLE_REACH: f64 = 96.0;
-pub const SPARKLE_SIDE: f64 = 10.0;
-pub const SPARKLE_NEAR: f64 = 6.0;
-const SPARKLE_TILE: f64 = 6.0;
-
-/// The sparkle layer around the pile's hit target `(x, y, width, height)`,
-/// y down.
-pub fn sparkle_layer(target: (f64, f64, f64, f64), top_anchor: bool) -> (f64, f64, f64, f64) {
-    let (x, y, width, height) = target;
-    let (above, below) = if top_anchor {
-        (SPARKLE_NEAR, SPARKLE_REACH)
-    } else {
-        (SPARKLE_REACH, SPARKLE_NEAR)
-    };
-    (
-        x - SPARKLE_SIDE,
-        y - above,
-        width + SPARKLE_SIDE * 2.0,
-        height + above + below,
-    )
-}
-
-/// A dot's centre in the layer `(x, y, width, height)`, y down.
-pub fn sparkle_center(dot: &SparkleDot, layer: (f64, f64, f64, f64)) -> (f64, f64) {
-    let (x, y, width, height) = layer;
-    (
-        x + (width - SPARKLE_TILE) * dot.x + SPARKLE_TILE / 2.0,
-        y + (height - SPARKLE_TILE) * dot.y + SPARKLE_TILE / 2.0,
-    )
-}
-
-/// The sparkle tables for hosts that read them over the settings ABI.
-pub fn sparkle_catalog() -> serde_json::Value {
-    serde_json::json!({
-        "reach": SPARKLE_REACH,
-        "side": SPARKLE_SIDE,
-        "near": SPARKLE_NEAR,
-        "early": SPARKLES_EARLY,
-        "late": SPARKLES_LATE,
-    })
-}
-
 /// Every exit and settle timing for hosts that read them over the ABI.
 pub fn exit_catalog() -> serde_json::Value {
     let kind = |kind: ExitKind| {
@@ -2134,27 +2046,7 @@ mod tests {
     }
 
     #[test]
-    fn sparkles_cover_the_fanned_pile_and_loop() {
-        let layer = sparkle_layer((28., 100., 284., 160.), false);
-        assert_eq!(layer, (18., 4., 304., 262.));
-        assert_eq!(
-            sparkle_layer((28., 100., 284., 160.), true),
-            (18., 94., 304., 262.)
-        );
-        let (x, y) = sparkle_center(&SPARKLES_EARLY[0], layer);
-        assert!((x - (18. + 298. * 0.12 + 3.)).abs() < 1e-9);
-        assert!((y - (4. + 256. * 0.62 + 3.)).abs() < 1e-9);
-        let early = Motion::PreviewPileSparkle.resolve(&Shipping).unwrap();
-        assert_eq!(early.pose_repeating(0., false).opacity, 0.);
-        let peak = early.pose_repeating(540., false);
-        assert!((peak.opacity - 0.9).abs() < 1e-9);
-        assert_eq!(early.pose_repeating(1_800. + 540., false), peak);
-        assert_eq!(early.pose_repeating(540., true).opacity, 0.);
-        let late = Motion::PreviewPileSparkleLate.resolve(&Shipping).unwrap();
-        assert_eq!(late.pose_repeating(400., false).opacity, 0., "0.5 s delay");
-        let catalog = sparkle_catalog();
-        assert_eq!(catalog["early"].as_array().unwrap().len(), 6);
-        assert_eq!(catalog["late"][1]["accent"], true);
+    fn exit_catalog_carries_the_shipping_timings() {
         assert_eq!(exit_catalog()["dust"]["settle_delay_ms"], 1_800.);
         assert_eq!(exit_catalog()["delete_origin"]["after_close_x"], 57.5);
     }

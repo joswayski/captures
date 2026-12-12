@@ -1214,17 +1214,14 @@ pub extern "C" fn captures_preview_dust_particles_v1(
         .map_or(std::ptr::null_mut(), CString::into_raw)
 }
 
-/// Exit holds and settle delays, the Clear all stagger and the pile sparkle
-/// tables: `{exits:{dismiss:{hold_ms,settle_delay_ms},dust,delete_fallback,
+/// Exit holds and settle delays and the Clear all stagger:
+/// `{exits:{dismiss:{hold_ms,settle_delay_ms},dust,delete_fallback,
 /// clear_stagger_ms,clear_stagger_max_ms,dust_pad,delete_origin:{first_x,
-/// after_close_x,y}},sparkles:{reach,side,near,
-/// early:[{x,y,core,fade,accent,alpha}],late}}`. Owned UTF-8; free with
-/// captures_settings_free_v1.
+/// after_close_x,y}}}`. Owned UTF-8; free with captures_settings_free_v1.
 #[unsafe(no_mangle)]
 pub extern "C" fn captures_preview_motion_tables_v1() -> *mut c_char {
     let tables = serde_json::json!({
         "exits": preview_motion::exit_catalog(),
-        "sparkles": preview_motion::sparkle_catalog(),
     });
     CString::new(tables.to_string()).map_or(std::ptr::null_mut(), CString::into_raw)
 }
@@ -1788,7 +1785,6 @@ mod tests {
                 serde_json::from_str(CStr::from_ptr(tables).to_str().unwrap()).unwrap();
             crate::captures_settings_free_v1(tables);
             assert_eq!(parsed["exits"]["dismiss"]["hold_ms"], 1_030.);
-            assert_eq!(parsed["sparkles"]["early"][0]["accent"], true);
         }
         assert_eq!(captures_preview_clear_delay_ms_v1(3, 0, false), 72.);
         assert_eq!(captures_preview_label_reveal_delay_ms_v1(1), 45.);

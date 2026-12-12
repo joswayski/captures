@@ -982,64 +982,6 @@ fn paint_dust(
     }
 }
 
-/// Shipping `thumbnail-stack-sparkle`: two layers of accent and white dots
-/// drifting up over a hovered collapsed pile. `elapsed_ms` counts from the
-/// hover's start; the layers loop until the hover ends.
-pub fn paint_sparkles(
-    ui: &egui::Ui,
-    tokens: &Tokens,
-    target: egui::Rect,
-    top_anchor: bool,
-    elapsed_ms: f64,
-    reduced_motion: bool,
-) -> bool {
-    use captures_app::motion::Motion;
-    use captures_app::preview_motion::{
-        SPARKLES_EARLY, SPARKLES_LATE, sparkle_center, sparkle_layer,
-    };
-    if reduced_motion {
-        return false;
-    }
-    let (x, y, width, height) = sparkle_layer(
-        (
-            f64::from(target.left()),
-            f64::from(target.top()),
-            f64::from(target.width()),
-            f64::from(target.height()),
-        ),
-        top_anchor,
-    );
-    let centre = egui::pos2((x + width / 2.) as f32, (y + height / 2.) as f32);
-    let accent = tokens.color("theme-accent");
-    for (motion, dots) in [
-        (Motion::PreviewPileSparkle, &SPARKLES_EARLY[..]),
-        (Motion::PreviewPileSparkleLate, &SPARKLES_LATE[..]),
-    ] {
-        let pose = tokens.motion(motion).pose_repeating(elapsed_ms, false);
-        if pose.opacity <= 0. {
-            continue;
-        }
-        let scale = pose.scale as f32;
-        for dot in dots {
-            let (dx, dy) = sparkle_center(dot, (x, y, width, height));
-            let point = centre
-                + (egui::pos2(dx as f32, dy as f32) - centre) * scale
-                + egui::vec2(0., pose.translate_y as f32);
-            let base = if dot.accent { accent } else { Color32::WHITE };
-            let alpha = (dot.alpha * pose.opacity) as f32;
-            // The radial gradient's soft edge, then its solid core.
-            ui.painter().circle_filled(
-                point,
-                dot.fade as f32 * scale,
-                base.gamma_multiply(alpha * 0.35),
-            );
-            ui.painter()
-                .circle_filled(point, dot.core as f32 * scale, base.gamma_multiply(alpha));
-        }
-    }
-    true
-}
-
 /// Eased 0…1 progress of the hover filter (blur and brightness) and scale,
 /// each on its shipping transition. egui animates only while they change.
 fn media_hover_progress(

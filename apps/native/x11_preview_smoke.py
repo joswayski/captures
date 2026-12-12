@@ -1542,9 +1542,8 @@ def main():
                         crop = "230x45+55+62" if front else (
                             "20x4+28+212" if placement.startswith("top") else "230x30+55+20")
                         return run("import", "-window", preview, "-crop", crop, "-depth", "8", "rgb:-")
-                    # Shipping sparkles (a dozen ~4 px dots) drift over a
-                    # hovered pile, so hovered crops allow that many changed
-                    # pixels; moving cards change far more.
+                    # Hovered crops allow a few changed pixels (the glow and
+                    # antialiasing); moving cards change far more.
                     def changed_pixels(a, b):
                         return sum(1 for i in range(0, len(a), 3)
                                    if max(abs(x - y) for x, y in zip(a[i:i + 3], b[i:i + 3])) > 8)
@@ -1553,8 +1552,8 @@ def main():
                         return changed_pixels(a, b) <= min(150, len(a) // 3 // 50)
 
                     def fanned(a, b):
-                        # The top pile's 80-pixel corner strip sits outside the
-                        # sparkle layer's dots, so any change there counts.
+                        # In the top pile's 80-pixel corner strip any change
+                        # counts.
                         count = len(a) // 3
                         return changed_pixels(a, b) > (count // 20 if count > 1000 else 0)
 

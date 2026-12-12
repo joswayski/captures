@@ -14,8 +14,8 @@ final class PreviewMotionTests: XCTestCase {
         let catalog = NativeMotion.catalog
         for name in ["preview_dismiss", "preview_dismiss_streak", "preview_delete_fallback",
                      "preview_capture_highlight", "preview_action_icon_pop",
-                     "preview_clipboard_chip_arrive", "preview_labels_reveal", "preview_pile_sparkle",
-                     "preview_pile_sparkle_late", "preview_toolbar_in", "preview_toolbar_out",
+                     "preview_clipboard_chip_arrive", "preview_labels_reveal",
+                     "preview_toolbar_in", "preview_toolbar_out",
                      "preview_toolbar_exit", "preview_toolbar_clear"] {
             let spec = try XCTUnwrap(catalog.keyframes[name], name)
             XCTAssertEqual(spec.frames.first?.offset, 0, name)
@@ -44,9 +44,6 @@ final class PreviewMotionTests: XCTestCase {
         XCTAssertEqual(tables.dustPad, 120)
         XCTAssertEqual(tables.deleteOriginFirstX, 22.5)
         XCTAssertEqual(tables.deleteOriginAfterCloseX, 57.5)
-        XCTAssertEqual(tables.early.count, 6)
-        XCTAssertEqual(tables.late.count, 5)
-        XCTAssertEqual(tables.reach, 96)
         let particles = PreviewMotionTables.dustParticles(card: CGSize(width: 284, height: 160),
             image: CGSize(width: 800, height: 600), origin: CGPoint(x: 22.5, y: 22.5), seed: 3)
         XCTAssertEqual(particles.count, 198, "the shipping 18 × 11 grid")
@@ -79,8 +76,6 @@ final class PreviewMotionTests: XCTestCase {
         XCTAssertLessThan(mid.scale, 1)
         let reduced = try XCTUnwrap(NativeMotion.pose("preview_action_icon_pop", at: 0, tokens: tokens, reduced: true))
         XCTAssertTrue(reduced.isRest, "reduced motion lands on the final keyframe")
-        let late = try XCTUnwrap(NativeMotion.pose("preview_pile_sparkle_late", at: 0.4, tokens: tokens, reduced: false))
-        XCTAssertEqual(late.opacity, 0, "the late sparkle waits 0.5 s")
         XCTAssertEqual(NativeMotion.duration("preview_toolbar_in", tokens: tokens, reduced: false), 0.52, accuracy: 1e-9)
         XCTAssertEqual(NativeMotion.ease(CAMediaTimingFunction(name: .linear), 0.3), 0.3, accuracy: 1e-6)
     }

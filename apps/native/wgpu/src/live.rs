@@ -8231,31 +8231,6 @@ impl Live {
                         carry.start(frame_ms);
                     }
                     ui.data_mut(|data| data.insert_temp(carry_id(), carry));
-                    // Shipping sparkles drift over the hovered pile until the
-                    // pointer leaves.
-                    let sparkle_id = egui::Id::unique("mini-preview-sparkle");
-                    let now = ui.input(|input| input.time);
-                    let since = fan_open.then(|| {
-                        ui.data(|data| data.get_temp::<f64>(sparkle_id)).unwrap_or(now)
-                    });
-                    ui.data_mut(|data| match since {
-                        Some(since) => {
-                            data.insert_temp(sparkle_id, since);
-                        }
-                        None => data.remove::<f64>(sparkle_id),
-                    });
-                    if let (Some(since), Some(rect)) = (since, front_rect)
-                        && crate::mini_preview::paint_sparkles(
-                            ui,
-                            &tokens,
-                            rect,
-                            top_anchor,
-                            (now - since) * 1000.,
-                            reduced_motion,
-                        )
-                    {
-                        ui.ctx().request_repaint();
-                    }
                 } else if let Some((collapsing, progress)) = flight {
                     // Cards fly between their list slots and the pile with the
                     // compact look; the window keeps the list's size.
