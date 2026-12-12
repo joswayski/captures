@@ -214,8 +214,10 @@ final class CaptureButton: NSButton, TokenRestyling {
     }
 
     private var effectiveRadius: CGFloat {
-        let editorTool = icon?.isEditorTool == true
-        return (circular || editorTool) ? min(bounds.width, bounds.height) / 2 - 1
+        // `.screenshot-tool-rail button`: `--r-lg` on the border box, drawn
+        // one point inside it.
+        if icon?.isEditorTool == true { return tokens.number("r-lg") - 1 }
+        return circular ? min(bounds.width, bounds.height) / 2 - 1
             : cornerRadius ?? tokens.number(hudControl ? "r-sm" : "r-md")
     }
 

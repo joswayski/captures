@@ -1218,7 +1218,7 @@ popover.layer-menu button.layer-menu-action.danger .layer-menu-icon {
   min-width: 36px;
   min-height: 36px;
   border: 1px solid transparent;
-  border-radius: var(--r-pill);
+  border-radius: var(--r-lg);
   color: var(--text-muted);
   transition:
     color var(--dur-2) var(--ease-standard),

@@ -5141,9 +5141,10 @@ impl Editor {
         let r_md = t.n("r-md");
         let lit = layer == Layer::Lit;
         let radius = match target {
-            Target::Tool(_) | Target::Undo | Target::Redo | Target::Save => h / 2.,
+            Target::Save => h / 2.,
             Target::Fit | Target::ZoomOut | Target::ZoomIn | Target::Slider => 0.,
-            Target::Layer(_) => t.n("r-lg"),
+            // `.screenshot-tool-rail button`: `--r-lg`, like the flyout's squares.
+            Target::Tool(_) | Target::Layer(_) => t.n("r-lg"),
             Target::Eye(_) | Target::Lock(_) | Target::More(_) => t.n("r-sm"),
             _ => r_md,
         };
