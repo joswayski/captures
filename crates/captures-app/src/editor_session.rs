@@ -513,8 +513,10 @@ pub struct EditorSession {
     /// re-reading 6 MB of bundled TTF files byte-by-byte on every autosave.
     persisted_fonts: BTreeSet<String>,
     /// Asset source key corresponding to the unmodified `original_path` PNG on
-    /// disk, so the first draft autosave can copy it without re-encoding 4K RGBA.
-    original_source: Option<String>,
+    /// disk, so the first draft autosave can copy it without re-encoding 4K RGBA,
+    /// with that file's stamp when it was decoded. An overwrite Save replaces
+    /// the file, and then the asset must be encoded instead.
+    original_source: Option<(String, FileStamp)>,
     /// Last rendered frame persisted to the draft's `render.png`, avoiding
     /// redundant 4K PNG re-encoding on metadata-only autosaves.
     persisted_render: Option<std::sync::Weak<RgbaImage>>,
@@ -1198,6 +1200,8 @@ impl EditorSession {
         let original_export_path = entry.saved_path.as_deref().map(PathBuf::from);
         let mut remaining_pixels = MAX_RENDER_PIXELS;
         let original_path = directory.join(captures_history::HISTORY_IMAGE_FILE);
+        // Stamped before decoding: a replacement in between only costs a re-encode.
+        let original_stamp = file_stamp(&original_path);
         let mut assets = BTreeMap::new();
         let loaded = editor_draft::load(&request.drafts_root, &request.artifact_id, |_, id| {
             format!("{ASSET_PREFIX}{id}")
@@ -1231,7 +1235,8 @@ impl EditorSession {
         };
         let original_source = (!has_draft)
             .then(|| sources(&document).into_iter().next().map(str::to_owned))
-            .flatten();
+            .flatten()
+            .zip(original_stamp);
         let mut fonts = fonts
             .map(|assets| SessionFonts::new(assets, host, platform))
             .transpose()?;
@@ -3153,12 +3158,16 @@ impl EditorSession {
             } else {
                 // On the first autosave of an unedited capture, reuse the
                 // original PNG bytes from disk instead of re-encoding 4K RGBA.
-                let png = if self.original_source.as_deref() == Some(source) {
-                    read_bounded(&self.original_path, editor_draft::MAX_IMAGE_BYTES as u64)
-                        .ok()
-                        .filter(|bytes| !bytes.is_empty())
-                } else {
-                    None
+                let png = match &self.original_source {
+                    Some((original, stamp))
+                        if original == source
+                            && file_stamp(&self.original_path).as_ref() == Some(stamp) =>
+                    {
+                        read_bounded(&self.original_path, editor_draft::MAX_IMAGE_BYTES as u64)
+                            .ok()
+                            .filter(|bytes| !bytes.is_empty())
+                    }
+                    _ => None,
                 };
                 let png = match png {
                     Some(bytes) => bytes,
@@ -3230,6 +3239,7 @@ impl EditorSession {
         // Prepare the replacement before deleting anything; a missing original
         // must not destroy the only surviving draft.
         let mut assets = BTreeMap::new();
+        let original_stamp = file_stamp(&self.original_path);
         let original = original_document(
             &self.original_path,
             self.source_artifact_id
@@ -3237,7 +3247,11 @@ impl EditorSession {
                 .unwrap_or(&self.artifact_id),
             &mut assets,
         )?;
-        let original_source = sources(&original).into_iter().next().map(str::to_owned);
+        let original_source = sources(&original)
+            .into_iter()
+            .next()
+            .map(str::to_owned)
+            .zip(original_stamp);
         let frame = prepare_frame(&original, &assets, self.fonts.as_mut())?;
         editor_draft::discard(&self.drafts_root, &self.artifact_id)
             .map_err(|error| error.to_string())?;
@@ -3740,6 +3754,14 @@ fn asset_id(source: &str) -> Result<&str, String> {
                     .all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b))
         })
         .ok_or_else(|| "Draft images must refer to owned draft assets.".into())
+}
+
+/// A file's length and modification time, to notice it was replaced.
+type FileStamp = (u64, std::time::SystemTime);
+
+fn file_stamp(path: &Path) -> Option<FileStamp> {
+    let metadata = std::fs::metadata(path).ok()?;
+    Some((metadata.len(), metadata.modified().ok()?))
 }
 
 fn read_bounded(path: &Path, maximum: u64) -> Result<Vec<u8>, String> {

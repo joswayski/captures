@@ -3590,6 +3590,34 @@ fn adopted_saved_source_retains_owner_draft_and_overwrites_only_the_source() {
 }
 
 #[test]
+fn draft_written_after_an_overwrite_save_reopens_as_edited() {
+    let data = tempfile::tempdir().unwrap();
+    let root = data.path().join("history");
+    let original = RgbaImage::from_fn(7, 3, |x, y| Rgba([x as u8 * 31, y as u8 * 71, 19, 255]));
+    let mut capture =
+        captures_app::persist_screenshot(&root, &original, CaptureMode::Region).unwrap();
+    let destination = data.path().join("Screenshot.png");
+    fs::copy(&capture.image_path, &destination).unwrap();
+    capture.entry.saved_path = Some(destination.to_string_lossy().into_owned());
+    captures_history::update_metadata(&root, &capture.entry).unwrap();
+    let mut editor = open(data.path(), &capture.entry.id).unwrap();
+    editor.execute(crop()).unwrap();
+    let edited = editor.pixels();
+    // Save replaces History's PNG with the edit before the first autosave.
+    editor
+        .save_original_export(&destination, png_export_options())
+        .unwrap();
+    editor
+        .execute(Request::SaveDraft { updated_at_ms: 1 })
+        .unwrap();
+    drop(editor);
+    assert_eq!(
+        open(data.path(), &capture.entry.id).unwrap().pixels(),
+        edited
+    );
+}
+
+#[test]
 fn draft_paths_and_hidden_original_sources_cannot_escape_owned_assets() {
     let (data, id, _) = setup();
     let mut editor = open(data.path(), &id).unwrap();
