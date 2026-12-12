@@ -55,7 +55,7 @@ final class RecordingHUDTests: XCTestCase {
             XCTAssertEqual(hud.subviews.compactMap { $0 as? CaptureButton }.filter(\.isEnabled).count, 6,
                 "mic-less sessions keep mute unavailable")
             let microphone = try XCTUnwrap(hud.subviews.compactMap { $0 as? CaptureButton }
-                .first { $0.accessibilityLabel()?.contains("Microphone unavailable") == true })
+                .first { $0.accessibilityLabel() == "No microphone selected" })
             let meter = try XCTUnwrap(hud.subviews.first { $0.accessibilityLabel() == "Microphone level" })
             let fill = try XCTUnwrap(meter.subviews.first)
             XCTAssertTrue(meter.isAccessibilityElement())

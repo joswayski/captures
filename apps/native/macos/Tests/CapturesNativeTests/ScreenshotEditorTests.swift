@@ -10702,9 +10702,14 @@ extension ScreenshotEditorTests {
         try showLayers(in: controller.root)
         func submit(_ urls: [URL]) throws {
             if drop {
-                // Outside the image uses the same default below placement as the picker.
-                XCTAssertTrue(controller.handleFileDrop(.hover, urls: urls, at: .zero))
-                XCTAssertTrue(controller.handleFileDrop(.drop, urls: urls, at: .zero))
+                // Like shipping, a drop snaps to the image edge nearest the
+                // pointer, even outside the image; just inside its bottom edge
+                // gives the picker's default below placement.
+                let image = controller.presentedImageRect
+                let bottom = NSPoint(x: image.midX, y: image.maxY - image.height / 6)
+                XCTAssertTrue(controller.handleFileDrop(.hover, urls: urls, at: bottom))
+                XCTAssertEqual(controller.dropGuideView.guide?.label, "Place below")
+                XCTAssertTrue(controller.handleFileDrop(.drop, urls: urls, at: bottom))
             } else {
                 try button("Add image layer", in: controller.root).performClick(nil)
                 try XCTUnwrap(pickerCompletion)(urls)

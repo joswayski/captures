@@ -1630,7 +1630,8 @@ mod tests {
         w.choose_output(Target::QualityMode, 2);
         accept(&mut w);
         assert_eq!(w.output_value(Target::MaximumSize), "2.5");
-        assert_eq!(cap(&w), Some(2_500_000));
+        // Windows sizes are binary, like Explorer: 2.5 × 1024² bytes.
+        assert_eq!(cap(&w), Some(2_621_440));
 
         // GIF offers Compress and Maximum; a capped GIF keeps its palette.
         w.choose_output(Target::Format, 1);
@@ -1647,7 +1648,7 @@ mod tests {
         let export = &w.presented.as_ref().unwrap().export;
         assert_eq!(
             (export.quality, export.max_size_bytes, export.gif_max_colors),
-            (QualityPreset::Preserve, Some(2_500_000), Some(64))
+            (QualityPreset::Preserve, Some(2_621_440), Some(64))
         );
         drop(w);
         std::fs::remove_dir_all(profile).unwrap();

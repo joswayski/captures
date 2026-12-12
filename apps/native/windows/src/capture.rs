@@ -4331,7 +4331,8 @@ mod tests {
             options.value(Field::Microphone),
             capture_menu::SELECTED_MICROPHONE
         );
-        options.choose(Field::Fps, 2);
+        // [Match display, 60, 30, 15]
+        options.choose(Field::Fps, 3);
         let mut take = saved.recording.clone();
         options.apply(&mut take);
         assert_eq!(take.video_fps, 15);
