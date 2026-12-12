@@ -449,15 +449,19 @@ impl RestartDust {
             };
             let bitmap = ctx.CreateBitmap(px, None, 0, &props)?;
             ctx.SetTarget(&bitmap);
-            ctx.SetDpi(96. * scale, 96. * scale);
+            // Match `gfx::paint_clipped`: keep the context at 96 DPI and carry
+            // display scaling in the world transform so Direct2D effects match
+            // 96-DPI bitmaps and shadow/blur radii stay in DIPs.
+            let scale_m = windows_numerics::Matrix3x2::scale(scale, scale);
+            ctx.SetDpi(96., 96.);
             ctx.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
             ctx.BeginDraw();
             ctx.Clear(Some(&D2D1_COLOR_F::default()));
             // Window DIPs, moved so the card lands at the bitmap's origin.
-            ctx.SetTransform(&windows_numerics::Matrix3x2::translation(
-                -card.x as f32,
-                -card.y as f32,
-            ));
+            ctx.SetTransform(
+                &(windows_numerics::Matrix3x2::translation(-card.x as f32, -card.y as f32)
+                    * scale_m),
+            );
             let painted = paint_card(&ctx);
             ctx.EndDraw(None, None)?;
             // Keep only the card's rounded rect: its shadow would square the
@@ -466,7 +470,7 @@ impl RestartDust {
             ctx.SetTarget(&rounded);
             ctx.BeginDraw();
             ctx.Clear(Some(&D2D1_COLOR_F::default()));
-            ctx.SetTransform(&windows_numerics::Matrix3x2::identity());
+            ctx.SetTransform(&scale_m);
             let brush = ctx.CreateBitmapBrush(&bitmap, None, None)?;
             ctx.FillRoundedRectangle(
                 &D2D1_ROUNDED_RECT {

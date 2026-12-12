@@ -160,6 +160,18 @@ impl Hit {
             Self::ClearAll | Self::Minimize | Self::Expand | Self::CueUp | Self::CueDown => None,
         }
     }
+
+    fn map_card(self, map: impl FnOnce(usize) -> Option<usize>) -> Option<Self> {
+        Some(match self {
+            Self::Close(i) => Self::Close(map(i)?),
+            Self::Delete(i) => Self::Delete(map(i)?),
+            Self::Edit(i) => Self::Edit(map(i)?),
+            Self::Copy(i) => Self::Copy(map(i)?),
+            Self::Save(i) => Self::Save(map(i)?),
+            Self::Card(i) => Self::Card(map(i)?),
+            other => other,
+        })
+    }
 }
 
 pub struct Card {
@@ -388,6 +400,9 @@ struct Dust {
     /// The blurred chips' atlas and the card as it looked (controls
     /// included), which they are pieces of.
     chips: OnceCell<Option<(ID2D1Bitmap1, ID2D1Bitmap1)>>,
+    /// Delete was hovered when clicked, so the button keeps its signal fill in
+    /// the snapshot instead of flashing dark glass on frame 0.
+    hot_delete: bool,
 }
 
 /// Transparent fringe around each chip for its blur, and the gap between
@@ -949,9 +964,9 @@ impl Stack {
                 self.exits = StackExits::default();
                 self.exits.sync(self.stack.ids());
             }
-            // Focus on a card's button follows its card.
+            // Focus and fading tooltips follow their cards.
             let moved = |i: usize| {
-                if i == from {
+                Some(if i == from {
                     to
                 } else if from < to && i > from && i <= to {
                     i - 1
@@ -959,17 +974,12 @@ impl Stack {
                     i + 1
                 } else {
                     i
-                }
+                })
             };
-            self.focus = self.focus.map(|hit| match hit {
-                Hit::Close(i) => Hit::Close(moved(i)),
-                Hit::Delete(i) => Hit::Delete(moved(i)),
-                Hit::Edit(i) => Hit::Edit(moved(i)),
-                Hit::Copy(i) => Hit::Copy(moved(i)),
-                Hit::Save(i) => Hit::Save(moved(i)),
-                Hit::Card(i) => Hit::Card(moved(i)),
-                other => other,
-            });
+            self.focus = self.focus.and_then(|hit| hit.map_card(moved));
+            for tip in &mut self.tips {
+                tip.remap(|hit| hit.map_card(moved));
+            }
             self.hovered = None;
             self.hot = None;
             self.pressed = None;
@@ -1280,7 +1290,12 @@ impl Stack {
         };
         match self.hot.filter(tipped).or(self.focus.filter(tipped)) {
             // The pill and its leave carry no tooltip.
-            Some(Hit::Edit(i)) if self.cards[i].presence.phase().tooltip().is_none() => {
+            Some(Hit::Edit(i))
+                if self
+                    .cards
+                    .get(i)
+                    .is_none_or(|c| c.presence.phase().tooltip().is_none()) =>
+            {
                 [None, None]
             }
             Some(hit @ (Hit::Close(i) | Hit::Delete(i) | Hit::Edit(i)))
@@ -1427,10 +1442,11 @@ impl Stack {
 
     /// Shipping's `scrollTop`: 0 shows the top of the content.
     fn scroll_top(&self) -> f32 {
+        let max = self.max_scroll();
         if self.top {
-            self.scroll_now()
+            self.scroll_now().clamp(0., max)
         } else {
-            self.max_scroll() - self.scroll_now()
+            (max - self.scroll_now()).clamp(0., max)
         }
     }
 
@@ -1593,11 +1609,14 @@ impl Stack {
                 (origin, preview_motion::DELETE_ORIGIN_Y),
                 seed,
             );
+            let hot_delete =
+                self.hot == Some(Hit::Delete(index)) || self.pressed == Some(Hit::Delete(index));
             self.dust.insert(
                 id.to_owned(),
                 Dust {
                     particles,
                     chips: OnceCell::new(),
+                    hot_delete,
                 },
             );
         }
@@ -1628,19 +1647,56 @@ impl Stack {
     /// Drop the cards whose exit has ended; true when any left, so the
     /// window shrinks to the smaller stack where the settle ended.
     fn prune_exits(&mut self) -> bool {
+        self.prune_exits_at(now_ms())
+    }
+
+    fn prune_exits_at(&mut self, now: f64) -> bool {
         if !self
             .exits
-            .prune(now_ms(), self.reduced, &preview_motion::settle_tween())
+            .prune(now, self.reduced, &preview_motion::settle_tween())
         {
             return false;
         }
+        let before_scroll = self.scroll_now();
         let display = self.exits.display_ids().to_vec();
+        let mut next = 0usize;
+        let map: Vec<Option<usize>> = self
+            .cards
+            .iter()
+            .map(|card| {
+                if display.contains(&card.entry.id) {
+                    let index = next;
+                    next += 1;
+                    Some(index)
+                } else {
+                    None
+                }
+            })
+            .collect();
         self.cards.retain(|card| display.contains(&card.entry.id));
         self.dust.retain(|id, _| display.contains(id));
-        // Display indices moved; the next pointer event finds the hover again.
-        self.hovered = None;
-        self.hot = None;
-        self.pressed = None;
+        // Display count shifted under any cancelled carry still gliding home.
+        self.carried = None;
+        // Keep hover, press, focus and fading tooltips on the same cards as
+        // display indices shift, instead of flashing hover off or dropping a
+        // click in progress.
+        let remap = |i: usize| map.get(i).copied().flatten();
+        self.hovered = self.hovered.and_then(remap);
+        self.hot = self.hot.and_then(|hit| hit.map_card(remap));
+        self.pressed = self.pressed.and_then(|hit| hit.map_card(remap));
+        self.focus = self.focus.and_then(|hit| hit.map_card(remap));
+        for tip in &mut self.tips {
+            tip.remap(|hit| hit.map_card(remap));
+        }
+        // If scrolled past the smaller stack's oldest limit, ease back from the
+        // old scroll so visible cards glide instead of teleporting, and clamp
+        // `self.scroll` so the next wheel tick responds immediately.
+        let max = self.max_scroll();
+        if self.scroll > max || before_scroll > max {
+            self.scroll = self.scroll.clamp(0., max);
+            self.scroll_from =
+                (!self.reduced && before_scroll > max).then_some((before_scroll, now));
+        }
         // The window shrinks under a resting pointer: its window-relative
         // position jumps without moving.
         self.hover_lock.resample_origin();
@@ -1654,8 +1710,27 @@ impl Stack {
         if !self.exits.is_empty() {
             self.exits.clear();
             let display = self.exits.display_ids().to_vec();
+            let mut next = 0usize;
+            let map: Vec<Option<usize>> = self
+                .cards
+                .iter()
+                .map(|card| {
+                    if display.contains(&card.entry.id) {
+                        let index = next;
+                        next += 1;
+                        Some(index)
+                    } else {
+                        None
+                    }
+                })
+                .collect();
             self.cards.retain(|card| display.contains(&card.entry.id));
             self.dust.clear();
+            let remap = |i: usize| map.get(i).copied().flatten();
+            self.focus = self.focus.and_then(|hit| hit.map_card(remap));
+            for tip in &mut self.tips {
+                tip.remap(|hit| hit.map_card(remap));
+            }
         }
         // Nor closing slots: a dropped card still playing its end goes now.
         let dropped: Vec<String> = self
@@ -1757,8 +1832,26 @@ impl Stack {
             self.exits.release(id, false);
             self.exits.sync(self.stack.ids());
             self.imprints.retain(|imprint| &imprint.id != id);
-            // Display indices moved under a carry.
+            // Display indices moved under a carry, focus and fading tooltips.
             self.carried = None;
+            let remap = |i: usize| {
+                if i == index {
+                    None
+                } else if i > index {
+                    Some(i - 1)
+                } else {
+                    Some(i)
+                }
+            };
+            self.focus = self.focus.and_then(|hit| hit.map_card(remap));
+            for tip in &mut self.tips {
+                tip.remap(|hit| hit.map_card(remap));
+            }
+            let max = self.max_scroll();
+            if self.scroll > max {
+                self.scroll = max;
+                self.scroll_from = None;
+            }
         }
         self.sync_toolbar(ToolbarCause::Other);
         self.hovered = None;
@@ -2216,10 +2309,12 @@ impl Stack {
             self.paint_toolbar(dc, g, t)?;
             return self.paint_focus(dc, t);
         }
-        // A carried card rides above the others.
+        // Exiting cards (and their dust) paint above live cards, as on macOS,
+        // and a carried card rides above everything else.
         let carried = self.carried_index();
         for index in (0..self.cards.len())
-            .filter(|&i| Some(i) != carried)
+            .filter(|&i| Some(i) != carried && !self.exiting(i))
+            .chain((0..self.cards.len()).filter(|&i| Some(i) != carried && self.exiting(i)))
             .chain(carried)
         {
             if let Some(card) = self.card_rect(index) {
@@ -2709,15 +2804,22 @@ impl Stack {
         };
         unsafe {
             // A context of our own: the window's is mid-draw on its surface.
+            // Keep 96 DPI and carry display scaling in the world transform, as
+            // `gfx::paint_clipped` does: Direct2D blur effects do not DPI-
+            // compensate 96-DPI input bitmaps, so setting `96 * scale` DPI
+            // shrinks the blurred thumbnail by `1 / scale` into the top-left
+            // corner and exposes solid black over the rest of the card.
             let ctx = dc
                 .GetDevice()?
                 .CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE)?;
+            let scale_m = Matrix3x2::scale(scale, scale);
             let painted = ctx.CreateBitmap(px, None, 0, &props)?;
             ctx.SetTarget(&painted);
-            ctx.SetDpi(96. * scale, 96. * scale);
+            ctx.SetDpi(96., 96.);
             ctx.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
             ctx.BeginDraw();
             ctx.Clear(Some(&D2D1_COLOR_F::default()));
+            ctx.SetTransform(&scale_m);
             let result =
                 self.paint_card(&ctx, g, t, index, rect(0., 0., CARD_W, CARD_H), Fade::NONE);
             ctx.EndDraw(None, None)?;
@@ -2728,6 +2830,7 @@ impl Stack {
             ctx.SetTarget(&rounded);
             ctx.BeginDraw();
             ctx.Clear(Some(&D2D1_COLOR_F::default()));
+            ctx.SetTransform(&scale_m);
             let brush = ctx.CreateBitmapBrush(&painted, None, None)?;
             ctx.FillRoundedRectangle(
                 &D2D1_ROUNDED_RECT {
@@ -3166,15 +3269,17 @@ impl Stack {
             a,
         };
         let slide = -3. * (1. - progress);
+        let dust = self.dust.get(&card.entry.id);
         for (hit, b) in self.top_controls(index, r) {
             // A pinned Edit draws on its own, at full strength.
             if matches!(hit, Hit::Edit(_)) && card.presence.phase().pinned() {
                 continue;
             }
-            let hot = self.hot == Some(hit) && !card.busy;
+            let delete = matches!(hit, Hit::Delete(_));
+            let hot = (self.hot == Some(hit) && !card.busy)
+                || (delete && dust.is_some_and(|dust| dust.hot_delete));
             let lift = slide + if hot { -1. } else { 0. };
             let b = rect(b.left, b.top + lift, b.right, b.bottom + lift);
-            let delete = matches!(hit, Hit::Delete(_));
             let fill = if hot && delete {
                 t.color("theme-signal")
             } else if hot {
@@ -3201,12 +3306,13 @@ impl Stack {
                 ink,
             )?;
         }
+        let busy = card.busy && dust.is_none();
         for (hit, b) in self.main_actions(index, r) {
             let hot = self.hot == Some(hit);
             let feedback = preview_chrome::main_action_feedback(
-                hot && !card.busy,
+                hot && !busy,
                 self.pressed == Some(hit) && hot,
-                !card.busy,
+                !busy,
             );
             let lift = feedback.translate_y as f32;
             let b = rect(b.left, b.top + lift, b.right, b.bottom + lift);
@@ -4133,12 +4239,15 @@ pub(crate) fn dust_chips(
     };
     unsafe {
         // A context of our own: the window's is mid-draw on its surface.
+        // Keep 96 DPI and carry display scaling in the world transform, as
+        // `gfx::paint_clipped` does.
         let ctx = dc
             .GetDevice()?
             .CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE)?;
+        let scale_m = Matrix3x2::scale(scale, scale);
         let slices = ctx.CreateBitmap(px, None, 0, &props)?;
         ctx.SetTarget(&slices);
-        ctx.SetDpi(96. * scale, 96. * scale);
+        ctx.SetDpi(96., 96.);
         let brush = ctx.CreateBitmapBrush(
             image,
             Some(&D2D1_BITMAP_BRUSH_PROPERTIES1 {
@@ -4164,10 +4273,10 @@ pub(crate) fn dust_chips(
             let (x, y) = dust_chip_origin(i, columns, cell);
             let (left, top) = (p.source_left as f32, p.source_top as f32);
             // Card coordinates, moved so this slice lands inside its fringe.
-            ctx.SetTransform(&Matrix3x2::translation(
-                x + DUST_CHIP_PAD - left,
-                y + DUST_CHIP_PAD - top,
-            ));
+            ctx.SetTransform(
+                &(Matrix3x2::translation(x + DUST_CHIP_PAD - left, y + DUST_CHIP_PAD - top)
+                    * scale_m),
+            );
             ctx.PushAxisAlignedClip(
                 &rect(left, top, left + p.width as f32, top + p.height as f32),
                 D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
@@ -4180,10 +4289,13 @@ pub(crate) fn dust_chips(
         let blurred = (|| -> Result<ID2D1Bitmap1> {
             let effect = ctx.CreateEffect(&CLSID_D2D1GaussianBlur)?;
             effect.SetInput(0, &slices, true);
+            // `slices` is already at `scale` pixels per DIP and `ctx` is at
+            // 96 DPI, so the blur kernel radius is in target pixels.
+            let deviation = DUST_CHIP_BLUR * scale;
             effect.SetValue(
                 D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION.0 as u32,
                 D2D1_PROPERTY_TYPE_FLOAT,
-                &DUST_CHIP_BLUR.to_le_bytes(),
+                &deviation.to_le_bytes(),
             )?;
             let chips = ctx.CreateBitmap(px, None, 0, &props)?;
             ctx.SetTarget(&chips);
@@ -4794,7 +4906,17 @@ impl Previews {
         let Some((x, y, w, h)) = self.moving.take() else {
             return Ok(());
         };
-        unsafe { SetWindowPos(self.hwnd, Some(HWND_TOPMOST), x, y, w, h, SWP_NOACTIVATE) }
+        unsafe {
+            SetWindowPos(
+                self.hwnd,
+                Some(HWND_TOPMOST),
+                x,
+                y,
+                w,
+                h,
+                SWP_NOACTIVATE | SWP_NOREDRAW,
+            )
+        }
     }
 
     fn sync_visibility(&self) {
@@ -4811,15 +4933,18 @@ impl Previews {
     }
 
     fn render(&mut self) -> Result<()> {
-        let Some((_, _, surface)) = &self.target else {
+        if self.target.is_none() {
             return Ok(());
-        };
+        }
         self.stack.sync_cues();
         self.stack.sync_focus();
         self.stack.sync_just_opened();
         self.stack.sync_hover(now_ms());
         self.stack.sync_minimize(now_ms());
         self.stack.sync_tips(&self.tokens, crate::tooltip::now_ms());
+        let Some((_, _, surface)) = &self.target else {
+            return Ok(());
+        };
         let (stack, g, t) = (&self.stack, &self.g, &self.tokens);
         let drawn = gfx::draw_surface(surface, self.px, (self.scale, self.scale), 0., |dc| {
             stack.paint(dc, g, t)
@@ -4890,6 +5015,7 @@ impl Previews {
                 self.stack.leave(&id, ExitKind::Dismiss, 0., true);
                 let _ = self.relayout();
                 self.animate();
+                return;
             }
             // Unsaved captures only dismiss, as dust like any Delete; a saved
             // file goes to the Recycle Bin first (shipping `trash_artifact`).
@@ -4898,6 +5024,7 @@ impl Previews {
                 self.stack.leave(&id, ExitKind::Dust, 0., true);
                 let _ = self.relayout();
                 self.animate();
+                return;
             }
             Hit::Delete(_) => {
                 self.stack.cards[index].busy = true;
@@ -5204,11 +5331,14 @@ impl Previews {
             }
         }
         // Finished exits leave and the window shrinks to the smaller stack;
-        // the pointer finds its card again in the new order.
+        // the pointer and click-through follow the new layout.
         if self.stack.prune_exits() {
             self.prune_prepared();
+            if self.stack.carried.is_none() && self.reorder_press.take().is_some() {
+                let _ = unsafe { ReleaseCapture() };
+            }
             let _ = self.relayout();
-            self.stack.pointer(self.cursor());
+            self.rearm();
         }
         let now = now_ms();
         // A landed carry commits the new order; hover re-arms where the
@@ -5293,7 +5423,13 @@ impl Previews {
                     layout_dirty = true;
                     let index = self.stack.cards.iter().position(|c| c.entry.id == id);
                     match (index, result) {
-                        (Some(_), Ok(())) => self.stack.leave(&id, ExitKind::Dust, 0., true),
+                        (Some(index), Ok(())) => {
+                            self.stack.cards[index].busy = false;
+                            if self.reorder_press.take().is_some() {
+                                let _ = unsafe { ReleaseCapture() };
+                            }
+                            self.stack.leave(&id, ExitKind::Dust, 0., true);
+                        }
                         (Some(index), Err(error)) => {
                             self.stack.cards[index].busy = false;
                             self.stack.cards[index].error = Some(error);
@@ -6907,5 +7043,196 @@ mod tests {
             assert!(t < now + 3_000., "takeover reorder never settled");
         }
         assert_eq!(s.stack.ids(), ["a1", "a0"]);
+    }
+
+    #[test]
+    fn middle_card_prune_preserves_survivor_interaction_and_eases_overflow_scroll() {
+        use captures_settings::MiniPreviewPlacement as P;
+        let tokens = crate::appearance::tokens(Some("dark"), &Default::default());
+        let mut s = stack(P::BottomRight, &[false, false, false]);
+        s.card_motion = CardMotion::resolve(&tokens);
+        s.exits.sync(s.stack.ids());
+        s.leave("a1", ExitKind::Dismiss, 0., true);
+        // Simulate hovering/pressing/focusing the newer survivor (`a2` at index 2)
+        // while `a1` is still occupying slot 1.
+        s.hovered = Some(2);
+        s.hot = Some(Hit::Copy(2));
+        s.pressed = Some(Hit::Copy(2));
+        s.focus = Some(Hit::Edit(2));
+        s.tips[0] = crate::tooltip::Fade::settled(Some(Hit::Close(2)));
+        assert!(s.prune_exits_at(now_ms() + 10_000.));
+        assert_eq!(s.cards.len(), 2);
+        assert_eq!(s.hovered, Some(1));
+        assert_eq!(s.hot, Some(Hit::Copy(1)));
+        assert_eq!(s.pressed, Some(Hit::Copy(1)));
+        assert_eq!(s.focus, Some(Hit::Edit(1)));
+        assert_eq!(
+            s.tips[0].frames(&tokens, 0.),
+            vec![(Hit::Close(1), 1.)],
+            "fading tooltip must stay anchored to the same surviving card"
+        );
+
+        // Overflowing stack scrolled to the oldest card: pruning a middle card
+        // clamps `scroll` to the new max and starts a smooth ease from the old
+        // scroll instead of snapping by a full card slot.
+        let mut s = stack(P::BottomRight, &[false; 6]);
+        s.card_motion = CardMotion::resolve(&tokens);
+        s.exits.sync(s.stack.ids());
+        s.height = 500.;
+        let old_max = s.max_scroll();
+        assert!(old_max > drag_style::SLOT_PITCH as f32);
+        s.scroll = old_max;
+        s.leave("a2", ExitKind::Dismiss, 0., true);
+        let done = now_ms() + 10_000.;
+        assert!(s.prune_exits_at(done));
+        let new_max = s.max_scroll();
+        assert!(new_max < old_max);
+        assert_eq!(s.scroll, new_max);
+        assert_eq!(s.scroll_from, Some((old_max, done)));
+        assert_eq!(s.scroll_top(), 0.);
+    }
+
+    #[test]
+    fn dust_surface_fills_the_full_card_at_hidpi_and_keeps_delete_hot() {
+        use captures_settings::MiniPreviewPlacement as P;
+        let tokens = crate::appearance::tokens(Some("dark"), &Default::default());
+        let g = Gfx::new(&tokens, false).unwrap();
+        let (img_w, img_h) = (284u32, 160u32);
+        let bgra = vec![255u8; (img_w * img_h * 4) as usize];
+        let img = unsafe {
+            g.dc.CreateBitmap(
+                D2D_SIZE_U {
+                    width: img_w,
+                    height: img_h,
+                },
+                Some(bgra.as_ptr().cast()),
+                img_w * 4,
+                &D2D1_BITMAP_PROPERTIES1 {
+                    pixelFormat: D2D1_PIXEL_FORMAT {
+                        format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM,
+                        alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                    },
+                    dpiX: 96.,
+                    dpiY: 96.,
+                    bitmapOptions: D2D1_BITMAP_OPTIONS_NONE,
+                    colorContext: std::mem::ManuallyDrop::new(None),
+                },
+            )
+            .unwrap()
+        };
+        let mut s = stack(P::BottomRight, &[false, false]);
+        s.card_motion = CardMotion::resolve(&tokens);
+        s.exits.sync(s.stack.ids());
+        s.cards[0].image = Some(img);
+        s.hovered = Some(0);
+        s.hot = Some(Hit::Delete(0));
+        s.leave("a0", ExitKind::Dust, 0., true);
+        assert!(s.dust["a0"].hot_delete);
+
+        let read_pixels = |bitmap: &ID2D1Bitmap1| -> (u32, u32, Vec<u8>) {
+            unsafe {
+                let px = bitmap.GetPixelSize();
+                let read = g
+                    .dc
+                    .CreateBitmap(
+                        px,
+                        None,
+                        0,
+                        &D2D1_BITMAP_PROPERTIES1 {
+                            pixelFormat: D2D1_PIXEL_FORMAT {
+                                format:
+                                    windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM,
+                                alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                            },
+                            dpiX: 96.,
+                            dpiY: 96.,
+                            bitmapOptions: D2D1_BITMAP_OPTIONS_CPU_READ
+                                | D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
+                            colorContext: std::mem::ManuallyDrop::new(None),
+                        },
+                    )
+                    .unwrap();
+                read.CopyFromBitmap(None, bitmap, None).unwrap();
+                let mapped = read.Map(D2D1_MAP_OPTIONS_READ).unwrap();
+                let mut out = vec![0u8; (px.width * px.height * 4) as usize];
+                for y in 0..px.height as usize {
+                    let src = std::slice::from_raw_parts(
+                        mapped.bits.add(y * mapped.pitch as usize),
+                        px.width as usize * 4,
+                    );
+                    out[y * px.width as usize * 4..(y + 1) * px.width as usize * 4]
+                        .copy_from_slice(src);
+                }
+                read.Unmap().unwrap();
+                (px.width, px.height, out)
+            }
+        };
+
+        let radius = tokens.n("thumbnail-card-radius");
+        let delete_btn = s
+            .top_controls(0, rect(0., 0., CARD_W, CARD_H))
+            .into_iter()
+            .find_map(|(hit, r)| matches!(hit, Hit::Delete(0)).then_some(r))
+            .unwrap();
+        let delete_sample = (
+            delete_btn.left + 4.,
+            (delete_btn.top + delete_btn.bottom) / 2.,
+        );
+
+        for scale in [1.0_f32, 1.5, 2.0] {
+            let surface = s
+                .dust_surface(&g.dc, &g, &tokens, 0, radius, scale)
+                .unwrap();
+            let (w, h, pixels) = read_pixels(&surface);
+            assert_eq!(w, (CARD_W * scale).ceil() as u32);
+            assert_eq!(h, (CARD_H * scale).ceil() as u32);
+            let at = |x_dip: f32, y_dip: f32| -> [u8; 4] {
+                let x = ((x_dip * scale).round() as u32).min(w - 1) as usize;
+                let y = ((y_dip * scale).round() as u32).min(h - 1) as usize;
+                let i = (y * w as usize + x) * 4;
+                [pixels[i], pixels[i + 1], pixels[i + 2], pixels[i + 3]]
+            };
+            // Bottom-right interior (outside 1/scale at 150% and 200% DPI): must
+            // still contain the dimmed white thumbnail (~128), never solid black
+            // `(7, 7, 9)` from `glass-strong-solid`.
+            let br = at(CARD_W - 24., CARD_H - 24.);
+            assert!(
+                br[0] > 80 && br[1] > 80 && br[2] > 80 && br[3] == 255,
+                "scale {scale}: bottom-right pixel {br:?} should show dimmed thumbnail, not black"
+            );
+            // Delete button stays signal-red in the dissolve snapshot.
+            let del = at(delete_sample.0, delete_sample.1);
+            assert!(
+                del[2] > del[0] + 40,
+                "scale {scale}: Delete button pixel {del:?} should keep signal-red fill"
+            );
+            // Blurred chip atlas must also populate the last cell (not shrunk by 1/scale).
+            let particles = &s.dust["a0"].particles;
+            let chips = dust_chips(
+                &g.dc,
+                &surface,
+                particles,
+                (CARD_W, CARD_H, radius),
+                0.,
+                scale,
+            )
+            .unwrap();
+            let (aw, ah, atlas) = read_pixels(&chips);
+            let cols = dust_columns(particles.len());
+            let cell = dust_cell(particles);
+            let last = particles.len() - 1;
+            let (cx, cy) = dust_chip_origin(last, cols, cell);
+            let p = &particles[last];
+            let sx = (((cx + DUST_CHIP_PAD + p.width as f32 / 2.) * scale).round() as u32)
+                .min(aw - 1) as usize;
+            let sy = (((cy + DUST_CHIP_PAD + p.height as f32 / 2.) * scale).round() as u32)
+                .min(ah - 1) as usize;
+            let i = (sy * aw as usize + sx) * 4;
+            let chip_px = [atlas[i], atlas[i + 1], atlas[i + 2], atlas[i + 3]];
+            assert!(
+                chip_px[3] > 100 && chip_px[0] > 40,
+                "scale {scale}: last blurred dust chip pixel {chip_px:?} must be populated"
+            );
+        }
     }
 }

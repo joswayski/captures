@@ -129,6 +129,12 @@ impl<K: Copy + PartialEq> Fade<K> {
         *self = Self::settled(None);
     }
 
+    /// Update stored keys when indices move, dropping any key `map` discards.
+    pub fn remap(&mut self, map: impl Fn(K) -> Option<K>) {
+        self.shown = self.shown.and_then(&map);
+        self.leaving = self.leaving.and_then(|(k, p)| Some((map(k)?, p)));
+    }
+
     /// The tooltips to draw now with their fade progress (0 hidden, 1 at
     /// rest), the leaving one first.
     pub fn frames(&self, t: &Tokens, now: f64) -> Vec<(K, f32)> {

@@ -2820,7 +2820,15 @@ final class MiniPreviewView: NSView {
         guard !stackCollapsed, !previous.stackCollapsed,
               Set(artifactIDs).isSubset(of: previous.artifactIDs) else { return }
         let maxY = max(0, document.bounds.height - scroll.contentView.bounds.height)
-        scroll.contentView.scroll(to: NSPoint(x: 0, y: min(maxY, previous.scrollOffsetY)))
+        let targetY: CGFloat
+        if anchoredAtTop {
+            targetY = min(maxY, previous.scrollOffsetY)
+        } else {
+            let oldMaxY = max(0, previous.document.bounds.height - previous.scroll.contentView.bounds.height)
+            let distanceFromBottom = max(0, oldMaxY - previous.scrollOffsetY)
+            targetY = max(0, maxY - distanceFromBottom)
+        }
+        scroll.contentView.scroll(to: NSPoint(x: 0, y: targetY))
         scroll.reflectScrolledClipView(scroll.contentView)
         updateOverflowCues()
     }
@@ -3792,7 +3800,7 @@ final class MiniPreviewController {
             _ = stack.remove(id); resources[id] = nil; preparedDrags[id] = nil
             cardGenerations[id] = nil
         }
-        if changed || !removed.isEmpty { makePanel(); updateVisibility() }
+        if changed || !removed.isEmpty { makePanel(preservingExits: true); updateVisibility() }
     }
 
     func setStatus(_ value: String, detail: String? = nil, for artifactID: String) {

@@ -931,7 +931,7 @@ impl State {
             let dragged = self.dragged.get();
             placer.place(
                 surface,
-                stack.ids().len(),
+                self.pile.display_count().max(stack.ids().len()),
                 stack.is_collapsed(),
                 (
                     dragged.map_or(self.placement.get(), |(_, placement)| placement),
@@ -993,7 +993,7 @@ impl State {
         let dragged = self.dragged.get();
         layer_shell::place(
             &self.window,
-            stack.ids().len(),
+            self.pile.display_count().max(stack.ids().len()),
             stack.is_collapsed(),
             (
                 dragged.map_or(self.placement.get(), |(_, placement)| placement),

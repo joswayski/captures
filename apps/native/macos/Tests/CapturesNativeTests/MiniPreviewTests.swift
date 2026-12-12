@@ -2357,6 +2357,13 @@ final class MiniPreviewTests: XCTestCase {
         older.performClick(nil)
         try waitUntil { abs(view.scrollOffsetY - (start - 176)) < 0.5 }
         try waitUntil { view.visibleOverflowCueLabels == ["Show older captures", "Show newer captures"] }
+        // Closing a card while partially scrolled keeps the same distance from
+        // the bottom anchor instead of snapping down to the newest card.
+        let partialClosed = fixturePanel(ids: Array(ids.dropLast()), images: images)
+        defer { partialClosed.close() }
+        partialClosed.previewView.continueScroll(from: view)
+        let partialMaxY = max(0, partialClosed.previewView.documentHeight - partialClosed.previewView.viewportHeight)
+        XCTAssertEqual(partialClosed.previewView.scrollOffsetY, max(0, partialMaxY - 176), accuracy: 0.5)
         try write(render(bottom), name: "mini-preview-stack-overflow-cues.png")
         view.scrollStack(bySlots: -20)
         try waitUntil { view.scrollOffsetY < 0.5 }
@@ -2398,6 +2405,29 @@ final class MiniPreviewTests: XCTestCase {
         let collapsed = fixturePanel(ids: ids, images: images, collapsed: true)
         defer { collapsed.close() }
         XCTAssertEqual(collapsed.previewView.visibleOverflowCueLabels, [])
+    }
+
+    func testReconcileHistoryPreservesInFlightExit() throws {
+        _ = NSApplication.shared
+        let preference = NativeMotion.motionPreference
+        NativeMotion.motionPreference = { false }
+        defer { NativeMotion.motionPreference = preference }
+        let controller = MiniPreviewController(tokens: tokens, imageLoader: { _ in self.solidImage(.systemBlue) })
+        defer { controller.close() }
+        let settings = previewSettings()
+        for id in ["a", "b", "c"] {
+            let generation = try XCTUnwrap(controller.beginCapture(settings: settings))
+            controller.present(artifact(id: id, previewPath: "/\(id)-preview.png"),
+                               on: screenID(), settings: settings, generation: generation)
+            try waitUntil { controller.decodedArtifactIDs.contains(id) && controller.isPanelVisible }
+        }
+        XCTAssertEqual(controller.decodedArtifactIDs, ["a", "b", "c"])
+        XCTAssertGreaterThan(controller.dismiss("b", exit: .dust), 0)
+        XCTAssertTrue(controller.previewView?.exitingArtifactIDs.contains("b") == true)
+        controller.reconcileHistory(ids: ["a"])
+        XCTAssertEqual(controller.presentedArtifactIDs, ["a"])
+        XCTAssertTrue(controller.previewView?.exitingArtifactIDs.contains("b") == true,
+            "reconciling another removed capture must not cancel an in-flight exit")
     }
 
     func testClosingRootWindowClosesOpenPanelAndRequestsTermination() {

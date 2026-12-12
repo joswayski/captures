@@ -374,8 +374,8 @@ mod imp {
             self.obj().place(width as f32, height as f32);
         }
 
-        /// Children in order; a dissolving card's dust paints right above
-        /// it, outside its clip, and a carried card above the other cards.
+        /// Children in order; exiting cards and their dust paint above live
+        /// cards, outside their clip, and a carried card rides above all cards.
         fn snapshot(&self, snapshot: &gtk::Snapshot) {
             let obj = self.obj();
             let carried = self.carried.borrow().as_ref().and_then(|carried| {
@@ -386,31 +386,48 @@ mod imp {
                     .map(|card| card.root.clone())
             });
             let mut held = carried.clone();
+            let mut exiting_cards: Vec<(gtk::Widget, String)> = Vec::new();
             let mut child = obj.first_child();
             while let Some(widget) = child {
                 if carried.as_ref() == Some(&widget) {
                     child = widget.next_sibling();
                     continue;
                 }
-                let card = self.cards.borrow().iter().any(|card| card.root == widget);
-                if !card && let Some(carried) = held.take() {
-                    obj.snapshot_child(&carried, snapshot);
+                let card_id = self
+                    .cards
+                    .borrow()
+                    .iter()
+                    .find(|card| card.root == widget)
+                    .map(|card| card.id.clone());
+                if let Some(id) = card_id.as_ref()
+                    && self.exits.borrow().exiting(id).is_some()
+                {
+                    exiting_cards.push((widget.clone(), id.clone()));
+                    child = widget.next_sibling();
+                    continue;
+                }
+                if card_id.is_none() {
+                    for (exiting, id) in exiting_cards.drain(..) {
+                        obj.snapshot_child(&exiting, snapshot);
+                        obj.snapshot_dust(&id, snapshot);
+                    }
+                    if let Some(carried) = held.take() {
+                        obj.snapshot_child(&carried, snapshot);
+                    }
                 }
                 if self.controls.borrow().as_ref() == Some(&widget) {
                     obj.snapshot_toolbar(&widget, snapshot);
                 } else {
                     obj.snapshot_child(&widget, snapshot);
                 }
-                let id = self
-                    .cards
-                    .borrow()
-                    .iter()
-                    .find(|card| card.root == widget)
-                    .map(|card| card.id.clone());
-                if let Some(id) = id {
+                if let Some(id) = card_id {
                     obj.snapshot_dust(&id, snapshot);
                 }
                 child = widget.next_sibling();
+            }
+            for (exiting, id) in exiting_cards {
+                obj.snapshot_child(&exiting, snapshot);
+                obj.snapshot_dust(&id, snapshot);
             }
             if let Some(carried) = held {
                 obj.snapshot_child(&carried, snapshot);
@@ -591,22 +608,32 @@ impl Pile {
         }
     }
 
-    /// The expanded stack's scroll now, clamped to the latest range.
+    /// Number of cards currently occupying slots, including exiting ones.
+    pub fn display_count(&self) -> usize {
+        self.imp().cards.borrow().len()
+    }
+
+    /// The expanded stack's scroll now, clamped to the latest range once
+    /// settled (an active prune ease may start briefly beyond the new limit).
     fn scroll_top(&self, now: f64, max_scroll: f64) -> f64 {
         let imp = self.imp();
-        let top = match imp.scroll.get() {
+        match imp.scroll.get() {
             None if imp.top_anchor.get() => 0.,
             None => max_scroll,
             Some((from, to, since)) => {
+                let to = to.clamp(0., max_scroll);
                 let t = if self.reduced() {
                     1.
                 } else {
                     ((now - since) / SCROLL_MS).clamp(0., 1.)
                 };
-                from + (to - from) * (1. - (1. - t).powi(3))
+                if t >= 1. {
+                    to
+                } else {
+                    from + (to - from) * (1. - (1. - t).powi(3))
+                }
             }
-        };
-        top.clamp(0., max_scroll)
+        }
     }
 
     /// Scroll the expanded stack by `delta` points; a cue eases there
@@ -614,12 +641,12 @@ impl Pile {
     pub fn scroll_by(&self, delta: f64, animate: bool) {
         let imp = self.imp();
         let (now, max) = (self.now_ms(), imp.max_scroll.get());
-        let from = self.scroll_top(now, max);
+        let from = self.scroll_top(now, max).clamp(0., max);
         let to = (from + delta).clamp(0., max);
         imp.scroll.set(Some(if animate {
             (from, to, now)
         } else {
-            (to, to, now)
+            (to, to, f64::NEG_INFINITY)
         }));
         self.animate();
     }
@@ -803,6 +830,8 @@ impl Pile {
         if self.reduced() || imp.collapsed.get() || self.tweens().0.running(now - since, false) {
             return false;
         }
+        self.abandon_reorder();
+        imp.drags.borrow_mut().retain(|drag| drag.id != id);
         let live = self.live_ids();
         let image = {
             let cards = imp.cards.borrow();
@@ -1415,17 +1444,16 @@ impl Pile {
     /// Drop exits that have finished and let the stack shrink.
     fn prune_exits(&self) {
         let imp = self.imp();
+        let now = self.now_ms();
         let display = {
             let mut exits = imp.exits.borrow_mut();
-            if !exits.prune(
-                self.now_ms(),
-                self.reduced(),
-                &preview_motion::settle_tween(),
-            ) {
+            if !exits.prune(now, self.reduced(), &preview_motion::settle_tween()) {
                 return;
             }
             exits.display_ids().to_vec()
         };
+        let old_max = imp.max_scroll.get();
+        let old_top = self.scroll_top(now, old_max);
         imp.cards.borrow_mut().retain(|card| {
             let keep = display.contains(&card.id);
             if !keep {
@@ -1437,6 +1465,18 @@ impl Pile {
         imp.origins
             .borrow_mut()
             .retain(|id, _| display.contains(id));
+        self.abandon_reorder();
+        if imp.scroll.get().is_some() {
+            let new_count = imp.cards.borrow().len();
+            let new_max = (preview::stack_height(new_count) - f64::from(self.height())).max(0.);
+            let (from, to) = prune_scroll(old_top, old_max, new_max, imp.top_anchor.get());
+            if (from - to).abs() > 0.5 && !self.reduced() {
+                imp.scroll.set(Some((from, to, now)));
+                self.animate();
+            } else {
+                imp.scroll.set(Some((to, to, f64::NEG_INFINITY)));
+            }
+        }
         self.update_cards();
         self.queue_resize();
         if let Some(exited) = imp.on_exited.borrow().as_ref() {
@@ -1924,7 +1964,7 @@ impl Pile {
         let overflow = if progress > 0. || imp.collapsed.get() || self.is_clearing() {
             preview::StackOverflow::default()
         } else {
-            preview::stack_overflow(scroll_top, content, f64::from(height))
+            preview::stack_overflow(scroll_top.clamp(0., max_scroll), content, f64::from(height))
         };
         let cue_state = (overflow.above, overflow.below, top);
         let cues_changed = imp.cue_state.replace(Some(cue_state)) != Some(cue_state);
@@ -2194,6 +2234,19 @@ pub fn snapshot_chips(
     snapshot.pop();
 }
 
+/// Rebase expanded scroll across a prune (`old_max` -> `new_max`), returning
+/// `(from, to)` so the stack stays anchored to the same cards and eases
+/// smoothly when scrolled past the smaller stack's limit.
+fn prune_scroll(old_top: f64, old_max: f64, new_max: f64, top_anchor: bool) -> (f64, f64) {
+    if top_anchor {
+        (old_top, old_top.clamp(0., new_max))
+    } else {
+        let dist = (old_max - old_top).max(0.);
+        let kept = new_max - dist;
+        (kept, kept.clamp(0., new_max))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2327,5 +2380,44 @@ mod tests {
                 assert!((slot(old) + offsets[old] - slot(new)).abs() < 1e-9, "{id}");
             }
         }
+    }
+
+    #[test]
+    fn pruning_a_scrolled_stack_keeps_surviving_cards_in_place() {
+        let viewport = 500.;
+        let (old_count, new_count) = (6usize, 5usize);
+        let old_max = (preview::stack_height(old_count) - viewport).max(0.);
+        let new_max = (preview::stack_height(new_count) - viewport).max(0.);
+        let pitch = drag_style::SLOT_PITCH;
+        // Partially scrolled bottom-anchored stack: rebasing keeps distance
+        // from the bottom anchor so surviving cards stay at the exact same Y
+        // after card 2 is pruned.
+        let old_top = old_max - 200.;
+        let (from, to) = prune_scroll(old_top, old_max, new_max, false);
+        assert!((from - to).abs() < 1e-9);
+        assert!((to - (new_max - 200.)).abs() < 1e-9);
+        // Card 3 (newer than removed card 2) sat at `layout_y(6, 3) - old_top`;
+        // after prune at index 2 it sits at `layout_y(5, 2) - to`.
+        let before_y = preview::card_layout_in(old_count, 3, false, false, false)
+            .unwrap()
+            .y
+            - old_top;
+        let after_y = preview::card_layout_in(new_count, 2, false, false, false)
+            .unwrap()
+            .y
+            - to;
+        assert!((before_y - after_y).abs() < 1e-9);
+
+        // Scrolled all the way to the oldest card: starts at `-pitch` (exact
+        // continuity with the settled card positions) and eases to `0`.
+        let (from, to) = prune_scroll(0., old_max, new_max, false);
+        assert!((from - (-pitch)).abs() < 1e-9);
+        assert!((to - 0.).abs() < 1e-9);
+
+        // Top-anchored stack scrolled to the oldest card: starts at `old_max`
+        // and eases back to `new_max`.
+        let (from, to) = prune_scroll(old_max, old_max, new_max, true);
+        assert!((from - old_max).abs() < 1e-9);
+        assert!((to - new_max).abs() < 1e-9);
     }
 }
