@@ -269,9 +269,12 @@ impl MediaPlayback {
                                 .min(PLAYBACK_POLL_INTERVAL)
                         })
                 };
-                drop(self.shared.changed.wait_timeout(state, wait).map_err(|_| {
-                    MediaToolError::Process("playback frame buffer was poisoned".to_owned())
-                })?);
+                // Sleep rather than wait on `changed`: Windows rounds a timed
+                // wait up to its 15.6 ms timer tick, so each frame showed up
+                // to a tick late, while `sleep` uses a high-resolution timer.
+                // Nothing the reader signals can make this frame due sooner.
+                drop(state);
+                thread::sleep(wait);
                 continue;
             }
 
