@@ -499,6 +499,9 @@ pub struct EditorSession {
     original_path: PathBuf,
     persisted: Document,
     assets: BTreeMap<String, Arc<RgbaImage>>,
+    /// Images only undo, redo, the saved draft or the clean baseline refer to,
+    /// kept as their difference from an image in `assets` (see [`ColdAsset`]).
+    cold: BTreeMap<String, ColdAsset>,
     fonts: Option<SessionFonts>,
     frame: DrawingPreview,
     has_draft: bool,
@@ -532,6 +535,85 @@ pub struct EditorSession {
     /// Cached base composite and working buffer for incremental drag/draw
     /// previews, avoiding full-canvas re-renders on every pointer move.
     gesture_preview: Option<GesturePreview>,
+}
+
+/// An image no shown document draws, kept as the rectangle where it differs
+/// from `base`, a same-size image in the session's `assets`. A brush stroke
+/// on a 4K capture keeps its stroke's bounds for undo instead of another
+/// 33 MB copy; undo and redo rebuild the image from `base`.
+struct ColdAsset {
+    base: String,
+    x: u32,
+    y: u32,
+    patch: RgbaImage,
+}
+
+impl ColdAsset {
+    /// `image` as the `rect` (from [`difference`]) where it differs from `base`.
+    fn new(base: String, image: &RgbaImage, rect: Option<(u32, u32, u32, u32)>) -> Self {
+        let (x, y, width, height) = rect.unwrap_or_default();
+        let stride = image.width() as usize * 4;
+        let row = width as usize * 4;
+        let mut patch = Vec::with_capacity(row * height as usize);
+        for line in y..y + height {
+            let start = line as usize * stride + x as usize * 4;
+            patch.extend_from_slice(&image.as_raw()[start..start + row]);
+        }
+        Self {
+            base,
+            x,
+            y,
+            patch: RgbaImage::from_raw(width, height, patch)
+                .expect("the patch holds width * height pixels"),
+        }
+    }
+
+    /// Paste the kept rectangle over a copy of `base`'s pixels.
+    fn rebuild(&self, mut image: RgbaImage) -> RgbaImage {
+        let stride = image.width() as usize * 4;
+        let row = self.patch.width() as usize * 4;
+        if row > 0 {
+            for (line, pixels) in self.patch.as_raw().chunks_exact(row).enumerate() {
+                let start = (self.y as usize + line) * stride + self.x as usize * 4;
+                image.as_mut()[start..start + row].copy_from_slice(pixels);
+            }
+        }
+        image
+    }
+}
+
+/// The smallest rectangle `(x, y, width, height)` outside which two images of
+/// the same size are equal, or `None` when they are identical.
+fn difference(a: &RgbaImage, b: &RgbaImage) -> Option<(u32, u32, u32, u32)> {
+    let width = a.width() as usize;
+    let rows = || {
+        a.as_raw()
+            .chunks_exact(width * 4)
+            .zip(b.as_raw().chunks_exact(width * 4))
+    };
+    let top = rows().position(|(a, b)| a != b)?;
+    let bottom = rows().rposition(|(a, b)| a != b)?;
+    let (mut left, mut right) = (width, 0);
+    for (a, b) in rows().take(bottom + 1).skip(top) {
+        if a == b {
+            continue;
+        }
+        let (a, b) = (a.as_chunks::<4>().0, b.as_chunks::<4>().0);
+        // Only columns outside `left..right` can widen the rectangle.
+        if let Some(x) = a[..left].iter().zip(&b[..left]).position(|(a, b)| a != b) {
+            left = x;
+        }
+        let from = right.max(left);
+        if let Some(x) = a[from..].iter().zip(&b[from..]).rposition(|(a, b)| a != b) {
+            right = from + x + 1;
+        }
+    }
+    Some((
+        left as u32,
+        top as u32,
+        (right - left) as u32,
+        (bottom + 1 - top) as u32,
+    ))
 }
 
 /// A previous preview frame and the canvas rectangle `(x, y, w, h)` where it
@@ -1260,6 +1342,7 @@ impl EditorSession {
             baseline: (!has_draft).then(|| document.clone()),
             persisted: document,
             assets,
+            cold: BTreeMap::new(),
             fonts,
             frame,
             has_draft,
@@ -1313,10 +1396,22 @@ impl EditorSession {
         self.text_input.is_some()
     }
 
+    /// The decoded image `source` refers to, rebuilt when only its
+    /// difference was kept.
+    fn decoded_asset(&self, source: &str) -> Option<Arc<RgbaImage>> {
+        if let Some(image) = self.assets.get(source) {
+            return Some(image.clone());
+        }
+        let cold = self.cold.get(source)?;
+        let base = Arc::unwrap_or_clone(self.decoded_asset(&cold.base)?);
+        Some(Arc::new(cold.rebuild(base)))
+    }
+
     /// Drop decoded images no longer referenced by any undo/redo state,
-    /// persisted draft, clean baseline, active text edit, or clipboard entry.
-    /// Prevents orphaned 4K brush/wand/merge buffers from leaking RAM and
-    /// tripping `MAX_RENDER_PIXELS`.
+    /// persisted draft, clean baseline, active text edit, or clipboard entry,
+    /// and keep the ones only those refer to as their difference from a
+    /// same-size image still shown. Prevents 4K brush/wand/merge buffers from
+    /// piling up in RAM and tripping `MAX_RENDER_PIXELS`.
     fn prune_unreferenced_assets(&mut self) {
         let mut referenced: BTreeSet<String> = BTreeSet::new();
         for doc in self.history.iter_documents() {
@@ -1342,8 +1437,56 @@ impl EditorSession {
                 referenced.insert(key.clone());
             }
         }
+        // The shown document and the clipboard keep their pixels decoded.
+        let mut shown: BTreeSet<String> = sources(self.visible_document())
+            .into_iter()
+            .chain(sources(self.history.current()))
+            .map(str::to_owned)
+            .collect();
+        if let Some(clipboard) = &self.layer_clipboard {
+            shown.extend(clipboard.assets.keys().cloned());
+        }
+        // A rebuilt image needs no difference; a kept difference needs its base.
+        self.cold.retain(|key, _| !self.assets.contains_key(key));
+        let mut pending: Vec<String> = referenced.iter().cloned().collect();
+        while let Some(key) = pending.pop() {
+            if let Some(cold) = self.cold.get(&key)
+                && referenced.insert(cold.base.clone())
+            {
+                pending.push(cold.base.clone());
+            }
+        }
         let before = self.assets.len();
         self.assets.retain(|key, _| referenced.contains(key));
+        self.cold.retain(|key, _| referenced.contains(key));
+        let hidden: Vec<String> = self
+            .assets
+            .keys()
+            .filter(|key| !shown.contains(*key))
+            .cloned()
+            .collect();
+        for key in hidden {
+            let image = &self.assets[&key];
+            let closest = shown
+                .iter()
+                .filter_map(|base| {
+                    let pixels = self
+                        .assets
+                        .get(base)
+                        .filter(|pixels| pixels.dimensions() == image.dimensions())?;
+                    Some((base, difference(image, pixels)))
+                })
+                .min_by_key(|(_, rect)| {
+                    rect.map_or(0, |(_, _, width, height)| {
+                        u64::from(width) * u64::from(height)
+                    })
+                });
+            if let Some((base, rect)) = closest {
+                let cold = ColdAsset::new(base.clone(), image, rect);
+                self.cold.insert(key.clone(), cold);
+                self.assets.remove(&key);
+            }
+        }
         if self.assets.len() < before {
             crate::editor_render::prune_oriented_asset_cache();
         }
@@ -1647,7 +1790,7 @@ impl EditorSession {
         let (mut target, placement, mut position) =
             import_placement(&document, selected_id.as_deref(), point);
         let mut assets = self.assets.clone();
-        let mut retained = retained_asset_pixels(&assets)?;
+        let mut retained = retained_asset_pixels(&assets, &self.cold)?;
         let mut last_id = None;
         for (name, pixels, source_artifact_id) in images {
             let (width, height) = pixels.dimensions();
@@ -1659,7 +1802,10 @@ impl EditorSession {
                     .iter()
                     .any(|element| element.base().id == id)
             });
-            let asset_id = fresh_id(|id| assets.contains_key(&format!("{ASSET_PREFIX}{id}")));
+            let asset_id = fresh_id(|id| {
+                let source = format!("{ASSET_PREFIX}{id}");
+                assets.contains_key(&source) || self.cold.contains_key(&source)
+            });
             let source = format!("{ASSET_PREFIX}{asset_id}");
             let bounds = position_imported_image(
                 width,
@@ -1976,10 +2122,12 @@ impl EditorSession {
                 validate_import_dimensions(
                     setup.current.width(),
                     setup.current.height(),
-                    retained_asset_pixels(&self.assets)?,
+                    retained_asset_pixels(&self.assets, &self.cold)?,
                 )?;
-                let asset_id =
-                    fresh_id(|id| self.assets.contains_key(&format!("{ASSET_PREFIX}{id}")));
+                let asset_id = fresh_id(|id| {
+                    let source = format!("{ASSET_PREFIX}{id}");
+                    self.assets.contains_key(&source) || self.cold.contains_key(&source)
+                });
                 let source = format!("{ASSET_PREFIX}{asset_id}");
                 let mut document = current.clone();
                 let Element::Image(image) = &mut document.elements[setup.index] else {
@@ -2102,9 +2250,12 @@ impl EditorSession {
         validate_import_dimensions(
             edited.width(),
             edited.height(),
-            retained_asset_pixels(&self.assets)?,
+            retained_asset_pixels(&self.assets, &self.cold)?,
         )?;
-        let asset_id = fresh_id(|id| self.assets.contains_key(&format!("{ASSET_PREFIX}{id}")));
+        let asset_id = fresh_id(|id| {
+            let source = format!("{ASSET_PREFIX}{id}");
+            self.assets.contains_key(&source) || self.cold.contains_key(&source)
+        });
         let source = format!("{ASSET_PREFIX}{asset_id}");
         let mut document = self.history.current().clone();
         let Element::Image(image) = &mut document.elements[index] else {
@@ -2236,7 +2387,7 @@ impl EditorSession {
         validate_import_dimensions(
             self.frame.pixels.width(),
             self.frame.pixels.height(),
-            retained_asset_pixels(&self.assets)?,
+            retained_asset_pixels(&self.assets, &self.cold)?,
         )?;
         // Flatten combines the entire visible document, which is already
         // rendered in `self.frame.pixels`. Reuse it directly instead of running
@@ -2245,7 +2396,10 @@ impl EditorSession {
             Some(raster) => render_frame(&raster, &self.assets, self.fonts.as_mut())?,
             None => self.frame.pixels.clone(),
         };
-        let asset_id = fresh_id(|id| self.assets.contains_key(&format!("{ASSET_PREFIX}{id}")));
+        let asset_id = fresh_id(|id| {
+            let source = format!("{ASSET_PREFIX}{id}");
+            self.assets.contains_key(&source) || self.cold.contains_key(&source)
+        });
         let source = format!("{ASSET_PREFIX}{asset_id}");
         let image = Element::Image(ImageElement {
             base: ElementBase {
@@ -3052,18 +3206,27 @@ impl EditorSession {
             amended.amend(next.current().clone());
             next = amended;
         }
-        // If a retained clipboard entry refers to an asset pruned after its
-        // original layer fell out of undo/redo, restore it for this paste.
+        // Rebuild images that undo or redo shows again from their kept
+        // difference. If a retained clipboard entry refers to an asset pruned
+        // after its original layer fell out of undo/redo, restore it for this
+        // paste.
         let mut restored_assets = None;
-        if let Some(clipboard) = &pasted_clipboard
-            && clipboard
-                .assets
-                .keys()
-                .any(|key| !self.assets.contains_key(key))
+        if sources(next.current())
+            .into_iter()
+            .any(|source| !self.assets.contains_key(source))
         {
             let mut assets = self.assets.clone();
-            for (key, pixels) in &clipboard.assets {
-                assets.entry(key.clone()).or_insert_with(|| pixels.clone());
+            if let Some(clipboard) = &pasted_clipboard {
+                for (key, pixels) in &clipboard.assets {
+                    assets.entry(key.clone()).or_insert_with(|| pixels.clone());
+                }
+            }
+            for source in sources(next.current()) {
+                if !assets.contains_key(source)
+                    && let Some(image) = self.decoded_asset(source)
+                {
+                    assets.insert(source.to_owned(), image);
+                }
             }
             restored_assets = Some(assets);
         }
@@ -3263,6 +3426,7 @@ impl EditorSession {
         self.original_source = original_source;
         self.persisted_render = None;
         self.assets = assets;
+        self.cold.clear();
         crate::editor_render::prune_oriented_asset_cache();
         self.frame = frame;
         self.has_draft = false;
@@ -3476,12 +3640,19 @@ fn fresh_id(mut exists: impl FnMut(&str) -> bool) -> String {
     }
 }
 
-fn retained_asset_pixels(assets: &BTreeMap<String, Arc<RgbaImage>>) -> Result<u64, String> {
-    assets.values().try_fold(0_u64, |total, image| {
-        total
-            .checked_add(u64::from(image.width()) * u64::from(image.height()))
-            .ok_or_else(|| "Editor images exceed the total decoded-pixel limit.".into())
-    })
+fn retained_asset_pixels(
+    assets: &BTreeMap<String, Arc<RgbaImage>>,
+    cold: &BTreeMap<String, ColdAsset>,
+) -> Result<u64, String> {
+    let images = assets.values().map(|image| image.dimensions());
+    let patches = cold.values().map(|cold| cold.patch.dimensions());
+    images
+        .chain(patches)
+        .try_fold(0_u64, |total, (width, height)| {
+            total
+                .checked_add(u64::from(width) * u64::from(height))
+                .ok_or_else(|| "Editor images exceed the total decoded-pixel limit.".into())
+        })
 }
 
 fn validate_import_dimensions(width: u32, height: u32, retained: u64) -> Result<(), String> {
@@ -4008,6 +4179,68 @@ mod tests {
         let bytes = std::fs::read(&path).unwrap();
         assert_eq!(read_bounded(&path, bytes.len() as u64).unwrap(), bytes);
         assert!(read_bounded(&path, bytes.len() as u64 - 1).is_err());
+    }
+
+    #[test]
+    fn undo_keeps_brush_strokes_as_their_bounds_and_rebuilds_them_exactly() {
+        let dir = tempfile::tempdir().unwrap();
+        let history_root = dir.path().join("history");
+        let image = RgbaImage::from_fn(40, 30, |x, y| {
+            image::Rgba([(x * 6) as u8, (y * 8) as u8, (x * y) as u8, 255])
+        });
+        let saved =
+            crate::persist_screenshot(&history_root, &image, captures_capture::CaptureMode::Region)
+                .unwrap();
+        let mut editor = EditorSession::open(OpenRequest {
+            history_root,
+            drafts_root: dir.path().join("drafts"),
+            artifact_id: saved.entry.id,
+            source_artifact_id: None,
+        })
+        .unwrap();
+        let mut frames = vec![(*editor.pixels()).clone()];
+        // Corners and edges, so a rectangle one pixel short loses pixels.
+        let strokes = [
+            (39., 29., BrushMode::Erase),
+            (0., 0., BrushMode::Erase),
+            (20., 15., BrushMode::Erase),
+            (1., 1., BrushMode::Restore),
+            (0., 29., BrushMode::Erase),
+            (39., 0., BrushMode::Erase),
+        ];
+        for (x, y, mode) in strokes {
+            editor
+                .execute(Request::PaintImageBackground {
+                    points: vec![Point { x, y }],
+                    size: 6.,
+                    softness: 0.,
+                    mode,
+                })
+                .unwrap();
+            frames.push((*editor.pixels()).clone());
+            // The original (kept for Restore) and the latest stroke stay decoded.
+            assert_eq!(editor.assets.len(), 2);
+        }
+        let retained = retained_asset_pixels(&editor.assets, &editor.cold).unwrap();
+        assert!(retained < 3 * 40 * 30, "{retained} pixels retained");
+        for expected in frames.iter().rev().skip(1) {
+            editor.execute(Request::Undo).unwrap();
+            assert!(*editor.pixels() == *expected);
+        }
+        for expected in frames.iter().skip(1) {
+            editor.execute(Request::Redo).unwrap();
+            assert!(*editor.pixels() == *expected);
+        }
+        // A new edit after undoing drops the redone strokes entirely.
+        for _ in 0..3 {
+            editor.execute(Request::Undo).unwrap();
+        }
+        editor
+            .execute(Request::SetBackground {
+                color: Some("#ffffff".into()),
+            })
+            .unwrap();
+        assert_eq!(editor.assets.len() + editor.cold.len(), 4);
     }
 
     #[test]
