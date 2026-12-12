@@ -683,11 +683,13 @@ fn load_ui_fonts(dwrite: &IDWriteFactory) -> Result<IDWriteFontCollection> {
         factory.RegisterFontFileLoader(&loader)?;
         let builder: IDWriteFontSetBuilder1 = factory.CreateFontSetBuilder()?.cast()?;
         for (_, bytes) in captures_app::ui_fonts::files() {
+            // The bytes are `'static`. Any owner makes DirectWrite read them in
+            // place; a null owner made it keep a 1.1 MB heap copy for the session.
             let file = loader.CreateInMemoryFontFileReference(
                 dwrite,
                 bytes.as_ptr().cast(),
                 bytes.len() as u32,
-                None::<&IUnknown>,
+                dwrite,
             )?;
             builder.AddFontFile(&file)?;
         }

@@ -241,12 +241,13 @@ fn load_bundled(dwrite: &IDWriteFactory) -> Result<IDWriteFontCollection> {
         factory.RegisterFontFileLoader(&loader)?;
         let builder: IDWriteFontSetBuilder1 = factory.CreateFontSetBuilder()?.cast()?;
         for bytes in captures_app::editor_fonts::bundled().files.values() {
-            // A null owner makes the loader keep its own copy.
+            // The bytes are `'static`. Any owner makes DirectWrite read them in
+            // place; a null owner made it keep a 5 MB heap copy for the session.
             let file = loader.CreateInMemoryFontFileReference(
                 dwrite,
                 bytes.as_ptr().cast(),
                 bytes.len() as u32,
-                None::<&IUnknown>,
+                dwrite,
             )?;
             builder.AddFontFile(&file)?;
         }
