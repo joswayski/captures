@@ -998,6 +998,7 @@ impl Host {
                     let position = self.scene.field_hit(x);
                     self.scene
                         .field_edit(&self.g, |editor| editor.move_to(position, true));
+                    self.need = true;
                 }
                 self.text_drag(x, y);
                 self.set_pointer(Some((x, y)));
@@ -1056,10 +1057,13 @@ impl Host {
                     let _ = ScreenToClient(self.hwnd, &mut point);
                 }
                 let (px, py) = (point.x as f32 / s, point.y as f32 / s);
+                // Scrolling moves content without changing hover, which no
+                // longer requests a frame by itself.
                 if self.scene.list_contains(px, py) {
                     self.scene
                         .scroll_list(-delta * appearance::wheel_lines() * 100. / 3.);
                     self.set_pointer(Some((px, py)));
+                    self.need = true;
                 } else if self.scene.viewport().contains(px, py) {
                     self.scene.pinned = false;
                     // Chromium's 100 px per notch at the default three lines.
@@ -1069,6 +1073,7 @@ impl Host {
                     // scroll listener.
                     self.scene.place_list();
                     self.set_pointer(Some((px, py)));
+                    self.need = true;
                 }
             }
             WM_SETCURSOR => {
