@@ -10702,9 +10702,11 @@ extension ScreenshotEditorTests {
         try showLayers(in: controller.root)
         func submit(_ urls: [URL]) throws {
             if drop {
-                // Outside the image uses the same default below placement as the picker.
-                XCTAssertTrue(controller.handleFileDrop(.hover, urls: urls, at: .zero))
-                XCTAssertTrue(controller.handleFileDrop(.drop, urls: urls, at: .zero))
+                // Just below the image places the batch where the picker does.
+                let image = controller.presentedImageRect
+                let below = NSPoint(x: image.midX, y: image.maxY + 8)
+                XCTAssertTrue(controller.handleFileDrop(.hover, urls: urls, at: below))
+                XCTAssertTrue(controller.handleFileDrop(.drop, urls: urls, at: below))
             } else {
                 try button("Add image layer", in: controller.root).performClick(nil)
                 try XCTUnwrap(pickerCompletion)(urls)

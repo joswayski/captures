@@ -1,4 +1,5 @@
 import AppKit
+import CoreImage
 import XCTest
 import CCapturesSettings
 @testable import CapturesNative
@@ -1884,6 +1885,13 @@ final class MiniPreviewTests: XCTestCase {
             // A deterministic partial presentation, independent of CI frame timing.
             CATransaction.begin(); CATransaction.setDisableActions(true)
             layer.removeAllAnimations()
+            // Cards attach their media blur only while they blur.
+            if blur > 0, layer.filters?.isEmpty ?? true {
+                let filter = try XCTUnwrap(CIFilter(name: "CIGaussianBlur"))
+                filter.setDefaults(); filter.name = "blur"
+                image.layerUsesCoreImageFilters = true
+                layer.filters = [filter]
+            }
             layer.setValue(blur, forKeyPath: "filters.blur.inputRadius")
             let clip = try XCTUnwrap(image.superview)
             let size = NSSize(width: clip.bounds.width * scale, height: clip.bounds.height * scale)
@@ -1900,8 +1908,8 @@ final class MiniPreviewTests: XCTestCase {
                            "Clear must not force idle/partial media to hover dimming")
             XCTAssertEqual(card.mediaScale, scale, accuracy: 0.001)
             XCTAssertEqual(image.alphaValue, opacity, accuracy: 0.01)
-            XCTAssertEqual(try XCTUnwrap(layer.value(forKeyPath: "filters.blur.inputRadius") as? NSNumber)
-                .doubleValue, blur, accuracy: 0.01)
+            XCTAssertEqual((layer.value(forKeyPath: "filters.blur.inputRadius") as? NSNumber)?
+                .doubleValue ?? 0, blur, accuracy: 0.01)
             let exit = try XCTUnwrap(card.layer?.animation(forKey: "preview-exit") as? CAAnimationGroup)
             let cardFade = try XCTUnwrap(exit.animations?.first as? CAKeyframeAnimation)
             XCTAssertEqual(try XCTUnwrap(cardFade.values?.first as? NSNumber).doubleValue, 0.61, accuracy: 0.01)
