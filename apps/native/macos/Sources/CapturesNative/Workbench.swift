@@ -161,6 +161,7 @@ final class CaptureButton: NSButton, TokenRestyling {
     var readyPing = false { didSet { if !readyPing { stopReadyPing() }; if readyPing != oldValue { needsDisplay = true } } }
     private var readyPingStarted: CFTimeInterval?
     private var readyPingTimer: Timer?
+    private let readyPingPark = OcclusionPark()
     var actionBlock: (() -> Void)?
     /// Hover or keyboard focus changed; the recording HUD shows its styled tooltip.
     var highlightChanged: ((CaptureButton, Bool) -> Void)?
@@ -490,11 +491,19 @@ final class CaptureButton: NSButton, TokenRestyling {
         guard let pose = NativeMotion.poseRepeating("capture_record_ready_ping", at: time - started,
                                                     tokens: tokens, reduced: reduced) else { return nil }
         if !reduced && readyPingTimer == nil && window != nil {
-            let timer = Timer(timeInterval: 1.0 / 60, repeats: true) { [weak self] _ in
+            readyPingPark.cancel()
+            let timer = Timer(timeInterval: 1.0 / 60, repeats: true) { [weak self] timer in
                 guard let self, self.readyPing, self.isEnabled, let window = self.window else {
                     self?.stopReadyPing(); return
                 }
-                guard window.occlusionState.contains(.visible), !self.isHiddenOrHasHiddenAncestor else { return }
+                // Covered, minimized or on another Space: park until it shows
+                // again, then redraw, which restarts the timer in phase.
+                guard window.occlusionState.contains(.visible) else {
+                    timer.invalidate(); self.readyPingTimer = nil
+                    self.readyPingPark.park(on: window) { [weak self] in self?.needsDisplay = true }
+                    return
+                }
+                guard !self.isHiddenOrHasHiddenAncestor else { return }
                 self.needsDisplay = true
             }
             RunLoop.main.add(timer, forMode: .common)
@@ -505,6 +514,7 @@ final class CaptureButton: NSButton, TokenRestyling {
 
     private func stopReadyPing() {
         readyPingTimer?.invalidate(); readyPingTimer = nil; readyPingStarted = nil
+        readyPingPark.cancel()
     }
 
     /// Shipping `.screenshot-canvas-bg-chip`: a 14 px swatch, checkered when clear.

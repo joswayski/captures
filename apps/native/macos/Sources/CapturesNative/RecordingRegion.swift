@@ -53,6 +53,9 @@ final class RecordingRegionPanel: NSPanel {
         isReleasedWhenClosed = false; isOpaque = false; backgroundColor = .clear
         hasShadow = false; ignoresMouseEvents = true
         hidesOnDeactivate = false
+        // Stays up for the whole take: tagged sRGB (all it draws), an XDR
+        // display backs it in 8-bit, not a half-float screen-sized store.
+        colorSpace = .sRGB
         level = .floating; collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
         sharingType = .none
         contentView = RecordingRegionView(frame: NSRect(origin: .zero, size: screen.frame.size),
