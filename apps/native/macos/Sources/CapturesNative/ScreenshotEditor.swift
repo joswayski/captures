@@ -1112,7 +1112,9 @@ final class EditorSelectionOverlay: EditorViewportGestureView {
            hypot(documentPoint.x - geometry.handle.x, documentPoint.y - geometry.handle.y) <= geometry.hitRadius {
             return true
         }
-        let gripMargin = CGFloat(24 / scale)
+        // Rust's grip squares are at least 4 document px (5.7 to a corner),
+        // which outgrows 24 pt above about 4x zoom.
+        let gripMargin = CGFloat(max(24 / scale, 6))
         if resizeEnabled, let id = selectedLayerID, let documentJSON,
            nearSelectedOutline(documentPoint, margin: gripMargin),
            let result = try? NativeEditorResizeDrag.begin(documentJSON: documentJSON, textBoundsJSON: textBoundsJSON, layerID: id,
@@ -1159,7 +1161,9 @@ final class EditorSelectionOverlay: EditorViewportGestureView {
            hypot(documentPoint.x - geometry.handle.x, documentPoint.y - geometry.handle.y) <= geometry.hitRadius {
             return .openHand
         }
-        let gripMargin = CGFloat(24 / scale)
+        // Rust's grip squares are at least 4 document px (5.7 to a corner),
+        // which outgrows 24 pt above about 4x zoom.
+        let gripMargin = CGFloat(max(24 / scale, 6))
         var handle: Int?
         if resizeEnabled, let id = selectedLayerID, let documentJSON,
            nearSelectedOutline(documentPoint, margin: gripMargin) {
@@ -1176,7 +1180,9 @@ final class EditorSelectionOverlay: EditorViewportGestureView {
     }
     private func applyCursor(at point: CGPoint?) {
         if let cursor = cursor(at: point) {
-            if appliedCursor !== cursor { appliedCursor = cursor; cursor.set() }
+            // Set every time: the draw overlay's cursor rect can re-apply the
+            // crosshair underneath without the pointer leaving this target.
+            appliedCursor = cursor; cursor.set()
         } else if appliedCursor != nil {
             appliedCursor = nil
             // Hand back to the tool's own cursor: crosshair for shape tools.
