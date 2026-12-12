@@ -460,10 +460,13 @@ fn i420_bands(rgb: &[u8], width: usize, bands: usize, y: &mut [u8], u: &mut [u8]
     }
 }
 
-#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+/// One row pair at a time: luma for each row, then chroma for each 2×2
+/// block. A pair (11 KB at 1080p) is still cached when chroma reads it
+/// again, and the separate loops ran about 18% faster than one fused loop
+/// (3.3 ms instead of 4.0 ms per 1080p frame on one thread). Every value
+/// fits 16 bits: luma at most 220 × 255, chroma within ±112 × 255.
+#[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
 fn i420_rows(rgb: &[u8], width: usize, y: &mut [u8], u: &mut [u8], v: &mut [u8]) {
-    // Emit luma and subsampled chroma in a single pass over each row pair so
-    // the 25 MB 4K RGB buffer is read once instead of twice per frame.
     let half = width / 2;
     let row_bytes = width * 3;
     for (((pair, y_pair), u_row), v_row) in rgb
@@ -474,36 +477,37 @@ fn i420_rows(rgb: &[u8], width: usize, y: &mut [u8], u: &mut [u8], v: &mut [u8])
     {
         let (top, bottom) = pair.split_at(row_bytes);
         let (y_top, y_bottom) = y_pair.split_at_mut(width);
-        for (((((top, bottom), y_top), y_bottom), u), v) in top
-            .chunks_exact(6)
-            .zip(bottom.chunks_exact(6))
-            .zip(y_top.chunks_exact_mut(2))
-            .zip(y_bottom.chunks_exact_mut(2))
+        i420_luma(top, y_top);
+        i420_luma(bottom, y_bottom);
+        let (top, _) = top.as_chunks::<6>();
+        let (bottom, _) = bottom.as_chunks::<6>();
+        for (((top, bottom), u), v) in top
+            .iter()
+            .zip(bottom)
             .zip(u_row.iter_mut())
             .zip(v_row.iter_mut())
         {
-            let (r0, g0, b0) = (u32::from(top[0]), u32::from(top[1]), u32::from(top[2]));
-            let (r1, g1, b1) = (u32::from(top[3]), u32::from(top[4]), u32::from(top[5]));
-            let (r2, g2, b2) = (
-                u32::from(bottom[0]),
-                u32::from(bottom[1]),
-                u32::from(bottom[2]),
-            );
-            let (r3, g3, b3) = (
-                u32::from(bottom[3]),
-                u32::from(bottom[4]),
-                u32::from(bottom[5]),
-            );
-            y_top[0] = (((66 * r0 + 129 * g0 + 25 * b0) >> 8) + 16) as u8;
-            y_top[1] = (((66 * r1 + 129 * g1 + 25 * b1) >> 8) + 16) as u8;
-            y_bottom[0] = (((66 * r2 + 129 * g2 + 25 * b2) >> 8) + 16) as u8;
-            y_bottom[1] = (((66 * r3 + 129 * g3 + 25 * b3) >> 8) + 16) as u8;
-            let r = ((r0 + r1 + r2 + r3 + 2) >> 2) as i32;
-            let g = ((g0 + g1 + g2 + g3 + 2) >> 2) as i32;
-            let b = ((b0 + b1 + b2 + b3 + 2) >> 2) as i32;
+            let average = |channel: usize| {
+                ((u16::from(top[channel])
+                    + u16::from(top[channel + 3])
+                    + u16::from(bottom[channel])
+                    + u16::from(bottom[channel + 3])
+                    + 2)
+                    >> 2) as i16
+            };
+            let (r, g, b) = (average(0), average(1), average(2));
             *u = (((-38 * r + 112 * b - 74 * g) >> 8) + 128) as u8;
             *v = (((112 * r - 18 * b - 94 * g) >> 8) + 128) as u8;
         }
+    }
+}
+
+#[allow(clippy::cast_possible_truncation)]
+fn i420_luma(row: &[u8], y: &mut [u8]) {
+    let (pixels, _) = row.as_chunks::<3>();
+    for (pixel, y) in pixels.iter().zip(y.iter_mut()) {
+        let sum = 66 * u16::from(pixel[0]) + 129 * u16::from(pixel[1]) + 25 * u16::from(pixel[2]);
+        *y = ((sum >> 8) + 16) as u8;
     }
 }
 
