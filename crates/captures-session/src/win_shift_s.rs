@@ -4,7 +4,7 @@ use std::{
     ptr,
     sync::{
         Mutex, OnceLock,
-        atomic::{AtomicBool, AtomicPtr, Ordering},
+        atomic::{AtomicBool, AtomicPtr, AtomicU32, Ordering},
     },
 };
 
@@ -23,6 +23,9 @@ use windows_sys::Win32::{
 };
 
 const VK_S: u32 = 0x53;
+/// Auto-repeat resends S's key-down while it is held, first after the
+/// keyboard delay (at most 1 s in Windows' settings), then every ~33 ms.
+const REPEAT_WINDOW_MS: u32 = 1_500;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum WinShiftSPhase {
@@ -32,6 +35,7 @@ pub enum WinShiftSPhase {
 
 static ENABLED: AtomicBool = AtomicBool::new(false);
 static SWALLOWED_S: AtomicBool = AtomicBool::new(false);
+static LAST_S_DOWN_MS: AtomicU32 = AtomicU32::new(0);
 static HOOK: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
 static INSTALL: Mutex<()> = Mutex::new(());
 type WinShiftSCallback = fn(WinShiftSPhase);
@@ -108,7 +112,12 @@ fn should_swallow(wparam: WPARAM, lparam: LPARAM) -> bool {
         }
         // OS key-repeat sends repeated WM_KEYDOWN events while S stays held;
         // swallow them without re-sending synthetic keys or re-launching capture.
-        if SWALLOWED_S.swap(true, Ordering::AcqRel) {
+        // A key-up the hook never saw (a secure desktop took it) must not make
+        // a later, fresh press look like a repeat.
+        let previous = LAST_S_DOWN_MS.swap(info.time, Ordering::AcqRel);
+        if SWALLOWED_S.swap(true, Ordering::AcqRel)
+            && info.time.wrapping_sub(previous) < REPEAT_WINDOW_MS
+        {
             return true;
         }
         suppress_win_key_start_menu();
