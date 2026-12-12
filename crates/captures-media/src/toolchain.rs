@@ -680,12 +680,26 @@ impl MediaToolchain {
             "image/png" => MediaKind::Screenshot,
             _ => MediaKind::Video,
         };
+        let coded_width = video.width.ok_or(MediaToolError::IncompleteMetadata)?;
+        let coded_height = video.height.ok_or(MediaToolError::IncompleteMetadata)?;
+        // FFmpeg autorotates every decode, so report the size frames arrive
+        // at: a portrait phone video is stored landscape with a 90° matrix.
+        let quarter_turn = video
+            .side_data_list
+            .iter()
+            .filter_map(|side_data| side_data.rotation)
+            .any(|rotation| (rotation.rem_euclid(180.) - 90.).abs() < 1.);
+        let (width, height) = if quarter_turn {
+            (coded_height, coded_width)
+        } else {
+            (coded_width, coded_height)
+        };
         Ok(ProbeResult {
             metadata: MediaMetadata {
                 kind,
                 mime_type: mime_type.to_owned(),
-                width: video.width.ok_or(MediaToolError::IncompleteMetadata)?,
-                height: video.height.ok_or(MediaToolError::IncompleteMetadata)?,
+                width,
+                height,
                 duration_ms: Some((duration_seconds.max(0.0) * 1_000.0).round() as u64),
                 size_bytes,
             },
@@ -3990,6 +4004,14 @@ struct FfprobeStream {
     height: Option<u32>,
     duration: Option<String>,
     avg_frame_rate: Option<String>,
+    /// A phone video's display matrix; FFmpeg decodes it already rotated.
+    #[serde(default)]
+    side_data_list: Vec<FfprobeSideData>,
+}
+
+#[derive(Debug, Deserialize)]
+struct FfprobeSideData {
+    rotation: Option<f64>,
 }
 
 /// Rates a display refreshes at, which recordings are made at.
@@ -4166,6 +4188,58 @@ mod tests {
             audio_stream_count: 2,
             frames_per_second: None,
         }
+    }
+
+    #[test]
+    fn rotated_phone_video_probes_and_decodes_at_its_display_size() {
+        let tools = MediaToolchain::from_command_names();
+        if tools.verify().is_err() {
+            return;
+        }
+        let directory = tempfile::tempdir().unwrap();
+        let plain = directory.path().join("plain.mp4");
+        let rotated = directory.path().join("rotated.mp4");
+        let ffmpeg = |args: &[&str]| {
+            std::process::Command::new(&tools.ffmpeg)
+                .args(["-hide_banner", "-loglevel", "error", "-y"])
+                .args(args)
+                .status()
+                .is_ok_and(|status| status.success())
+        };
+        // Stored landscape, red left half and blue right half.
+        assert!(ffmpeg(&[
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=red:size=64x36:rate=10:duration=1,drawbox=x=32:w=32:h=36:color=blue:t=fill",
+            "-c:v",
+            "mpeg4",
+            plain.to_str().unwrap(),
+        ]));
+        // -display_rotation needs FFmpeg 6 or newer.
+        if !ffmpeg(&[
+            "-display_rotation",
+            "90",
+            "-i",
+            plain.to_str().unwrap(),
+            "-c",
+            "copy",
+            rotated.to_str().unwrap(),
+        ]) {
+            return;
+        }
+        let metadata = tools.probe(&rotated).unwrap().metadata;
+        assert_eq!((metadata.width, metadata.height), (36, 64));
+        let rgba = tools
+            .extract_source_frame_rgba(&rotated, 36, 64, 0, &CancelToken::default())
+            .unwrap();
+        // Turned a quarter, the halves stack instead of sitting side by side.
+        let red = |x: usize, y: usize| {
+            let pixel = &rgba[(y * 36 + x) * 4..][..3];
+            pixel[0] > 150 && pixel[2] < 100
+        };
+        assert_ne!(red(18, 8), red(18, 56));
+        assert_eq!(red(2, 8), red(33, 8));
     }
 
     #[test]
