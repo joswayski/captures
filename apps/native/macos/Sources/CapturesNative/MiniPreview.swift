@@ -846,6 +846,11 @@ final class MiniPreviewCardView: NSView, NSDraggingSource {
         addSubview(mediaClip)
         imageView.frame = mediaClip.bounds
         imageView.wantsLayer = true
+        imageView.layerUsesCoreImageFilters = true
+        if let blur = CIFilter(name: "CIGaussianBlur") {
+            blur.setDefaults(); blur.setValue(0, forKey: kCIInputRadiusKey); blur.name = "blur"
+            imageView.layer?.filters = [blur]
+        }
         imageView.setAccessibilityLabel("Screenshot thumbnail")
         mediaClip.addSubview(imageView)
         mediaDim.frame = mediaClip.bounds; mediaDim.wantsLayer = true
@@ -1192,21 +1197,6 @@ final class MiniPreviewCardView: NSView, NSDraggingSource {
         return image
     }
 
-    private func ensureBlurFilter() {
-        guard imageView.layer?.filters?.isEmpty ?? true else { return }
-        imageView.layerUsesCoreImageFilters = true
-        if let blur = CIFilter(name: "CIGaussianBlur") {
-            blur.setDefaults(); blur.setValue(0, forKey: kCIInputRadiusKey); blur.name = "blur"
-            imageView.layer?.filters = [blur]
-        }
-    }
-
-    private func clearBlurFilterIfUnused(_ radius: Double) {
-        guard radius <= 0, depthBlurRadius <= 0, mediaBlurRadius <= 0 else { return }
-        imageView.layer?.filters = nil
-        imageView.layerUsesCoreImageFilters = false
-    }
-
     /// Shipping `.thumbnail-stack-minimized .thumbnail-media { filter: blur() }`
     /// on a compact card, through the media's Core Image Gaussian.
     func setDepthBlur(_ radius: Double, from start: Double? = nil, duration: Double = 0,
@@ -1214,25 +1204,10 @@ final class MiniPreviewCardView: NSView, NSDraggingSource {
         guard let layer = imageView.layer else { return }
         let from = start ?? currentDepthBlur
         depthBlurRadius = radius
-        let animate = duration > 0 && window?.isVisible == true && from != radius
-        if radius > 0 || animate {
-            ensureBlurFilter()
-            layer.setValue(radius, forKeyPath: "filters.blur.inputRadius")
-        } else {
-            layer.removeAnimation(forKey: "preview-depth-blur")
-            clearBlurFilterIfUnused(radius)
-            return
-        }
-        guard animate else {
+        layer.setValue(radius, forKeyPath: "filters.blur.inputRadius")
+        guard duration > 0, window?.isVisible == true, from != radius else {
             layer.removeAnimation(forKey: "preview-depth-blur")
             return
-        }
-        CATransaction.begin()
-        if radius <= 0 {
-            CATransaction.setCompletionBlock { [weak self] in
-                guard let self, self.imageView.layer?.animation(forKey: "preview-depth-blur") == nil else { return }
-                self.clearBlurFilterIfUnused(0)
-            }
         }
         let blur = CABasicAnimation(keyPath: "filters.blur.inputRadius")
         blur.fromValue = from; blur.toValue = radius
@@ -1242,7 +1217,6 @@ final class MiniPreviewCardView: NSView, NSDraggingSource {
         blur.beginTime = layer.convertTime(CACurrentMediaTime(), from: nil) + delay
         blur.fillMode = .backwards
         layer.add(blur, forKey: "preview-depth-blur")
-        CATransaction.commit()
     }
 
     /// The media blur on screen now, mid-transition included.
@@ -1324,27 +1298,12 @@ final class MiniPreviewCardView: NSView, NSDraggingSource {
         let from = mediaBlurRadius
         mediaBlurRadius = radius
         if let layer = imageView.layer {
-            let animate = live && filter.duration > 0 && from != radius
-            if radius > 0 || animate {
-                ensureBlurFilter()
-                layer.setValue(radius, forKeyPath: "filters.blur.inputRadius")
-                if animate {
-                    CATransaction.begin()
-                    if radius <= 0 {
-                        CATransaction.setCompletionBlock { [weak self] in
-                            guard let self, self.imageView.layer?.animation(forKey: "preview-media-blur") == nil else { return }
-                            self.clearBlurFilterIfUnused(0)
-                        }
-                    }
-                    let blur = CABasicAnimation(keyPath: "filters.blur.inputRadius")
-                    blur.fromValue = from; blur.toValue = radius
-                    blur.duration = filter.duration; blur.timingFunction = filter.timing
-                    layer.add(blur, forKey: "preview-media-blur")
-                    CATransaction.commit()
-                }
-            } else {
-                layer.removeAnimation(forKey: "preview-media-blur")
-                clearBlurFilterIfUnused(radius)
+            layer.setValue(radius, forKeyPath: "filters.blur.inputRadius")
+            if live, filter.duration > 0 {
+                let blur = CABasicAnimation(keyPath: "filters.blur.inputRadius")
+                blur.fromValue = from; blur.toValue = radius
+                blur.duration = filter.duration; blur.timingFunction = filter.timing
+                layer.add(blur, forKey: "preview-media-blur")
             }
         }
         let dim = hovered ? CGFloat(1 - media.brightness) : 0
@@ -1753,13 +1712,7 @@ final class MiniPreviewCardView: NSView, NSDraggingSource {
         updateTransform(scale: CGFloat(p.scale))
         imageView.alphaValue = CGFloat(p.media_opacity)
         let blur = pose == nil ? mediaBlurRadius : p.media_blur
-        if blur > 0 {
-            ensureBlurFilter()
-            imageView.layer?.setValue(blur, forKeyPath: "filters.blur.inputRadius")
-        } else if imageView.layer?.filters != nil {
-            imageView.layer?.setValue(0, forKeyPath: "filters.blur.inputRadius")
-            clearBlurFilterIfUnused(0)
-        }
+        imageView.layer?.setValue(blur, forKeyPath: "filters.blur.inputRadius")
         if pose != nil || !mediaHovered {
             let s = CGFloat(p.media_scale), b = mediaClip.bounds
             imageView.frame = NSRect(x: b.width * (1 - s) / 2, y: b.height * (1 - s) / 2,
