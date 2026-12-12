@@ -1,7 +1,9 @@
 //! Editors nobody can see: open and not minimized, but fully covered by
-//! other windows (or cloaked on another virtual desktop) for
-//! [`COVERED_RELEASE`]. They release their composition surfaces as if
-//! minimized; a forgotten 4K editor holds ~90 MB of GPU memory otherwise.
+//! other windows for [`COVERED_RELEASE`]. They release their composition
+//! surfaces as if minimized; a forgotten 4K editor holds ~90 MB of GPU memory
+//! otherwise. One on another virtual desktop keeps them: switching back
+//! uncloaks it with no message to redraw in first, so it would show
+//! see-through until the watch thread's redraw lands.
 //!
 //! Win32 reports no occlusion for ordinary windows, so [`seen`] computes it
 //! as Chromium's `NativeWindowOcclusionTrackerWin` does: the window's frame
@@ -85,8 +87,10 @@ thread_local! {
 enum Seen {
     /// Hidden or minimized: its own release path handles it.
     Hidden,
-    /// Behind other windows, or on another virtual desktop.
+    /// Behind other windows.
     Covered,
+    /// On another virtual desktop: kept as it is, released or not.
+    Cloaked,
     Visible,
 }
 
@@ -145,6 +149,7 @@ fn check(state: &mut State, editors: &[HWND], now: Instant) {
                 }
             }
             Seen::Covered => {}
+            Seen::Cloaked => state.covered.retain(|(h, _)| *h != key),
             Seen::Visible => {
                 state.covered.retain(|(h, _)| *h != key);
                 // A missed uncovering event: redraw now.
@@ -291,7 +296,7 @@ fn recheck(leaving: Option<RECT>) {
             return false;
         }
         // Hidden or minimized: its own restore path redraws it.
-        seen == Seen::Covered
+        matches!(seen, Seen::Covered | Seen::Cloaked)
     });
 }
 
@@ -306,7 +311,7 @@ fn seen(hwnd: HWND) -> Seen {
         }
     }
     if crate::capture::cloaked(hwnd) {
-        return Seen::Covered;
+        return Seen::Cloaked;
     }
     let Some(bounds) = frame(hwnd) else {
         return Seen::Visible;
