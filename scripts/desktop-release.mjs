@@ -149,7 +149,36 @@ function firstParent(commit) {
   }
 }
 
-function noteForCommit(commit, repository) {
+const PLATFORMS = ["macos", "windows", "linux"];
+const PLATFORM_LABELS = { macos: "macOS", windows: "Windows", linux: "Linux" };
+// Files under a native host reach only that host's app; shared code reaches all.
+const HOST_PLATFORMS = {
+  "apps/native/macos/": "macos",
+  "apps/native/windows/": "windows",
+  "apps/native/gtk/": "linux",
+};
+
+/** The platforms ("macos", "windows", "linux") whose apps the files reach. */
+export function platformsFor(paths) {
+  const platforms = new Set();
+  for (const path of paths) {
+    const host = Object.keys(HOST_PLATFORMS).find((root) => path.startsWith(root));
+    if (!host) return [...PLATFORMS];
+    platforms.add(HOST_PLATFORMS[host]);
+  }
+  return PLATFORMS.filter((platform) => platforms.has(platform));
+}
+
+/** A notes line; update_notice.rs shows a labelled line only on the platforms it names. */
+export function noteLine(text, platforms) {
+  if (platforms.length === PLATFORMS.length) return `* ${text}`;
+  const label = PLATFORMS.filter((platform) => platforms.includes(platform))
+    .map((platform) => PLATFORM_LABELS[platform])
+    .join(", ");
+  return `* **${label}:** ${text}`;
+}
+
+function noteForCommit(commit) {
   const { authorName, authorEmail, subject, body } = commitMessage(commit);
   if (
     /^dependabot(?:\[bot\])?$/iu.test(authorName) ||
@@ -158,54 +187,53 @@ function noteForCommit(commit, repository) {
   )
     return null;
 
+  // Apps show these lines, so they carry titles only: no commit or PR links.
   const squash = /^(.*?) \(#(\d+)\)$/u.exec(subject);
-  if (squash) {
-    const [, title, number] = squash;
-    return {
-      key: `pr-${number}`,
-      text: `* ${title} ([#${number}](https://github.com/${repository}/pull/${number}))`,
-    };
-  }
+  if (squash) return { key: `pr-${squash[2]}`, title: squash[1] };
 
   const merge = /^Merge pull request #(\d+)\b/u.exec(subject);
   if (merge) {
-    const number = merge[1];
     const title =
       body
         .split(/\r?\n/u)
         .find((line) => line.trim())
         ?.trim() ?? subject;
-    return {
-      key: `pr-${number}`,
-      text: `* ${title} ([#${number}](https://github.com/${repository}/pull/${number}))`,
-    };
+    return { key: `pr-${merge[1]}`, title };
   }
 
-  const short = commit.slice(0, 7);
-  return {
-    key: `commit-${commit}`,
-    text: `* ${subject} ([${short}](https://github.com/${repository}/commit/${commit}))`,
-  };
+  return { key: `commit-${commit}`, title: subject };
 }
 
-export function releaseNotes(commits, repository, fallbackCommit = "") {
-  const seen = new Set();
-  const notes = [];
-  for (const commit of commits) {
-    const note = noteForCommit(commit, repository);
+const SUBJECT_PLATFORMS = { macos: "macos", windows: "windows", gtk: "linux", linux: "linux" };
+
+/**
+ * A title and its platforms. A subject that opens with a platform its files
+ * reach ("macOS editor: …", "GTK: …") is for that platform alone; the label
+ * names it, so the title drops it.
+ */
+function notePlatforms(title, paths) {
+  const reached = platformsFor(paths);
+  const named = /^(macOS|Windows|GTK|Linux)(?::\s*|\s+)(\S.*)$/iu.exec(title);
+  const platform = named && SUBJECT_PLATFORMS[named[1].toLowerCase()];
+  if (!platform || !reached.includes(platform)) return { title, platforms: reached };
+  return { title: named[2][0].toUpperCase() + named[2].slice(1), platforms: [platform] };
+}
+
+/** Commit-title notes for `commits`, each `{ commit, paths }`. */
+export function releaseNotes(commits) {
+  const notes = new Map();
+  for (const { commit, paths } of commits) {
+    const note = noteForCommit(commit);
     if (!note) continue;
-    if (seen.has(note.key)) continue;
-    seen.add(note.key);
-    notes.push(note.text);
+    const seen = notes.get(note.key);
+    const { title, platforms } = notePlatforms(note.title, paths);
+    notes.set(note.key, {
+      title: seen?.title ?? title,
+      platforms: new Set([...(seen?.platforms ?? []), ...platforms]),
+    });
   }
-  if (notes.length === 0) {
-    if (!fallbackCommit) throw new Error("desktop release notes require a fallback commit");
-    const short = fallbackCommit.slice(0, 7);
-    notes.push(
-      `* Rebuilt desktop installers from commit [${short}](https://github.com/${repository}/commit/${fallbackCommit})`,
-    );
-  }
-  return `## What's Changed\n${notes.join("\n")}\n`;
+  const lines = [...notes.values()].map(({ title, platforms }) => noteLine(title, [...platforms]));
+  return `## What's Changed\n${lines.join("\n") || "No user-facing desktop changes in this release."}\n`;
 }
 
 /** Nearest published public Preview on main's history, never an unmarked native or draft tag. */
@@ -228,15 +256,18 @@ export function previousPreviewTag(head, releases) {
   }
 }
 
-export function releaseNotesBetween(before, after, repository) {
+export function releaseNotesBetween(before, after) {
   const range = refExists(before) ? `${before}..${after}` : after;
   const output = git(["rev-list", "--reverse", range]);
-  const qualifying = (output ? output.split(/\r?\n/u) : []).filter((commit) =>
-    releaseImpactBetween(firstParent(commit), commit).paths.some(
-      (path) => !isUnreleasedNativePath(path),
-    ),
-  );
-  return releaseNotes(qualifying, repository, after);
+  const qualifying = (output ? output.split(/\r?\n/u) : [])
+    .map((commit) => ({
+      commit,
+      paths: releaseImpactBetween(firstParent(commit), commit).paths.filter(
+        (path) => !isUnreleasedNativePath(path),
+      ),
+    }))
+    .filter(({ paths }) => paths.length > 0);
+  return releaseNotes(qualifying);
 }
 
 function appendOutput(entries) {
@@ -271,13 +302,11 @@ function main() {
   }
 
   if (command === "notes") {
-    const [after, repository, outputPath, before] = args;
-    if (!after || !repository || !outputPath || before === undefined) {
-      throw new Error(
-        "usage: desktop-release.mjs notes <after> <repository> <output-path> <previous-tag>",
-      );
+    const [after, outputPath, before] = args;
+    if (!after || !outputPath || before === undefined) {
+      throw new Error("usage: desktop-release.mjs notes <after> <output-path> <previous-tag>");
     }
-    writeFileSync(outputPath, releaseNotesBetween(before, after, repository));
+    writeFileSync(outputPath, releaseNotesBetween(before, after));
     process.stdout.write(
       `Generated desktop release notes since ${before || "repository start"}.\n`,
     );

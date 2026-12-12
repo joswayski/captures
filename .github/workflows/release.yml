@@ -346,7 +346,6 @@ jobs:
           generated_notes="$RUNNER_TEMP/generated-release-notes.md"
           node "$GITHUB_WORKSPACE/release-tools/scripts/desktop-release.mjs" notes \
             "$RELEASE_SHA" \
-            "$GITHUB_REPOSITORY" \
             "$generated_notes" \
             "$PREVIOUS_TAG"
           # Editorial failures preserve the deterministic notes above. The

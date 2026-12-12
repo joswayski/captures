@@ -267,7 +267,7 @@ test("the egui/wgpu workbench stays out of AI and fallback notes while native ho
   const original = process.cwd();
   try {
     process.chdir(f.cwd);
-    const deterministic = releaseNotesBetween(f.base, shipped, "joswayski/captures");
+    const deterministic = releaseNotesBetween(f.base, shipped);
     assert.doesNotMatch(deterministic, /Smoother background brushing/u);
     assert.match(deterministic, /Keep your capture handy/u);
   } finally {

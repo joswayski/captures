@@ -1,7 +1,7 @@
 import { execFileSync } from "node:child_process";
 import { readFileSync, writeFileSync } from "node:fs";
 import { pathToFileURL } from "node:url";
-import { isUnreleasedNativePath } from "./desktop-release.mjs";
+import { isUnreleasedNativePath, noteLine, platformsFor } from "./desktop-release.mjs";
 
 // Match Caper's current editorial voice and Gemini request configuration, without
 // its separate post-shipment feeds. Only validated prose replaces our fallback.
@@ -45,7 +45,9 @@ availability to fill space. Shared code alone does not prove every platform
 exposes a feature. Each app shows only the highlights for its own platform, so
 list in platforms exactly the platforms ("macos", "windows", "linux") whose
 users get the change: all three when everyone does, fewer when it is specific
-to some. Each commit's platforms says which apps its files can reach. The host
+to some. Keep a change that only some platforms get in its own highlight; never
+bundle it with a change others get, since a highlight shows on every platform
+it lists. Each commit's platforms says which apps its files can reach. The host
 labels platform-specific highlights, so don't name the platform in the title or
 body; still qualify X11 or Wayland when a Linux change is specific to one of
 them. Stubs, workbenches and test
@@ -54,18 +56,16 @@ AI capture features or new permissions from unrelated changes.
 Group related changes into at most five highlights total; zero is valid.
 Omit maintenance, dependencies, tests, documentation and implementation details.
 Never invent capabilities, benchmarks, guarantees or numeric performance claims.
+Never put %, ms or fps after a number or write "x faster" or "times faster",
+even for a real setting like a zoom level or frame rate: the host throws out
+the whole release when one appears. Say it in words instead, such as "zoom in
+up to eight times" or "record as smoothly as your display refreshes". Never
+mention commits, commit IDs, pull requests or version numbers.
 Plain text only: no HTML, Markdown or control characters. Supply title, body,
 platforms and full evidence commit SHAs only; the host assigns all release
 metadata.`;
 
 const PLATFORMS = ["macos", "windows", "linux"];
-const PLATFORM_LABELS = { macos: "macOS", windows: "Windows", linux: "Linux" };
-// Files under a native host reach only that host's app; shared code reaches all.
-const HOST_PLATFORMS = {
-  "apps/native/macos/": "macos",
-  "apps/native/windows/": "windows",
-  "apps/native/gtk/": "linux",
-};
 
 const SCHEMA = {
   type: "object",
@@ -128,16 +128,6 @@ function runtimePath(path) {
       path,
     )
   );
-}
-
-function platformsFor(paths) {
-  const platforms = new Set();
-  for (const path of paths) {
-    const host = Object.keys(HOST_PLATFORMS).find((root) => path.startsWith(root));
-    if (!host) return [...PLATFORMS];
-    platforms.add(HOST_PLATFORMS[host]);
-  }
-  return PLATFORMS.filter((platform) => platforms.has(platform));
 }
 
 function evidence(before, after, cwd) {
@@ -421,15 +411,9 @@ function render(result, source) {
     )
       throw new Error("unsupported highlight");
   }
-  // update_notice.rs shows a labelled highlight only on the platforms it names.
-  const lines = result.highlights.map(({ title, body, platforms }) => {
-    const label = PLATFORMS.filter((platform) => platforms.includes(platform))
-      .map((platform) => PLATFORM_LABELS[platform])
-      .join(", ");
-    return platforms.length === PLATFORMS.length
-      ? `* ${title} — ${body}`
-      : `* **${label}:** ${title} — ${body}`;
-  });
+  const lines = result.highlights.map(({ title, body, platforms }) =>
+    noteLine(`${title} — ${body}`, platforms),
+  );
   return `## What's Changed\n${lines.join("\n") || "No user-facing desktop changes in this release."}\n`;
 }
 

@@ -135,19 +135,13 @@ test("release notes omit skipped website commits from the next desktop update", 
 
   try {
     process.chdir(directory);
-    const fallback = releaseNotesBetween(base, webHead, "joswayski/captures");
-    assert.match(
-      fallback,
-      new RegExp(`Rebuilt desktop installers from commit \\[${webHead.slice(0, 7)}\\]`, "u"),
-    );
+    const fallback = releaseNotesBetween(base, webHead);
+    assert.equal(fallback, "## What's Changed\nNo user-facing desktop changes in this release.\n");
 
-    const notes = releaseNotesBetween(base, dependencyHead, "joswayski/captures");
+    const notes = releaseNotesBetween(base, dependencyHead);
     assert.doesNotMatch(notes, /hosted API/u);
-    assert.match(
-      notes,
-      /Fix desktop capture \(\[#11\]\(https:\/\/github\.com\/joswayski\/captures\/pull\/11\)\)/u,
-    );
-    assert.doesNotMatch(notes, /Bump vitest|#12/u);
+    // Apps show these lines: Linux-only files get a Linux label and no links.
+    assert.equal(notes, "## What's Changed\n* **Linux:** Fix desktop capture\n");
 
     rmSync(join(directory, "apps/native/gtk/src/app.rs"));
     runGit("add", "apps/native/gtk/src/app.rs");
@@ -157,6 +151,20 @@ test("release notes omit skipped website commits from the next desktop update", 
       shouldRelease: true,
       paths: ["apps/native/gtk/src/app.rs"],
     });
+
+    // Shared code reaches every app, but a subject that names one platform
+    // keeps the line to it; a subject naming an unreached platform does not.
+    mkdirSync(join(directory, "crates/core/src"), { recursive: true });
+    writeFileSync(join(directory, "crates/core/src/lib.rs"), "pub fn zoom() {}\n");
+    runGit("add", "crates/core/src/lib.rs");
+    runGit("commit", "-m", "macOS editor: zoom the preview");
+    writeFileSync(join(directory, "apps/native/gtk/src/app.rs"), "export const App = 'back';\n");
+    runGit("add", "apps/native/gtk/src/app.rs");
+    runGit("commit", "-m", "Windows: fix a typo in the Linux app");
+    assert.equal(
+      releaseNotesBetween(deletedHead, runGit("rev-parse", "HEAD")),
+      "## What's Changed\n* **macOS:** Editor: zoom the preview\n* **Linux:** Windows: fix a typo in the Linux app\n",
+    );
   } finally {
     process.chdir(originalDirectory);
   }
@@ -287,12 +295,8 @@ test("batches unpublished desktop changes, fixes, and notes across docs-only pus
       true,
       "bootstrap includes older desktop files",
     );
-    const notes = releaseNotesBetween(
-      previousPreviewTag(batch, releases),
-      batch,
-      "joswayski/captures",
-    );
-    assert.match(notes, /Change 2/u);
+    const notes = releaseNotesBetween(previousPreviewTag(batch, releases), batch);
+    assert.match(notes, /^\* Change 2$/mu);
     assert.match(notes, /Fix 3/u);
     assert.doesNotMatch(notes, /Change 1|Docs 4/u);
 
@@ -303,11 +307,7 @@ test("batches unpublished desktop changes, fixes, and notes across docs-only pus
     releases.push(published("v2026.10.18.2"));
     assert.equal(previousPreviewTag(batch, releases), "v2026.10.18.2");
     assert.equal(releaseImpactBetween("v2026.10.18.2", batch).shouldRelease, false);
-    const nextNotes = releaseNotesBetween(
-      previousPreviewTag(next, releases),
-      next,
-      "joswayski/captures",
-    );
+    const nextNotes = releaseNotesBetween(previousPreviewTag(next, releases), next);
     assert.match(nextNotes, /Change 5/u);
     assert.doesNotMatch(nextNotes, /Change 2|Fix 3/u);
     // Historical builds must not use a later published version as their base.

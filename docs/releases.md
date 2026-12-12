@@ -439,7 +439,9 @@ these checks cannot prove every sentence is accurate. Review generated prose
 when inspecting a release.
 
 Missing credentials/baseline, provider errors, oversized metadata, or rejected
-output retain the original commit-based notes. A successful empty result stays
+output retain the original commit-based notes: commit and pull request titles
+without links, labelled with a platform when the commit's files, or a platform
+opening its subject, reach only some apps. A successful empty result stays
 quiet instead of restoring technical commit bullets. Generation happens once
 per draft preparation, so all installers in that build share the same notes;
 a fresh release-workflow run may generate different wording. Existing published
