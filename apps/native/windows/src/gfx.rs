@@ -500,9 +500,18 @@ fn set_alive(g: Option<&Gfx>) {
     RENDERER_ALIVE.store(g.is_some(), Ordering::Release);
 }
 
+/// Building the hardware renderer failed. Each [`prewarm`] (a cold overlay
+/// or the tray) retries once, instead of every overlay tick or never again.
+static HARDWARE_FAILED: AtomicBool = AtomicBool::new(false);
+
+pub fn hardware_failed() -> bool {
+    HARDWARE_FAILED.load(Ordering::Acquire)
+}
+
 /// A capture or a window is about to need the shared device: start creating
 /// it on a worker so its ~115 ms overlaps the work before the first frame.
 pub fn prewarm() {
+    HARDWARE_FAILED.store(false, Ordering::Release);
     if RENDERER_ALIVE.load(Ordering::Acquire) {
         return;
     }
@@ -753,7 +762,6 @@ impl Gfx {
     /// the device [`prewarm`] is creating is ready; `None` until then. WARP
     /// drew a 4K selection drag on the CPU at ~30 times the hardware cost.
     pub fn hardware_ready(tokens: &Tokens) -> Option<Self> {
-        static HARDWARE_FAILED: AtomicBool = AtomicBool::new(false);
         if HARDWARE_FAILED.load(Ordering::Acquire) {
             return None;
         }

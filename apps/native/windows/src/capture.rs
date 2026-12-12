@@ -4053,6 +4053,12 @@ impl Overlay {
             return;
         }
         let Some(g) = Gfx::hardware_ready(t) else {
+            // This overlay stays on WARP; the next capture retries.
+            if crate::gfx::hardware_failed() {
+                unsafe {
+                    let _ = KillTimer(Some(self.hwnd), HARDWARE_TIMER);
+                }
+            }
             return;
         };
         let parts = (|| -> Result<_> {
