@@ -570,7 +570,9 @@ impl Host {
         else {
             return;
         };
-        if let Some(previous) = self.recording_ready.borrow_mut().take() {
+        // Release the borrow first: the window's close-request handler takes it.
+        let previous = self.recording_ready.borrow_mut().take();
+        if let Some(previous) = previous {
             previous.close();
         }
         let window = notices::recording_ready(
@@ -596,7 +598,9 @@ impl Host {
 
     /// Shipping's launch notice for `visible_for`; a later one replaces it.
     fn show_startup_notice(self: &Rc<Self>, visible_for: Duration) -> gtk::ApplicationWindow {
-        if let Some(previous) = self.startup_notice.borrow_mut().take() {
+        // Release the borrow first: the window's close-request handler takes it.
+        let previous = self.startup_notice.borrow_mut().take();
+        if let Some(previous) = previous {
             previous.close();
         }
         let settings = captures_settings::load(&self.settings_file).unwrap_or_default();

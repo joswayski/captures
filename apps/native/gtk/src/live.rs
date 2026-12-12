@@ -176,10 +176,14 @@ pub struct Update {
 /// Stop accepting forwarded launches and release the profile.
 pub fn stop(host: &Host) {
     host.stopping.set(true);
-    if let Some(window) = host.recording_ready.borrow_mut().take() {
+    // Release each borrow before `close`: the windows' close-request
+    // handlers borrow the same slots.
+    let recording_ready = host.recording_ready.borrow_mut().take();
+    if let Some(window) = recording_ready {
         window.close();
     }
-    if let Some(window) = host.startup_notice.borrow_mut().take() {
+    let startup_notice = host.startup_notice.borrow_mut().take();
+    if let Some(window) = startup_notice {
         window.close();
     }
     // `GApplication::quit` destroys windows without `close-request`, which is
