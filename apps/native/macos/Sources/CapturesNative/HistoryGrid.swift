@@ -1043,10 +1043,15 @@ final class HistoryGridView: NSView {
 
     /// Update one card's decoded thumbnail in place without rebuilding the grid.
     func setThumbnail(_ image: NSImage, for id: String) {
-        if let row = row(for: id) {
-            items[row].image = image
+        guard let row = row(for: id) else {
+            cards[id]?.thumbnail.image = image
+            return
         }
-        cards[id]?.thumbnail.image = image
+        items[row].image = image
+        // A card configured before its thumbnail decoded cannot be dragged
+        // yet; reselecting the selected card would not reconfigure it.
+        cards[id]?.configure(items[row], selected: row == selectedRow, enabled: enabled,
+                             copy: HistoryCopy.current)
     }
 
     /// Release an evicted off-screen thumbnail from the grid's backing items.
