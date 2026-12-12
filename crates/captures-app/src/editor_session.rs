@@ -730,8 +730,7 @@ impl Drop for EditorSession {
         self.assets.clear();
         self.layer_clipboard = None;
         crate::editor_render::prune_oriented_asset_cache();
-        // Release the PNG an estimate kept for an autosave that never ran.
-        crate::editor_export::take_lossless_png(&self.frame.pixels);
+        crate::editor_export::release_encodes();
     }
 }
 
@@ -1789,7 +1788,10 @@ impl EditorSession {
     /// any files; hosts own file publication and clipboard operations.
     pub fn encode_export(&self, options: ExportOptions) -> Result<Vec<u8>, String> {
         self.require_finished_text_input()?;
-        captures_image::encode_export(&self.frame.pixels, options)
+        match crate::editor_export::encoded_export(&self.frame.pixels, options) {
+            Some(bytes) => Ok(bytes),
+            None => captures_image::encode_export(&self.frame.pixels, options),
+        }
     }
 
     /// Import one decoded image as a single undoable edit. Asset ownership,

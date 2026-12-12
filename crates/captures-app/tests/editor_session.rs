@@ -5858,6 +5858,80 @@ fn autosaved_render_is_the_current_frame_whichever_frame_the_host_estimated() {
 }
 
 #[test]
+fn save_and_copy_write_a_fresh_encode_whichever_frame_and_options_were_estimated() {
+    use captures_app::{
+        compression_compare::encode_after_and_estimate,
+        editor_export::{SavePlan, estimate_export_arc, publish},
+    };
+    use captures_image::{ExportFormat, ExportOptions, ExportQuality, ExportSize, PngOptions};
+    let (data, id, _) = setup();
+    let mut editor = open(data.path(), &id).unwrap();
+    let compress = ExportOptions {
+        format: ExportFormat::Png,
+        quality: ExportQuality::Compress,
+        quality_value: 85,
+        max_size_bytes: None,
+        png: PngOptions::default(),
+        size: ExportSize::Original,
+    };
+    let jpeg = ExportOptions {
+        format: ExportFormat::Jpeg,
+        ..compress
+    };
+    let half = ExportOptions {
+        size: ExportSize::Percent { percent: 50 },
+        ..compress
+    };
+    let fresh = |editor: &EditorSession, options| {
+        captures_image::encode_export(&editor.pixels(), options).unwrap()
+    };
+    let save = |editor: &EditorSession, name: &str, options| {
+        let path = data.path().join(name);
+        publish(
+            &data.path().join("history"),
+            &editor.pixels(),
+            &SavePlan::NewFile { path: path.clone() },
+            options,
+            CaptureMode::Region,
+        )
+        .unwrap();
+        fs::read(path).unwrap()
+    };
+
+    // An estimate of the frame before the last edit.
+    estimate_export_arc(&editor.pixels(), compress, None).unwrap();
+    editor.execute(crop()).unwrap();
+    assert_eq!(
+        editor.encode_export(compress).unwrap(),
+        fresh(&editor, compress)
+    );
+    assert_eq!(save(&editor, "a.png", compress), fresh(&editor, compress));
+
+    // An estimate of this frame with other options.
+    estimate_export_arc(&editor.pixels(), compress, None).unwrap();
+    assert_eq!(editor.encode_export(jpeg).unwrap(), fresh(&editor, jpeg));
+    assert_eq!(save(&editor, "b.jpg", jpeg), fresh(&editor, jpeg));
+
+    // Estimates of this frame with these options, plain or compared, and
+    // at another output size.
+    let estimate = estimate_export_arc(&editor.pixels(), compress, None).unwrap();
+    assert_eq!(
+        editor.encode_export(compress).unwrap(),
+        fresh(&editor, compress)
+    );
+    let saved = save(&editor, "c.png", compress);
+    assert_eq!(saved, fresh(&editor, compress));
+    assert_eq!(estimate.bytes, saved.len() as u64);
+    let (_, estimate) = encode_after_and_estimate(&editor.pixels(), jpeg).unwrap();
+    assert_eq!(editor.encode_export(jpeg).unwrap(), fresh(&editor, jpeg));
+    assert_eq!(estimate.bytes, fresh(&editor, jpeg).len() as u64);
+    let estimate = estimate_export_arc(&editor.pixels(), half, None).unwrap();
+    let saved = save(&editor, "d.png", half);
+    assert_eq!(saved, fresh(&editor, half));
+    assert_eq!(estimate.bytes, saved.len() as u64);
+}
+
+#[test]
 fn autosave_writes_only_new_images_and_drops_a_draft_back_at_the_capture() {
     let (data, id, original) = setup();
     let folder = data.path().join("drafts").join(&id);

@@ -6,8 +6,8 @@ use image::RgbaImage;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    PNG_MAXIMUM_COLOR_STEPS, composite_onto_white, encode_jpeg, encode_png_export, encode_webp,
-    png::{PngQuantizeCache, encode_png_quantized_shared},
+    PNG_MAXIMUM_COLOR_STEPS, composite_onto_white, encode_jpeg, encode_webp,
+    png::{PngQuantizeCache, encode_png_export_with, encode_png_quantized_shared},
     png_palette_colors_for_quality,
 };
 
@@ -327,10 +327,33 @@ fn resize_premultiplied_lanczos3(image: &RgbaImage, dst_w: u32, dst_h: u32) -> R
 }
 
 pub fn encode_export(image: &RgbaImage, options: ExportOptions) -> Result<Vec<u8>, String> {
+    encode_export_with(image, options, None)
+}
+
+/// [`encode_export`] for an image whose Preserve PNG the caller already has:
+/// `lossless` must be `captures_history::encode_png(image)`. PNG exports at
+/// the image's own size use it instead of encoding it again (Preserve, the
+/// check that Compress is never larger, Maximum's first try), so the bytes
+/// are the same as [`encode_export`]'s.
+pub fn encode_export_with_lossless_png(
+    image: &RgbaImage,
+    options: ExportOptions,
+    lossless: &[u8],
+) -> Result<Vec<u8>, String> {
+    encode_export_with(image, options, Some(lossless))
+}
+
+fn encode_export_with(
+    image: &RgbaImage,
+    options: ExportOptions,
+    lossless: Option<&[u8]>,
+) -> Result<Vec<u8>, String> {
     let resized = resize_for_export(image, options.size)?;
+    // `lossless` encodes the image at its own size only.
+    let lossless = lossless.filter(|_| matches!(resized, Cow::Borrowed(_)));
     let image = resized.as_ref();
     let Some(maximum) = options.max_size_bytes else {
-        return encode_without_limit(image, options);
+        return encode_without_limit(image, options, lossless);
     };
 
     let quality_ceiling = match options.quality {
@@ -383,6 +406,7 @@ pub fn encode_export(image: &RgbaImage, options: ExportOptions) -> Result<Vec<u8
             png: PngOptions::default(),
             ..options
         },
+        lossless,
     )?;
     if encoded_len(&preserve) <= maximum {
         return Ok(preserve);
@@ -500,7 +524,11 @@ pub fn encode_export(image: &RgbaImage, options: ExportOptions) -> Result<Vec<u8
     }
 }
 
-fn encode_without_limit(image: &RgbaImage, options: ExportOptions) -> Result<Vec<u8>, String> {
+fn encode_without_limit(
+    image: &RgbaImage,
+    options: ExportOptions,
+    lossless: Option<&[u8]>,
+) -> Result<Vec<u8>, String> {
     match options.format {
         ExportFormat::Png => {
             let max_colors = match options.quality {
@@ -518,10 +546,12 @@ fn encode_without_limit(image: &RgbaImage, options: ExportOptions) -> Result<Vec
                         .unwrap_or(64),
                 ),
             };
-            encode_png_export(
+            encode_png_export_with(
                 image,
                 !matches!(options.quality, ExportQuality::Preserve),
                 max_colors,
+                true,
+                lossless,
             )
         }
         ExportFormat::Jpeg => {
@@ -835,6 +865,63 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn a_known_lossless_png_changes_no_png_export_byte() {
+        // Rows of one color deflate smaller as RGBA than as a dithered
+        // palette; hashed noise is the opposite.
+        let gradient = RgbaImage::from_fn(64, 256, |_, y| Rgba([y as u8, 0, 90, 255]));
+        let noise = RgbaImage::from_fn(96, 64, |x, y| {
+            let hash = (x * 7_919 + y * 104_729) ^ (x * y * 31);
+            Rgba([hash as u8, (hash >> 3) as u8, (hash >> 7) as u8, 255])
+        });
+        let png = |quality, quality_value, max_size_bytes, size| ExportOptions {
+            format: ExportFormat::Png,
+            quality,
+            quality_value,
+            max_size_bytes,
+            png: PngOptions::default(),
+            size,
+        };
+        let mut compress_kept_lossless = Vec::new();
+        for image in [gradient, noise] {
+            let lossless = captures_history::encode_png(&image).unwrap();
+            let half = Some(lossless.len() as u64 / 2);
+            let original = ExportSize::Original;
+            let cases = [
+                png(ExportQuality::Preserve, 100, None, original),
+                png(ExportQuality::Compress, 55, None, original),
+                png(ExportQuality::Compress, 85, None, original),
+                // Highest packs losslessly without a palette, not as Preserve.
+                png(ExportQuality::Compress, 98, None, original),
+                png(ExportQuality::Maximum, 100, Some(u64::MAX), original),
+                png(ExportQuality::Maximum, 100, half, original),
+                png(ExportQuality::Maximum, 100, Some(1), original),
+                // `lossless` is the full-size image's, never a resized one's.
+                png(
+                    ExportQuality::Preserve,
+                    100,
+                    None,
+                    ExportSize::Percent { percent: 50 },
+                ),
+                png(
+                    ExportQuality::Compress,
+                    85,
+                    None,
+                    ExportSize::Percent { percent: 50 },
+                ),
+            ];
+            for options in cases {
+                let expected = encode_export(&image, options);
+                let actual = encode_export_with_lossless_png(&image, options, &lossless);
+                assert_eq!(actual, expected, "{options:?}");
+            }
+            let compressed = encode_export(&image, cases[2]).unwrap();
+            compress_kept_lossless.push(compressed == lossless);
+        }
+        // Both sides of Compress's never-larger check ran above.
+        assert_eq!(compress_kept_lossless, [true, false]);
     }
 
     #[test]

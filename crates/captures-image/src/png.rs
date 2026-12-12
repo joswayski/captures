@@ -51,30 +51,50 @@ pub fn encode_png_export_dithered(
     max_colors: Option<u16>,
     dither: bool,
 ) -> Result<Vec<u8>, String> {
+    encode_png_export_with(image, compact, max_colors, dither, None)
+}
+
+/// [`encode_png_export_dithered`], given `image`'s Preserve PNG when the
+/// caller already has it (`captures_history::encode_png`, the same encode).
+pub(crate) fn encode_png_export_with(
+    image: &RgbaImage,
+    compact: bool,
+    max_colors: Option<u16>,
+    dither: bool,
+    lossless: Option<&[u8]>,
+) -> Result<Vec<u8>, String> {
     if let Some(colors) = max_colors.filter(|count| *count > 0) {
         // Quantization is not guaranteed to shrink already-efficient images
         // (flat UI screenshots often deflate better as full RGBA than as a
         // dithered palette). Never let Compress produce a bigger file than the
-        // Preserve encode of the same pixels. Run both encodes concurrently.
-        let (quantized, lossless) = std::thread::scope(|scope| {
-            let lossless_handle = scope.spawn(|| encode_png_with_filter(image, FilterType::Sub));
-            let quantized =
-                encode_png_quantized(image, colors, dither, &mut PngQuantizeCache::new(&[]));
-            let lossless = lossless_handle
-                .join()
-                .unwrap_or_else(|_| Err("lossless PNG comparison panicked".to_owned()));
-            (quantized, lossless)
-        });
+        // Preserve encode of the same pixels, encoding it alongside unless the
+        // caller has it.
+        let quantize =
+            || encode_png_quantized(image, colors, dither, &mut PngQuantizeCache::new(&[]));
+        let (quantized, lossless) = match lossless {
+            Some(lossless) => (quantize(), Ok(std::borrow::Cow::Borrowed(lossless))),
+            None => std::thread::scope(|scope| {
+                let lossless_handle =
+                    scope.spawn(|| encode_png_with_filter(image, FilterType::Sub));
+                let quantized = quantize();
+                let lossless = lossless_handle
+                    .join()
+                    .unwrap_or_else(|_| Err("lossless PNG comparison panicked".to_owned()));
+                (quantized, lossless.map(std::borrow::Cow::Owned))
+            }),
+        };
         let quantized = quantized?;
         let lossless = lossless?;
         return Ok(if lossless.len() < quantized.len() {
-            lossless
+            lossless.into_owned()
         } else {
             quantized
         });
     }
     if compact {
         encode_png_with_quality(image, CompressionType::Best, FilterType::Adaptive)
+    } else if let Some(lossless) = lossless {
+        Ok(lossless.to_vec())
     } else {
         encode_png_with_filter(image, FilterType::Sub)
     }

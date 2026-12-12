@@ -354,6 +354,52 @@ pub(crate) fn take_lossless_png(image: &std::sync::Arc<RgbaImage>) -> Option<Vec
         .map(|(_, png)| png)
 }
 
+/// The export an estimate last encoded, which Save and Copy of the same frame
+/// with the same options write instead of encoding it again (see
+/// [`encoded_export`]). It also holds only a `Weak` to the frame.
+type EncodedExport = (std::sync::Weak<RgbaImage>, ExportOptions, Vec<u8>);
+
+static LAST_EXPORT: std::sync::Mutex<Option<EncodedExport>> = std::sync::Mutex::new(None);
+
+pub(crate) fn store_export(
+    image: &std::sync::Arc<RgbaImage>,
+    options: ExportOptions,
+    bytes: Vec<u8>,
+) {
+    *LAST_EXPORT
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) =
+        Some((std::sync::Arc::downgrade(image), options, bytes));
+}
+
+/// The bytes `captures_image::encode_export(image, options)` returns, when an
+/// estimate of this very frame already encoded them. While the slot's `Weak`
+/// upgrades, no other image can share the frame's address and its pixels
+/// cannot change, so matching the address matches the pixels.
+pub(crate) fn encoded_export(image: &RgbaImage, options: ExportOptions) -> Option<Vec<u8>> {
+    let slot = LAST_EXPORT
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let (weak, encoded_options, bytes) = slot.as_ref()?;
+    (*encoded_options == options
+        && weak
+            .upgrade()
+            .is_some_and(|frame| std::ptr::eq(&*frame, image)))
+    .then(|| bytes.clone())
+}
+
+/// Drop the encodes kept for Save, Copy and the autosave, as an editor closes.
+pub(crate) fn release_encodes() {
+    LAST_LOSSLESS_PNG
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take();
+    LAST_EXPORT
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take();
+}
+
 /// Encode exactly as Save would, without I/O. Preserve compares with the
 /// original file; compression modes compare with the lossless flattened image.
 pub fn estimate_export(
@@ -361,69 +407,12 @@ pub fn estimate_export(
     options: ExportOptions,
     original_bytes: Option<u64>,
 ) -> Result<ExportEstimate, String> {
-    estimate_export_with_baseline(image, options, original_bytes, None)
-        .map(|(estimate, _)| estimate)
-}
-
-/// Like [`estimate_export`], reusing the lossless PNG across repeated option
-/// changes for the same immutable rendered frame and with the draft autosave.
-pub fn estimate_export_arc(
-    image: &std::sync::Arc<RgbaImage>,
-    options: ExportOptions,
-    original_bytes: Option<u64>,
-) -> Result<ExportEstimate, String> {
-    let cached = cached_lossless_png_bytes(image);
-    // Preserve PNG at full size is exactly `captures_history::encode_png`.
-    if options.format == ExportFormat::Png
-        && options.quality == ExportQuality::Preserve
-        && options.max_size_bytes.is_none()
-        && options.size.dimensions(image.width(), image.height()).ok() == Some(image.dimensions())
-    {
-        let bytes = match cached {
-            Some(bytes) => bytes,
-            None => {
-                let png = captures_history::encode_png(image).map_err(|error| error.to_string())?;
-                let bytes = png.len() as u64;
-                store_lossless_png(image, png);
-                bytes
-            }
-        };
-        return Ok(ExportEstimate {
-            bytes,
-            baseline_bytes: original_bytes.filter(|bytes| *bytes > 0),
-        });
-    }
-    let cached = cached.filter(|_| options.quality != ExportQuality::Preserve);
-    let (estimate, baseline) =
-        estimate_export_with_baseline(image, options, original_bytes, cached)?;
-    if let Some(png) = baseline {
-        store_lossless_png(image, png);
-    }
-    Ok(estimate)
-}
-
-/// The estimate, plus the lossless baseline PNG when this call encoded it.
-fn estimate_export_with_baseline(
-    image: &RgbaImage,
-    options: ExportOptions,
-    original_bytes: Option<u64>,
-    known_baseline: Option<u64>,
-) -> Result<(ExportEstimate, Option<Vec<u8>>), String> {
     validate_options(options, image.width(), image.height())?;
     if options.quality == ExportQuality::Preserve {
-        let estimate = ExportEstimate {
+        return Ok(ExportEstimate {
             bytes: captures_image::encode_export(image, options)?.len() as u64,
             baseline_bytes: original_bytes.filter(|bytes| *bytes > 0),
-        };
-        return Ok((estimate, None));
-    }
-    if let Some(baseline_bytes) = known_baseline {
-        let bytes = captures_image::encode_export(image, options)?.len() as u64;
-        let estimate = ExportEstimate {
-            bytes,
-            baseline_bytes: Some(baseline_bytes),
-        };
-        return Ok((estimate, None));
+        });
     }
     // Hosts re-estimate on every options change; encode the lossless
     // baseline alongside the export, as Save encodes its PNG and thumbnail.
@@ -437,12 +426,94 @@ fn estimate_export_with_baseline(
         )
     });
     let bytes = bytes?.len() as u64;
-    let baseline = baseline.map_err(|error| error.to_string())?;
-    let estimate = ExportEstimate {
+    let baseline_bytes = Some(baseline.map_err(|error| error.to_string())?.len() as u64);
+    Ok(ExportEstimate {
         bytes,
-        baseline_bytes: Some(baseline.len() as u64),
+        baseline_bytes,
+    })
+}
+
+/// Like [`estimate_export`] for a rendered frame, sharing its encodes: the
+/// lossless PNG across option changes and with the draft autosave, and the
+/// export with Save and Copy.
+pub fn estimate_export_arc(
+    image: &std::sync::Arc<RgbaImage>,
+    options: ExportOptions,
+    original_bytes: Option<u64>,
+) -> Result<ExportEstimate, String> {
+    validate_options(options, image.width(), image.height())?;
+    if options.quality != ExportQuality::Preserve {
+        let (bytes, baseline) = encode_with_baseline(image, options)?;
+        let estimate = ExportEstimate {
+            bytes: bytes.len() as u64,
+            baseline_bytes: Some(baseline),
+        };
+        store_export(image, options, bytes);
+        return Ok(estimate);
+    }
+    // Preserve PNG at full size is exactly `captures_history::encode_png`.
+    let bytes = if options.format == ExportFormat::Png
+        && options.max_size_bytes.is_none()
+        && at_full_size(image, options)
+    {
+        match cached_lossless_png_bytes(image) {
+            Some(bytes) => bytes,
+            None => {
+                let png = captures_history::encode_png(image).map_err(|error| error.to_string())?;
+                let bytes = png.len() as u64;
+                store_lossless_png(image, png);
+                bytes
+            }
+        }
+    } else {
+        let bytes = captures_image::encode_export(image, options)?;
+        let len = bytes.len() as u64;
+        store_export(image, options, bytes);
+        len
     };
-    Ok((estimate, Some(baseline)))
+    Ok(ExportEstimate {
+        bytes,
+        baseline_bytes: original_bytes.filter(|bytes| *bytes > 0),
+    })
+}
+
+fn at_full_size(image: &RgbaImage, options: ExportOptions) -> bool {
+    options.size.dimensions(image.width(), image.height()).ok() == Some(image.dimensions())
+}
+
+/// Encode `image` as Save would, with the size of the lossless PNG that
+/// compression modes compare with. That PNG is encoded once per frame: PNG
+/// exports at full size compare with it, and the draft autosave writes it.
+pub(crate) fn encode_with_baseline(
+    image: &std::sync::Arc<RgbaImage>,
+    options: ExportOptions,
+) -> Result<(Vec<u8>, u64), String> {
+    validate_options(options, image.width(), image.height())?;
+    if let Some(baseline) = cached_lossless_png_bytes(image) {
+        return Ok((captures_image::encode_export(image, options)?, baseline));
+    }
+    if options.format == ExportFormat::Png && at_full_size(image, options) {
+        let lossless = captures_history::encode_png(image).map_err(|error| error.to_string())?;
+        let bytes = captures_image::encode_export_with_lossless_png(image, options, &lossless)?;
+        let baseline = lossless.len() as u64;
+        store_lossless_png(image, lossless);
+        return Ok((bytes, baseline));
+    }
+    // Other exports never use the lossless PNG; encode it alongside.
+    let (bytes, lossless) = std::thread::scope(|scope| {
+        let lossless = scope.spawn(|| captures_history::encode_png(image));
+        (
+            captures_image::encode_export(image, options),
+            lossless
+                .join()
+                .unwrap_or_else(|panic| std::panic::resume_unwind(panic)),
+        )
+    });
+    let bytes = bytes?;
+    let lossless = lossless.map_err(|error| error.to_string())?;
+    let baseline = lossless.len() as u64;
+    store_lossless_png(image, lossless);
+    Ok((bytes, baseline))
 }
 
 /// The History entry's recorded file size, used as the Preserve baseline.

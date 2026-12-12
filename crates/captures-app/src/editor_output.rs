@@ -95,6 +95,15 @@ fn encode_outputs(image: &RgbaImage, options: ExportOptions) -> Result<Encoded, 
             preview_png,
         });
     }
+    // The export estimate of this frame usually encoded the export already.
+    if let Some(output) = crate::editor_export::encoded_export(image, options) {
+        let (history_png, preview_png) = captures_history::encode_png_and_thumbnail(image)?;
+        return Ok(Encoded {
+            output: Some(output),
+            history_png,
+            preview_png,
+        });
+    }
     std::thread::scope(|scope| {
         let output = scope.spawn(|| captures_image::encode_export(image, options));
         let history = captures_history::encode_png_and_thumbnail(image);

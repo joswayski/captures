@@ -167,43 +167,23 @@ pub fn encode_after(image: &RgbaImage, options: ExportOptions) -> Result<(RgbaIm
     Ok((decoded, bytes.len() as u64))
 }
 
-/// [`encode_after`] together with its lossless PNG baseline, reusing the cached
-/// baseline across repeated option tweaks on the same rendered frame and
-/// encoding it in parallel on a cache miss.
+/// [`encode_after`] together with its lossless PNG baseline, sharing the
+/// frame's encodes as `editor_export::estimate_export_arc` does.
 pub fn encode_after_and_estimate(
     image: &std::sync::Arc<RgbaImage>,
     options: ExportOptions,
 ) -> Result<(RgbaImage, editor_export::ExportEstimate), String> {
-    if let Some(baseline) = editor_export::cached_lossless_png_bytes(image) {
-        let (after, bytes) = encode_after(image, options)?;
-        return Ok((
-            after,
-            editor_export::ExportEstimate {
-                bytes,
-                baseline_bytes: Some(baseline),
-            },
-        ));
-    }
-    let (after, baseline) = std::thread::scope(|scope| {
-        let baseline = scope.spawn(|| captures_history::encode_png(image));
-        (
-            encode_after(image, options),
-            baseline
-                .join()
-                .unwrap_or_else(|panic| std::panic::resume_unwind(panic)),
-        )
-    });
-    let (after, bytes) = after?;
-    let baseline = baseline.map_err(|error| error.to_string())?;
-    let baseline_bytes = baseline.len() as u64;
-    editor_export::store_lossless_png(image, baseline);
-    Ok((
-        after,
-        editor_export::ExportEstimate {
-            bytes,
-            baseline_bytes: Some(baseline_bytes),
-        },
-    ))
+    let (bytes, baseline) = editor_export::encode_with_baseline(image, options)?;
+    let after = image::load_from_memory(&bytes)
+        .map_err(|error| error.to_string())?
+        .into_rgba8();
+    let estimate = editor_export::ExportEstimate {
+        bytes: bytes.len() as u64,
+        baseline_bytes: Some(baseline),
+    };
+    // Save and Copy of this frame write these bytes.
+    editor_export::store_export(image, options, bytes);
+    Ok((after, estimate))
 }
 
 /// Everything a host needs to draw the comparison over one frame.

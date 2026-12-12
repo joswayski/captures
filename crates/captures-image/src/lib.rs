@@ -9,7 +9,7 @@ pub mod text;
 pub use encoding::{composite_onto_white, encode_jpeg, encode_webp};
 pub use export::{
     ExportFormat, ExportOptions, ExportQuality, ExportSize, PngOptions, encode_export,
-    resize_for_export,
+    encode_export_with_lossless_png, resize_for_export,
 };
 pub use png::{
     PNG_MAXIMUM_COLOR_STEPS, encode_png_export, encode_png_export_dithered,
