@@ -35,6 +35,27 @@ pub const TIMELINE_RULER_HEIGHT: f32 = 18.;
 pub const TIMELINE_PAN_BAR_HEIGHT: f32 = 14.;
 /// Debounce before decoding a zoomed filmstrip sprite after zoom/pan settles.
 pub const TIMELINE_ZOOM_STRIP_DEBOUNCE_MS: u64 = 150;
+/// Largest recording preview zoom, as a multiple of source pixels (the
+/// screenshot editor's 800%).
+pub const PREVIEW_ZOOM_MAX: f64 = 8.;
+
+/// The recording preview zoom after a Ctrl/Cmd+wheel or pinch `factor`, as a
+/// multiple of source pixels; `None` is Fit, which shows the frame at `fit`.
+/// Zooming out returns to Fit, zooming in stops at 800% (or Fit when that is
+/// larger), and a step that crosses 100% stops there. Invalid input keeps `zoom`.
+pub fn preview_zoom(zoom: Option<f64>, fit: f64, factor: f64) -> Option<f64> {
+    if !(fit.is_finite() && fit > 0. && factor.is_finite() && factor > 0.) {
+        return zoom;
+    }
+    let current = zoom.unwrap_or(fit);
+    let next = (current * factor).min(PREVIEW_ZOOM_MAX.max(fit));
+    let next = if (current - 1.) * (next - 1.) < 0. {
+        1.
+    } else {
+        (next * 1000.).round() / 1000.
+    };
+    (next > fit * 1.001).then_some(next)
+}
 
 /// Shipping `recordingInitialOutputFormat`: GIF sources stay GIF; an explicit
 /// GIF/WebM preference applies to videos, while MP4 preserves the source format.
@@ -624,6 +645,30 @@ pub fn menus(gif: bool, base_width: u32, base_height: u32) -> Menus {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn preview_zoom_steps_between_fit_and_800_percent_and_stops_at_100() {
+        assert_eq!(preview_zoom(None, 0.4, 1.25), Some(0.5));
+        assert_eq!(preview_zoom(Some(0.9), 0.4, 1.25), Some(1.));
+        assert_eq!(preview_zoom(Some(1.), 0.4, 1.25), Some(1.25));
+        assert_eq!(preview_zoom(Some(1.25), 0.4, 0.5), Some(1.));
+        assert_eq!(preview_zoom(Some(1.), 0.4, 0.6), Some(0.6));
+        assert_eq!(preview_zoom(Some(0.5), 0.4, 0.5), None);
+        assert_eq!(preview_zoom(Some(7.), 0.4, 2.), Some(8.));
+        assert_eq!(preview_zoom(Some(0.4567), 0.1, 1.), Some(0.457));
+        // Small recordings Fit above 100%; zoom never drops below Fit.
+        assert_eq!(preview_zoom(None, 1.5, 0.8), None);
+        assert_eq!(preview_zoom(Some(1.875), 1.5, 0.5), None);
+        assert_eq!(preview_zoom(None, 10., 1.25), None);
+        for (factor, fit) in [
+            (f64::NAN, 0.4),
+            (0., 0.4),
+            (1.25, 0.),
+            (1.25, f64::INFINITY),
+        ] {
+            assert_eq!(preview_zoom(Some(2.), fit, factor), Some(2.));
+        }
+    }
 
     #[test]
     fn initial_format_matches_shipping_source_and_preference_precedence() {

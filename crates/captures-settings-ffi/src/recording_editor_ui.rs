@@ -245,6 +245,12 @@ pub unsafe extern "C" fn captures_recording_editor_ui_v1(
         .into_raw()
 }
 
+/// Shared recording preview wheel/pinch zoom; zero `zoom` and result mean Fit.
+#[unsafe(no_mangle)]
+pub extern "C" fn captures_recording_preview_zoom_v1(zoom: f64, fit: f64, factor: f64) -> f64 {
+    recording_editor_ui::preview_zoom((zoom > 0.).then_some(zoom), fit, factor).unwrap_or(0.)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

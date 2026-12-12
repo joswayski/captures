@@ -481,7 +481,14 @@ struct State {
     pending_apply: RefCell<Option<glib::SourceId>>,
     playing: RefCell<Option<CancelToken>>,
     play_generation: Cell<u64>,
-    one_to_one: Cell<bool>,
+    /// Preview scale of the frame's pixels; `None` is Fit.
+    zoom: Cell<Option<f64>>,
+    /// How far zoomed media is scrolled from its top-left, in points.
+    preview_scroll: Cell<(f32, f32)>,
+    /// The pointer over the preview, the anchor for Ctrl+scroll zoom.
+    preview_pointer: Cell<Option<(f64, f64)>>,
+    /// The preview scale a pinch started from.
+    preview_pinch: Cell<Option<f64>>,
     original: RefCell<Option<PathBuf>>,
     /// The default save name, before Save as new adds `-edited`.
     source_stem: RefCell<String>,
@@ -1110,7 +1117,10 @@ pub fn build(app: &gtk::Application, tokens: Rc<Tokens>, options: Options) -> Re
         pending_apply: RefCell::default(),
         playing: RefCell::default(),
         play_generation: Cell::default(),
-        one_to_one: Cell::new(false),
+        zoom: Cell::default(),
+        preview_scroll: Cell::default(),
+        preview_pointer: Cell::default(),
+        preview_pinch: Cell::default(),
         original: RefCell::default(),
         source_stem: RefCell::default(),
         directory: RefCell::new(options.output_directory),
@@ -1175,7 +1185,7 @@ pub fn build(app: &gtk::Application, tokens: Rc<Tokens>, options: Options) -> Re
     });
     *state_cell.borrow_mut() = Rc::downgrade(&state);
     state.connect(&window);
-    state.set_zoom(false);
+    state.set_zoom(None);
     // Start on Play, not the filename entry, so nothing looks edited.
     GtkWindowExt::set_focus(&window, Some(&state.w.play));
 
@@ -1328,11 +1338,11 @@ impl State {
                 })]);
             }
         });
-        for (button, one_to_one) in [(&w.fit, false), (&w.actual, true)] {
+        for (button, zoom) in [(&w.fit, None), (&w.actual, Some(1.))] {
             let weak = Rc::downgrade(self);
             button.connect_clicked(move |_| {
                 if let Some(state) = weak.upgrade() {
-                    state.set_zoom(one_to_one);
+                    state.set_zoom(zoom);
                 }
             });
         }
@@ -1518,6 +1528,7 @@ impl State {
         let last_cursor: Cell<Option<&'static str>> = Cell::new(None);
         motion.connect_motion(move |_, x, y| {
             let Some(state) = weak.upgrade() else { return };
+            state.preview_pointer.set(Some((x, y)));
             use CropDragHandle::*;
             let cursor = state.crop_handle_at(x, y).map(|handle| match handle {
                 Move => "move",
@@ -1531,6 +1542,55 @@ impl State {
             }
         });
         w.preview.add_controller(motion);
+        // Ctrl+scroll zooms the preview at the pointer; scrolling pans zoomed media
+        // and scrolls the page once it reaches an edge.
+        let scroll = gtk::EventControllerScroll::new(gtk::EventControllerScrollFlags::BOTH_AXES);
+        let weak = Rc::downgrade(self);
+        scroll.connect_scroll(move |controller, dx, dy| {
+            let Some(state) = weak.upgrade() else {
+                return glib::Propagation::Proceed;
+            };
+            if controller
+                .current_event_state()
+                .contains(gdk::ModifierType::CONTROL_MASK)
+            {
+                if let Some(factor) = captures_app::editor_viewport::wheel_zoom_factor(dy * 50.) {
+                    state.zoom_preview(factor, state.preview_pointer.get());
+                }
+                return glib::Propagation::Stop;
+            }
+            if state.pan_preview(dx * 40., dy * 40.) {
+                glib::Propagation::Stop
+            } else {
+                glib::Propagation::Proceed
+            }
+        });
+        w.preview.add_controller(scroll);
+        let pinch = gtk::GestureZoom::new();
+        let weak = Rc::downgrade(self);
+        pinch.connect_begin(move |_, _| {
+            if let Some(state) = weak.upgrade() {
+                let fit = state.preview_fit_scale();
+                state.preview_pinch.set(state.zoom.get().or(fit));
+            }
+        });
+        let weak = Rc::downgrade(self);
+        pinch.connect_scale_changed(move |gesture, scale| {
+            let Some(state) = weak.upgrade() else { return };
+            let (Some(start), Some(fit)) = (state.preview_pinch.get(), state.preview_fit_scale())
+            else {
+                return;
+            };
+            let current = state.zoom.get().unwrap_or(fit);
+            state.zoom_preview(start * scale / current, gesture.bounding_box_center());
+        });
+        let weak = Rc::downgrade(self);
+        pinch.connect_end(move |_, _| {
+            if let Some(state) = weak.upgrade() {
+                state.preview_pinch.set(None);
+            }
+        });
+        w.preview.add_controller(pinch);
 
         // Crop handles: arrows nudge both axes by a source pixel (10 with
         // Shift), as macOS; assistive technologies set the edge directly.
@@ -2512,44 +2572,112 @@ impl State {
             .update_property(&[gtk::accessible::Property::Label(name)]);
     }
 
-    /// Shipping's Fit media is `min(100%, 52vh × aspect)` wide inside the
-    /// 12 px viewport padding, and the viewport stays 160 px to 58vh tall;
-    /// 100% shows the frame at its own height.
-    fn fit_preview(&self) {
+    /// The preview's width, the window's `vh` and the frame's size.
+    fn preview_metrics(&self) -> Option<(f64, f64, f64, f64)> {
         let preview = &self.w.preview;
-        let Some((tw, th)) = self
+        let (tw, th) = self
             .frame
             .borrow()
             .as_ref()
-            .map(|t| (f64::from(t.width()), f64::from(t.height())))
-        else {
-            return;
-        };
+            .map(|t| (f64::from(t.width()), f64::from(t.height())))?;
         let width = f64::from(preview.width());
-        let Some(window) = preview.root().and_downcast::<gtk::Window>() else {
-            return;
-        };
+        let window = preview.root().and_downcast::<gtk::Window>()?;
         let vh = f64::from(window.default_height().max(1)) / 100.;
-        if width <= 0. || tw <= 0. {
+        (width > 0. && tw > 0. && th > 0.).then_some((width, vh, tw, th))
+    }
+
+    /// The viewport height for media `media` points tall: 160 px to 58vh.
+    fn preview_height(media: f64, vh: f64) -> f64 {
+        (media + 24.).clamp(160., (58. * vh).max(160.)).round()
+    }
+
+    /// Shipping's Fit media is `min(100%, 52vh × aspect)` wide inside the
+    /// 12 px viewport padding, and the viewport stays 160 px to 58vh tall;
+    /// a zoom shows the frame at that scale of its own height.
+    fn fit_preview(&self) {
+        let Some((width, vh, tw, th)) = self.preview_metrics() else {
             return;
-        }
-        let media = if self.one_to_one.get() {
-            th
-        } else {
-            ((width - 24.) * th / tw).min(52. * vh)
         };
-        let height = (media + 24.).clamp(160., (58. * vh).max(160.)).round() as i32;
-        if preview.height_request() != height {
-            preview.set_size_request(-1, height);
+        let media = match self.zoom.get() {
+            Some(zoom) => th * zoom,
+            None => ((width - 24.) * th / tw).min(52. * vh),
+        };
+        let height = Self::preview_height(media, vh) as i32;
+        if self.w.preview.height_request() != height {
+            self.w.preview.set_size_request(-1, height);
         }
     }
 
-    fn set_zoom(&self, one_to_one: bool) {
-        self.one_to_one.set(one_to_one);
+    /// Fit's scale at Fit's viewport height, whatever the current zoom.
+    fn preview_fit_scale(&self) -> Option<f64> {
+        let (width, vh, tw, th) = self.preview_metrics()?;
+        let fit = (width - 24.) / tw;
+        let height = Self::preview_height((fit * th).min(52. * vh), vh);
+        Some(fit.min((height - 24.) / th))
+    }
+
+    fn set_zoom(&self, zoom: Option<f64>) {
+        self.zoom.set(zoom);
+        self.preview_scroll.set((0., 0.));
         self.fit_preview();
-        set_class(&self.w.fit, "active", !one_to_one);
-        set_class(&self.w.actual, "active", one_to_one);
+        set_class(&self.w.fit, "active", zoom.is_none());
+        set_class(&self.w.actual, "active", zoom == Some(1.));
         self.w.preview.queue_draw();
+    }
+
+    /// Ctrl+scroll or pinch zoom that keeps the media point under `anchor`
+    /// (the preview's center without one) in place.
+    fn zoom_preview(&self, factor: f64, anchor: Option<(f64, f64)>) {
+        let (Some(fit), Some(texture)) = (self.preview_fit_scale(), self.frame.borrow().clone())
+        else {
+            return;
+        };
+        let zoom = ui::preview_zoom(self.zoom.get(), fit, factor);
+        let (x, y, w, h) = self.image_bounds.get();
+        if zoom == self.zoom.get() || w <= 0. || h <= 0. {
+            return;
+        }
+        let preview = &self.w.preview;
+        let (ax, ay) = anchor.map_or(
+            (preview.width() as f32 / 2., preview.height() as f32 / 2.),
+            |(ax, ay)| (ax as f32, ay as f32),
+        );
+        let (fx, fy) = ((ax - x) / w, (ay - y) / h);
+        self.set_zoom(zoom);
+        // Where the media lands unscrolled once the viewport takes its new height.
+        let base = self.image_rect(
+            &texture,
+            preview.width() as f32,
+            preview.height_request() as f32,
+        );
+        self.preview_scroll.set((
+            base.x() + fx * base.width() - ax,
+            base.y() + fy * base.height() - ay,
+        ));
+    }
+
+    /// Scroll zoomed media; false when it is already at that edge.
+    fn pan_preview(&self, dx: f64, dy: f64) -> bool {
+        let (Some(zoom), Some(texture)) = (self.zoom.get(), self.frame.borrow().clone()) else {
+            return false;
+        };
+        let zoom = zoom as f32;
+        let media = (
+            texture.width() as f32 * zoom,
+            texture.height() as f32 * zoom,
+        );
+        let view = (
+            self.w.preview.width() as f32,
+            self.w.preview.height() as f32,
+        );
+        let before = clamp_preview_scroll(self.preview_scroll.get(), media, view);
+        let after = clamp_preview_scroll((before.0 + dx as f32, before.1 + dy as f32), media, view);
+        self.preview_scroll.set(after);
+        if after == before {
+            return false;
+        }
+        self.w.preview.queue_draw();
+        true
     }
 
     fn track_rect(&self) -> (f64, f64) {
@@ -3062,19 +3190,27 @@ impl State {
         Some((crop, texture))
     }
 
-    /// Where the preview draws a texture: fitted inside its padding, or 1:1.
+    /// Where the preview draws a texture: fitted inside its padding, or at
+    /// the zoom's scale, centered when smaller than the viewport and scrolled
+    /// within its padding when larger.
     fn image_rect(&self, texture: &gdk::Texture, width: f32, height: f32) -> graphene::Rect {
         let pad = 12.;
         let (tw, th) = (texture.width() as f32, texture.height() as f32);
-        let scale = if self.one_to_one.get() {
-            1.
-        } else {
-            ((width - 2. * pad) / tw)
+        let Some(zoom) = self.zoom.get() else {
+            let scale = ((width - 2. * pad) / tw)
                 .min((height - 2. * pad) / th)
-                .max(0.01)
+                .max(0.01);
+            let (dw, dh) = (tw * scale, th * scale);
+            return graphene::Rect::new((width - dw) / 2., (height - dh) / 2., dw, dh);
         };
-        let (dw, dh) = (tw * scale, th * scale);
-        graphene::Rect::new((width - dw) / 2., (height - dh) / 2., dw, dh)
+        let (dw, dh) = (tw * zoom as f32, th * zoom as f32);
+        let (sx, sy) = clamp_preview_scroll(self.preview_scroll.get(), (dw, dh), (width, height));
+        graphene::Rect::new(
+            ((width - dw) / 2.).max(pad) - sx,
+            ((height - dh) / 2.).max(pad) - sy,
+            dw,
+            dh,
+        )
     }
 
     /// The eight crop handle points, in preview points, for the current
@@ -3441,6 +3577,15 @@ impl State {
 }
 
 /// Edge handles move one axis; corners announce their horizontal edge.
+/// A zoomed preview's scroll offset, kept within the media and its 12 px padding.
+fn clamp_preview_scroll(scroll: (f32, f32), media: (f32, f32), view: (f32, f32)) -> (f32, f32) {
+    let clamp = |scroll: f32, media: f32, view: f32| scroll.clamp(0., (media + 24. - view).max(0.));
+    (
+        clamp(scroll.0, media.0, view.0),
+        clamp(scroll.1, media.1, view.1),
+    )
+}
+
 fn crop_handle_vertical(kind: CropDragHandle) -> bool {
     matches!(kind, CropDragHandle::North | CropDragHandle::South)
 }

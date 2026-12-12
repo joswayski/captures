@@ -1116,6 +1116,11 @@ uint64_t captures_recording_timeline_frame_step_ms_v1(uint16_t source_fps);
  * refresh_delay_ms}, the before/after split both editors show.
  * Envelopes follow captures_app_request_v1; free with captures_settings_free_v1. */
 char *captures_recording_editor_ui_v1(const char *request_json);
+/* Recording preview zoom after a Cmd/Ctrl+wheel or pinch factor, as a multiple
+ * of source pixels; zoom 0 and result 0 mean Fit, whose scale is fit. Zooming
+ * out returns to Fit, zooming in stops at 800% (or Fit when larger), and a
+ * step that crosses 100% stops there. Invalid input returns zoom. Pure. */
+double captures_recording_preview_zoom_v1(double zoom, double fit, double factor);
 
 /* Shared recording editor prerequisite. Open on one serialized worker with
  * {history_root,artifact_id,ffmpeg,ffprobe}; the artifact must be a real History

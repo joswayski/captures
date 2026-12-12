@@ -4,6 +4,7 @@
 use std::cell::RefCell;
 use std::path::PathBuf;
 
+use captures_app::editor_viewport;
 use captures_app::recording_editor::RecordingSaveRequest;
 use captures_app::recording_editor_ui as ui;
 use captures_media::{CancelToken, CropDragHandle};
@@ -959,7 +960,7 @@ impl Recording {
                 self.events.push(Event::Toggle(target));
             }
             Target::Fit | Target::Actual => {
-                self.preview.actual = target == Target::Actual;
+                self.preview.zoom = (target == Target::Actual).then_some(1.);
                 self.preview.scroll = (0., 0.);
                 self.layout_preview();
                 self.events.push(Event::Toggle(Target::Fit));
@@ -2267,6 +2268,12 @@ impl Recording {
                 let ctrl = unsafe { GetKeyState(VK_CONTROL.0 as i32) } < 0;
                 let shift = unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0;
                 if in_page && self.timeline_wheel(msg, px, py, notches, ctrl, shift) {
+                    return Some(LRESULT(0));
+                }
+                if in_page && ctrl && msg == WM_MOUSEWHEEL && self.preview_view().contains(px, py) {
+                    if let Some(factor) = editor_viewport::wheel_zoom_factor(f64::from(-delta)) {
+                        self.zoom_preview(factor, px, py);
+                    }
                     return Some(LRESULT(0));
                 }
                 let old_scroll = self.preview.scroll;

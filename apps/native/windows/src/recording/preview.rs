@@ -149,7 +149,8 @@ pub(super) struct Preview {
     /// `bitmap` still holds an earlier frame's pixels; the next paint copies
     /// the new frame into it instead of allocating a texture per frame.
     stale: Cell<bool>,
-    pub actual: bool,
+    /// Source-pixel scale; `None` is Fit.
+    pub zoom: Option<f32>,
     pub scroll: (f32, f32),
     pub playing: bool,
     pub hovered: bool,
@@ -164,7 +165,7 @@ impl Default for Preview {
             frame: None,
             bitmap: RefCell::new(None),
             stale: Cell::new(false),
-            actual: false,
+            zoom: None,
             scroll: (0., 0.),
             playing: false,
             hovered: false,
@@ -196,8 +197,8 @@ impl Recording {
         match target {
             Target::Copy => Some(self.make_copy),
             Target::Loop => Some(self.worker.looping.load(Ordering::Relaxed)),
-            Target::Fit => Some(!self.preview.actual),
-            Target::Actual => Some(self.preview.actual),
+            Target::Fit => Some(self.preview.zoom.is_none()),
+            Target::Actual => Some(self.preview.zoom == Some(1.)),
             Target::System => Some(!self.output.values.audio.mute_system_audio),
             Target::Microphone => Some(!self.output.values.audio.mute_microphone),
             Target::Mono => Some(self.output.values.audio.mono_output),
@@ -299,13 +300,10 @@ impl Recording {
         // Like Tauri, the stage follows the source, not export dimensions or
         // the playback texture (which decodes at up to 1280×720).
         let source = self.presented.as_ref();
-        let media_h = source.map_or(160., |f| {
-            if self.preview.actual {
-                f.height as f32
-            } else {
-                ((title.w - 2. - 2. * self.t.n("s-5")) * f.height as f32 / f.width as f32)
-                    .min(self.height * 0.52)
-            }
+        let media_h = source.map_or(160., |f| match self.preview.zoom {
+            Some(zoom) => f.height as f32 * zoom,
+            None => ((title.w - 2. - 2. * self.t.n("s-5")) * f.height as f32 / f.width as f32)
+                .min(self.height * 0.52),
         });
         let height = (media_h + 2. * self.t.n("s-5")).clamp(160., self.height * 0.58);
         self.rects[PREVIEW] = Rect::new(title.x, top, title.w, 46. + height);
@@ -367,13 +365,11 @@ impl Recording {
         let Some(frame) = self.presented.as_ref() else {
             return Rect::default();
         };
-        let scale = if self.preview.actual {
-            1.
-        } else {
+        let scale = self.preview.zoom.unwrap_or_else(|| {
             ((r.w - 2. * pad) / frame.width as f32)
                 .min((r.h - 2. * pad) / frame.height as f32)
                 .max(0.)
-        };
+        });
         let (w, h) = (frame.width as f32 * scale, frame.height as f32 * scale);
         Rect::new(
             r.x + ((r.w - w) / 2.).max(pad) - self.preview.scroll.0,
@@ -383,6 +379,44 @@ impl Recording {
         )
     }
 
+    /// Fit's source-pixel scale at Fit's stage height, whatever the zoom.
+    fn preview_fit(&self) -> f32 {
+        let Some(frame) = self.presented.as_ref() else {
+            return 1.;
+        };
+        let pad = self.t.n("s-5");
+        let (w, h) = (frame.width as f32, frame.height as f32);
+        let width = (self.preview_view().w - 2. * pad) / w;
+        let stage = ((width * h).min(self.height * 0.52) + 2. * pad)
+            .min(self.height * 0.58)
+            .max(160.);
+        width.min((stage - 1. - 2. * pad) / h).max(0.)
+    }
+
+    /// Ctrl+wheel zoom that keeps the media point under `(x, y)` in place.
+    pub(super) fn zoom_preview(&mut self, factor: f64, x: f32, y: f32) {
+        let old = self.preview_media();
+        let zoom = ui::preview_zoom(
+            self.preview.zoom.map(f64::from),
+            f64::from(self.preview_fit()),
+            factor,
+        )
+        .map(|zoom| zoom as f32);
+        if zoom == self.preview.zoom || old.w <= 0. || old.h <= 0. {
+            return;
+        }
+        let (fx, fy) = ((x - old.x) / old.w, (y - old.y) / old.h);
+        self.preview.zoom = zoom;
+        self.preview.scroll = (0., 0.);
+        self.layout_preview();
+        let base = self.preview_media();
+        self.preview.scroll = (base.x + fx * base.w - x, base.y + fy * base.h - y);
+        self.clamp_preview_scroll();
+        self.place_play();
+        self.events.push(Event::Toggle(Target::Fit));
+        self.events.push(Event::Toggle(Target::Actual));
+    }
+
     pub(super) fn clamp_preview_scroll(&mut self) {
         let r = self.preview_view();
         let pad = 2. * self.t.n("s-5");
@@ -390,13 +424,13 @@ impl Recording {
             .presented
             .as_ref()
             .map_or((0., 0.), |p| (p.width as f32, p.height as f32));
-        self.preview.scroll = if self.preview.actual {
-            (
-                self.preview.scroll.0.clamp(0., (w + pad - r.w).max(0.)),
-                self.preview.scroll.1.clamp(0., (h + pad - r.h).max(0.)),
-            )
-        } else {
-            (0., 0.)
+        let (x, y) = self.preview.scroll;
+        self.preview.scroll = match self.preview.zoom {
+            Some(zoom) => (
+                x.clamp(0., (w * zoom + pad - r.w).max(0.)),
+                y.clamp(0., (h * zoom + pad - r.h).max(0.)),
+            ),
+            None => (0., 0.),
         };
     }
 
@@ -813,6 +847,32 @@ mod tests {
             size_bytes: 100_000,
         })));
         (w, profile)
+    }
+
+    #[test]
+    fn ctrl_wheel_zooms_the_preview_around_the_pointer_and_back_to_fit() {
+        let (mut w, profile) = fixture();
+        (w.width, w.height) = (640., 480.);
+        w.layout().unwrap();
+        let fit = w.preview_media();
+        let (x, y) = (fit.x + fit.w * 0.75, fit.y + fit.h * 0.25);
+        w.zoom_preview(2.5, x, y);
+        let zoom = (fit.w / 1920. * 2.5 * 1000.).round() / 1000.;
+        let zoomed = w.preview_media();
+        assert!((zoomed.w - 1920. * zoom).abs() < 0.01, "{zoomed:?}");
+        assert!(zoomed.w > w.preview_view().w && zoomed.h > w.preview_view().h);
+        assert!(((x - zoomed.x) / zoomed.w - 0.75).abs() < 1e-3);
+        assert!(((y - zoomed.y) / zoomed.h - 0.25).abs() < 1e-3);
+        assert_eq!(w.toggled(Target::Fit), Some(false));
+        assert_eq!(w.toggled(Target::Actual), Some(false));
+        // A step across 100% stops there; zooming out past Fit returns to Fit.
+        w.zoom_preview(2.5, x, y);
+        assert_eq!(w.toggled(Target::Actual), Some(true));
+        w.zoom_preview(0.01, x, y);
+        assert_eq!(w.toggled(Target::Fit), Some(true));
+        assert_eq!(w.preview_media(), fit);
+        drop(w);
+        std::fs::remove_dir_all(profile).unwrap();
     }
 
     #[test]

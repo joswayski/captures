@@ -979,6 +979,28 @@ final class RecordingCropHandle: NSView {
     }
 }
 
+/// The recording preview's scroll view: Cmd/Ctrl+scroll and pinch zoom the
+/// media at the pointer (in document points) instead of scrolling.
+final class RecordingPreviewScrollView: NSScrollView {
+    var onZoom: ((Double, NSPoint) -> Void)?
+
+    override func scrollWheel(with event: NSEvent) {
+        guard let onZoom, let document = documentView,
+              !event.modifierFlags.intersection([.command, .control]).isEmpty
+        else { super.scrollWheel(with: event); return }
+        let pixels = event.hasPreciseScrollingDeltas ? -event.scrollingDeltaY : -event.scrollingDeltaY * 10
+        guard let factor = NativeEditorViewport.wheelFactor(deltaPixels: pixels) else { return }
+        onZoom(factor, document.convert(event.locationInWindow, from: nil))
+    }
+
+    override func magnify(with event: NSEvent) {
+        let factor = 1 + Double(event.magnification)
+        guard let onZoom, let document = documentView, factor.isFinite, factor > 0
+        else { super.magnify(with: event); return }
+        onZoom(factor, document.convert(event.locationInWindow, from: nil))
+    }
+}
+
 final class RecordingCropOverlay: NSView {
     fileprivate var tokens: Tokens
     private let imageInset: CGFloat = 12
@@ -1408,7 +1430,8 @@ final class RecordingEditorController: NSObject, NSWindowDelegate, NSTextFieldDe
     private var sourceFrameCancel: NativeRecordingEditorCancel?
     private var cropAdjustmentActive = false
     private var cropAdjustmentPriorImage: NSImage?
-    private var previewActualSize = false
+    /// Preview scale of the frame's points; nil is Fit.
+    private var previewZoom: CGFloat?
     /// The decoded frame `preview` presents, at full resolution.
     private var previewSource: NSImage?
     private var previewDisplayPixels = CGSize.zero
@@ -1433,7 +1456,7 @@ final class RecordingEditorController: NSObject, NSWindowDelegate, NSTextFieldDe
     private let previewDivider = Surface()
     private let previewViewport = Surface()
     private let previewSizeTrack = Surface()
-    private let previewScroll = NSScrollView()
+    private let previewScroll = RecordingPreviewScrollView()
     private let previewCanvas = Surface()
     private let preview = NSImageView()
     private let previewNote = NSTextField(labelWithString:
@@ -1670,7 +1693,7 @@ final class RecordingEditorController: NSObject, NSWindowDelegate, NSTextFieldDe
         qualityPreference = "preserve"; compressQuality = "highest"
         sourceFrameCache = nil; sourceFrameCancel = nil
         cropAdjustmentActive = false; cropAdjustmentPriorImage = nil
-        previewActualSize = false
+        previewZoom = nil
         cropOverlay.isHidden = true; cropOverlay.setEditingEnabled(false)
         stagedCrop = nil; cropAspectUnlocked = false
         resolutionPreset = .original; customOutput = false
@@ -1972,15 +1995,16 @@ final class RecordingEditorController: NSObject, NSWindowDelegate, NSTextFieldDe
         previewSizeTrack.layer?.cornerRadius = (tokens.number("h-sm") + 6) / 2
         previewPanel.addSubview(previewSizeTrack)
         previewFitButton = button("Fit", parent: previewSizeTrack) { [weak self] in
-            self?.setPreviewActualSize(false)
+            self?.setPreviewZoom(nil)
         }
         previewActualButton = button("100%", parent: previewSizeTrack) { [weak self] in
-            self?.setPreviewActualSize(true)
+            self?.setPreviewZoom(1)
         }
         previewFitButton.cornerRadius = tokens.number("h-sm") / 2
         previewActualButton.cornerRadius = tokens.number("h-sm") / 2
-        previewFitButton.toolTip = "Fit the decoded frame within the preview."
+        previewFitButton.toolTip = "Fit the decoded frame within the preview. ⌘-scroll or pinch to zoom."
         previewActualButton.toolTip = "Show at actual size. Scroll to see the rest."
+        previewScroll.onZoom = { [weak self] factor, point in self?.zoomPreview(by: factor, at: point) }
         previewScroll.drawsBackground = false; previewScroll.borderType = .noBorder
         previewScroll.scrollerStyle = .overlay; previewScroll.autohidesScrollers = true
         previewScroll.useTokenScrollers(tokens)
@@ -2772,12 +2796,45 @@ final class RecordingEditorController: NSObject, NSWindowDelegate, NSTextFieldDe
         return height
     }
 
-    private func setPreviewActualSize(_ actualSize: Bool) {
-        guard previewActualSize != actualSize else { return }
-        previewActualSize = actualSize
+    /// Fit's scale: the frame fitted inside the viewport's 12 pt inset.
+    private var previewFitScale: CGFloat? {
+        let image = previewSource?.size ?? .zero, viewport = previewScroll.contentSize
+        guard image.width > 0, image.height > 0, viewport.width > 24, viewport.height > 24 else { return nil }
+        return min((viewport.width - 24) / image.width, (viewport.height - 24) / image.height)
+    }
+
+    /// Fit, 100% or a wheel/pinch zoom. An anchor (in canvas points) keeps the
+    /// media point under it in place; without one the view returns to its origin.
+    private func setPreviewZoom(_ zoom: CGFloat?, anchor: NSPoint? = nil) {
+        guard previewZoom != zoom else { return }
+        let clip = previewScroll.contentView
+        var media = lastPreviewImageRect
+        if previewZoom == nil, let fit = previewFitScale, let image = previewSource?.size {
+            // Fit's image view letterboxes the frame inside its rect.
+            let size = NSSize(width: image.width * fit, height: image.height * fit)
+            media = NSRect(x: media.midX - size.width / 2, y: media.midY - size.height / 2,
+                           width: size.width, height: size.height)
+        }
+        previewZoom = zoom
         cropOverlay.endDrag()
         refreshPreviewLayout(resetScroll: true)
+        if zoom != nil, let anchor, media.width > 0, media.height > 0 {
+            let image = lastPreviewImageRect
+            let origin = NSPoint(
+                x: image.minX + (anchor.x - media.minX) / media.width * image.width
+                    - (anchor.x - clip.bounds.minX),
+                y: image.minY + (anchor.y - media.minY) / media.height * image.height
+                    - (anchor.y - clip.bounds.minY))
+            clip.scroll(to: clip.constrainBoundsRect(NSRect(origin: origin, size: clip.bounds.size)).origin)
+            previewScroll.reflectScrolledClipView(clip)
+        }
         updateControls()
+    }
+
+    private func zoomPreview(by factor: Double, at point: NSPoint) {
+        guard let fit = previewFitScale else { return }
+        let zoom = captures_recording_preview_zoom_v1(Double(previewZoom ?? 0), Double(fit), factor)
+        setPreviewZoom(zoom > 0 ? CGFloat(zoom) : nil, anchor: point)
     }
 
     @objc private func previewDidScroll(_ notification: Notification) {
@@ -2809,7 +2866,7 @@ final class RecordingEditorController: NSObject, NSWindowDelegate, NSTextFieldDe
             if preview.image !== previewSource { preview.image = previewSource }
             previewDisplayPixels = .zero
         }
-        guard let source = previewSource, !previewActualSize, playbackState != .playing,
+        guard let source = previewSource, previewZoom == nil, playbackState != .playing,
               source.size.width > 0, source.size.height > 0,
               let image = source.cgImage(forProposedRect: nil, context: nil, hints: nil)
         else { return showSource() }
@@ -2837,16 +2894,18 @@ final class RecordingEditorController: NSObject, NSWindowDelegate, NSTextFieldDe
     private func refreshPreviewLayout(resetScroll: Bool) {
         let viewport = previewScroll.contentSize
         guard viewport.width > 0, viewport.height > 0 else { return }
-        let imageSize = previewSource?.size ?? .zero
-        let actualSize = previewActualSize && imageSize.width > 0 && imageSize.height > 0
-        let margin: CGFloat = actualSize && cropAdjustmentActive ? 12 : 0
-        let canvasSize = actualSize
+        let sourceSize = previewSource?.size ?? .zero
+        let zoom = previewZoom ?? 1
+        let imageSize = NSSize(width: sourceSize.width * zoom, height: sourceSize.height * zoom)
+        let zoomed = previewZoom != nil && imageSize.width > 0 && imageSize.height > 0
+        let margin: CGFloat = zoomed && cropAdjustmentActive ? 12 : 0
+        let canvasSize = zoomed
             ? NSSize(width: max(viewport.width, imageSize.width + margin * 2),
                      height: max(viewport.height, imageSize.height + margin * 2))
             : viewport
         previewCanvas.frame = NSRect(origin: .zero, size: canvasSize)
         let imageRect: NSRect
-        if actualSize {
+        if zoomed {
             imageRect = NSRect(x: (canvasSize.width - imageSize.width) / 2,
                                y: (canvasSize.height - imageSize.height) / 2,
                                width: imageSize.width, height: imageSize.height)
@@ -2857,10 +2916,10 @@ final class RecordingEditorController: NSObject, NSWindowDelegate, NSTextFieldDe
         compareView.frame = previewCanvas.bounds
         compareView.mediaRect = imageRect
         cropOverlay.frame = previewCanvas.bounds
-        cropOverlay.presentedImageRect = actualSize ? imageRect : nil
-        previewScroll.hasHorizontalScroller = actualSize && canvasSize.width > viewport.width
-        previewScroll.hasVerticalScroller = actualSize && canvasSize.height > viewport.height
-        if resetScroll || !actualSize {
+        cropOverlay.presentedImageRect = zoomed ? imageRect : nil
+        previewScroll.hasHorizontalScroller = zoomed && canvasSize.width > viewport.width
+        previewScroll.hasVerticalScroller = zoomed && canvasSize.height > viewport.height
+        if resetScroll || !zoomed {
             previewScroll.contentView.scroll(to: .zero)
             previewScroll.reflectScrolledClipView(previewScroll.contentView)
         }
@@ -4799,8 +4858,8 @@ final class RecordingEditorController: NSObject, NSWindowDelegate, NSTextFieldDe
             ? "Done adjusting recording crop" : "Adjust recording crop graphically")
         cropAdjustmentButton?.isEnabled = available && (cropAdjustmentActive
             || (stagedCrop != nil && !hasPendingCropInput))
-        previewFitButton?.selected = !previewActualSize
-        previewActualButton?.selected = previewActualSize
+        previewFitButton?.selected = previewZoom == nil
+        previewActualButton?.selected = previewZoom == 1
         previewFitButton?.needsDisplay = true
         previewActualButton?.needsDisplay = true
         previewFitButton?.isEnabled = preview.image != nil
@@ -5011,7 +5070,7 @@ final class RecordingEditorController: NSObject, NSWindowDelegate, NSTextFieldDe
         qualityPreference = "preserve"; compressQuality = "highest"
         sourceFrameCache = nil; sourceFrameCancel = nil
         cropAdjustmentActive = false; cropAdjustmentPriorImage = nil
-        previewActualSize = false
+        previewZoom = nil
         cropOverlay.setEditingEnabled(false); cropOverlay.isHidden = true
         playbackStopActions.removeAll(); closeAfterPlayback = false
         terminateAfterPlayback = false; switchAfterPlayback = nil
