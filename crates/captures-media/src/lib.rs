@@ -14,9 +14,10 @@ pub use export::{
 };
 pub use range::{ByteRange, ByteRangeError};
 pub use toolchain::{
-    CancelToken, EncodedFrameComparison, ExportOutcome, MediaPlayback, MediaPlaybackFrame,
-    MediaToolError, MediaToolchain, PlaybackBufferRecycler, ProbeResult, RecordingAssemblyKind,
-    RecordingAssemblyOutcome, RecordingAudioLayout, RecordingSegmentInput, TimelineSpriteSpec,
+    CancelToken, EncodedFrameComparison, ExportOutcome, MAX_PLAYBACK_RATE, MIN_AUDIO_PLAYBACK_RATE,
+    MIN_PLAYBACK_RATE, MediaPlayback, MediaPlaybackFrame, MediaToolError, MediaToolchain,
+    PlaybackBufferRecycler, ProbeResult, RecordingAssemblyKind, RecordingAssemblyOutcome,
+    RecordingAudioLayout, RecordingSegmentInput, TimelineRangeSpriteSpec, TimelineSpriteSpec,
     export_preserves_source_bytes, preview_frame_filter, validate_edit_spec, validate_export_spec,
     visual_edit_is_identity,
 };

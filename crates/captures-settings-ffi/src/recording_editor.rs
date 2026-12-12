@@ -577,6 +577,64 @@ pub unsafe extern "C" fn captures_recording_editor_playback_open_v3(
     handle
 }
 
+/// Open Loop preview playback at `playback_rate` (`0.05..=2.0`, preview-only).
+/// Rates below `0.5` mute audio; otherwise identical to v3.
+///
+/// # Safety
+/// As [`captures_recording_editor_playback_open_v3`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn captures_recording_editor_playback_open_v4(
+    session: *const RecordingEditorSession,
+    position_ms: u64,
+    sound: bool,
+    looping: *const RecordingEditorPlaybackLoop,
+    playback_rate: f64,
+    cancel: *const CancelToken,
+    output: *mut *mut c_char,
+) -> *mut RecordingEditorPlayback {
+    if output.is_null() {
+        return ptr::null_mut();
+    }
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        // SAFETY: caller retains live session/loop/cancel handles for this call.
+        let session = unsafe { session.as_ref() }.ok_or("recording editor handle is null")?;
+        let looping =
+            unsafe { looping.as_ref() }.ok_or("recording playback loop handle is null")?;
+        let cancel = unsafe { cancel.as_ref() }.ok_or("recording export cancel handle is null")?;
+        session.looping_playback_at_rate(
+            position_ms,
+            sound,
+            looping.0.clone(),
+            playback_rate,
+            cancel,
+        )
+    }))
+    .unwrap_or_else(|_| Err("internal panic".into()));
+    let (handle, value) = match result {
+        Ok(playback) => {
+            let value = json!({
+                "ok": true,
+                "result": {
+                    "start_position_ms": playback.start_position_ms(),
+                    "width": playback.width(),
+                    "height": playback.height(),
+                    "frames_per_second": playback.frames_per_second(),
+                    "audio_enabled": playback.audio_enabled(),
+                    "playback_rate": playback.playback_rate(),
+                },
+            });
+            (
+                Box::into_raw(Box::new(RecordingEditorPlayback(playback))),
+                value,
+            )
+        }
+        Err(error) => (ptr::null_mut(), json!({"ok":false,"error":error})),
+    };
+    // SAFETY: caller supplies aligned writable output storage.
+    unsafe { output.write(response(value)) };
+    handle
+}
+
 /// Return one clock-paced frame, clean EOF, or an owned error response.
 ///
 /// # Safety
@@ -664,6 +722,54 @@ pub unsafe extern "C" fn captures_recording_editor_thumbnails_v1(
                     "frame_height": thumbnails.frame_height,
                     "sprite_width": thumbnails.sprite_width,
                     "sprite_height": thumbnails.sprite_height,
+                },
+            });
+            (
+                Box::into_raw(Box::new(RecordingEditorThumbnails(thumbnails))),
+                value,
+            )
+        }
+        Err(error) => (ptr::null_mut(), json!({"ok":false,"error":error})),
+    };
+    // SAFETY: caller supplies aligned writable output storage.
+    unsafe { output.write(response(value)) };
+    handle
+}
+
+/// Generate and retain a zoomed source timeline strip for `[start_ms, start_ms + span_ms]`.
+///
+/// # Safety
+/// As [`captures_recording_editor_thumbnails_v1`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn captures_recording_editor_thumbnails_range_v1(
+    session: *const RecordingEditorSession,
+    start_ms: u64,
+    span_ms: u64,
+    cancel: *const CancelToken,
+    output: *mut *mut c_char,
+) -> *mut RecordingEditorThumbnails {
+    if output.is_null() {
+        return ptr::null_mut();
+    }
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        // SAFETY: caller retains live session/cancel handles for this call.
+        let session = unsafe { session.as_ref() }.ok_or("recording editor handle is null")?;
+        let cancel = unsafe { cancel.as_ref() }.ok_or("recording export cancel handle is null")?;
+        session.timeline_thumbnails_range(start_ms, span_ms, cancel)
+    }))
+    .unwrap_or_else(|_| Err("internal panic".into()));
+    let (handle, value) = match result {
+        Ok(thumbnails) => {
+            let value = json!({
+                "ok": true,
+                "result": {
+                    "frame_count": thumbnails.frame_count,
+                    "frame_width": thumbnails.frame_width,
+                    "frame_height": thumbnails.frame_height,
+                    "sprite_width": thumbnails.sprite_width,
+                    "sprite_height": thumbnails.sprite_height,
+                    "start_ms": thumbnails.start_ms,
+                    "span_ms": thumbnails.span_ms,
                 },
             });
             (

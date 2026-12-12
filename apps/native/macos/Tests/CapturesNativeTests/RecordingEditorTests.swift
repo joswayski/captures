@@ -5064,9 +5064,92 @@ final class RecordingEditorTests: XCTestCase {
         XCTAssertTrue(order.last?.nextKeyView === fit)
     }
 
+    func testTimelineZoomFrameStepAndPlaybackSpeed() throws {
+        _ = NSApplication.shared
+        let speeds = RecordingEditorCopy.playbackSpeeds
+        XCTAssertEqual(speeds.speeds.first, 0.05)
+        XCTAssertEqual(speeds.speeds.last, 2.0)
+        XCTAssertEqual(speeds.speeds[speeds.defaultIndex], 1.0)
+        XCTAssertEqual(RecordingEditorCopy.preciseTime(90_234), "1:30.234")
+        XCTAssertEqual(NativeRecordingTimeline.frameStepMilliseconds(sourceFramesPerSecond: 60), 17)
+        XCTAssertEqual(NativeRecordingTimeline.frameStepMilliseconds(sourceFramesPerSecond: nil), 33)
+
+        var vp = NativeRecordingTimelineViewport.full(durationMilliseconds: 10_000)
+        XCTAssertFalse(vp.isZoomed)
+        vp = vp.zoomAt(factor: 2.0, anchorRatio: 0.5)
+        XCTAssertTrue(vp.isZoomed)
+        XCTAssertEqual(vp.spanMilliseconds, 5_000, accuracy: 1)
+        XCTAssertEqual(vp.startMilliseconds, 2_500, accuracy: 1)
+        let ruler = RecordingEditorCopy.timelineTicks(viewport: vp, trackWidth: 600)
+        XCTAssertFalse(ruler.ticks.isEmpty)
+        XCTAssertEqual(ruler.zoomLabel, "2×")
+
+        let initial = try presentation(position: 1_000, durationMilliseconds: 90_000,
+                                       sourceFramesPerSecond: 60)
+        let worker = FakeRecordingEditorWorker(presentation: initial)
+        worker.deferPlayback = true
+        let controller = RecordingEditorController(tokens: Tokens.variants["light-mustard"]!,
+                                                   worker: worker, confirmDiscard: { false })
+        defer { controller.window.orderOut(nil) }
+        controller.present(artifact: recordingArtifact(), historyRoot: "/History",
+                           outputDirectory: "/Exports")
+        controller.window.setContentSize(NSSize(width: 960, height: 640))
+
+        let timeline = try playhead(in: controller.root)
+        let caption = try field("Recording playhead time", in: controller.root)
+        XCTAssertEqual(caption.stringValue, "0:01 / 1:30")
+
+        let zoomIn = try XCTUnwrap(descendants(in: controller.root).compactMap { $0 as? CaptureButton }
+            .first { $0.accessibilityLabel() == "Zoom timeline in" })
+        let zoomReset = try XCTUnwrap(descendants(in: controller.root).compactMap { $0 as? CaptureButton }
+            .first { $0.accessibilityLabel() == "Reset timeline zoom" })
+        let stepForward = try XCTUnwrap(descendants(in: controller.root).compactMap { $0 as? CaptureButton }
+            .first { $0.accessibilityLabel() == "Step forward one frame" })
+        let speedMenu = try popup("Playback speed", in: controller.root)
+
+        zoomIn.performClick(nil)
+        XCTAssertTrue(timeline.viewport.isZoomed)
+        XCTAssertEqual(zoomReset.title, "2×")
+        XCTAssertEqual(caption.stringValue, "0:01.000 / 1:30.000")
+        XCTAssertFalse(controller.dirty)
+
+        worker.requestResult = .success(try presentation(position: 1_017, revision: 1,
+                                                         durationMilliseconds: 90_000,
+                                                         sourceFramesPerSecond: 60))
+        stepForward.performClick(nil)
+        XCTAssertEqual((worker.requests.last?["position_ms"] as? NSNumber)?.uint64Value, 1_017)
+
+        // Choose 0.05× speed; preview-only, never marks editor dirty.
+        speedMenu.selectItem(at: 0)
+        _ = speedMenu.sendAction(speedMenu.action, to: speedMenu.target)
+        XCTAssertFalse(controller.dirty)
+        let play = try button("Play", in: controller.root)
+        play.performClick(nil)
+        XCTAssertEqual(worker.playbackRates.last ?? 0, 0.05, accuracy: 0.0001)
+
+        // Stepping speed while playing restarts playback at the new rate.
+        let keyEvent = try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero,
+            modifierFlags: [], timestamp: 0, windowNumber: controller.window.windowNumber,
+            context: nil, characters: "]", charactersIgnoringModifiers: "]",
+            isARepeat: false, keyCode: 30))
+        controller.window.makeFirstResponder(nil)
+        controller.window.sendEvent(keyEvent)
+        worker.completePlayback(.success(.cancelled))
+        XCTAssertEqual(worker.playbackRates.last ?? 0, 0.1, accuracy: 0.0001)
+        play.performClick(nil)
+        worker.completePlayback(.success(.cancelled))
+
+        zoomReset.performClick(nil)
+        XCTAssertFalse(timeline.viewport.isZoomed)
+        XCTAssertEqual(zoomReset.title, "1×")
+        XCTAssertEqual(caption.stringValue, "0:01 / 1:30")
+    }
+
     private func presentation(artifactID: String = "recording-id",
                               start: UInt64 = 0, end: UInt64? = nil,
                               position: UInt64 = 0, revision: UInt64 = 0,
+                              durationMilliseconds: UInt64 = 2_000,
+                              sourceFramesPerSecond: UInt16? = nil,
                               sourceMime: String = "video/mp4",
                               sourceWidth: Int = 320, sourceHeight: Int = 180,
                               sourceSizeBytes: UInt64 = 1_024,
@@ -5104,7 +5187,7 @@ final class RecordingEditorTests: XCTestCase {
         let snapshot = try XCTUnwrap(NativeRecordingEditorSnapshot([
             "artifact_id": artifactID, "source": ["kind": "video", "mime_type": sourceMime,
                 "width": sourceWidth, "height": sourceHeight,
-                "duration_ms": 2_000, "size_bytes": sourceSizeBytes],
+                "duration_ms": durationMilliseconds, "size_bytes": sourceSizeBytes],
             "edit": ["trim_start_ms": start, "trim_end_ms": endValue,
                 "crop": cropValue, "output_width": outputWidth, "output_height": outputHeight,
                 "audio": ["system_volume": systemVolume, "microphone_volume": microphoneVolume,
@@ -5123,6 +5206,7 @@ final class RecordingEditorTests: XCTestCase {
             "has_system_audio": hasSystemAudio,
             "has_microphone_audio": hasMicrophoneAudio,
             "dropped_frames": droppedFrames,
+            "source_frames_per_second": sourceFramesPerSecond.map { NSNumber(value: $0) } ?? NSNull(),
         ]))
         return RecordingEditorPresentation(snapshot: snapshot,
                                            image: try fixtureImage(width: previewWidth,
@@ -5641,6 +5725,7 @@ private final class FakeRecordingEditorWorker: RecordingEditorWorking {
                                                       audioEnabled: false)
     var playbackStarts: [UInt64] = []
     var playbackSoundSelections: [Bool] = []
+    var playbackRates: [Double] = []
     var playbackFrames: [RecordingPlaybackImage] = []
     var playbackResult: Result<RecordingPlaybackCompletion, Error> = .success(.eof)
     var deferPlayback = false
@@ -5652,6 +5737,11 @@ private final class FakeRecordingEditorWorker: RecordingEditorWorking {
     var thumbnailResult: Result<CGImage, Error> = .success(fakeTimelineImage())
     var thumbnailCalls = 0
     var deferThumbnails = false
+    var thumbnailRangeRequests: [(start: UInt64, span: UInt64)] = []
+    var deferThumbnailRange = false
+    var thumbnailRangeResult: Result<RecordingTimelineRangeImage, Error>?
+    weak var observedThumbnailRangeCancel: NativeRecordingEditorCancel?
+    private var pendingThumbnailRange: ((Result<RecordingTimelineRangeImage, Error>) -> Void)?
     var saveResult: Result<RecordingEditorSaveResult, Error> = .failure(AppBridgeError.backend("save unavailable"))
     var saves: [(destination: String, export: [String: Any])] = []
     var deferSave = false
@@ -5736,12 +5826,13 @@ private final class FakeRecordingEditorWorker: RecordingEditorWorking {
         let completion = pendingComparison; pendingComparison = nil; completion?(result)
     }
     func playback(positionMilliseconds: UInt64, loopStartMilliseconds: UInt64,
-                  soundEnabled: Bool,
+                  soundEnabled: Bool, playbackRate: Double,
                   loop: RecordingPlaybackLoopControl, cancel: NativeRecordingEditorCancel,
                   started: @escaping (RecordingPlaybackMetadata) -> Void,
                   frame: @escaping (RecordingPlaybackImage) -> Void,
                   completion: @escaping (Result<RecordingPlaybackCompletion, Error>) -> Void) {
         playbackStarts.append(positionMilliseconds); playbackSoundSelections.append(soundEnabled)
+        playbackRates.append(playbackRate)
         observedPlaybackCancel = cancel
         observedPlaybackLoop = loop; pendingPlaybackLoopStart = loopStartMilliseconds
         playbackLapFrameCount = 0
@@ -5798,6 +5889,24 @@ private final class FakeRecordingEditorWorker: RecordingEditorWorking {
     }
     func completeThumbnails(_ result: Result<CGImage, Error>) {
         let completion = pendingThumbnails; pendingThumbnails = nil; completion?(result)
+    }
+    func thumbnailsRange(startMilliseconds: UInt64, spanMilliseconds: UInt64,
+                         cancel: NativeRecordingEditorCancel,
+                         completion: @escaping (Result<RecordingTimelineRangeImage, Error>) -> Void) {
+        thumbnailRangeRequests.append((start: startMilliseconds, span: spanMilliseconds))
+        observedThumbnailRangeCancel = cancel
+        if deferThumbnailRange {
+            pendingThumbnailRange = completion
+        } else if let thumbnailRangeResult {
+            completion(thumbnailRangeResult)
+        } else {
+            completion(.success(RecordingTimelineRangeImage(startMilliseconds: startMilliseconds,
+                                                            spanMilliseconds: spanMilliseconds,
+                                                            image: fakeTimelineImage())))
+        }
+    }
+    func completeThumbnailRange(_ result: Result<RecordingTimelineRangeImage, Error>) {
+        let completion = pendingThumbnailRange; pendingThumbnailRange = nil; completion?(result)
     }
     func save(destination: String, export: [String: Any], cancel: NativeRecordingEditorCancel,
               progress: @escaping (RecordingEditorProgress) -> Void,

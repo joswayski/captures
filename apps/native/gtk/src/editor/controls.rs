@@ -541,9 +541,13 @@ impl Choice {
         let current = self.value.borrow().clone();
         let mut focus = None;
         let descriptions = self.descriptions.borrow();
+        let inline_hint = self.root.has_css_class("recording-speed");
         for (index, (id, label)) in self.options.borrow().iter().enumerate() {
             let option = gtk::Button::new();
             option.add_css_class("choice-option");
+            if inline_hint {
+                option.add_css_class("choice-option-compact");
+            }
             option.set_accessible_role(gtk::AccessibleRole::MenuItemRadio);
             let row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
             if self.preview.is_some() {
@@ -553,7 +557,16 @@ impl Choice {
             let caption = gtk::Label::new(Some(label));
             caption.set_xalign(0.);
             let description = descriptions.get(index).filter(|text| !text.is_empty());
-            if let Some(text) = description {
+            if inline_hint {
+                caption.set_hexpand(true);
+                row.append(&caption);
+                if let Some(text) = description {
+                    let small = gtk::Label::new(Some(text));
+                    small.add_css_class("choice-description");
+                    small.set_xalign(1.);
+                    row.append(&small);
+                }
+            } else if let Some(text) = description {
                 // `.custom-select-option-copy`: the label over its `<small>`.
                 let copy = gtk::Box::new(gtk::Orientation::Vertical, 2);
                 copy.append(&caption);
@@ -568,7 +581,12 @@ impl Choice {
                 row.append(&caption);
             }
             option.set_child(Some(&row));
-            option.set_size_request(width - 8, -1);
+            let min_w = if inline_hint {
+                136
+            } else {
+                (width - 8).max(-1)
+            };
+            option.set_size_request(min_w, -1);
             option.update_property(&[gtk::accessible::Property::Label(label)]);
             if let Some(text) = description {
                 option.update_property(&[gtk::accessible::Property::Description(text)]);

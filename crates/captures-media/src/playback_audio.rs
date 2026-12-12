@@ -539,6 +539,7 @@ pub(crate) fn read_audio_laps(
     spawn_lap: &dyn Fn(u64) -> Result<DecoderProcess, MediaToolError>,
     gate: &LapGate,
     timing: LapTiming,
+    playback_rate: f64,
     mut producer: ringbuf::HeapProd<f32>,
     control: &AudioProducerControl,
     cancel: &CancelToken,
@@ -566,7 +567,9 @@ pub(crate) fn read_audio_laps(
             fade_in_frames: if lap == 0 { 0 } else { edge_frames },
             hold_frames: edge_frames,
         };
-        let lap_duration_ms = timing.duration_ms(lap);
+        let lap_duration_ms = ((timing.duration_ms(lap) as f64) / playback_rate)
+            .round()
+            .clamp(0.0, u64::MAX as f64) as u64;
         let read = read_audio_samples(
             stdout,
             &mut producer,

@@ -30,6 +30,7 @@ impl Recording {
         } else {
             self.close_output_menu();
         }
+        self.dirty[slot(target)] = true;
         self.events.push(Event::Structure);
         self.events.push(Event::Expanded(target));
         self.dirty[MENU] = true;
@@ -41,6 +42,7 @@ impl Recording {
 
     pub(super) fn close_output_menu(&mut self) {
         if let Some(m) = self.menu.take() {
+            self.dirty[slot(m.target)] = true;
             self.events.push(Event::Structure);
             self.events.push(Event::Expanded(m.target));
             self.dirty[MENU] = true;
@@ -53,6 +55,8 @@ impl Recording {
             Target::Resolution | Target::Quality | Target::QualityMode
         ) {
             64.
+        } else if t == Target::PlaybackSpeed {
+            30.
         } else {
             self.t.n("h-md") + 2. * self.t.n("s-2")
         }
@@ -79,6 +83,8 @@ impl Recording {
             },
             if menu.target == Target::Format {
                 136.
+            } else if menu.target == Target::PlaybackSpeed {
+                172.
             } else {
                 360.
             },
@@ -87,11 +93,17 @@ impl Recording {
             self.height.into(),
             count,
         );
+        let desired_h = row * count as f32 + 2. * pad + 2.;
+        let max_h = if menu.target == Target::PlaybackSpeed && layout.top >= f64::from(trigger.y) {
+            (self.height - layout.top as f32 - 8.).max(layout.max_height as f32)
+        } else {
+            layout.max_height as f32
+        };
         let r = Rect::new(
             layout.left as f32,
             layout.top as f32,
             layout.width as f32,
-            (layout.max_height as f32).min(row * count as f32 + 2. * pad + 2.),
+            max_h.min(desired_h),
         );
         self.rects[MENU] = r;
         let height = r.h - 2. * pad - 2.;
@@ -241,16 +253,10 @@ impl Recording {
                     )?;
                 }
                 let x = pad + t.n("s-4");
-                let label_y = if choice.description.is_empty() {
-                    y
-                } else {
-                    y + 7.
-                };
-                let label_h = if choice.description.is_empty() {
-                    h
-                } else {
-                    20.
-                };
+                let inline_hint = m.target == Target::PlaybackSpeed;
+                let stacked = !inline_hint && !choice.description.is_empty();
+                let label_y = if stacked { y + 7. } else { y };
+                let label_h = if stacked { 20. } else { h };
                 self.draw_text(
                     dc,
                     Style::Option,
@@ -260,18 +266,35 @@ impl Recording {
                     false,
                 )?;
                 if !choice.description.is_empty() {
-                    let text = self
-                        .g
-                        .text(t, Style::Tiny, &choice.description, r.w - x - 30.)?;
-                    gfx::text(dc, &text, x, y + 29., t.color("text-subtle"))?;
+                    if inline_hint {
+                        let text = self.g.text(t, Style::Tiny, &choice.description, 72.)?;
+                        let hx = (r.w - pad - 30. - text.width).max(x + 48.);
+                        gfx::text(
+                            dc,
+                            &text,
+                            hx,
+                            y + (h - text.height) / 2.,
+                            t.color("text-subtle"),
+                        )?;
+                    } else {
+                        let text =
+                            self.g
+                                .text(t, Style::Tiny, &choice.description, r.w - x - 30.)?;
+                        gfx::text(dc, &text, x, y + 29., t.color("text-subtle"))?;
+                    }
                 }
                 if self.output_selected(m.target) == i {
+                    let check_y = if inline_hint {
+                        y + (h - 14.) / 2.
+                    } else {
+                        y + 12.
+                    };
                     gfx::icon(
                         dc,
                         &self.g.factory,
                         "check",
                         &[],
-                        (r.w - pad - 24., y + 12., 14.),
+                        (r.w - pad - 24., check_y, 14.),
                         2.,
                         t.color("theme-accent"),
                     )?;

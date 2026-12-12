@@ -85,7 +85,9 @@ final class RecordingTrimHandle: NSView {
             ? timeline.startMilliseconds : timeline.endMilliseconds))
         // Shipping `aria-valuetext`: the trim time as "0:02.000", not raw milliseconds.
         let value = edge == .start ? timeline.startMilliseconds : timeline.endMilliseconds
-        let description = RecordingEditorCopy.time(UInt64(value), duration: UInt64(timeline.durationMilliseconds))
+        let description = timeline.viewport.isZoomed
+            ? RecordingEditorCopy.preciseTime(UInt64(value))
+            : RecordingEditorCopy.time(UInt64(value), duration: UInt64(timeline.durationMilliseconds))
         guard description != accessibilityValueDescription() else { return }
         setAccessibilityValueDescription(description)
         // VoiceOver speaks the new time as arrow keys move the handle.
@@ -170,6 +172,14 @@ private final class RecordingTimelinePlayheadView: NSView {
 }
 
 final class RecordingTrimTimeline: NSView {
+    static let rulerHeight: CGFloat = 18
+    static let panBarGap: CGFloat = 6
+    static let panBarHeight: CGFloat = 14
+
+    static func preferredHeight(zoomed: Bool) -> CGFloat {
+        rulerHeight + recordingTimelineTrackHeight + 6 + (zoomed ? panBarGap + panBarHeight : 0)
+    }
+
     fileprivate var tokens: Tokens {
         didSet {
             needsDisplay = true
@@ -181,6 +191,7 @@ final class RecordingTrimTimeline: NSView {
     fileprivate(set) var durationMilliseconds: UInt64 = 1
     fileprivate(set) var startMilliseconds: UInt64 = 0
     fileprivate(set) var endMilliseconds: UInt64 = 1
+    private(set) var viewport = NativeRecordingTimelineViewport.full(durationMilliseconds: 1)
     var onStage: ((NativeRecordingTimelineEdge, UInt64) -> Void)?
     /// Paused handles seek their edge on press, drag and keyboard adjustment.
     var onTrimPreview: ((UInt64) -> Void)?
@@ -189,16 +200,25 @@ final class RecordingTrimTimeline: NSView {
     var onScrubEnd: (() -> Void)?
     /// The drawn playhead moved (playback, a scrub or an accepted seek).
     var onPlayheadChange: (() -> Void)?
+    /// The visible timeline window changed via zoom or pan.
+    var onViewportChange: ((NativeRecordingTimelineViewport) -> Void)?
     var seekEnabled = false { didSet { if !seekEnabled { scrubbing = false } } }
     private(set) var scrubbing = false
+    private var panDragging = false
+    private var panDragStartX: CGFloat = 0
+    private var panDragStartMilliseconds: Double = 0
     private var drag: NativeRecordingTimelineDrag?
     private var dragEdge: NativeRecordingTimelineEdge?
     var trimming: Bool { drag != nil }
     private(set) var editingEnabled = false
     private var thumbnailImage: NSImage?
+    private var zoomedStrip: RecordingTimelineRangeImage?
+    private var zoomedStripImage: NSImage?
     private var playbackPositionMilliseconds: UInt64?
     private var acceptedPositionMilliseconds: UInt64?
-    private var cachedHandleTime: (value: UInt64, duration: UInt64, text: NSString)?
+    private var cachedHandleTime: (value: UInt64, duration: UInt64, zoomed: Bool, text: NSString)?
+    private var cachedRuler: (viewport: NativeRecordingTimelineViewport, width: Int,
+                              ruler: RecordingEditorCopy.TimelineRuler)?
     private(set) var thumbnailStateDescription = "Timeline not loaded"
     private let playheadView: RecordingTimelinePlayheadView
     private lazy var startHandle = RecordingTrimHandle(edge: .start, timeline: self)
@@ -258,14 +278,108 @@ final class RecordingTrimTimeline: NSView {
         needsDisplay = true
     }
 
+    private var showsRuler: Bool { bounds.height >= 48 }
+    private var showsPanBar: Bool { viewport.isZoomed && bounds.height >= 64 }
+
+    private var rulerRect: NSRect {
+        guard showsRuler else { return .zero }
+        return NSRect(x: 10, y: 0, width: max(1, bounds.width - 20), height: Self.rulerHeight)
+    }
+
+    private var trackFrameRect: NSRect {
+        let top: CGFloat = showsRuler ? Self.rulerHeight : 0
+        let bottomReserve: CGFloat = showsPanBar ? (Self.panBarGap + Self.panBarHeight) : 0
+        let available = max(7, bounds.height - top - bottomReserve)
+        return NSRect(x: 0, y: top + 3, width: bounds.width, height: max(1, available - 6))
+    }
+
     private var trackRect: NSRect {
-        NSRect(x: 10, y: 3, width: max(1, bounds.width - 20), height: max(1, bounds.height - 6))
+        let frame = trackFrameRect
+        return NSRect(x: 10, y: frame.minY, width: max(1, bounds.width - 20), height: frame.height)
+    }
+
+    private var panBarRect: NSRect {
+        guard showsPanBar else { return .zero }
+        let y = trackFrameRect.maxY + 3 + Self.panBarGap
+        return NSRect(x: 10, y: y, width: max(1, bounds.width - 20), height: Self.panBarHeight)
+    }
+
+    private var panThumbRect: NSRect {
+        let bar = panBarRect
+        guard bar.width > 0, bar.height > 0, viewport.durationMilliseconds > 0 else { return .zero }
+        let spanRatio = CGFloat(viewport.spanMilliseconds / viewport.durationMilliseconds)
+        let thumbWidth = min(bar.width, max(24, bar.width * spanRatio))
+        let travel = max(0, bar.width - thumbWidth)
+        let maxStart = max(1, viewport.durationMilliseconds - viewport.spanMilliseconds)
+        let fraction = CGFloat(min(max(0, viewport.startMilliseconds / maxStart), 1))
+        return NSRect(x: bar.minX + travel * fraction, y: bar.minY + 2,
+                      width: thumbWidth, height: max(1, bar.height - 4))
     }
 
     func setValues(start: UInt64, end: UInt64, duration: UInt64) {
         guard duration > 0, start < end, end <= duration else { return }
+        let durationChanged = duration != durationMilliseconds
         durationMilliseconds = duration; startMilliseconds = start; endMilliseconds = end
+        if durationChanged {
+            viewport = .full(durationMilliseconds: Double(duration))
+            zoomedStrip = nil; zoomedStripImage = nil; cachedRuler = nil
+        } else {
+            viewport = NativeRecordingTimelineViewport(
+                startMilliseconds: viewport.startMilliseconds,
+                spanMilliseconds: viewport.spanMilliseconds,
+                durationMilliseconds: Double(duration))
+        }
         updateHandles(); updatePlayhead(); needsDisplay = true
+    }
+
+    func setViewport(_ next: NativeRecordingTimelineViewport, notify: Bool = true) {
+        let clamped = NativeRecordingTimelineViewport(
+            startMilliseconds: next.startMilliseconds,
+            spanMilliseconds: next.spanMilliseconds,
+            durationMilliseconds: Double(max(1, durationMilliseconds)))
+        guard clamped != viewport else { return }
+        viewport = clamped
+        cachedRuler = nil
+        if !viewport.isZoomed {
+            zoomedStrip = nil; zoomedStripImage = nil
+        }
+        updateHandles(); updatePlayhead(); needsDisplay = true
+        if notify { onViewportChange?(viewport) }
+    }
+
+    func resetViewport(notify: Bool = true) {
+        setViewport(.full(durationMilliseconds: Double(max(1, durationMilliseconds))), notify: notify)
+    }
+
+    func zoomBy(_ factor: Double, anchorRatio: Double? = nil) {
+        guard durationMilliseconds > 1 else { return }
+        if let anchorRatio {
+            setViewport(viewport.zoomAt(factor: factor, anchorRatio: anchorRatio))
+        } else {
+            let anchor = Double(playheadMilliseconds ?? startMilliseconds)
+            setViewport(viewport.zoomAround(timeMilliseconds: anchor, factor: factor))
+        }
+    }
+
+    func ensurePlayheadVisible(_ milliseconds: UInt64) {
+        guard viewport.isZoomed else { return }
+        setViewport(viewport.ensuringVisible(Double(milliseconds)))
+    }
+
+    func followPlayhead(_ milliseconds: UInt64) {
+        guard viewport.isZoomed, !panDragging, !scrubbing, !trimming else { return }
+        setViewport(viewport.followingPlayhead(Double(milliseconds)))
+    }
+
+    func showZoomedThumbnails(_ strip: RecordingTimelineRangeImage) {
+        zoomedStrip = strip
+        zoomedStripImage = NSImage(cgImage: strip.image,
+                                   size: NSSize(width: strip.image.width, height: strip.image.height))
+        needsDisplay = true
+    }
+
+    func clearZoomedThumbnails() {
+        zoomedStrip = nil; zoomedStripImage = nil; needsDisplay = true
     }
 
     func setEditingEnabled(_ enabled: Bool) {
@@ -276,13 +390,13 @@ final class RecordingTrimTimeline: NSView {
 
     func setPlaybackPosition(_ milliseconds: UInt64?) {
         playbackPositionMilliseconds = milliseconds
-        updatePlayhead(); onPlayheadChange?()
+        updatePlayhead(); if showsPanBar { needsDisplay = true }; onPlayheadChange?()
     }
 
     /// The accepted still's position, drawn as the playhead while not playing.
     func setAcceptedPosition(_ milliseconds: UInt64?) {
         acceptedPositionMilliseconds = milliseconds
-        updatePlayhead(); onPlayheadChange?()
+        updatePlayhead(); if showsPanBar { needsDisplay = true }; onPlayheadChange?()
     }
 
     /// Where the playhead is drawn: the playing frame, else the accepted still.
@@ -290,21 +404,21 @@ final class RecordingTrimTimeline: NSView {
 
     private func updatePlayhead() {
         guard let position = playheadMilliseconds,
-              let ratio = NativeRecordingTimeline.ratio(
-                  milliseconds: Double(min(position, durationMilliseconds)),
-                  durationMilliseconds: Double(durationMilliseconds)) else {
+              let ratio = viewport.ratio(milliseconds: Double(min(position, durationMilliseconds))),
+              ratio >= 0, ratio <= 1 else {
             playheadView.isHidden = true
             return
         }
         let track = trackRect
         let x = track.minX + track.width * CGFloat(ratio)
-        let frame = NSRect(x: x - 5, y: 0, width: 10, height: bounds.height)
+        let frame = NSRect(x: x - 5, y: track.minY - 3, width: 10, height: track.height + 6)
         if playheadView.frame != frame { playheadView.frame = frame }
         if playheadView.isHidden { playheadView.isHidden = false }
     }
 
     func showThumbnailLoading() {
         thumbnailImage = nil
+        zoomedStrip = nil; zoomedStripImage = nil
         thumbnailStateDescription = "Loading timeline…"
         setAccessibilityValueDescription(thumbnailStateDescription)
         needsDisplay = true
@@ -318,6 +432,7 @@ final class RecordingTrimTimeline: NSView {
 
     func showThumbnailFailure(cancelled: Bool) {
         thumbnailImage = nil
+        zoomedStrip = nil; zoomedStripImage = nil
         thumbnailStateDescription = cancelled ? "Timeline loading cancelled"
             : "Timeline unavailable"
         setAccessibilityValueDescription(thumbnailStateDescription)
@@ -334,8 +449,12 @@ final class RecordingTrimTimeline: NSView {
 
     func clearThumbnails() {
         thumbnailImage = nil
+        zoomedStrip = nil; zoomedStripImage = nil
+        viewport = .full(durationMilliseconds: Double(max(1, durationMilliseconds)))
+        cachedRuler = nil
         thumbnailStateDescription = "Timeline not loaded"
         setAccessibilityValueDescription(thumbnailStateDescription)
+        updateHandles(); updatePlayhead()
         needsDisplay = true
     }
 
@@ -354,14 +473,15 @@ final class RecordingTrimTimeline: NSView {
         guard editingEnabled, let edge = dragEdge, var value = drag,
               let milliseconds = value.update(pointerX: Double(pointerX),
                   trackLeft: Double(trackRect.minX),
-                  trackWidth: Double(trackRect.width)) else { return }
+                  trackWidth: Double(trackRect.width),
+                  spanMilliseconds: viewport.spanMilliseconds) else { return }
         drag = value
         stage(edge: edge, milliseconds: UInt64(milliseconds.rounded()))
     }
 
     func endDrag() {
         let wasTrimming = drag != nil
-        drag = nil; dragEdge = nil; scrubbing = false; needsDisplay = true
+        drag = nil; dragEdge = nil; scrubbing = false; panDragging = false; needsDisplay = true
         if wasTrimming { onScrubEnd?() }
     }
 
@@ -375,7 +495,10 @@ final class RecordingTrimTimeline: NSView {
         let next = direction > 0 ? min(maximum, current.addingReportingOverflow(step).overflow
             ? maximum : current + step) : max(minimum, current > step ? current - step : 0)
         if next == current { onTrimPreview?(next) }
-        else { stage(edge: edge, milliseconds: next) }
+        else {
+            stage(edge: edge, milliseconds: next)
+            ensurePlayheadVisible(next)
+        }
     }
 
     /// Shipping's I/O keys: the edge moves to the playhead, kept one
@@ -397,20 +520,26 @@ final class RecordingTrimTimeline: NSView {
 
     private func updateHandles() {
         let track = trackRect
-        let startRatio = NativeRecordingTimeline.ratio(milliseconds: Double(startMilliseconds),
-                                                        durationMilliseconds: Double(durationMilliseconds)) ?? 0
-        let endRatio = NativeRecordingTimeline.ratio(milliseconds: Double(endMilliseconds),
-                                                      durationMilliseconds: Double(durationMilliseconds)) ?? 1
+        let startRatio = viewport.ratio(milliseconds: Double(startMilliseconds)) ?? 0
+        let endRatio = viewport.ratio(milliseconds: Double(endMilliseconds)) ?? 1
+        let handleY = track.minY - 3
+        let handleHeight = track.height + 6
         startHandle.frame = NSRect(x: track.minX + track.width * CGFloat(startRatio) - 10,
-                                   y: 0, width: 20, height: bounds.height)
+                                   y: handleY, width: 20, height: handleHeight)
         endHandle.frame = NSRect(x: track.minX + track.width * CGFloat(endRatio) - 10,
-                                 y: 0, width: 20, height: bounds.height)
+                                 y: handleY, width: 20, height: handleHeight)
+        let startVisible = (-0.02...1.02).contains(startRatio)
+            || dragEdge == .start || window?.firstResponder === startHandle
+        let endVisible = (-0.02...1.02).contains(endRatio)
+            || dragEdge == .end || window?.firstResponder === endHandle
+        startHandle.isHidden = !startVisible
+        endHandle.isHidden = !endVisible
         startHandle.updateAccessibility(); endHandle.updateAccessibility()
         startHandle.needsDisplay = true; endHandle.needsDisplay = true
     }
 
     override func setFrameSize(_ newSize: NSSize) {
-        if newSize != frame.size { endDrag() }
+        if newSize != frame.size { endDrag(); cachedRuler = nil }
         super.setFrameSize(newSize); updateHandles(); updatePlayhead()
     }
 
@@ -421,50 +550,222 @@ final class RecordingTrimTimeline: NSView {
 
     override func hitTest(_ point: NSPoint) -> NSView? {
         let local = superview.map { convert(point, from: $0) } ?? point
-        guard editingEnabled || seekEnabled, bounds.contains(local) else { return nil }
-        let startDistance = abs(local.x - startHandle.frame.midX)
-        let endDistance = abs(local.x - endHandle.frame.midX)
-        if min(startDistance, endDistance) <= 10 {
-            guard editingEnabled else { return nil }
-            if startDistance == endDistance, window?.firstResponder === startHandle {
-                return startHandle
+        guard editingEnabled || seekEnabled || showsPanBar, bounds.contains(local) else { return nil }
+        if showsPanBar && panBarRect.contains(local) { return self }
+        let track = trackRect
+        let inTrackBand = local.y >= track.minY - 3 && local.y <= track.maxY + 3
+        if inTrackBand {
+            let startDistance = startHandle.isHidden ? CGFloat.infinity : abs(local.x - startHandle.frame.midX)
+            let endDistance = endHandle.isHidden ? CGFloat.infinity : abs(local.x - endHandle.frame.midX)
+            if min(startDistance, endDistance) <= 10 {
+                guard editingEnabled else { return nil }
+                if startDistance == endDistance, window?.firstResponder === startHandle {
+                    return startHandle
+                }
+                return startDistance < endDistance ? startHandle : endHandle
             }
-            return startDistance < endDistance ? startHandle : endHandle
         }
-        return seekEnabled && onSeek != nil && trackRect.contains(local) ? self : nil
+        let inScrubArea = track.contains(local) || (showsRuler && rulerRect.contains(local))
+        return seekEnabled && onSeek != nil && inScrubArea ? self : nil
     }
 
     override func mouseDown(with event: NSEvent) {
+        let local = convert(event.locationInWindow, from: nil)
+        if showsPanBar && panBarRect.contains(local) {
+            if event.clickCount >= 2 {
+                resetViewport()
+                return
+            }
+            panDragging = true
+            let thumb = panThumbRect
+            if !thumb.contains(local) {
+                let bar = panBarRect
+                let ratio = Double(min(max(0, (local.x - bar.minX) / max(1, bar.width)), 1))
+                let targetStart = ratio * viewport.durationMilliseconds - viewport.spanMilliseconds / 2
+                setViewport(viewport.pannedToStart(targetStart))
+            }
+            panDragStartX = local.x
+            panDragStartMilliseconds = viewport.startMilliseconds
+            needsDisplay = true
+            return
+        }
         guard seekEnabled else { return }
         scrubbing = true
         scrub(with: event)
     }
 
     override func mouseDragged(with event: NSEvent) {
+        if panDragging {
+            let local = convert(event.locationInWindow, from: nil)
+            let bar = panBarRect
+            let thumb = panThumbRect
+            let travel = max(1, bar.width - thumb.width)
+            let maxStart = max(0, viewport.durationMilliseconds - viewport.spanMilliseconds)
+            let deltaMs = Double(local.x - panDragStartX) / Double(travel) * maxStart
+            setViewport(viewport.pannedToStart(panDragStartMilliseconds + deltaMs))
+            return
+        }
         if scrubbing { scrub(with: event) }
     }
 
     override func mouseUp(with event: NSEvent) {
+        if panDragging {
+            panDragging = false
+            needsDisplay = true
+            return
+        }
         guard scrubbing else { return }
         scrubbing = false
         onScrubEnd?()
+    }
+
+    override func magnify(with event: NSEvent) {
+        guard durationMilliseconds > 1 else { super.magnify(with: event); return }
+        let local = convert(event.locationInWindow, from: nil)
+        let track = trackRect
+        let ratio = Double(min(max(0, (local.x - track.minX) / max(1, track.width)), 1))
+        let factor = max(0.5, min(2.0, 1.0 + Double(event.magnification)))
+        zoomBy(factor, anchorRatio: ratio)
+    }
+
+    override func scrollWheel(with event: NSEvent) {
+        let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+        if durationMilliseconds > 1,
+           flags.contains(.option) || flags.contains(.command) || flags.contains(.control),
+           abs(event.scrollingDeltaY) > 0.01 {
+            let local = convert(event.locationInWindow, from: nil)
+            let track = trackRect
+            let ratio = Double(min(max(0, (local.x - track.minX) / max(1, track.width)), 1))
+            let steps = Double(event.scrollingDeltaY) * (event.hasPreciseScrollingDeltas ? 0.02 : 1.0)
+            let factor = pow(NativeRecordingTimelineViewport.wheelZoomFactor, steps)
+            zoomBy(factor, anchorRatio: ratio)
+            return
+        }
+        if viewport.isZoomed {
+            let horizontal = abs(event.scrollingDeltaX) > abs(event.scrollingDeltaY)
+                && abs(event.scrollingDeltaX) > 0.01
+            let shiftWheel = flags.contains(.shift) && abs(event.scrollingDeltaY) > 0.01
+            if horizontal || shiftWheel {
+                let delta = horizontal ? event.scrollingDeltaX : event.scrollingDeltaY
+                let scale = event.hasPreciseScrollingDeltas ? 1.0 : 12.0
+                let deltaMs = -Double(delta) * scale / Double(max(1, trackRect.width)) * viewport.spanMilliseconds
+                setViewport(viewport.panned(by: deltaMs))
+                return
+            }
+        }
+        super.scrollWheel(with: event)
     }
 
     private func scrub(with event: NSEvent) {
         guard seekEnabled, let onSeek else { return }
         let x = convert(event.locationInWindow, from: nil).x
         guard durationMilliseconds > 0,
-              let time = NativeRecordingTimeline.time(atX: Double(x), trackLeft: Double(trackRect.minX),
-                  trackWidth: Double(trackRect.width),
-                  durationMilliseconds: Double(durationMilliseconds)) else { return }
+              let time = viewport.time(atX: Double(x), trackLeft: Double(trackRect.minX),
+                                       trackWidth: Double(trackRect.width)) else { return }
         onSeek(min(UInt64(max(0, time).rounded()), durationMilliseconds - 1))
+    }
+
+    private func drawFilmstrip(_ image: NSImage, in targetRect: NSRect, clip: NSRect) {
+        let frameCount = 12
+        let sourceWidth = image.size.width / CGFloat(frameCount)
+        let targetWidth = targetRect.width / CGFloat(frameCount)
+        guard sourceWidth > 0, targetWidth > 0 else { return }
+        // Center-crop each frame vertically to the strip, preserving aspect.
+        let sourceHeight = min(image.size.height,
+                               sourceWidth * targetRect.height / max(1, targetWidth))
+        let sourceY = (image.size.height - sourceHeight) / 2
+        for index in 0..<frameCount {
+            let dest = NSRect(x: targetRect.minX + CGFloat(index) * targetWidth, y: targetRect.minY,
+                              width: targetWidth + 0.5, height: targetRect.height)
+            guard dest.maxX >= clip.minX - 1, dest.minX <= clip.maxX + 1 else { continue }
+            image.draw(
+                in: dest,
+                from: NSRect(x: CGFloat(index) * sourceWidth, y: sourceY,
+                             width: sourceWidth, height: sourceHeight),
+                operation: .copy, fraction: 1, respectFlipped: true,
+                hints: [.interpolation: NSImageInterpolation.high])
+        }
+    }
+
+    private func drawRuler(track: NSRect) {
+        let ruler = rulerRect
+        guard ruler.width > 0, ruler.height > 0 else { return }
+        let widthKey = Int(track.width.rounded())
+        let data: RecordingEditorCopy.TimelineRuler
+        if let cached = cachedRuler, cached.viewport == viewport, cached.width == widthKey {
+            data = cached.ruler
+        } else {
+            let computed = RecordingEditorCopy.timelineTicks(viewport: viewport,
+                                                             trackWidth: Double(track.width))
+            cachedRuler = (viewport, widthKey, computed)
+            data = computed
+        }
+        tokens.color("border-subtle").setFill()
+        NSRect(x: track.minX, y: ruler.maxY - 1, width: track.width, height: 1).fill()
+        let font = NSFont.capturesMonoDigits(ofSize: tokens.number("text-2xs"), weight: .regular)
+        let attributes: [NSAttributedString.Key: Any] = [
+            .font: font,
+            .foregroundColor: tokens.color("text-subtle"),
+        ]
+        var lastLabelRight: CGFloat = -.infinity
+        for tick in data.ticks {
+            let x = track.minX + track.width * CGFloat(tick.ratio)
+            guard x >= track.minX - 1, x <= track.maxX + 1 else { continue }
+            let tickHeight: CGFloat = tick.major ? 5 : 3
+            tokens.color(tick.major ? "border" : "border-subtle").setFill()
+            NSRect(x: round(x), y: ruler.maxY - 1 - tickHeight, width: 1, height: tickHeight).fill()
+            if tick.major, let label = tick.label {
+                let text = label as NSString
+                let size = text.size(withAttributes: attributes)
+                let preferredX = x - size.width / 2
+                let clampedX = min(max(track.minX, preferredX), max(track.minX, track.maxX - size.width))
+                if clampedX >= lastLabelRight + 4 {
+                    text.draw(at: NSPoint(x: clampedX, y: max(0, ruler.maxY - 6 - size.height)),
+                              withAttributes: attributes)
+                    lastLabelRight = clampedX + size.width
+                }
+            }
+        }
+    }
+
+    private func drawPanBar() {
+        let bar = panBarRect
+        guard bar.width > 0, bar.height > 0, viewport.durationMilliseconds > 0 else { return }
+        let radius = bar.height / 2
+        let trackPath = NSBezierPath(roundedRect: bar, xRadius: radius, yRadius: radius)
+        tokens.color("surface-sunken").setFill(); trackPath.fill()
+        NSGraphicsContext.saveGraphicsState()
+        trackPath.addClip()
+        // Show the trimmed selection span inside the overview bar.
+        let trimStartX = bar.minX + bar.width * CGFloat(Double(startMilliseconds) / viewport.durationMilliseconds)
+        let trimEndX = bar.minX + bar.width * CGFloat(Double(endMilliseconds) / viewport.durationMilliseconds)
+        if trimEndX > trimStartX {
+            tokens.color("theme-accent").withAlphaComponent(0.22).setFill()
+            NSRect(x: trimStartX, y: bar.minY, width: trimEndX - trimStartX, height: bar.height).fill()
+        }
+        if let playhead = playheadMilliseconds {
+            let px = bar.minX + bar.width * CGFloat(min(Double(playhead), viewport.durationMilliseconds)
+                                                    / viewport.durationMilliseconds)
+            tokens.color("text").withAlphaComponent(0.65).setFill()
+            NSRect(x: px - 0.75, y: bar.minY + 1, width: 1.5, height: max(1, bar.height - 2)).fill()
+        }
+        NSGraphicsContext.restoreGraphicsState()
+        tokens.color("border-subtle").setStroke(); trackPath.lineWidth = 1; trackPath.stroke()
+
+        let thumb = panThumbRect
+        let thumbRadius = thumb.height / 2
+        let thumbPath = NSBezierPath(roundedRect: thumb, xRadius: thumbRadius, yRadius: thumbRadius)
+        tokens.color(panDragging ? "n-6" : "surface-raised").setFill(); thumbPath.fill()
+        tokens.color(panDragging ? "theme-accent" : "border").setStroke()
+        thumbPath.lineWidth = 1; thumbPath.stroke()
     }
 
     override func draw(_ dirtyRect: NSRect) {
         super.draw(dirtyRect)
         let track = trackRect
+        if showsRuler { drawRuler(track: track) }
         // `.timeline-track`: a sunken, bordered frame around the filmstrip.
-        let frame = bounds.insetBy(dx: 0, dy: 3)
+        let frame = trackFrameRect
         let background = NSBezierPath(roundedRect: frame, xRadius: tokens.number("r-md"),
                                       yRadius: tokens.number("r-md"))
         tokens.color("surface-sunken").setFill(); background.fill()
@@ -475,21 +776,27 @@ final class RecordingTrimTimeline: NSView {
         if let thumbnailImage {
             NSGraphicsContext.saveGraphicsState()
             stripPath.addClip()
-            let frameCount = 12
-            let sourceWidth = thumbnailImage.size.width / CGFloat(frameCount)
-            let targetWidth = strip.width / CGFloat(frameCount)
-            // Center-crop each frame vertically to the strip, preserving aspect.
-            let sourceHeight = min(thumbnailImage.size.height,
-                                   sourceWidth * strip.height / max(1, targetWidth))
-            let sourceY = (thumbnailImage.size.height - sourceHeight) / 2
-            for index in 0..<frameCount {
-                thumbnailImage.draw(
-                    in: NSRect(x: strip.minX + CGFloat(index) * targetWidth, y: strip.minY,
-                               width: targetWidth + 0.5, height: strip.height),
-                    from: NSRect(x: CGFloat(index) * sourceWidth, y: sourceY,
-                                 width: sourceWidth, height: sourceHeight),
-                    operation: .copy, fraction: 1, respectFlipped: true,
-                    hints: [.interpolation: NSImageInterpolation.high])
+            if viewport.isZoomed {
+                let scale = CGFloat(viewport.durationMilliseconds / max(1, viewport.spanMilliseconds))
+                let fullWidth = strip.width * scale
+                let fullX = strip.minX - fullWidth * CGFloat(viewport.startMilliseconds
+                                                             / max(1, viewport.durationMilliseconds))
+                let baseTarget = NSRect(x: fullX, y: strip.minY, width: fullWidth, height: strip.height)
+                drawFilmstrip(thumbnailImage, in: baseTarget, clip: strip)
+                if let zoomedStrip, let zoomedStripImage, zoomedStrip.spanMilliseconds > 0 {
+                    let leftRatio = (Double(zoomedStrip.startMilliseconds) - viewport.startMilliseconds)
+                        / max(1, viewport.spanMilliseconds)
+                    let widthRatio = Double(zoomedStrip.spanMilliseconds) / max(1, viewport.spanMilliseconds)
+                    let zoomTarget = NSRect(x: strip.minX + strip.width * CGFloat(leftRatio),
+                                            y: strip.minY,
+                                            width: strip.width * CGFloat(widthRatio),
+                                            height: strip.height)
+                    if zoomTarget.intersects(strip) {
+                        drawFilmstrip(zoomedStripImage, in: zoomTarget, clip: strip)
+                    }
+                }
+            } else {
+                drawFilmstrip(thumbnailImage, in: strip, clip: strip)
             }
             NSGraphicsContext.restoreGraphicsState()
         } else {
@@ -503,16 +810,20 @@ final class RecordingTrimTimeline: NSView {
                                  .paragraphStyle: paragraph])
         }
         // `.timeline-excluded`: trimmed-away time dims toward the canvas.
+        let startRatio = viewport.ratio(milliseconds: Double(startMilliseconds)) ?? 0
+        let endRatio = viewport.ratio(milliseconds: Double(endMilliseconds)) ?? 1
+        let startX = min(frame.maxX, max(frame.minX, track.minX + track.width * CGFloat(startRatio)))
+        let endX = min(frame.maxX, max(frame.minX, track.minX + track.width * CGFloat(endRatio)))
+        NSGraphicsContext.saveGraphicsState()
+        background.addClip()
         tokens.color("surface-canvas").withAlphaComponent(0.72).setFill()
         for area in [
-            NSRect(x: frame.minX, y: frame.minY,
-                   width: max(0, startHandle.frame.midX - frame.minX), height: frame.height),
-            NSRect(x: endHandle.frame.midX, y: frame.minY,
-                   width: max(0, frame.maxX - endHandle.frame.midX), height: frame.height),
+            NSRect(x: frame.minX, y: frame.minY, width: max(0, startX - frame.minX), height: frame.height),
+            NSRect(x: endX, y: frame.minY, width: max(0, frame.maxX - endX), height: frame.height),
         ] where area.width > 0 {
-            NSBezierPath(roundedRect: area, xRadius: tokens.number("r-md"),
-                         yRadius: tokens.number("r-md")).fill()
+            area.fill()
         }
+        NSGraphicsContext.restoreGraphicsState()
         tokens.color("border").setStroke(); background.lineWidth = 1; background.stroke()
         // Shipping's handle time label, shown while a grip is focused or dragged.
         var active = dragEdge
@@ -521,35 +832,41 @@ final class RecordingTrimTimeline: NSView {
         }
         if editingEnabled, let active {
             let handle = active == .start ? startHandle : endHandle
-            let value = active == .start ? startMilliseconds : endMilliseconds
-            let label: NSString
-            if let cached = cachedHandleTime,
-               cached.value == value,
-               cached.duration == durationMilliseconds {
-                label = cached.text
-            } else {
-                let formatted = RecordingEditorCopy.time(value, duration: durationMilliseconds) as NSString
-                cachedHandleTime = (value, durationMilliseconds, formatted)
-                label = formatted
+            if !handle.isHidden {
+                let value = active == .start ? startMilliseconds : endMilliseconds
+                let label: NSString
+                if let cached = cachedHandleTime,
+                   cached.value == value,
+                   cached.duration == durationMilliseconds,
+                   cached.zoomed == viewport.isZoomed {
+                    label = cached.text
+                } else {
+                    let formatted = (viewport.isZoomed
+                        ? RecordingEditorCopy.preciseTime(value)
+                        : RecordingEditorCopy.time(value, duration: durationMilliseconds)) as NSString
+                    cachedHandleTime = (value, durationMilliseconds, viewport.isZoomed, formatted)
+                    label = formatted
+                }
+                let attributes: [NSAttributedString.Key: Any] = [
+                    .font: NSFont.capturesMonoDigits(ofSize: tokens.number("text-2xs"),
+                                                             weight: .semibold),
+                    .foregroundColor: tokens.color("theme-accent-ink"),
+                ]
+                let size = label.size(withAttributes: attributes)
+                let padding = tokens.number("s-3")
+                let width = size.width + padding * 2
+                let x = active == .start ? handle.frame.maxX : handle.frame.minX - width
+                let pill = NSRect(x: min(max(0, x), max(0, bounds.width - width)),
+                                  y: frame.minY + tokens.number("s-2"), width: width,
+                                  height: size.height + 6)
+                tokens.color("theme-accent").setFill()
+                NSBezierPath(roundedRect: pill, xRadius: tokens.number("r-xs"),
+                             yRadius: tokens.number("r-xs")).fill()
+                label.draw(at: NSPoint(x: pill.minX + padding, y: pill.minY + 3),
+                           withAttributes: attributes)
             }
-            let attributes: [NSAttributedString.Key: Any] = [
-                .font: NSFont.capturesMonoDigits(ofSize: tokens.number("text-2xs"),
-                                                         weight: .semibold),
-                .foregroundColor: tokens.color("theme-accent-ink"),
-            ]
-            let size = label.size(withAttributes: attributes)
-            let padding = tokens.number("s-3")
-            let width = size.width + padding * 2
-            let x = active == .start ? handle.frame.maxX : handle.frame.minX - width
-            let pill = NSRect(x: min(max(0, x), max(0, bounds.width - width)),
-                              y: frame.minY + tokens.number("s-2"), width: width,
-                              height: size.height + 6)
-            tokens.color("theme-accent").setFill()
-            NSBezierPath(roundedRect: pill, xRadius: tokens.number("r-xs"),
-                         yRadius: tokens.number("r-xs")).fill()
-            label.draw(at: NSPoint(x: pill.minX + padding, y: pill.minY + 3),
-                       withAttributes: attributes)
         }
+        if showsPanBar { drawPanBar() }
     }
 }
 
@@ -1072,6 +1389,11 @@ final class RecordingEditorController: NSObject, NSWindowDelegate, NSTextFieldDe
     /// Shipping previews through an unmuted `<video>`: Sound starts on.
     private var playbackSoundEnabled = true
     private var playbackAudioEnabled: Bool?
+    private var playbackSpeedIndex = RecordingEditorCopy.playbackSpeeds.defaultIndex
+    private var playbackRate: Double { RecordingEditorCopy.playbackSpeeds.speeds[playbackSpeedIndex] }
+    private var zoomStripWork: DispatchWorkItem?
+    private var zoomStripCancel: NativeRecordingEditorCancel?
+    private var lastRequestedZoomRange: (UInt64, UInt64)?
     private var gifFramesPerSecond: UInt16 = 15
     private var gifMaximumWidth: UInt32 = 800
     private var maximumSizeEnabled = false
@@ -1152,6 +1474,11 @@ final class RecordingEditorController: NSObject, NSWindowDelegate, NSTextFieldDe
     private let trimEnd = TokenNumberField()
     private let trimTimeline: RecordingTrimTimeline
     private var resetTrimButton: CaptureButton!
+    private var stepBackButton: CaptureButton!
+    private var stepForwardButton: CaptureButton!
+    private var zoomOutButton: CaptureButton!
+    private var zoomResetButton: CaptureButton!
+    private var zoomInButton: CaptureButton!
     private let gifPanel = Surface()
     private let gifTitle = NSTextField(labelWithString: "GIF settings")
     private let audioPanel = Surface()
@@ -1211,14 +1538,16 @@ final class RecordingEditorController: NSObject, NSWindowDelegate, NSTextFieldDe
     private let playbackLoop = RecordingPreviewToggle(title: "Loop preview", leadingIcon: "loop")
     /// Speaker toggle: mutes or unmutes preview playback, never the export.
     private var soundButton: CaptureButton!
+    /// Preview-only playback speed selector (0.05×–2×), never changes export.
+    private let playbackSpeed = ClosurePopUpButton()
     private var destinationDirectory = ""
     private var compressQuality = "highest"
     private var estimating = false
     private var replacing = false
     private var layoutSignature = ""
     private var lastPreviewImageRect = NSRect.zero
-    private var cachedCaptionKey: (UInt64, UInt64)?
-    private var cachedDurationLabel: (UInt64, String)?
+    private var cachedCaptionKey: (UInt64, UInt64, Bool)?
+    private var cachedDurationLabel: (UInt64, Bool, String)?
     private var cachedCompareBadgesKey: (UInt64?, UInt64?, Bool)?
     private var previewTrackingArea: NSTrackingArea?
     private var showInFolderButton: CaptureButton!
@@ -1317,6 +1646,9 @@ final class RecordingEditorController: NSObject, NSWindowDelegate, NSTextFieldDe
         playbackPositionMilliseconds = nil; playbackReachedEOF = false; playbackFramePresented = false
         playbackLoopEnabled = false; playbackLoopControl = nil; playbackLoop.state = .off
         playbackSoundEnabled = true; playbackAudioEnabled = nil
+        playbackSpeedIndex = RecordingEditorCopy.playbackSpeeds.defaultIndex
+        playbackSpeed.selectItem(at: playbackSpeedIndex)
+        cancelZoomedThumbnails()
         // Custom persisted choices belong to this open, not the next artifact.
         let gifMenus = RecordingEditorCopy.menus(gif: true, baseWidth: 320, baseHeight: 180)
         for (control, key) in [(gifFrameRate, "gif_frame_rates"),
@@ -1698,6 +2030,19 @@ final class RecordingEditorController: NSObject, NSWindowDelegate, NSTextFieldDe
         soundButton.quiet = true; soundButton.iconOnly = true
         soundButton.icon = .shipping("volume"); soundButton.iconSide = 18
         soundButton.setAccessibilityLabel("Mute preview"); soundButton.toolTip = "Mute preview"
+        playbackSpeed.tokens = tokens
+        for choice in RecordingEditorCopy.playbackSpeeds.choices {
+            playbackSpeed.addItem(withTitle: choice.label)
+            if let item = playbackSpeed.lastItem {
+                item.representedObject = choice.value
+                item.toolTip = choice.description.isEmpty ? nil : choice.description
+            }
+        }
+        playbackSpeed.selectItem(at: playbackSpeedIndex)
+        playbackSpeed.target = self; playbackSpeed.action = #selector(playbackSpeedChanged)
+        playbackSpeed.setAccessibilityLabel("Playback speed")
+        playbackSpeed.toolTip = "Preview playback speed ([ / ]). Audio is muted below 0.5×. Does not affect the saved file."
+        previewPanel.addSubview(playbackSpeed)
         // Fixed-width digits keep the time from shifting while it changes.
         style(timeLabel, size: "text-xs", color: "text-subtle", parent: previewPanel)
         timeLabel.font = .capturesMonoDigits(ofSize: tokens.number("text-xs"), weight: .regular)
@@ -1724,6 +2069,11 @@ final class RecordingEditorController: NSObject, NSWindowDelegate, NSTextFieldDe
         trimTimeline.onSeek = { [weak self] milliseconds in self?.seek(to: milliseconds) }
         trimTimeline.onScrubEnd = { [weak self] in self?.updateControls() }
         trimTimeline.onPlayheadChange = { [weak self] in self?.refreshCaption() }
+        trimTimeline.onViewportChange = { [weak self] _ in
+            guard let self else { return }
+            self.scheduleZoomedThumbnails()
+            self.updateControls()
+        }
         trimPanel.addSubview(trimTimeline)
         thumbnailRetryButton = button("Retry", parent: trimPanel) { [weak self] in
             self?.generateThumbnails()
@@ -1737,6 +2087,39 @@ final class RecordingEditorController: NSObject, NSWindowDelegate, NSTextFieldDe
             trimPanel.addSubview(field)
         }
         resetTrimButton = button("Reset trim", parent: trimPanel) { [weak self] in self?.resetTrim() }
+        stepBackButton = button("Previous frame", parent: trimPanel) { [weak self] in
+            self?.stepFrame(direction: -1)
+        }
+        stepBackButton.iconOnly = true; stepBackButton.icon = .shipping("step-back")
+        stepBackButton.iconSide = 14; stepBackButton.iconStrokeWidth = 2
+        stepBackButton.setAccessibilityLabel("Step back one frame")
+        stepBackButton.toolTip = "Previous frame (, or ←)"
+        stepForwardButton = button("Next frame", parent: trimPanel) { [weak self] in
+            self?.stepFrame(direction: 1)
+        }
+        stepForwardButton.iconOnly = true; stepForwardButton.icon = .shipping("step-forward")
+        stepForwardButton.iconSide = 14; stepForwardButton.iconStrokeWidth = 2
+        stepForwardButton.setAccessibilityLabel("Step forward one frame")
+        stepForwardButton.toolTip = "Next frame (. or →)"
+        zoomOutButton = button("Zoom out", parent: trimPanel) { [weak self] in
+            self?.zoomTimeline(factor: 1.0 / NativeRecordingTimelineViewport.buttonZoomFactor)
+        }
+        zoomOutButton.iconOnly = true; zoomOutButton.icon = .shipping("minus")
+        zoomOutButton.iconSide = 14; zoomOutButton.iconStrokeWidth = 2
+        zoomOutButton.setAccessibilityLabel("Zoom timeline out")
+        zoomOutButton.toolTip = "Zoom out (- or ⌘-)"
+        zoomResetButton = button("1×", parent: trimPanel) { [weak self] in
+            self?.resetTimelineZoom()
+        }
+        zoomResetButton.setAccessibilityLabel("Reset timeline zoom")
+        zoomResetButton.toolTip = "Reset timeline zoom (0 or ⌘0)"
+        zoomInButton = button("Zoom in", parent: trimPanel) { [weak self] in
+            self?.zoomTimeline(factor: NativeRecordingTimelineViewport.buttonZoomFactor)
+        }
+        zoomInButton.iconOnly = true; zoomInButton.icon = .shipping("plus")
+        zoomInButton.iconSide = 14; zoomInButton.iconStrokeWidth = 2
+        zoomInButton.setAccessibilityLabel("Zoom timeline in")
+        zoomInButton.toolTip = "Zoom in (+ or ⌘+)"
 
         // `.editor-output-card`: GIF settings.
         card(gifPanel, parent: page)
@@ -1949,7 +2332,7 @@ final class RecordingEditorController: NSObject, NSWindowDelegate, NSTextFieldDe
     private func installKeyViewLoop() {
         let order: [NSView] = [
             previewSizeTrack, playbackButton, cropOverlay, compareView,
-            playbackLoop, soundButton, trimPanel, gifPanel,
+            playbackLoop, soundButton, playbackSpeed, trimPanel, gifPanel,
             cropEnabled, cropAdjustmentButton, cropX, cropY, cropWidth, cropHeight, cropLock,
             outputMode, outputWidth, outputHeight, geometryPanel, qualityPanel,
             systemAudio, systemVolumeSlider, systemVolume,
@@ -2077,7 +2460,7 @@ final class RecordingEditorController: NSObject, NSWindowDelegate, NSTextFieldDe
         previewViewport.frame = NSRect(x: 0, y: toolbarHeight - radius, width: width,
                                        height: viewportHeight + radius)
         let controlY = (toolbarHeight - tokens.number("h-sm")) / 2
-        // Right to left: Fit | 100%, Loop preview, the speaker.
+        // Right to left: Fit | 100%, Loop preview, speaker, playback speed.
         var right = width - padding
         let segmentHeight = tokens.number("h-sm") + 6
         previewSizeTrack.frame = NSRect(x: right - 132, y: (toolbarHeight - segmentHeight) / 2,
@@ -2089,6 +2472,11 @@ final class RecordingEditorController: NSObject, NSWindowDelegate, NSTextFieldDe
         let speaker = tokens.number("h-sm")
         soundButton.frame = NSRect(x: playbackLoop.frame.minX - tokens.number("s-2") - speaker,
                                    y: controlY, width: speaker, height: speaker)
+        let speedRight = (soundButton.isHidden ? playbackLoop.frame.minX : soundButton.frame.minX)
+            - tokens.number("s-2")
+        let speedWidth: CGFloat = 76
+        playbackSpeed.frame = NSRect(x: speedRight - speedWidth, y: controlY,
+                                     width: speedWidth, height: tokens.number("h-sm"))
         previewTitle.frame = NSRect(x: padding, y: (toolbarHeight - 18) / 2, width: 56, height: 18)
         // Viewport: the media fits inside a padded, sunken well.
         previewScroll.frame = NSRect(x: padding, y: radius + padding,
@@ -2133,7 +2521,7 @@ final class RecordingEditorController: NSObject, NSWindowDelegate, NSTextFieldDe
                                             width: min(200, max(0, right - padding)), height: 16)
         y += 18 + tokens.number("s-4")
         trimTimeline.frame = NSRect(x: padding, y: y, width: contentWidth,
-                                    height: recordingTimelineTrackHeight + 6)
+                                    height: RecordingTrimTimeline.preferredHeight(zoomed: trimTimeline.viewport.isZoomed))
         y = trimTimeline.frame.maxY + tokens.number("s-4")
         var x = padding
         let rowY = y
@@ -2154,7 +2542,32 @@ final class RecordingEditorController: NSObject, NSWindowDelegate, NSTextFieldDe
         place(trimEndLabel, width: 54, height: 16, dy: 6)
         place(trimEnd, width: trimFieldWidth, height: fieldHeight, dy: 0)
         place(resetTrimButton, width: 92, height: fieldHeight, dy: 0)
-        trimPanel.frame.size = NSSize(width: width, height: y + fieldHeight + tokens.number("s-6"))
+
+        let iconBtn: CGFloat = fieldHeight
+        let zoomResetW: CGFloat = 50
+        let groupGap: CGFloat = tokens.number("s-2")
+        let innerGap: CGFloat = 4
+        let toolsWidth = iconBtn * 4 + zoomResetW + innerGap * 3 + groupGap
+        let toolsY: CGFloat
+        var toolsX: CGFloat
+        if x + groupGap + toolsWidth <= width - padding {
+            toolsY = rowY
+            toolsX = width - padding - toolsWidth
+        } else {
+            toolsY = rowY + fieldHeight + tokens.number("s-3")
+            toolsX = padding
+        }
+        for (control, controlWidth, gapAfter) in [
+            (stepBackButton, iconBtn, innerGap),
+            (stepForwardButton, iconBtn, groupGap),
+            (zoomOutButton, iconBtn, innerGap),
+            (zoomResetButton, zoomResetW, innerGap),
+            (zoomInButton, iconBtn, CGFloat(0)),
+        ] {
+            control?.frame = NSRect(x: toolsX, y: toolsY, width: controlWidth, height: fieldHeight)
+            toolsX += controlWidth + gapAfter
+        }
+        trimPanel.frame.size = NSSize(width: width, height: toolsY + fieldHeight + tokens.number("s-6"))
     }
 
     private func layoutGifCard(width: CGFloat) {
@@ -2785,6 +3198,7 @@ final class RecordingEditorController: NSObject, NSWindowDelegate, NSTextFieldDe
         applyWork?.cancel(); applyWork = nil; applyWorkKey = nil; applyFailedKey = nil
         estimateWork?.cancel(); estimateWork = nil; estimateWorkKey = nil
         estimateAttempt = nil; estimateCancel = nil; afterEstimate.removeAll()
+        cancelZoomedThumbnails()
         seekingPosition = nil; pendingSeek = nil; deferredSeek = nil
         trimPreviewRequest = nil; pendingTrimPreview = nil
         resumeAfterSeek = false
@@ -2868,6 +3282,7 @@ final class RecordingEditorController: NSObject, NSWindowDelegate, NSTextFieldDe
     /// drag (shipping scrubs its video from the track).
     private func seek(to position: UInt64) {
         invalidateComparison()
+        zoomStripCancel?.cancel()
         if playbackState != .idle {
             guard !stagedDiffers, playbackState == .playing || resumeAfterSeek else { return }
             pendingSeek = position
@@ -2977,19 +3392,35 @@ final class RecordingEditorController: NSObject, NSWindowDelegate, NSTextFieldDe
     }
 
     /// Shipping `recordingEditorKeyCommand`: ⌘S saves anywhere; Space, I/O,
-    /// Home/End and ←/→ (Shift: 1 s) apply unless a field, menu, slider,
-    /// handle or other button keeps its own keys. Play and Save go through
-    /// their buttons, so a key never does what its button refuses.
+    /// Home/End, ←/→ (Shift: 1 s), ,/. (frame step), +/-/0 (timeline zoom),
+    /// and [/] (preview speed) apply unless a field, menu, slider, handle or
+    /// other button keeps its own keys. Play and Save go through their buttons,
+    /// so a key never does what its button refuses.
     func handleEditorKey(_ event: NSEvent) -> Bool {
         guard event.type == .keyDown, presentation != nil, window.attachedSheet == nil else { return false }
         let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
         let key = event.charactersIgnoringModifiers?.lowercased() ?? ""
-        if flags.contains(.command) || flags.contains(.control) {
-            guard key == "s", !flags.contains(.option), !flags.contains(.shift) else { return false }
-            if !event.isARepeat, saveButton?.isEnabled == true { saveButton?.performClick(nil) }
-            return true
-        }
         let responder = window.firstResponder
+        if flags.contains(.command) || flags.contains(.control) {
+            if key == "s", !flags.contains(.option), !flags.contains(.shift) {
+                if !event.isARepeat, saveButton?.isEnabled == true { saveButton?.performClick(nil) }
+                return true
+            }
+            guard !flags.contains(.option), !(responder is NSText) else { return false }
+            if key == "+" || key == "=" {
+                zoomTimeline(factor: NativeRecordingTimelineViewport.buttonZoomFactor)
+                return true
+            }
+            if key == "-" || key == "_" {
+                zoomTimeline(factor: 1.0 / NativeRecordingTimelineViewport.buttonZoomFactor)
+                return true
+            }
+            if key == "0", !flags.contains(.shift) {
+                resetTimelineZoom()
+                return true
+            }
+            return false
+        }
         let ownsKeys = responder is NSText
             || (responder is NSControl && responder !== playbackButton)
             || responder is RecordingTrimHandle || responder is RecordingCropHandle
@@ -3005,16 +3436,39 @@ final class RecordingEditorController: NSObject, NSWindowDelegate, NSTextFieldDe
         case 115, 119:
             guard trimTimeline.seekEnabled, duration > 0 else { return true }
             let edge = event.keyCode == 115 ? trimTimeline.startMilliseconds : trimTimeline.endMilliseconds
-            seek(to: min(edge, duration - 1))
+            let target = min(edge, duration - 1)
+            trimTimeline.ensurePlayheadVisible(target)
+            seek(to: target)
         case 123, 124:
             guard trimTimeline.seekEnabled, duration > 0 else { return true }
-            let step: UInt64 = flags.contains(.shift) ? 1_000 : 33
+            let step: UInt64 = flags.contains(.shift) ? 1_000
+                : NativeRecordingTimeline.frameStepMilliseconds(
+                    sourceFramesPerSecond: presentation?.snapshot.sourceFramesPerSecond)
             let next = event.keyCode == 123 ? (playhead > step ? playhead - step : 0)
                 : min(duration - 1, playhead + step)
+            trimTimeline.ensurePlayheadVisible(next)
             seek(to: next)
         default:
-            guard key == "i" || key == "o" else { return false }
-            trimTimeline.stageAtPlayhead(edge: key == "i" ? .start : .end)
+            switch key {
+            case "i", "o":
+                trimTimeline.stageAtPlayhead(edge: key == "i" ? .start : .end)
+            case ",":
+                stepFrame(direction: -1)
+            case ".":
+                stepFrame(direction: 1)
+            case "+", "=":
+                zoomTimeline(factor: NativeRecordingTimelineViewport.buttonZoomFactor)
+            case "-", "_":
+                zoomTimeline(factor: 1.0 / NativeRecordingTimelineViewport.buttonZoomFactor)
+            case "0":
+                resetTimelineZoom()
+            case "[":
+                stepPlaybackSpeed(delta: -1)
+            case "]":
+                stepPlaybackSpeed(delta: 1)
+            default:
+                return false
+            }
         }
         return true
     }
@@ -3082,8 +3536,109 @@ final class RecordingEditorController: NSObject, NSWindowDelegate, NSTextFieldDe
         updateControls()
     }
 
+    /// Preview-only playback rate (0.05×–2×), never alters the exported file.
+    @objc private func playbackSpeedChanged() {
+        guard presentation != nil, localPreviewToggles, !pickerOpen else {
+            playbackSpeed.selectItem(at: playbackSpeedIndex)
+            return
+        }
+        let next = playbackSpeed.indexOfSelectedItem
+        guard (0..<RecordingEditorCopy.playbackSpeeds.speeds.count).contains(next),
+              next != playbackSpeedIndex else { return }
+        playbackSpeedIndex = next
+        if playbackState == .playing {
+            pausePlayback { [weak self] in self?.startPlayback(preservingTrim: true) }
+        }
+        updateControls()
+    }
+
+    private func stepPlaybackSpeed(delta: Int) {
+        guard presentation != nil, localPreviewToggles, !pickerOpen else { return }
+        let count = RecordingEditorCopy.playbackSpeeds.speeds.count
+        let next = max(0, min(count - 1, playbackSpeedIndex + delta))
+        guard next != playbackSpeedIndex else { return }
+        playbackSpeedIndex = next
+        playbackSpeed.selectItem(at: playbackSpeedIndex)
+        if playbackState == .playing {
+            pausePlayback { [weak self] in self?.startPlayback(preservingTrim: true) }
+        }
+        updateControls()
+    }
+
+    private func stepFrame(direction: Int) {
+        guard trimTimeline.seekEnabled, let snapshot = presentation?.snapshot,
+              snapshot.durationMilliseconds > 0 else { return }
+        let playhead = trimTimeline.playheadMilliseconds ?? snapshot.positionMilliseconds
+        let step = NativeRecordingTimeline.frameStepMilliseconds(
+            sourceFramesPerSecond: snapshot.sourceFramesPerSecond)
+        let next: UInt64
+        if direction < 0 {
+            next = playhead > step ? playhead - step : 0
+        } else {
+            next = min(snapshot.durationMilliseconds - 1,
+                       playhead.addingReportingOverflow(step).overflow
+                           ? snapshot.durationMilliseconds - 1 : playhead + step)
+        }
+        trimTimeline.ensurePlayheadVisible(next)
+        seek(to: next)
+    }
+
+    private func zoomTimeline(factor: Double) {
+        guard presentation != nil, !pickerOpen, !requiresReopen else { return }
+        trimTimeline.zoomBy(factor)
+    }
+
+    private func resetTimelineZoom() {
+        guard presentation != nil, !pickerOpen, !requiresReopen else { return }
+        trimTimeline.resetViewport()
+    }
+
+    private func cancelZoomedThumbnails() {
+        zoomStripWork?.cancel(); zoomStripWork = nil
+        zoomStripCancel?.cancel(); zoomStripCancel = nil
+        lastRequestedZoomRange = nil
+    }
+
+    private func scheduleZoomedThumbnails() {
+        zoomStripWork?.cancel(); zoomStripWork = nil
+        guard trimTimeline.viewport.isZoomed else {
+            zoomStripCancel?.cancel(); zoomStripCancel = nil
+            lastRequestedZoomRange = nil
+            return
+        }
+        let current = generation
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, self.generation == current else { return }
+            self.zoomStripWork = nil
+            guard self.presentation != nil, self.trimTimeline.viewport.isZoomed,
+                  !self.busy, self.playbackState == .idle, !self.estimating, !self.pickerOpen else { return }
+            let viewport = self.trimTimeline.viewport
+            let start = UInt64(max(0, viewport.startMilliseconds.rounded()))
+            let span = max(1, UInt64(viewport.spanMilliseconds.rounded()))
+            if let last = self.lastRequestedZoomRange, last == (start, span) { return }
+            guard let cancel = NativeRecordingEditorCancel() else { return }
+            self.zoomStripCancel?.cancel()
+            self.zoomStripCancel = cancel
+            self.lastRequestedZoomRange = (start, span)
+            self.worker.thumbnailsRange(startMilliseconds: start, spanMilliseconds: span,
+                                        cancel: cancel) { [weak self] result in
+                guard let self, self.generation == current,
+                      self.zoomStripCancel === cancel else { return }
+                self.zoomStripCancel = nil
+                guard !cancel.isCancelled, self.trimTimeline.viewport.isZoomed else { return }
+                if case .success(let strip) = result {
+                    self.trimTimeline.showZoomedThumbnails(strip)
+                }
+            }
+        }
+        zoomStripWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15, execute: work)
+    }
+
     private func startPlayback(preservingTrim: Bool = false) {
         invalidateComparison()
+        zoomStripWork?.cancel(); zoomStripWork = nil
+        zoomStripCancel?.cancel(); zoomStripCancel = nil
         guard !busy, !pickerOpen, playbackState == .idle,
               pendingCropInputValid, stagedEdit != nil, stagedExport != nil,
               !stagedDiffers, let snapshot = presentation?.snapshot,
@@ -3095,12 +3650,13 @@ final class RecordingEditorController: NSObject, NSWindowDelegate, NSTextFieldDe
             : playbackPositionMilliseconds ?? snapshot.positionMilliseconds
         let loop = RecordingPlaybackLoopControl(enabled: playbackLoopEnabled)
         let soundEnabled = playbackSoundEnabled
+        let rate = playbackRate
         let current = generation
         playbackState = .playing; playbackCancel = cancel; playbackLoopControl = loop
         playbackReachedEOF = false; playbackAudioEnabled = nil
         updateControls()
         worker.playback(positionMilliseconds: position, loopStartMilliseconds: trimStart,
-            soundEnabled: soundEnabled, loop: loop, cancel: cancel,
+            soundEnabled: soundEnabled, playbackRate: rate, loop: loop, cancel: cancel,
             started: { [weak self] metadata in
                 guard let self, self.generation == current,
                       self.playbackCancel === cancel,
@@ -3141,6 +3697,7 @@ final class RecordingEditorController: NSObject, NSWindowDelegate, NSTextFieldDe
                     self.showError("\(mode) failed: \(error.localizedDescription). The accepted preview was restored.")
                 }
                 self.updateControls()
+                if self.trimTimeline.viewport.isZoomed { self.scheduleZoomedThumbnails() }
                 let actions = self.playbackStopActions
                 self.playbackStopActions.removeAll()
                 actions.forEach { $0() }
@@ -3165,6 +3722,7 @@ final class RecordingEditorController: NSObject, NSWindowDelegate, NSTextFieldDe
     private func updatePlaybackPosition(_ milliseconds: UInt64) {
         guard presentation != nil else { return }
         trimTimeline.setPlaybackPosition(milliseconds)
+        trimTimeline.followPlayhead(milliseconds)
     }
 
     private func restoreAcceptedPresentation() {
@@ -4181,8 +4739,15 @@ final class RecordingEditorController: NSObject, NSWindowDelegate, NSTextFieldDe
         soundButton.icon = .shipping(playbackSoundEnabled ? "volume" : "volume-muted")
         soundButton.title = playbackSoundEnabled ? "Mute" : "Unmute"
         soundButton.setAccessibilityLabel(playbackSoundEnabled ? "Mute preview" : "Unmute preview")
-        soundButton.toolTip = playbackSoundEnabled ? "Mute preview" : "Unmute preview"
+        soundButton.toolTip = playbackRate < 0.5
+            ? "\(playbackSoundEnabled ? "Mute preview" : "Unmute preview") · \(RecordingEditorCopy.playbackSpeeds.mutedNote)"
+            : (playbackSoundEnabled ? "Mute preview" : "Unmute preview")
         soundButton.isEnabled = audible && presentation != nil && localPreviewToggles && !pickerOpen
+        playbackSpeed.isHidden = presentation == nil
+        playbackSpeed.isEnabled = presentation != nil && localPreviewToggles && !pickerOpen
+        if playbackSpeed.indexOfSelectedItem != playbackSpeedIndex {
+            playbackSpeed.selectItem(at: playbackSpeedIndex)
+        }
         systemVolume.isEnabled = editable && !gif && systemAudio.state == .on
         microphoneVolume.isEnabled = editable && !gif && microphoneAudio.state == .on
         systemVolumeSlider.isEnabled = systemVolume.isEnabled
@@ -4198,6 +4763,17 @@ final class RecordingEditorController: NSObject, NSWindowDelegate, NSTextFieldDe
         trimTimeline.seekEnabled = (available || stagingOpenDuringOperation || seekPending || playbackSeek) && valid && !stagedDiffers && !trimPending
             && !cropAdjustmentActive && !pickerOpen && !requiresReopen
             && (playbackState == .idle || playbackSeek)
+        let currentPlayhead = trimTimeline.playheadMilliseconds ?? presentation?.snapshot.positionMilliseconds ?? 0
+        let canStep = trimTimeline.seekEnabled && presentation != nil && trimTimeline.durationMilliseconds > 1
+        stepBackButton?.isEnabled = canStep && currentPlayhead > 0
+        stepForwardButton?.isEnabled = canStep && currentPlayhead + 1 < trimTimeline.durationMilliseconds
+        let hasTimeline = presentation != nil && trimTimeline.durationMilliseconds > 1
+            && !pickerOpen && !requiresReopen
+        zoomInButton?.isEnabled = hasTimeline && trimTimeline.viewport.canZoomIn
+        zoomOutButton?.isEnabled = hasTimeline && trimTimeline.viewport.isZoomed
+        zoomResetButton?.isEnabled = hasTimeline && trimTimeline.viewport.isZoomed
+        let zoomLabel = trimTimeline.viewport.formattedZoom
+        if zoomResetButton?.title != zoomLabel { zoomResetButton?.title = zoomLabel }
         let trimPosition = ((pendingTrimPreview ?? trimPreviewRequest)?["position_ms"] as? NSNumber)?.uint64Value
         if let requested = trimPosition ?? pendingSeek ?? seekingPosition ?? deferredSeek {
             trimTimeline.setAcceptedPosition(requested)
@@ -4357,6 +4933,7 @@ final class RecordingEditorController: NSObject, NSWindowDelegate, NSTextFieldDe
             cancelButton?.isHidden ?? true, showComparisonButton?.isHidden ?? true,
             showInFolderButton?.isHidden ?? true, droppedFramesBand.isHidden,
             systemAudio.isHidden, microphoneAudio.isHidden,
+            soundButton.isHidden, playbackSpeed.isHidden, trimTimeline.viewport.isZoomed,
         ]
         let signature = flags.map { $0 ? "1" : "0" }.joined()
         if signature != layoutSignature {
@@ -4387,20 +4964,23 @@ final class RecordingEditorController: NSObject, NSWindowDelegate, NSTextFieldDe
             position = trimTimeline.playheadMilliseconds ?? snapshot.positionMilliseconds
         }
         let duration = snapshot.durationMilliseconds
+        let zoomed = trimTimeline.viewport.isZoomed
         // `format_editor_time` renders whole seconds once duration reaches 60 s,
-        // and milliseconds below 60 s.
-        let positionKey = duration >= 60_000 ? position / 1_000 : position
-        if let cached = cachedCaptionKey, cached.0 == positionKey, cached.1 == duration { return }
-        cachedCaptionKey = (positionKey, duration)
+        // and milliseconds below 60 s; zoomed timeline always shows milliseconds.
+        let positionKey = (!zoomed && duration >= 60_000) ? position / 1_000 : position
+        if let cached = cachedCaptionKey, cached.0 == positionKey, cached.1 == duration,
+           cached.2 == zoomed { return }
+        cachedCaptionKey = (positionKey, duration, zoomed)
         let durationText: String
-        if let cached = cachedDurationLabel, cached.0 == duration {
-            durationText = cached.1
+        if let cached = cachedDurationLabel, cached.0 == duration, cached.1 == zoomed {
+            durationText = cached.2
         } else {
-            let formatted = time(duration)
-            cachedDurationLabel = (duration, formatted)
+            let formatted = zoomed ? RecordingEditorCopy.preciseTime(duration) : time(duration)
+            cachedDurationLabel = (duration, zoomed, formatted)
             durationText = formatted
         }
-        timeLabel.stringValue = "\(time(position)) / \(durationText)"
+        let positionText = zoomed ? RecordingEditorCopy.preciseTime(position) : time(position)
+        timeLabel.stringValue = "\(positionText) / \(durationText)"
     }
 
     private func closeSession() {
@@ -4416,6 +4996,9 @@ final class RecordingEditorController: NSObject, NSWindowDelegate, NSTextFieldDe
         playbackPositionMilliseconds = nil; playbackReachedEOF = false; playbackFramePresented = false
         playbackLoopEnabled = false; playbackLoopControl = nil; playbackLoop.state = .off
         playbackSoundEnabled = true; playbackAudioEnabled = nil
+        playbackSpeedIndex = RecordingEditorCopy.playbackSpeeds.defaultIndex
+        playbackSpeed.selectItem(at: playbackSpeedIndex)
+        cancelZoomedThumbnails()
         gifFramesPerSecond = 15; gifFrameRate.selectItem(withTitle: "15 FPS")
         gifMaximumWidth = 800; gifMaximumWidthControl.selectItem(withTitle: "800 px")
         if gifMaximumWidthControl.item(withTitle: "Original") != nil {

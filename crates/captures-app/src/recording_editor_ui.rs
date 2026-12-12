@@ -20,8 +20,21 @@ pub const ESTIMATE_HELP: &str = "Estimated saved file size for the current edits
 pub const DELTA_HELP: &str = "Change versus the original recording file";
 pub const GIF_FRAME_RATES: [u16; 7] = [8, 10, 12, 15, 20, 24, 30];
 pub const GIF_MAXIMUM_WIDTHS: [u32; 5] = [320, 480, 640, 800, 1200];
+/// Preview playback speeds, from 0.05× frame-inspection slow motion to 2×.
+/// Preview-only; exported recordings keep their original timing.
+pub const PLAYBACK_SPEEDS: [f64; 12] = [
+    0.05, 0.1, 0.15, 0.2, 0.25, 0.35, 0.5, 0.75, 1.0, 1.25, 1.5, 2.0,
+];
+pub const DEFAULT_PLAYBACK_SPEED_INDEX: usize = 8;
+pub const PLAYBACK_SPEED_MUTED_NOTE: &str = "Muted below 0.5×";
 /// Shipping `.timeline-track` height and handle/label geometry, in points.
 pub const TIMELINE_TRACK_HEIGHT: f32 = 76.;
+/// Time ruler strip directly above the timeline track, in points.
+pub const TIMELINE_RULER_HEIGHT: f32 = 18.;
+/// Zoomed timeline overview pan scrollbar directly below the track, in points.
+pub const TIMELINE_PAN_BAR_HEIGHT: f32 = 14.;
+/// Debounce before decoding a zoomed filmstrip sprite after zoom/pan settles.
+pub const TIMELINE_ZOOM_STRIP_DEBOUNCE_MS: u64 = 150;
 
 /// Shipping `recordingInitialOutputFormat`: GIF sources stay GIF; an explicit
 /// GIF/WebM preference applies to videos, while MP4 preserves the source format.
@@ -487,6 +500,66 @@ fn quality_value(quality: QualityPreset) -> &'static str {
     }
 }
 
+/// Compact numeric label for a preview playback rate (`0.05×`, `0.25×`, `1×`, `1.5×`).
+pub fn format_playback_speed(rate: f64) -> String {
+    let clamped = if rate.is_finite() {
+        rate.clamp(
+            captures_media::MIN_PLAYBACK_RATE,
+            captures_media::MAX_PLAYBACK_RATE,
+        )
+    } else {
+        1.0
+    };
+    let formatted = format!("{clamped:.2}");
+    let trimmed = formatted.trim_end_matches('0').trim_end_matches('.');
+    format!("{trimmed}×")
+}
+
+/// Nearest preset index in [`PLAYBACK_SPEEDS`] for `rate`.
+pub fn playback_speed_index(rate: f64) -> usize {
+    if !rate.is_finite() {
+        return DEFAULT_PLAYBACK_SPEED_INDEX;
+    }
+    PLAYBACK_SPEEDS
+        .iter()
+        .enumerate()
+        .min_by(|(_, a), (_, b)| (*a - rate).abs().total_cmp(&(*b - rate).abs()))
+        .map_or(DEFAULT_PLAYBACK_SPEED_INDEX, |(index, _)| index)
+}
+
+/// Step to a slower (`delta < 0`) or faster (`delta > 0`) preset playback speed.
+pub fn step_playback_speed(current_rate: f64, delta: i32) -> f64 {
+    let index = playback_speed_index(current_rate) as isize;
+    let next = (index + delta as isize).clamp(0, (PLAYBACK_SPEEDS.len() - 1) as isize) as usize;
+    PLAYBACK_SPEEDS[next]
+}
+
+/// Dropdown choices for the preview playback-speed picker.
+pub fn playback_speed_choices() -> Vec<Choice> {
+    PLAYBACK_SPEEDS
+        .iter()
+        .map(|&rate| {
+            let formatted = format!("{rate:.2}");
+            let value = formatted
+                .trim_end_matches('0')
+                .trim_end_matches('.')
+                .to_owned();
+            let description = if rate + 1e-6 < captures_media::MIN_AUDIO_PLAYBACK_RATE {
+                "Muted".to_owned()
+            } else if (rate - 1.0).abs() < 1e-6 {
+                "Normal".to_owned()
+            } else {
+                String::new()
+            };
+            Choice {
+                value,
+                label: format_playback_speed(rate),
+                description,
+            }
+        })
+        .collect()
+}
+
 /// Every menu the hosts build, with shipping labels and descriptions.
 #[derive(Clone, Debug, Serialize)]
 pub struct Menus {
@@ -789,5 +862,29 @@ mod tests {
         assert_eq!(mp4.gif_maximum_widths[3].label, "800 px");
         let gif = menus(true, 320, 180);
         assert_eq!(gif.quality_modes[0].value, "compress");
+    }
+
+    #[test]
+    fn playback_speeds_cover_0_05x_to_2x_with_clean_labels_and_stepping() {
+        assert_eq!(PLAYBACK_SPEEDS[0], 0.05);
+        assert_eq!(PLAYBACK_SPEEDS[DEFAULT_PLAYBACK_SPEED_INDEX], 1.0);
+        assert_eq!(*PLAYBACK_SPEEDS.last().unwrap(), 2.0);
+        assert_eq!(format_playback_speed(0.05), "0.05×");
+        assert_eq!(format_playback_speed(0.1), "0.1×");
+        assert_eq!(format_playback_speed(0.25), "0.25×");
+        assert_eq!(format_playback_speed(1.0), "1×");
+        assert_eq!(format_playback_speed(1.5), "1.5×");
+        assert_eq!(format_playback_speed(2.0), "2×");
+        assert_eq!(step_playback_speed(1.0, -1), 0.75);
+        assert_eq!(step_playback_speed(1.0, 1), 1.25);
+        assert_eq!(step_playback_speed(0.05, -1), 0.05);
+        assert_eq!(step_playback_speed(2.0, 1), 2.0);
+
+        let choices = playback_speed_choices();
+        assert_eq!(choices.len(), PLAYBACK_SPEEDS.len());
+        assert_eq!(choices[0].label, "0.05×");
+        assert_eq!(choices[0].description, "Muted");
+        assert_eq!(choices[DEFAULT_PLAYBACK_SPEED_INDEX].description, "Normal");
+        assert!(choices[6].description.is_empty()); // 0.5× keeps audio
     }
 }

@@ -14,7 +14,7 @@ use captures_history::{ArtifactKind, HistoryEntry};
 use captures_media::{
     CancelToken, EditSpec, ExportEstimate, ExportFormat, ExportProgress, ExportSpec, MediaKind,
     MediaMetadata, MediaPlayback, MediaToolError, MediaToolchain, ProbeResult, QualityPreset,
-    TimelineSpriteSpec, preview_frame_filter, validate_edit_spec, validate_export_spec,
+    TimelineRangeSpriteSpec, preview_frame_filter, validate_edit_spec, validate_export_spec,
 };
 use image::{ImageFormat, ImageReader, RgbaImage};
 use serde::{Deserialize, Serialize};
@@ -103,16 +103,19 @@ pub struct RecordingEditorSnapshot<'a> {
     pub dropped_frames: u64,
 }
 
-/// The v1 snapshot plus the accepted Save-new-copy configuration. Flattening
-/// preserves every existing v1 field and adds only `save_export`.
+/// The v1 snapshot plus the accepted Save-new-copy configuration and source FPS.
+/// Flattening preserves every existing v1 field.
 #[derive(Debug, Serialize)]
 pub struct RecordingEditorSnapshotV2<'a> {
     #[serde(flatten)]
     pub editor: RecordingEditorSnapshot<'a>,
     pub save_export: &'a ExportSpec,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source_frames_per_second: Option<u16>,
 }
 
-/// A retained full-source thumbnail strip independent of accepted editor state.
+/// A retained timeline thumbnail strip independent of accepted editor state.
+/// Full-source strips span `[0, duration_ms]`; zoomed strips span `[start_ms, start_ms + span_ms]`.
 #[derive(Clone)]
 pub struct RecordingTimelineThumbnails {
     pub frame_count: u32,
@@ -120,6 +123,8 @@ pub struct RecordingTimelineThumbnails {
     pub frame_height: u32,
     pub sprite_width: u32,
     pub sprite_height: u32,
+    pub start_ms: u64,
+    pub span_ms: u64,
     pixels: Arc<RgbaImage>,
 }
 
@@ -206,6 +211,11 @@ impl RecordingPlayback {
     #[must_use]
     pub fn audio_enabled(&self) -> bool {
         self.inner.audio_enabled()
+    }
+
+    #[must_use]
+    pub fn playback_rate(&self) -> f64 {
+        self.inner.playback_rate()
     }
 
     pub fn recycle(&self, pixels: Arc<RgbaImage>) {
@@ -470,7 +480,13 @@ impl RecordingEditorSession {
         RecordingEditorSnapshotV2 {
             editor: self.snapshot(),
             save_export: &self.save_export,
+            source_frames_per_second: self.probe.frames_per_second,
         }
+    }
+
+    #[must_use]
+    pub fn source_frames_per_second(&self) -> Option<u16> {
+        self.probe.frames_per_second
     }
 
     #[must_use]
@@ -635,11 +651,24 @@ impl RecordingEditorSession {
         looping: Arc<AtomicBool>,
         cancel: &CancelToken,
     ) -> Result<RecordingPlayback, String> {
+        self.looping_playback_at_rate(position_ms, sound, looping, 1.0, cancel)
+    }
+
+    /// Start Loop-preview playback of the accepted edit at `playback_rate`
+    /// (`0.05..=2.0`, preview-only). Rates below `0.5` mute audio.
+    pub fn looping_playback_at_rate(
+        &self,
+        position_ms: u64,
+        sound: bool,
+        looping: Arc<AtomicBool>,
+        playback_rate: f64,
+        cancel: &CancelToken,
+    ) -> Result<RecordingPlayback, String> {
         self.ensure_active()?;
         validate_session_edit(&self.probe, &self.edit)?;
         validate_preview_export(&self.preview_export)?;
         self.tools
-            .looping_playback(
+            .looping_playback_at_rate(
                 &self.source_path,
                 &self.probe,
                 &self.edit,
@@ -647,6 +676,7 @@ impl RecordingEditorSession {
                 position_ms,
                 sound,
                 looping,
+                playback_rate,
                 cancel,
             )
             .map(|inner| RecordingPlayback { inner })
@@ -663,6 +693,19 @@ impl RecordingEditorSession {
         looping: Arc<AtomicBool>,
         cancel: &CancelToken,
     ) -> Result<RecordingPlayback, String> {
+        self.looping_source_playback_at_rate(position_ms, sound, looping, 1.0, cancel)
+    }
+
+    /// Source-geometry looping playback at `playback_rate` (`0.05..=2.0`,
+    /// preview-only). Rates below `0.5` mute audio.
+    pub fn looping_source_playback_at_rate(
+        &self,
+        position_ms: u64,
+        sound: bool,
+        looping: Arc<AtomicBool>,
+        playback_rate: f64,
+        cancel: &CancelToken,
+    ) -> Result<RecordingPlayback, String> {
         self.ensure_active()?;
         let edit = EditSpec {
             crop: None,
@@ -671,7 +714,7 @@ impl RecordingEditorSession {
             ..self.edit.clone()
         };
         self.tools
-            .looping_playback(
+            .looping_playback_at_rate(
                 &self.source_path,
                 &self.probe,
                 &edit,
@@ -679,6 +722,7 @@ impl RecordingEditorSession {
                 position_ms,
                 sound,
                 looping,
+                playback_rate,
                 cancel,
             )
             .map(|inner| RecordingPlayback { inner })
@@ -691,14 +735,37 @@ impl RecordingEditorSession {
         &self,
         cancel: &CancelToken,
     ) -> Result<RecordingTimelineThumbnails, String> {
+        let duration_ms = self
+            .probe
+            .metadata
+            .duration_ms
+            .ok_or("Recording duration is unavailable.")?;
+        self.timeline_thumbnails_range(0, duration_ms, cancel)
+    }
+
+    /// Generate a thumbnail strip covering `[start_ms, start_ms + span_ms]`
+    /// clamped within the recording's full duration. Used for zoomed timelines.
+    pub fn timeline_thumbnails_range(
+        &self,
+        start_ms: u64,
+        span_ms: u64,
+        cancel: &CancelToken,
+    ) -> Result<RecordingTimelineThumbnails, String> {
         self.ensure_active()?;
-        extract_timeline_thumbnails(
+        let total_ms = self
+            .probe
+            .metadata
+            .duration_ms
+            .ok_or("Recording duration is unavailable.")?
+            .max(1);
+        let clamped_start = start_ms.min(total_ms.saturating_sub(1));
+        let max_span = total_ms.saturating_sub(clamped_start).max(1);
+        let clamped_span = span_ms.clamp(1, max_span);
+        extract_timeline_thumbnails_range(
             &self.tools,
             &self.source_path,
-            self.probe
-                .metadata
-                .duration_ms
-                .ok_or("Recording duration is unavailable.")?,
+            clamped_start,
+            clamped_span,
             self.scratch.path(),
             cancel,
         )
@@ -1563,6 +1630,7 @@ fn extract_source_frame(
     })
 }
 
+#[cfg(test)]
 fn extract_timeline_thumbnails(
     tools: &MediaToolchain,
     source: &Path,
@@ -1570,14 +1638,26 @@ fn extract_timeline_thumbnails(
     scratch: &Path,
     cancel: &CancelToken,
 ) -> Result<RecordingTimelineThumbnails, String> {
+    extract_timeline_thumbnails_range(tools, source, 0, duration_ms, scratch, cancel)
+}
+
+fn extract_timeline_thumbnails_range(
+    tools: &MediaToolchain,
+    source: &Path,
+    start_ms: u64,
+    span_ms: u64,
+    scratch: &Path,
+    cancel: &CancelToken,
+) -> Result<RecordingTimelineThumbnails, String> {
     let path = scratch.join(format!("timeline-{}.png", uuid::Uuid::new_v4()));
     let result = (|| {
         tools
-            .create_timeline_sprite(
+            .create_timeline_range_sprite(
                 source,
                 &path,
-                TimelineSpriteSpec {
-                    duration_ms,
+                TimelineRangeSpriteSpec {
+                    start_ms,
+                    duration_ms: span_ms,
                     frame_count: TIMELINE_FRAME_COUNT as u16,
                     frame_width: TIMELINE_FRAME_WIDTH,
                     frame_height: TIMELINE_FRAME_HEIGHT,
@@ -1602,6 +1682,8 @@ fn extract_timeline_thumbnails(
             frame_height: TIMELINE_FRAME_HEIGHT,
             sprite_width,
             sprite_height: TIMELINE_FRAME_HEIGHT,
+            start_ms,
+            span_ms,
             pixels: Arc::new(pixels),
         })
     })();

@@ -71,7 +71,7 @@ fn name(w: &Recording, id: Id) -> String {
 fn value(w: &Recording, id: Id) -> String {
     match id {
         Id::Control(Target::Filename) => w.text(),
-        Id::Control(t) if t.is_output() => w.output_value(t),
+        Id::Control(t) if t.is_output() || t == Target::PlaybackSpeed => w.output_value(t),
         Id::Location => w.directory.to_string_lossy().into_owned(),
         _ => String::new(),
     }

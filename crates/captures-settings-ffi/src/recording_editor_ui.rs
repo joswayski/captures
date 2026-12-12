@@ -5,6 +5,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use captures_app::{
     compression_compare,
     recording_editor_ui::{self, EstimateInput},
+    recording_timeline::{self, TimelineViewport},
 };
 use captures_media::ExportStage;
 use serde::Deserialize;
@@ -28,6 +29,16 @@ enum Request {
     Time {
         ms: u64,
         duration_ms: u64,
+    },
+    PreciseTime {
+        ms: u64,
+    },
+    PlaybackSpeeds,
+    TimelineTicks {
+        start_ms: f64,
+        span_ms: f64,
+        duration_ms: f64,
+        track_width: f64,
     },
     FileSize {
         bytes: u64,
@@ -99,6 +110,43 @@ fn respond(bytes: &[u8]) -> Result<Value, String> {
             )),
             Request::Time { ms, duration_ms } => {
                 json!({"label": recording_editor_ui::format_editor_time(ms, duration_ms)})
+            }
+            Request::PreciseTime { ms } => {
+                json!({"label": recording_timeline::format_precise_time(ms)})
+            }
+            Request::PlaybackSpeeds => json!({
+                "speeds": recording_editor_ui::PLAYBACK_SPEEDS,
+                "default_index": recording_editor_ui::DEFAULT_PLAYBACK_SPEED_INDEX,
+                "muted_note": recording_editor_ui::PLAYBACK_SPEED_MUTED_NOTE,
+                "choices": recording_editor_ui::playback_speed_choices(),
+            }),
+            Request::TimelineTicks {
+                start_ms,
+                span_ms,
+                duration_ms,
+                track_width,
+            } => {
+                let viewport = TimelineViewport {
+                    start_ms,
+                    span_ms,
+                    duration_ms,
+                }
+                .clamped();
+                let ticks: Vec<_> = recording_timeline::timeline_ticks(viewport, track_width)
+                    .into_iter()
+                    .map(|tick| {
+                        json!({
+                            "time_ms": tick.time_ms,
+                            "ratio": tick.ratio,
+                            "major": tick.major,
+                            "label": tick.label,
+                        })
+                    })
+                    .collect();
+                json!({
+                    "ticks": ticks,
+                    "zoom_label": viewport.format_zoom(),
+                })
             }
             Request::FileSize { bytes } => {
                 json!({"label": recording_editor_ui::format_file_size(bytes)})
@@ -315,5 +363,23 @@ mod tests {
             serde_json::from_slice(unsafe { CStr::from_ptr(pointer) }.to_bytes()).unwrap();
         unsafe { crate::captures_settings_free_v1(pointer) };
         assert_eq!(value["ok"], false);
+
+        assert_eq!(
+            call(json!({"operation":"precise_time","ms":65_432}))["result"]["label"],
+            "1:05.432"
+        );
+        let speeds = call(json!({"operation":"playback_speeds"}));
+        assert_eq!(speeds["result"]["speeds"][0], 0.05);
+        assert_eq!(speeds["result"]["default_index"], 8);
+        assert_eq!(speeds["result"]["choices"][0]["label"], "0.05×");
+        let ticks = call(json!({
+            "operation": "timeline_ticks",
+            "start_ms": 1_000.0,
+            "span_ms": 2_000.0,
+            "duration_ms": 10_000.0,
+            "track_width": 600.0,
+        }));
+        assert_eq!(ticks["result"]["zoom_label"], "5×");
+        assert!(!ticks["result"]["ticks"].as_array().unwrap().is_empty());
     }
 }

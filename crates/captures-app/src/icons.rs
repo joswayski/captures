@@ -10,6 +10,8 @@ pub fn paths(name: &str) -> Option<&'static [&'static str]> {
     Some(match name {
         "pause" => &["M8 5v14M16 5v14"],
         "resume" => &["m8 5 11 7-11 7Z"],
+        "step-back" => &["M5 5v14", "m19 5-10 7 10 7Z"],
+        "step-forward" => &["M19 5v14", "m5 5 10 7-10 7Z"],
         "restart" => &["M4 11a8 8 0 1 1 2 5.3", "M4 5v6h6"],
         // Vector counterpart to shipping's font-dependent clockwise `↻`.
         "loop" => &["M20 11a8 8 0 1 0-2 5.3", "M20 5v6h-6"],
@@ -703,6 +705,8 @@ mod tests {
         for name in [
             "pause",
             "resume",
+            "step-back",
+            "step-forward",
             "restart",
             "loop",
             "capture",

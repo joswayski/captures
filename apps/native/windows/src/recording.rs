@@ -48,6 +48,7 @@ const OUTPUT_TIMER: usize = 42;
 const COMPARE_TIMER: usize = 43;
 /// After `release_surfaces`: frees what the compositor still held then.
 const RELEASE_TIMER: usize = 46;
+const ZOOM_STRIP_TIMER: usize = 47;
 
 thread_local! {
     static WINDOWS: RefCell<Vec<Recording>> = const { RefCell::new(Vec::new()) };
@@ -120,11 +121,17 @@ pub enum Target {
     Reveal,
     Save,
     Play,
+    PlaybackSpeed,
     Loop,
     Fit,
     Actual,
     TrimStart,
     TrimEnd,
+    StepBack,
+    StepForward,
+    TimelineZoomOut,
+    TimelineZoomReset,
+    TimelineZoomIn,
     Resolution,
     Width,
     Height,
@@ -151,7 +158,8 @@ pub enum Target {
     CompareShow,
 }
 
-pub const TARGETS: [Target; 44] = [
+pub const TARGETS: [Target; 50] = [
+    Target::PlaybackSpeed,
     Target::Loop,
     Target::Fit,
     Target::Actual,
@@ -168,6 +176,11 @@ pub const TARGETS: [Target; 44] = [
     Target::CropHandle(CropDragHandle::NorthWest),
     Target::TrimStart,
     Target::TrimEnd,
+    Target::StepBack,
+    Target::StepForward,
+    Target::TimelineZoomOut,
+    Target::TimelineZoomReset,
+    Target::TimelineZoomIn,
     Target::Fps,
     Target::GifWidth,
     Target::Crop,
@@ -209,11 +222,17 @@ impl Target {
             Self::Reveal => "Show in Folder",
             Self::Save => "Save",
             Self::Play => "Play preview",
+            Self::PlaybackSpeed => "Playback speed",
             Self::Loop => "Loop preview",
             Self::Fit => "Fit",
             Self::Actual => "100%",
             Self::TrimStart => "Trim start",
             Self::TrimEnd => "Trim end",
+            Self::StepBack => "Previous frame",
+            Self::StepForward => "Next frame",
+            Self::TimelineZoomOut => "Zoom out timeline",
+            Self::TimelineZoomReset => "Reset timeline zoom",
+            Self::TimelineZoomIn => "Zoom in timeline",
             Self::Resolution => "Output resolution",
             Self::Width => "Output width",
             Self::Height => "Output height",
@@ -242,11 +261,26 @@ impl Target {
     }
 
     fn is_preview(self) -> bool {
-        matches!(self, Self::Play | Self::Loop | Self::Fit | Self::Actual)
+        matches!(
+            self,
+            Self::Play | Self::PlaybackSpeed | Self::Loop | Self::Fit | Self::Actual
+        )
+    }
+
+    fn is_timeline_tool(self) -> bool {
+        matches!(
+            self,
+            Self::StepBack
+                | Self::StepForward
+                | Self::TimelineZoomOut
+                | Self::TimelineZoomReset
+                | Self::TimelineZoomIn
+        )
     }
 
     fn scrolls(self) -> bool {
         self.is_preview()
+            || self.is_timeline_tool()
             || matches!(self, Self::TrimStart | Self::TrimEnd | Self::CropHandle(_))
             || matches!(
                 self,
@@ -545,6 +579,7 @@ impl Recording {
                 .presented
                 .as_ref()
                 .is_some_and(|p| p.mime_type != "image/gif"),
+            Target::PlaybackSpeed => self.presented.is_some(),
             _ => true,
         }
     }
@@ -573,8 +608,16 @@ impl Recording {
             Target::SystemVolume => !self.output.values.audio.mute_system_audio,
             Target::MicrophoneVolume => !self.output.values.audio.mute_microphone,
             Target::Play => self.presented.as_ref().is_some_and(|p| p.duration_ms > 0),
-            Target::TrimStart | Target::TrimEnd => {
+            Target::PlaybackSpeed => self.presented.as_ref().is_some_and(|p| p.duration_ms > 0),
+            Target::TrimStart | Target::TrimEnd | Target::StepBack | Target::StepForward => {
                 self.presented.as_ref().is_some_and(|p| p.duration_ms > 0)
+            }
+            Target::TimelineZoomOut | Target::TimelineZoomReset => {
+                self.timeline.viewport.is_zoomed()
+            }
+            Target::TimelineZoomIn => {
+                self.presented.as_ref().is_some_and(|p| p.duration_ms > 0)
+                    && self.timeline.viewport.can_zoom_in()
             }
             Target::Save => {
                 self.saved_fingerprint.as_ref() != Some(&(self.destination(), self.make_copy))
@@ -622,7 +665,7 @@ impl Recording {
             Target::Filename | Target::Change | Target::Format | Target::Copy | Target::Save => {
                 false
             }
-            Target::Fit | Target::Actual | Target::Loop => true,
+            Target::Fit | Target::Actual | Target::Loop | Target::PlaybackSpeed => true,
             _ => !self.replacing,
         }
     }
@@ -886,6 +929,12 @@ impl Recording {
         match target {
             Target::CompareHide | Target::CompareShow => self.activate_compare(target),
             Target::TrimStart | Target::TrimEnd => {}
+            Target::PlaybackSpeed => self.toggle_output_menu(Target::PlaybackSpeed),
+            Target::StepBack => self.step_frames(-1),
+            Target::StepForward => self.step_frames(1),
+            Target::TimelineZoomOut => self.zoom_timeline_step(false),
+            Target::TimelineZoomReset => self.reset_timeline_zoom(),
+            Target::TimelineZoomIn => self.zoom_timeline_step(true),
             Target::Play => {
                 if self.preview.playing {
                     self.stop_preview();
@@ -1037,6 +1086,12 @@ impl Recording {
                         let gif = p.mime_type == "image/gif";
                         self.timeline.start = p.edit.trim_start_ms;
                         self.timeline.end = p.edit.trim_end_ms.unwrap_or(p.duration_ms).max(1);
+                        self.timeline.viewport =
+                            captures_app::recording_timeline::TimelineViewport::full(
+                                p.duration_ms.max(1) as f64,
+                            );
+                        self.clear_zoom_strip();
+                        self.preview.playback_rate = 1.0;
                         self.presented = Some(p);
                         self.reset_output();
                         self.refresh_footer();
@@ -1121,6 +1176,23 @@ impl Recording {
                 }
                 self.dirty[TIMELINE] = true;
             }
+            Outcome::ZoomThumbnails {
+                generation,
+                start_ms,
+                span_ms,
+                result,
+            } => {
+                self.worker.zoom_thumbnail_cancel.take();
+                if generation == self.timeline.zoom_strip_generation
+                    && self.timeline.viewport.is_zoomed()
+                    && !self.closing
+                    && let Ok(strip) = result
+                    && let Ok(bitmap) = strip.bitmap(&self.g.dc)
+                {
+                    self.timeline.zoom_strip = Some((start_ms, span_ms, bitmap));
+                    self.dirty[TIMELINE] = true;
+                }
+            }
             Outcome::Progress(progress) => {
                 self.progress = progress.completed_per_mille.min(1000);
                 self.notify(&worker::progress_text(&progress), false);
@@ -1146,6 +1218,11 @@ impl Recording {
                             self.preview.position_ms = 0;
                             self.timeline.start = p.edit.trim_start_ms;
                             self.timeline.end = p.edit.trim_end_ms.unwrap_or(p.duration_ms).max(1);
+                            self.timeline.viewport =
+                                captures_app::recording_timeline::TimelineViewport::full(
+                                    p.duration_ms.max(1) as f64,
+                                );
+                            self.clear_zoom_strip();
                             self.presented = Some(p);
                             self.reset_output();
                             self.load_timeline();
@@ -1389,6 +1466,9 @@ impl Recording {
                 }
                 if matches!(target, Target::TrimStart | Target::TrimEnd) {
                     return self.draw_trim_handle(dc, target);
+                }
+                if target.is_timeline_tool() {
+                    return self.draw_timeline_tool(dc, target);
                 }
                 if target.is_preview() {
                     return self.draw_preview_control(dc, target);
@@ -1764,12 +1844,11 @@ impl Recording {
         )
     }
 
-    /// Tauri's editor-wide keys (`recordingEditorKeyCommand`): Ctrl+S saves
-    /// from anywhere; with no control focused and no menu open, Space plays
-    /// or pauses, Home/End seek to the trim edges, I/O set the trim start or
-    /// end to the playhead, and ←/→ seek one frame at 30 fps (Shift: 1 s).
-    /// Save and Play go through their buttons, so a key never does what its
-    /// button refuses, and a held key doesn't repeat them.
+    /// Editor-wide keys: Ctrl+S saves from anywhere; Ctrl+ +/-/0 zoom the
+    /// timeline outside text fields; with no control focused and no menu open,
+    /// Space plays/pauses, Home/End seek to trim edges, I/O set trim edges,
+    /// ←/→ and ,/. step one frame (Shift+←/→: 1 s), +/-/0 zoom the timeline,
+    /// and [/] step playback speed.
     fn editor_key(
         &mut self,
         key: VIRTUAL_KEY,
@@ -1777,32 +1856,59 @@ impl Recording {
         repeat: bool,
     ) -> bool {
         if ctrl {
-            if key != VK_S || alt || shift {
+            if alt {
                 return false;
             }
-            if !repeat {
-                self.activate(Target::Save);
+            if key == VK_S && !shift {
+                if !repeat {
+                    self.activate(Target::Save);
+                }
+                return true;
             }
-            return true;
+            let editing_text =
+                self.focus == Some(Target::Filename) || self.focus.is_some_and(Target::is_number);
+            if !editing_text && self.enabled(Target::TrimStart) {
+                match key {
+                    VK_OEM_PLUS | VK_ADD => {
+                        self.zoom_timeline_step(true);
+                        return true;
+                    }
+                    VK_OEM_MINUS | VK_SUBTRACT => {
+                        self.zoom_timeline_step(false);
+                        return true;
+                    }
+                    VK_0 | VK_NUMPAD0 if !shift => {
+                        self.reset_timeline_zoom();
+                        return true;
+                    }
+                    _ => {}
+                }
+            }
+            return false;
         }
         if alt || self.focus.is_some() || self.menu.is_some() {
             return false;
         }
         let playhead = self.preview.position_ms;
         let seekable = self.enabled(Target::TrimStart);
+        let frame_step = captures_app::recording_timeline::frame_step_ms(
+            self.presented.as_ref().and_then(|p| p.source_fps),
+        );
         match key {
             VK_SPACE => {
                 if !repeat {
                     self.activate(Target::Play);
                 }
             }
+            VK_OEM_COMMA if seekable => self.step_frames(-1),
+            VK_OEM_PERIOD if seekable => self.step_frames(1),
             VK_HOME | VK_END | VK_LEFT | VK_RIGHT if seekable => {
                 let to = match key {
                     VK_HOME => self.timeline.start,
                     // The export end is exclusive, as for the trim handle.
                     VK_END => self.timeline.end.saturating_sub(1),
                     _ => {
-                        let step = if shift { 1_000 } else { 33 };
+                        let step = if shift { 1_000 } else { frame_step };
                         if key == VK_LEFT {
                             playhead.saturating_sub(step)
                         } else {
@@ -1810,11 +1916,17 @@ impl Recording {
                         }
                     }
                 };
-                self.seek_timeline(to);
+                self.seek_timeline_and_reveal(to);
             }
+            VK_OEM_PLUS | VK_ADD if seekable => self.zoom_timeline_step(true),
+            VK_OEM_MINUS | VK_SUBTRACT if seekable => self.zoom_timeline_step(false),
+            VK_0 | VK_NUMPAD0 if seekable && !shift => self.reset_timeline_zoom(),
+            VK_OEM_4 if self.enabled(Target::PlaybackSpeed) => self.step_playback_speed_by(-1),
+            VK_OEM_6 if self.enabled(Target::PlaybackSpeed) => self.step_playback_speed_by(1),
             VK_I => self.set_trim(Target::TrimStart, playhead as f64),
             VK_O => self.set_trim(Target::TrimEnd, playhead as f64),
-            VK_HOME | VK_END | VK_LEFT | VK_RIGHT => {}
+            VK_HOME | VK_END | VK_LEFT | VK_RIGHT | VK_OEM_COMMA | VK_OEM_PERIOD | VK_OEM_PLUS
+            | VK_ADD | VK_OEM_MINUS | VK_SUBTRACT | VK_0 | VK_NUMPAD0 | VK_OEM_4 | VK_OEM_6 => {}
             _ => return false,
         }
         true
@@ -1832,7 +1944,11 @@ impl Recording {
         if self.output_key(key, ctrl, shift) {
             return;
         }
-        if key == VK_ESCAPE && (self.timeline.drag.is_some() || self.timeline.scrubbing) {
+        if key == VK_ESCAPE
+            && (self.timeline.drag.is_some()
+                || self.timeline.scrubbing
+                || self.timeline.pan_drag.is_some())
+        {
             self.end_timeline_drag();
             unsafe {
                 let _ = ReleaseCapture();
@@ -1924,6 +2040,7 @@ impl Recording {
             WM_FRAME => self.take_preview_frame(),
             WM_TIMER if wp.0 == OUTPUT_TIMER => self.apply_output_due(),
             WM_TIMER if wp.0 == COMPARE_TIMER => self.compare_due(),
+            WM_TIMER if wp.0 == ZOOM_STRIP_TIMER => self.zoom_strip_due(),
             WM_TIMER if wp.0 == RELEASE_TIMER => {
                 unsafe {
                     let _ = KillTimer(Some(self.hwnd), RELEASE_TIMER);
@@ -1987,6 +2104,7 @@ impl Recording {
                     // No tooltip while a drag owns the pointer.
                     let dragging = self.timeline.drag.is_some()
                         || self.timeline.scrubbing
+                        || self.timeline.pan_drag.is_some()
                         || self.crop_drag.is_some()
                         || self.compare.dragging;
                     self.hover_tip(if dragging { None } else { self.tip_at(x, y) });
@@ -2100,8 +2218,11 @@ impl Recording {
                 let _ = GetCursorPos(&mut point);
                 let _ = windows::Win32::Graphics::Gdi::ScreenToClient(self.hwnd, &mut point);
                 let (x, y) = (point.x as f32 / self.scale, point.y as f32 / self.scale);
-                let over_timeline =
-                    y < self.rects[FOOTER].y && self.timeline_track().contains(x, y);
+                let over_timeline = y < self.rects[FOOTER].y
+                    && (self.timeline_track().contains(x, y)
+                        || self.timeline_ruler().contains(x, y)
+                        || (self.timeline_pan_bar().h > 0.
+                            && self.timeline_pan_bar().contains(x, y)));
                 let cursor = if let Some(handle) = self.crop_hit(x, y) {
                     match handle {
                         CropDragHandle::North | CropDragHandle::South => IDC_SIZENS,
@@ -2115,6 +2236,7 @@ impl Recording {
                         && self.hit(x, y) == Some(Target::CompareSplit)
                     || self.timeline.drag.is_some()
                     || self.timeline.scrubbing
+                    || self.timeline.pan_drag.is_some()
                     || self.enabled(Target::TrimStart)
                         && (over_timeline
                             || matches!(self.hit(x, y), Some(Target::TrimStart | Target::TrimEnd)))
@@ -2134,20 +2256,21 @@ impl Recording {
                 unsafe {
                     let _ = windows::Win32::Graphics::Gdi::ScreenToClient(self.hwnd, &mut point);
                 }
-                let delta =
-                    (wp.0 >> 16) as u16 as i16 as f32 / 120. * appearance::wheel_lines() * 100.
-                        / 3.;
+                let notches = (wp.0 >> 16) as u16 as i16 as f32 / 120.;
+                let delta = notches * appearance::wheel_lines() * 100. / 3.;
                 if self.output_menu_wheel(delta) {
                     return Some(LRESULT(0));
                 }
+                let px = point.x as f32 / self.scale;
+                let py = point.y as f32 / self.scale;
+                let in_page = py < self.rects[FOOTER].y;
+                let ctrl = unsafe { GetKeyState(VK_CONTROL.0 as i32) } < 0;
+                let shift = unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0;
+                if in_page && self.timeline_wheel(msg, px, py, notches, ctrl, shift) {
+                    return Some(LRESULT(0));
+                }
                 let old_scroll = self.preview.scroll;
-                let in_page = point.y as f32 / self.scale < self.rects[FOOTER].y;
-                if in_page
-                    && self
-                        .preview_view()
-                        .contains(point.x as f32 / self.scale, point.y as f32 / self.scale)
-                {
-                    let shift = unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0;
+                if in_page && self.preview_view().contains(px, py) {
                     if msg == WM_MOUSEHWHEEL {
                         self.preview.scroll.0 += delta;
                     } else if shift {
@@ -2159,11 +2282,7 @@ impl Recording {
                     self.place_play();
                     self.dirty[PREVIEW] = true;
                 }
-                if in_page
-                    && msg == WM_MOUSEWHEEL
-                    && old_scroll == self.preview.scroll
-                    && unsafe { GetKeyState(VK_SHIFT.0 as i32) } >= 0
-                {
+                if in_page && msg == WM_MOUSEWHEEL && old_scroll == self.preview.scroll && !shift {
                     self.scroll_page(-delta);
                 }
             }

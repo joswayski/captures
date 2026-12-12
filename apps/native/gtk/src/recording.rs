@@ -17,7 +17,10 @@ use captures_app::recording_editor::{
     RecordingSaveRequest, RecordingTimelineThumbnails, ReplacedRecording, SavedRecording,
 };
 use captures_app::recording_editor_ui::{self as ui, SaveDefaults};
-use captures_app::recording_timeline::{TimelineTrimDrag, TimelineTrimEdge};
+use captures_app::recording_timeline::{
+    TIMELINE_BUTTON_ZOOM_FACTOR, TIMELINE_WHEEL_ZOOM_FACTOR, TimelineTrimDrag, TimelineTrimEdge,
+    TimelineViewport, format_precise_time, frame_step_ms, timeline_ticks,
+};
 use captures_media::{
     CancelToken, CropDragHandle, CropRect, EditSpec, ExportEstimate, ExportSpec, MediaMetadata,
     MediaToolchain,
@@ -28,6 +31,7 @@ use gtk::{gdk, gio, glib, graphene, gsk};
 use image::RgbaImage;
 
 use crate::editor::compare::Compare;
+use crate::editor::controls::Choice;
 use crate::switch::TokenSwitch;
 use crate::tokens::{self, LiveTokens, Tokens};
 use crate::wake::{Outbox, Wake};
@@ -52,6 +56,7 @@ struct Presented {
     edit: EditSpec,
     save_export: ExportSpec,
     duration_ms: u64,
+    source_fps: Option<u16>,
     mime_type: String,
     dropped_frames: u64,
     source: MediaMetadata,
@@ -69,6 +74,7 @@ impl Presented {
             edit: snapshot.editor.edit.clone(),
             save_export: snapshot.save_export.clone(),
             duration_ms: snapshot.editor.source.duration_ms.unwrap_or(1).max(1),
+            source_fps: snapshot.source_frames_per_second,
             mime_type: snapshot.editor.source.mime_type.clone(),
             dropped_frames: snapshot.editor.dropped_frames,
             source: snapshot.editor.source.clone(),
@@ -106,10 +112,11 @@ enum KeyOwner {
 
 enum Job {
     Apply(RecordingEditorRequestV2),
-    Play(u64, u64, CancelToken),
+    Play(u64, u64, f64, CancelToken),
     Save(RecordingSaveRequest, CancelToken),
     Replace(PathBuf, CancelToken),
     Thumbnails,
+    ThumbnailsRange(u64, u64, u64, CancelToken),
     /// The uncropped source frame under the crop box, for this revision.
     SourceFrame(u64),
     /// Shipping's background Est. size, for this request generation.
@@ -122,6 +129,7 @@ enum Outcome {
     Opened(Box<Presented>, Option<PathBuf>, SaveDefaults),
     Presented(Result<Box<Presented>, String>),
     Thumbnails(RecordingTimelineThumbnails),
+    ZoomThumbnails(u64, RecordingTimelineThumbnails),
     PlaybackEnded(u64, Result<(), String>),
     Progress(String, u16),
     Saved(Result<(PathBuf, Option<Box<Presented>>), String>),
@@ -325,6 +333,15 @@ fn worker(
                             break;
                         }
                     }
+                } else if matches!(job, Job::ThumbnailsRange(..)) {
+                    while let Ok(next) = jobs.try_recv() {
+                        if matches!(next, Job::ThumbnailsRange(..)) {
+                            job = next;
+                        } else {
+                            pending_job = Some(next);
+                            break;
+                        }
+                    }
                 }
                 let outcome = match job {
                     Job::Apply(request) => Outcome::Presented(
@@ -336,6 +353,14 @@ fn worker(
                         Ok(thumbnails) => Outcome::Thumbnails(thumbnails),
                         Err(_) => continue,
                     },
+                    Job::ThumbnailsRange(generation, start_ms, span_ms, cancel) => {
+                        match session.timeline_thumbnails_range(start_ms, span_ms, &cancel) {
+                            Ok(thumbnails) if !cancel.is_cancelled() => {
+                                Outcome::ZoomThumbnails(generation, thumbnails)
+                            }
+                            _ => continue,
+                        }
+                    }
                     Job::SourceFrame(revision) => {
                         match session.source_frame(&CancelToken::default()) {
                             Ok(frame) => Outcome::SourceFrame(revision, frame),
@@ -355,12 +380,13 @@ fn worker(
                     Job::Estimate(generation, cancel) => {
                         Outcome::Estimate(generation, session.estimate_save_export(&cancel))
                     }
-                    Job::Play(generation, position, cancel) => {
+                    Job::Play(generation, position, playback_rate, cancel) => {
                         let result = (|| {
-                            let mut playback = session.looping_playback(
+                            let mut playback = session.looping_playback_at_rate(
                                 position,
                                 true,
                                 looping.clone(),
+                                playback_rate,
                                 &cancel,
                             )?;
                             let recycler = playback.recycler();
@@ -428,6 +454,21 @@ struct State {
     presented: RefCell<Option<Presented>>,
     frame: RefCell<Option<gdk::Texture>>,
     filmstrip: RefCell<Option<gdk::Texture>>,
+    /// Zoomed filmstrip range (`start_ms`, `span_ms`, texture) decoded after pan/zoom settles.
+    zoom_filmstrip: RefCell<Option<(u64, u64, gdk::Texture)>>,
+    zoom_thumb_generation: Cell<u64>,
+    zoom_thumb_cancel: RefCell<Option<CancelToken>>,
+    zoom_thumb_timer: RefCell<Option<glib::SourceId>>,
+    /// Visible window on the timeline (`1×` full clip by default).
+    timeline_viewport: Cell<TimelineViewport>,
+    /// Pointer horizontal position inside the timeline track for cursor-anchored wheel zoom.
+    track_hover_x: Cell<Option<f64>>,
+    /// Active drag on the zoomed overview pan scrollbar (`start_x`, `start_ms`).
+    pan_drag: Cell<Option<(f64, f64)>>,
+    /// Viewport captured at pinch-zoom gesture begin.
+    pinch_viewport: Cell<Option<TimelineViewport>>,
+    /// Preview-only playback speed (`0.05..=2.0`, default `1.0`).
+    playback_rate: Cell<f64>,
     /// Staged trim and playhead (source-relative ms) while the session is
     /// behind; applied after `LIVE_APPLY_DELAY_MS` of quiet.
     trim: Cell<(f64, f64)>,
@@ -496,13 +537,22 @@ struct Widgets {
     crop_handles: [(CropDragHandle, gtk::Scale); 8],
     play: gtk::Button,
     play_icon: Icon,
+    speed: Rc<Choice>,
     loop_button: gtk::Button,
     fit: gtk::Button,
     actual: gtk::Button,
     range: gtk::Label,
+    playhead_label: gtk::Label,
+    ruler: SnapshotArea,
     track: SnapshotArea,
     track_overlay: gtk::Overlay,
     handles: [gtk::Scale; 2],
+    pan_bar: SnapshotArea,
+    step_back: gtk::Button,
+    step_forward: gtk::Button,
+    zoom_out: gtk::Button,
+    zoom_reset: gtk::Button,
+    zoom_in: gtk::Button,
     folder: gtk::Label,
     change_folder: gtk::Button,
     filename: gtk::Entry,
@@ -602,6 +652,28 @@ pub fn build(app: &gtk::Application, tokens: Rc<Tokens>, options: Options) -> Re
     let heading = label("Preview", "recording-preview-heading");
     heading.set_hexpand(true);
     toolbar.append(&heading);
+    let speed = Choice::new(None, "Playback speed", false, {
+        let state_cell = state_cell.clone();
+        move |value| {
+            if let Some(state) = state_cell.borrow().upgrade()
+                && let Ok(rate) = value.parse::<f64>()
+            {
+                state.set_playback_rate(rate);
+            }
+        }
+    });
+    speed.set_described(
+        ui::playback_speed_choices()
+            .into_iter()
+            .map(|c| [c.value, c.label, c.description])
+            .collect(),
+    );
+    speed.set("1");
+    speed.set_tooltip("Preview playback speed ([ / ])");
+    speed.root.add_css_class("recording-speed");
+    speed.root.set_hexpand(false);
+    speed.root.set_valign(gtk::Align::Center);
+    toolbar.append(&speed.root);
     let (loop_button, _, _) = icon_button("loop", "Loop preview", &["recording-loop"]);
     toolbar.append(&loop_button);
     let zoom = gtk::Box::new(gtk::Orientation::Horizontal, 0);
@@ -717,7 +789,17 @@ pub fn build(app: &gtk::Application, tokens: Rc<Tokens>, options: Options) -> Re
     let range = label("", "timeline-range");
     range.set_hexpand(true);
     summary.append(&range);
+    let playhead_label = label("0:00.000", "timeline-playhead-time");
+    playhead_label.set_xalign(1.);
+    playhead_label.update_property(&[gtk::accessible::Property::Label("Playhead position")]);
+    summary.append(&playhead_label);
     timeline.append(&summary);
+    let ruler = SnapshotArea::new(|_, _, _| {});
+    ruler.add_css_class("timeline-ruler");
+    ruler.set_size_request(-1, ui::TIMELINE_RULER_HEIGHT as i32);
+    ruler.set_hexpand(true);
+    ruler.set_cursor_from_name(Some("col-resize"));
+    timeline.append(&ruler);
     let track_overlay = gtk::Overlay::new();
     let track = SnapshotArea::new(|_, _, _| {});
     track.add_css_class("timeline-track");
@@ -758,6 +840,74 @@ pub fn build(app: &gtk::Application, tokens: Rc<Tokens>, options: Options) -> Re
         handle
     });
     timeline.append(&track_overlay);
+    let pan_bar = SnapshotArea::new(|_, _, _| {});
+    pan_bar.add_css_class("timeline-pan-bar");
+    pan_bar.set_size_request(-1, ui::TIMELINE_PAN_BAR_HEIGHT as i32);
+    pan_bar.set_hexpand(true);
+    pan_bar.set_visible(false);
+    pan_bar.set_tooltip_text(Some(
+        "Drag to pan zoomed timeline · Double-click to reset zoom",
+    ));
+    timeline.append(&pan_bar);
+    // Compact frame-stepping & zoom controls directly below the timeline track.
+    let tools = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    tools.add_css_class("timeline-tools");
+    let step_group = gtk::Box::new(gtk::Orientation::Horizontal, 2);
+    step_group.add_css_class("timeline-tool-group");
+    let step_back = gtk::Button::new();
+    step_back.add_css_class("timeline-tool-button");
+    step_back.set_child(Some(&Icon::new("step-back", 14).with_stroke(1.8)));
+    step_back.set_tooltip_text(Some("Previous frame (, or ←)"));
+    step_back.update_property(&[
+        gtk::accessible::Property::Label("Previous frame"),
+        gtk::accessible::Property::KeyShortcuts(","),
+    ]);
+    let step_forward = gtk::Button::new();
+    step_forward.add_css_class("timeline-tool-button");
+    step_forward.set_child(Some(&Icon::new("step-forward", 14).with_stroke(1.8)));
+    step_forward.set_tooltip_text(Some("Next frame (. or →)"));
+    step_forward.update_property(&[
+        gtk::accessible::Property::Label("Next frame"),
+        gtk::accessible::Property::KeyShortcuts("."),
+    ]);
+    step_group.append(&step_back);
+    step_group.append(&step_forward);
+    tools.append(&step_group);
+    let tools_spacer = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+    tools_spacer.set_hexpand(true);
+    tools.append(&tools_spacer);
+    let zoom_group = gtk::Box::new(gtk::Orientation::Horizontal, 2);
+    zoom_group.add_css_class("timeline-tool-group");
+    let zoom_out = gtk::Button::new();
+    zoom_out.add_css_class("timeline-tool-button");
+    zoom_out.set_child(Some(&Icon::new("minus", 13).with_stroke(1.9)));
+    zoom_out.set_tooltip_text(Some("Zoom out timeline (−)"));
+    zoom_out.set_sensitive(false);
+    zoom_out.update_property(&[
+        gtk::accessible::Property::Label("Zoom out timeline"),
+        gtk::accessible::Property::KeyShortcuts("-"),
+    ]);
+    let zoom_reset = gtk::Button::with_label("1×");
+    zoom_reset.add_css_class("timeline-zoom-level");
+    zoom_reset.set_tooltip_text(Some("Reset timeline zoom (0) · Ctrl+Scroll to zoom"));
+    zoom_reset.set_sensitive(false);
+    zoom_reset.update_property(&[
+        gtk::accessible::Property::Label("Reset timeline zoom"),
+        gtk::accessible::Property::KeyShortcuts("0"),
+    ]);
+    let zoom_in = gtk::Button::new();
+    zoom_in.add_css_class("timeline-tool-button");
+    zoom_in.set_child(Some(&Icon::new("plus", 13).with_stroke(1.9)));
+    zoom_in.set_tooltip_text(Some("Zoom in timeline (+)"));
+    zoom_in.update_property(&[
+        gtk::accessible::Property::Label("Zoom in timeline"),
+        gtk::accessible::Property::KeyShortcuts("+"),
+    ]);
+    zoom_group.append(&zoom_out);
+    zoom_group.append(&zoom_reset);
+    zoom_group.append(&zoom_in);
+    tools.append(&zoom_group);
+    timeline.append(&tools);
     body.append(&timeline);
     scroller.set_child(Some(&body));
     root.append(&scroller);
@@ -943,6 +1093,15 @@ pub fn build(app: &gtk::Application, tokens: Rc<Tokens>, options: Options) -> Re
         presented: RefCell::default(),
         frame: RefCell::default(),
         filmstrip: RefCell::default(),
+        zoom_filmstrip: RefCell::default(),
+        zoom_thumb_generation: Cell::default(),
+        zoom_thumb_cancel: RefCell::default(),
+        zoom_thumb_timer: RefCell::default(),
+        timeline_viewport: Cell::new(TimelineViewport::full(1.)),
+        track_hover_x: Cell::default(),
+        pan_drag: Cell::default(),
+        pinch_viewport: Cell::default(),
+        playback_rate: Cell::new(1.0),
         trim: Cell::new((0., 1.)),
         playhead: Cell::new(0),
         sought: Cell::default(),
@@ -987,13 +1146,22 @@ pub fn build(app: &gtk::Application, tokens: Rc<Tokens>, options: Options) -> Re
             crop_handles,
             play,
             play_icon,
+            speed,
             loop_button,
             fit,
             actual,
             range,
+            playhead_label,
+            ruler,
             track,
             track_overlay,
             handles,
+            pan_bar,
+            step_back,
+            step_forward,
+            zoom_out,
+            zoom_reset,
+            zoom_in,
             folder,
             change_folder,
             filename,
@@ -1026,6 +1194,12 @@ pub fn build(app: &gtk::Application, tokens: Rc<Tokens>, options: Options) -> Re
             }
             if let Some(cancel) = state.export_cancel.borrow_mut().take() {
                 cancel.cancel();
+            }
+            if let Some(cancel) = state.zoom_thumb_cancel.borrow_mut().take() {
+                cancel.cancel();
+            }
+            if let Some(id) = state.zoom_thumb_timer.borrow_mut().take() {
+                id.remove();
             }
             if let Some(id) = state.pending_apply.borrow_mut().take() {
                 id.remove();
@@ -1089,6 +1263,48 @@ impl State {
         w.track.set_draw(move |snapshot, width, height| {
             if let Some(state) = weak.upgrade() {
                 state.draw_track(snapshot, width, height);
+            }
+        });
+        let weak = Rc::downgrade(self);
+        w.ruler.set_draw(move |snapshot, width, height| {
+            if let Some(state) = weak.upgrade() {
+                state.draw_ruler(snapshot, width, height);
+            }
+        });
+        let weak = Rc::downgrade(self);
+        w.pan_bar.set_draw(move |snapshot, width, height| {
+            if let Some(state) = weak.upgrade() {
+                state.draw_pan_bar(snapshot, width, height);
+            }
+        });
+        let weak = Rc::downgrade(self);
+        w.step_back.connect_clicked(move |_| {
+            if let Some(state) = weak.upgrade() {
+                state.step_frames(-1);
+            }
+        });
+        let weak = Rc::downgrade(self);
+        w.step_forward.connect_clicked(move |_| {
+            if let Some(state) = weak.upgrade() {
+                state.step_frames(1);
+            }
+        });
+        let weak = Rc::downgrade(self);
+        w.zoom_in.connect_clicked(move |_| {
+            if let Some(state) = weak.upgrade() {
+                state.zoom_timeline_around_playhead(TIMELINE_BUTTON_ZOOM_FACTOR);
+            }
+        });
+        let weak = Rc::downgrade(self);
+        w.zoom_out.connect_clicked(move |_| {
+            if let Some(state) = weak.upgrade() {
+                state.zoom_timeline_around_playhead(1. / TIMELINE_BUTTON_ZOOM_FACTOR);
+            }
+        });
+        let weak = Rc::downgrade(self);
+        w.zoom_reset.connect_clicked(move |_| {
+            if let Some(state) = weak.upgrade() {
+                state.reset_timeline_zoom();
             }
         });
         let weak = Rc::downgrade(self);
@@ -1384,6 +1600,143 @@ impl State {
             }
         });
         w.track.add_controller(drag);
+        // Ruler: clicking or dragging scrubs the playhead at the visible scale.
+        let ruler_drag = gtk::GestureDrag::new();
+        let weak = Rc::downgrade(self);
+        ruler_drag.connect_drag_begin(move |_, x, _| {
+            if let Some(state) = weak.upgrade() {
+                state.seek_to_x(x);
+            }
+        });
+        let weak = Rc::downgrade(self);
+        ruler_drag.connect_drag_update(move |gesture, dx, _| {
+            if let (Some(state), Some((x, _))) = (weak.upgrade(), gesture.start_point()) {
+                state.seek_to_x(x + dx);
+            }
+        });
+        w.ruler.add_controller(ruler_drag);
+        // Track cursor position so Ctrl+Scroll zooms right under the pointer.
+        let track_motion = gtk::EventControllerMotion::new();
+        let weak = Rc::downgrade(self);
+        track_motion.connect_motion(move |_, x, _| {
+            if let Some(state) = weak.upgrade() {
+                state.track_hover_x.set(Some(x));
+            }
+        });
+        let weak = Rc::downgrade(self);
+        track_motion.connect_leave(move |_| {
+            if let Some(state) = weak.upgrade() {
+                state.track_hover_x.set(None);
+            }
+        });
+        w.track_overlay.add_controller(track_motion);
+        // Ctrl+Scroll zooms at the cursor; horizontal scroll or Shift+Scroll pans when zoomed.
+        for widget in [
+            w.track_overlay.upcast_ref::<gtk::Widget>(),
+            w.ruler.upcast_ref(),
+        ] {
+            let scroll =
+                gtk::EventControllerScroll::new(gtk::EventControllerScrollFlags::BOTH_AXES);
+            let weak = Rc::downgrade(self);
+            scroll.connect_scroll(move |controller, dx, dy| {
+                let Some(state) = weak.upgrade() else {
+                    return glib::Propagation::Proceed;
+                };
+                let mods = controller.current_event_state();
+                if mods.contains(gdk::ModifierType::CONTROL_MASK) {
+                    if dy.abs() > 1e-6 {
+                        let factor = TIMELINE_WHEEL_ZOOM_FACTOR.powf(-dy);
+                        let (left, width) = state.track_rect();
+                        let anchor = state
+                            .track_hover_x
+                            .get()
+                            .map_or(0.5, |x| ((x - left) / width).clamp(0., 1.));
+                        let next = state.timeline_viewport.get().zoom_at(factor, anchor);
+                        state.set_timeline_viewport(next, true);
+                    }
+                    return glib::Propagation::Stop;
+                }
+                let vp = state.timeline_viewport.get();
+                if vp.is_zoomed() {
+                    let pan_delta = if dx.abs() > 1e-6 {
+                        dx
+                    } else if mods.contains(gdk::ModifierType::SHIFT_MASK) && dy.abs() > 1e-6 {
+                        dy
+                    } else {
+                        0.
+                    };
+                    if pan_delta.abs() > 1e-6 {
+                        let next = vp.pan_by_ms(pan_delta * vp.span_ms * 0.12);
+                        state.set_timeline_viewport(next, true);
+                        return glib::Propagation::Stop;
+                    }
+                }
+                glib::Propagation::Proceed
+            });
+            widget.add_controller(scroll);
+        }
+        // Trackpad pinch gesture zooms the timeline smoothly.
+        let pinch = gtk::GestureZoom::new();
+        let weak = Rc::downgrade(self);
+        pinch.connect_begin(move |_, _| {
+            if let Some(state) = weak.upgrade() {
+                state
+                    .pinch_viewport
+                    .set(Some(state.timeline_viewport.get()));
+            }
+        });
+        let weak = Rc::downgrade(self);
+        pinch.connect_scale_changed(move |gesture, scale| {
+            let Some(state) = weak.upgrade() else { return };
+            let Some(base) = state.pinch_viewport.get() else {
+                return;
+            };
+            let (left, width) = state.track_rect();
+            let anchor = gesture
+                .bounding_box_center()
+                .map(|(cx, _)| ((cx - left) / width).clamp(0., 1.))
+                .unwrap_or(0.5);
+            let next = base.zoom_at(scale, anchor);
+            state.set_timeline_viewport(next, true);
+        });
+        let weak = Rc::downgrade(self);
+        pinch.connect_end(move |_, _| {
+            if let Some(state) = weak.upgrade() {
+                state.pinch_viewport.set(None);
+            }
+        });
+        w.track_overlay.add_controller(pinch);
+        // Overview pan bar: drag thumb to pan, click track to jump, double-click to reset zoom.
+        let pan_drag = gtk::GestureDrag::new();
+        let weak = Rc::downgrade(self);
+        pan_drag.connect_drag_begin(move |_, x, _| {
+            if let Some(state) = weak.upgrade() {
+                state.pan_begin(x);
+            }
+        });
+        let weak = Rc::downgrade(self);
+        pan_drag.connect_drag_update(move |_, dx, _| {
+            if let Some(state) = weak.upgrade() {
+                state.pan_update(dx);
+            }
+        });
+        let weak = Rc::downgrade(self);
+        pan_drag.connect_drag_end(move |_, _, _| {
+            if let Some(state) = weak.upgrade() {
+                state.pan_drag.set(None);
+            }
+        });
+        w.pan_bar.add_controller(pan_drag);
+        let pan_click = gtk::GestureClick::new();
+        let weak = Rc::downgrade(self);
+        pan_click.connect_pressed(move |_, n_press, _, _| {
+            if n_press == 2
+                && let Some(state) = weak.upgrade()
+            {
+                state.reset_timeline_zoom();
+            }
+        });
+        w.pan_bar.add_controller(pan_click);
         let weak = Rc::downgrade(self);
         // Handles follow the trim at every allocation, so resizing keeps them
         // on the selection without a resize signal.
@@ -1392,7 +1745,8 @@ impl State {
             let index = state.w.handles.iter().position(|handle| handle == child)?;
             let (left, width) = state.track_rect();
             let value = [state.trim.get().0, state.trim.get().1][index];
-            let x = left + value / state.duration().max(1) as f64 * width;
+            let ratio = state.timeline_viewport.get().ratio_of(value)?;
+            let x = left + ratio * width;
             Some(gdk::Rectangle::new(
                 x as i32 - HANDLE_WIDTH / 2,
                 0,
@@ -1432,7 +1786,7 @@ impl State {
                 state.trim.set(next);
                 state.trim_changed();
                 state.schedule_apply();
-                state.seek_to(if index == 0 { next.0 } else { next.1 });
+                state.seek_to_and_reveal(if index == 0 { next.0 } else { next.1 });
                 glib::Propagation::Stop
             });
             handle.add_controller(keys);
@@ -1503,6 +1857,7 @@ impl State {
         let shift = modifiers.contains(gdk::ModifierType::SHIFT_MASK);
         let alt = modifiers.contains(gdk::ModifierType::ALT_MASK);
         let name = key.to_lower();
+        let owner = self.focus_owner();
         if control {
             if name == gdk::Key::s && !alt && !shift {
                 if self.w.save.is_sensitive() {
@@ -1510,9 +1865,25 @@ impl State {
                 }
                 return true;
             }
+            if !alt && owner != Some(KeyOwner::Field) && self.presented.borrow().is_some() {
+                match name {
+                    gdk::Key::plus | gdk::Key::equal | gdk::Key::KP_Add => {
+                        self.zoom_timeline_around_playhead(TIMELINE_BUTTON_ZOOM_FACTOR);
+                        return true;
+                    }
+                    gdk::Key::minus | gdk::Key::KP_Subtract => {
+                        self.zoom_timeline_around_playhead(1. / TIMELINE_BUTTON_ZOOM_FACTOR);
+                        return true;
+                    }
+                    gdk::Key::_0 | gdk::Key::KP_0 => {
+                        self.reset_timeline_zoom();
+                        return true;
+                    }
+                    _ => {}
+                }
+            }
             return false;
         }
-        let owner = self.focus_owner();
         if alt || owner == Some(KeyOwner::Field) || self.presented.borrow().is_none() {
             return false;
         }
@@ -1525,8 +1896,8 @@ impl State {
                     self.w.play.emit_clicked();
                 }
             }
-            gdk::Key::Home | gdk::Key::KP_Home => self.seek_to(start),
-            gdk::Key::End | gdk::Key::KP_End => self.seek_to(end),
+            gdk::Key::Home | gdk::Key::KP_Home => self.seek_to_and_reveal(start),
+            gdk::Key::End | gdk::Key::KP_End => self.seek_to_and_reveal(end),
             gdk::Key::i | gdk::Key::o => {
                 self.trim.set(if name == gdk::Key::i {
                     (playhead.clamp(0., end - 1.), end)
@@ -1537,9 +1908,30 @@ impl State {
                 self.schedule_apply();
             }
             gdk::Key::Left | gdk::Key::Right | gdk::Key::KP_Left | gdk::Key::KP_Right => {
-                let step = if shift { 1_000. } else { 33. };
+                let step = if shift {
+                    1_000.
+                } else {
+                    frame_step_ms(self.source_fps()) as f64
+                };
                 let left = matches!(name, gdk::Key::Left | gdk::Key::KP_Left);
-                self.seek_to(playhead + if left { -step } else { step });
+                self.seek_to_and_reveal(playhead + if left { -step } else { step });
+            }
+            gdk::Key::comma => self.step_frames(-1),
+            gdk::Key::period => self.step_frames(1),
+            gdk::Key::plus | gdk::Key::equal | gdk::Key::KP_Add => {
+                self.zoom_timeline_around_playhead(TIMELINE_BUTTON_ZOOM_FACTOR);
+            }
+            gdk::Key::minus | gdk::Key::KP_Subtract => {
+                self.zoom_timeline_around_playhead(1. / TIMELINE_BUTTON_ZOOM_FACTOR);
+            }
+            gdk::Key::_0 | gdk::Key::KP_0 => self.reset_timeline_zoom(),
+            gdk::Key::bracketleft => {
+                let next = ui::step_playback_speed(self.playback_rate.get(), -1);
+                self.set_playback_rate(next);
+            }
+            gdk::Key::bracketright => {
+                let next = ui::step_playback_speed(self.playback_rate.get(), 1);
+                self.set_playback_rate(next);
             }
             _ => return false,
         }
@@ -1551,6 +1943,13 @@ impl State {
             .borrow()
             .as_ref()
             .map_or(1, |presented| presented.duration_ms)
+    }
+
+    fn source_fps(&self) -> Option<u16> {
+        self.presented
+            .borrow()
+            .as_ref()
+            .and_then(|presented| presented.source_fps)
     }
 
     fn opaque_frames(&self) -> bool {
@@ -1642,6 +2041,17 @@ impl State {
                 *self.filmstrip.borrow_mut() = Some(texture_of(thumbnails.pixels()));
                 self.w.track.queue_draw();
             }
+            Outcome::ZoomThumbnails(generation, thumbnails) => {
+                if generation == self.zoom_thumb_generation.get() {
+                    self.zoom_thumb_cancel.borrow_mut().take();
+                    *self.zoom_filmstrip.borrow_mut() = Some((
+                        thumbnails.start_ms,
+                        thumbnails.span_ms,
+                        texture_of(thumbnails.pixels()),
+                    ));
+                    self.w.track.queue_draw();
+                }
+            }
             Outcome::PlaybackEnded(generation, result) => {
                 if generation != self.play_generation.get() {
                     return;
@@ -1680,6 +2090,7 @@ impl State {
                         if let Some(presented) = presented {
                             *self.original.borrow_mut() = Some(path.clone());
                             self.output.rebase(presented.source());
+                            self.clear_zoom_thumbnails();
                             self.accept(*presented);
                             // The timeline shows the saved file now.
                             let _ = self.jobs.send(Job::Thumbnails);
@@ -1733,7 +2144,13 @@ impl State {
             self.sought.set(None);
             self.playhead.set(presented.position_ms);
         }
+        let previous_duration = self.presented.borrow().as_ref().map(|old| old.duration_ms);
+        let new_duration = presented.duration_ms;
         *self.presented.borrow_mut() = Some(presented);
+        if previous_duration != Some(new_duration) {
+            self.clear_zoom_thumbnails();
+            self.set_timeline_viewport(TimelineViewport::full(new_duration as f64), false);
+        }
         self.busy.set(false);
         self.trim_changed();
         self.update_footer();
@@ -1956,7 +2373,7 @@ impl State {
         *self.estimate_timer.borrow_mut() = Some(id);
     }
 
-    fn present_playback_frame(&self) {
+    fn present_playback_frame(self: &Rc<Self>) {
         if self.playing.borrow().is_none() {
             return;
         }
@@ -1967,6 +2384,18 @@ impl State {
             return;
         }
         self.playhead.set(position);
+        self.w
+            .playhead_label
+            .set_label(&format_precise_time(position));
+        let vp = self.timeline_viewport.get();
+        if vp.is_zoomed() {
+            let followed = vp.follow_playhead(position as f64);
+            if (followed.start_ms - vp.start_ms).abs() > 0.5 {
+                self.set_timeline_viewport(followed, true);
+            } else {
+                self.w.pan_bar.queue_draw();
+            }
+        }
         *self.frame.borrow_mut() = Some(recycled_texture_of(pixels, self.opaque_frames()));
         self.w.preview.queue_draw();
         self.w.track.queue_draw();
@@ -1986,6 +2415,24 @@ impl State {
         false
     }
 
+    fn start_playback_from(self: &Rc<Self>, from: u64) {
+        if self.presented.borrow().is_none() || self.saving.get() {
+            return;
+        }
+        self.sought.set(None);
+        let generation = self.play_generation.get().wrapping_add(1);
+        self.play_generation.set(generation);
+        let cancel = CancelToken::default();
+        *self.playing.borrow_mut() = Some(cancel.clone());
+        self.set_playing_ui(true);
+        let _ = self.jobs.send(Job::Play(
+            generation,
+            from,
+            self.playback_rate.get(),
+            cancel,
+        ));
+    }
+
     fn toggle_play(self: &Rc<Self>) {
         if self.stop_playback() {
             return;
@@ -1999,13 +2446,38 @@ impl State {
         if (from as f64) < start || (from as f64) >= end - 1. {
             from = start as u64;
         }
-        self.sought.set(None);
-        let generation = self.play_generation.get().wrapping_add(1);
-        self.play_generation.set(generation);
-        let cancel = CancelToken::default();
-        *self.playing.borrow_mut() = Some(cancel.clone());
-        self.set_playing_ui(true);
-        let _ = self.jobs.send(Job::Play(generation, from, cancel));
+        self.start_playback_from(from);
+    }
+
+    fn set_playback_rate(self: &Rc<Self>, rate: f64) {
+        let clamped = rate.clamp(
+            captures_media::MIN_PLAYBACK_RATE,
+            captures_media::MAX_PLAYBACK_RATE,
+        );
+        let formatted = format!("{clamped:.2}");
+        let value = formatted.trim_end_matches('0').trim_end_matches('.');
+        self.playback_rate.set(clamped);
+        self.w.speed.set(value);
+        let non_unit = (clamped - 1.0).abs() > 1e-6;
+        set_class(&self.w.speed.root, "active", non_unit);
+        let muted = clamped + 1e-6 < captures_media::MIN_AUDIO_PLAYBACK_RATE;
+        self.w.speed.set_tooltip(&if muted {
+            format!(
+                "Preview playback speed: {} ({}) · [ / ]",
+                ui::format_playback_speed(clamped),
+                ui::PLAYBACK_SPEED_MUTED_NOTE
+            )
+        } else {
+            format!(
+                "Preview playback speed: {} · [ / ]",
+                ui::format_playback_speed(clamped)
+            )
+        });
+        if self.playing.borrow().is_some() {
+            let resume_at = self.playhead.get();
+            self.stop_playback();
+            self.start_playback_from(resume_at);
+        }
     }
 
     fn set_playing_ui(self: &Rc<Self>, playing: bool) {
@@ -2090,11 +2562,17 @@ impl State {
 
     fn track_begin(self: &Rc<Self>, x: f64) {
         let duration = self.duration() as f64;
+        let vp = self.timeline_viewport.get();
         let (left, width) = self.track_rect();
         let (start, end) = self.trim.get();
-        let to_x = |time: f64| left + time / duration * width;
-        let near = |time: f64| (x - to_x(time)).abs() <= f64::from(HANDLE_WIDTH);
-        let edge = if near(start) && (!near(end) || (x - to_x(start)) < (to_x(end) - x)) {
+        let to_x = |time: f64| vp.ratio_of(time).map(|ratio| (ratio, left + ratio * width));
+        let near = |time: f64| {
+            to_x(time).is_some_and(|(ratio, hx)| {
+                (-0.02..=1.02).contains(&ratio) && (x - hx).abs() <= f64::from(HANDLE_WIDTH)
+            })
+        };
+        let dist = |time: f64| to_x(time).map_or(f64::INFINITY, |(_, hx)| (x - hx).abs());
+        let edge = if near(start) && (!near(end) || dist(start) < dist(end)) {
             Some(TimelineTrimEdge::Start)
         } else if near(end) {
             Some(TimelineTrimEdge::End)
@@ -2121,7 +2599,8 @@ impl State {
             return;
         };
         let (left, width) = self.track_rect();
-        let Some(update) = drag.update(x, left, width) else {
+        let span = self.timeline_viewport.get().span_ms;
+        let Some(update) = drag.update_in_span(x, left, width, span) else {
             return;
         };
         self.drag.set(Some((edge, update.drag)));
@@ -2142,15 +2621,27 @@ impl State {
 
     fn seek_to_x(self: &Rc<Self>, x: f64) {
         let (left, width) = self.track_rect();
-        let Some(time) = captures_app::recording_timeline::timeline_time_at_client_x(
-            x,
-            left,
-            width,
-            self.duration() as f64,
-        ) else {
+        let Some(time) = self.timeline_viewport.get().time_at_x(x, left, width) else {
             return;
         };
         self.seek_to(time);
+    }
+
+    fn step_frames(self: &Rc<Self>, delta_frames: i64) {
+        let step = frame_step_ms(self.source_fps()) as f64;
+        let target = self.playhead.get() as f64 + (delta_frames as f64) * step;
+        self.seek_to_and_reveal(target);
+    }
+
+    fn seek_to_and_reveal(self: &Rc<Self>, time: f64) {
+        self.seek_to(time);
+        let vp = self.timeline_viewport.get();
+        if vp.is_zoomed() {
+            let next = vp.ensure_visible(self.playhead.get() as f64);
+            if (next.start_ms - vp.start_ms).abs() > 0.5 {
+                self.set_timeline_viewport(next, true);
+            }
+        }
     }
 
     /// Stop playback and move the playhead (clamped to the recording).
@@ -2162,29 +2653,171 @@ impl State {
             return;
         }
         self.playhead.set(time);
+        self.w.playhead_label.set_label(&format_precise_time(time));
         self.sought.set(Some(time));
         self.w.track.queue_draw();
+        self.w.pan_bar.queue_draw();
         let _ = self.jobs.send(Job::Apply(RecordingEditorRequestV2::Seek {
             position_ms: time,
         }));
+    }
+
+    fn zoom_timeline_around_playhead(self: &Rc<Self>, factor: f64) {
+        let next = self
+            .timeline_viewport
+            .get()
+            .zoom_around_time(factor, self.playhead.get() as f64);
+        self.set_timeline_viewport(next, true);
+    }
+
+    fn reset_timeline_zoom(self: &Rc<Self>) {
+        self.set_timeline_viewport(TimelineViewport::full(self.duration() as f64), true);
+    }
+
+    fn set_timeline_viewport(self: &Rc<Self>, next: TimelineViewport, schedule_strip: bool) {
+        let clamped = next.clamped();
+        let prev = self.timeline_viewport.get();
+        self.timeline_viewport.set(clamped);
+        let zoomed = clamped.is_zoomed();
+        self.w.pan_bar.set_visible(zoomed);
+        self.w.zoom_out.set_sensitive(clamped.can_zoom_out());
+        self.w.zoom_in.set_sensitive(clamped.can_zoom_in());
+        self.w.zoom_reset.set_label(&clamped.format_zoom());
+        self.w.zoom_reset.set_sensitive(zoomed);
+        set_class(&self.w.zoom_reset, "active", zoomed);
+        if !zoomed {
+            self.clear_zoom_thumbnails();
+        } else if schedule_strip
+            && ((clamped.start_ms - prev.start_ms).abs() > 0.5
+                || (clamped.span_ms - prev.span_ms).abs() > 0.5)
+        {
+            self.schedule_zoom_thumbnails();
+        }
+        self.trim_changed();
+    }
+
+    fn clear_zoom_thumbnails(&self) {
+        if let Some(id) = self.zoom_thumb_timer.borrow_mut().take() {
+            id.remove();
+        }
+        if let Some(cancel) = self.zoom_thumb_cancel.borrow_mut().take() {
+            cancel.cancel();
+        }
+        self.zoom_thumb_generation
+            .set(self.zoom_thumb_generation.get().wrapping_add(1));
+        *self.zoom_filmstrip.borrow_mut() = None;
+    }
+
+    fn schedule_zoom_thumbnails(self: &Rc<Self>) {
+        if let Some(id) = self.zoom_thumb_timer.borrow_mut().take() {
+            id.remove();
+        }
+        if let Some(cancel) = self.zoom_thumb_cancel.borrow_mut().take() {
+            cancel.cancel();
+        }
+        let generation = self.zoom_thumb_generation.get().wrapping_add(1);
+        self.zoom_thumb_generation.set(generation);
+        let vp = self.timeline_viewport.get();
+        if !vp.is_zoomed() {
+            *self.zoom_filmstrip.borrow_mut() = None;
+            return;
+        }
+        let weak = Rc::downgrade(self);
+        let id = glib::timeout_add_local_once(
+            Duration::from_millis(ui::TIMELINE_ZOOM_STRIP_DEBOUNCE_MS),
+            move || {
+                let Some(state) = weak.upgrade() else { return };
+                state.zoom_thumb_timer.borrow_mut().take();
+                let vp = state.timeline_viewport.get();
+                if !vp.is_zoomed() || state.saving.get() {
+                    return;
+                }
+                let cancel = CancelToken::default();
+                *state.zoom_thumb_cancel.borrow_mut() = Some(cancel.clone());
+                let start_ms = vp.start_ms.round().max(0.) as u64;
+                let span_ms = vp.span_ms.round().max(1.) as u64;
+                let _ = state.jobs.send(Job::ThumbnailsRange(
+                    state.zoom_thumb_generation.get(),
+                    start_ms,
+                    span_ms,
+                    cancel,
+                ));
+            },
+        );
+        *self.zoom_thumb_timer.borrow_mut() = Some(id);
+    }
+
+    fn pan_thumb_geometry(&self) -> (f64, f64, f64, f64) {
+        let (left, width) = self.track_rect();
+        let vp = self.timeline_viewport.get();
+        let duration = vp.duration_ms.max(1.);
+        let raw_w = (vp.span_ms / duration) * width;
+        let thumb_w = raw_w.clamp(24.0_f64.min(width), width);
+        let scrollable_ms = (duration - vp.span_ms).max(1.);
+        let scrollable_w = (width - thumb_w).max(0.);
+        let thumb_x = left + (vp.start_ms / scrollable_ms) * scrollable_w;
+        (left, width, thumb_x, thumb_w)
+    }
+
+    fn pan_begin(self: &Rc<Self>, x: f64) {
+        let vp = self.timeline_viewport.get();
+        if !vp.is_zoomed() {
+            return;
+        }
+        let (left, width, thumb_x, thumb_w) = self.pan_thumb_geometry();
+        if x >= thumb_x && x <= thumb_x + thumb_w {
+            self.pan_drag.set(Some((x, vp.start_ms)));
+        } else {
+            let ratio = ((x - left) / width.max(1.)).clamp(0., 1.);
+            let target_center = ratio * vp.duration_ms;
+            let next = vp.pan_to_start(target_center - vp.span_ms * 0.5);
+            self.set_timeline_viewport(next, true);
+            self.pan_drag.set(Some((x, next.start_ms)));
+        }
+    }
+
+    fn pan_update(self: &Rc<Self>, dx: f64) {
+        let Some((_, start_ms0)) = self.pan_drag.get() else {
+            return;
+        };
+        let vp = self.timeline_viewport.get();
+        if !vp.is_zoomed() {
+            return;
+        }
+        let (_, width, _, thumb_w) = self.pan_thumb_geometry();
+        let scrollable_w = (width - thumb_w).max(1.);
+        let scrollable_ms = (vp.duration_ms - vp.span_ms).max(0.);
+        let next = vp.pan_to_start(start_ms0 + (dx / scrollable_w) * scrollable_ms);
+        self.set_timeline_viewport(next, true);
     }
 
     /// Redraw the trim nodes and labels for the staged trim.
     fn trim_changed(&self) {
         let (start, end) = self.trim.get();
         let duration = self.duration();
-        let summary = ui::trim_summary(start as u64, end as u64, duration);
+        let vp = self.timeline_viewport.get();
+        let precision_span = vp.span_ms.round().max(1.) as u64;
+        let summary = ui::trim_summary(start as u64, end as u64, precision_span);
         self.w.range.set_label(&summary.range);
+        self.w
+            .playhead_label
+            .set_label(&format_precise_time(self.playhead.get()));
         for (handle, value) in self.w.handles.iter().zip([start, end]) {
             let adjustment = handle.adjustment();
             adjustment.set_upper(duration as f64);
             adjustment.set_value(value);
             handle.update_property(&[gtk::accessible::Property::ValueText(
-                &ui::format_editor_time(value as u64, duration),
+                &ui::format_editor_time(value as u64, precision_span),
             )]);
+            let visible = vp
+                .ratio_of(value)
+                .is_some_and(|ratio| (-0.01..=1.01).contains(&ratio));
+            handle.set_opacity(if visible { 1. } else { 0. });
         }
         self.place_handles();
+        self.w.ruler.queue_draw();
         self.w.track.queue_draw();
+        self.w.pan_bar.queue_draw();
     }
 
     fn place_handles(&self) {
@@ -2639,21 +3272,134 @@ impl State {
         }
     }
 
-    fn draw_track(&self, snapshot: &gtk::Snapshot, _width: f32, height: f32) {
+    fn draw_ruler(&self, snapshot: &gtk::Snapshot, width: f32, height: f32) {
         let t = self.tokens.get();
         let (left, track_width) = self.track_rect();
         let (left, track_width) = (left as f32, track_width as f32);
+        let vp = self.timeline_viewport.get();
+        let ticks = timeline_ticks(vp, f64::from(track_width));
+        let muted = t.rgba("text-muted");
+        let major_tick = gdk::RGBA::new(muted.red(), muted.green(), muted.blue(), 0.45);
+        let minor_tick = gdk::RGBA::new(muted.red(), muted.green(), muted.blue(), 0.24);
+        let mut font = gtk::pango::FontDescription::new();
+        font.set_absolute_size(10. * f64::from(gtk::pango::SCALE));
+        let attrs = gtk::pango::AttrList::new();
+        attrs.insert(gtk::pango::AttrFontFeatures::new("tnum=1"));
+        for tick in ticks {
+            let tx = (left + tick.ratio as f32 * track_width).round();
+            let tick_h = if tick.major { 5. } else { 3. };
+            snapshot.append_color(
+                if tick.major { &major_tick } else { &minor_tick },
+                &graphene::Rect::new(tx - 0.5, height - tick_h, 1., tick_h),
+            );
+            if let Some(text) = tick.label {
+                let layout = self.w.ruler.create_pango_layout(Some(&text));
+                layout.set_font_description(Some(&font));
+                layout.set_attributes(Some(&attrs));
+                let (_, logical) = layout.pixel_extents();
+                let lw = logical.width() as f32;
+                let lh = logical.height() as f32;
+                let lx = (tx - lw / 2.).clamp(left, (width - left - lw).max(left));
+                let ly = ((height - 6. - lh) / 2.).max(0.);
+                snapshot.save();
+                snapshot.translate(&graphene::Point::new(lx, ly));
+                snapshot.append_layout(&layout, &muted);
+                snapshot.restore();
+            }
+        }
+    }
+
+    fn draw_pan_bar(&self, snapshot: &gtk::Snapshot, _width: f32, height: f32) {
+        let t = self.tokens.get();
+        let vp = self.timeline_viewport.get();
+        if !vp.is_zoomed() {
+            return;
+        }
+        let (left, width, thumb_x, thumb_w) = self.pan_thumb_geometry();
+        let (left, width) = (left as f32, width as f32);
+        let groove_h = 8.0_f32.min(height - 2.);
+        let groove_y = (height - groove_h) / 2.;
+        let groove = gsk::RoundedRect::from_rect(
+            graphene::Rect::new(left, groove_y, width, groove_h),
+            groove_h / 2.,
+        );
+        snapshot.push_rounded_clip(&groove);
+        snapshot.append_color(&t.rgba("surface-sunken"), groove.bounds());
+        // Show the active trim window inside the full clip overview.
+        let duration = vp.duration_ms.max(1.) as f32;
+        let (start, end) = self.trim.get();
+        let trim_l = left + (start as f32 / duration) * width;
+        let trim_r = left + (end as f32 / duration) * width;
+        let accent = t.rgba("theme-accent");
+        let trim_tint = gdk::RGBA::new(accent.red(), accent.green(), accent.blue(), 0.24);
+        snapshot.append_color(
+            &trim_tint,
+            &graphene::Rect::new(trim_l, groove_y, (trim_r - trim_l).max(1.), groove_h),
+        );
+        // Playhead indicator inside the overview bar.
+        let head_x = left + (self.playhead.get() as f32 / duration) * width;
+        let ink = t.rgba("text");
+        snapshot.append_color(
+            &ink,
+            &graphene::Rect::new(head_x - 0.75, groove_y, 1.5, groove_h),
+        );
+        snapshot.pop();
+        snapshot.append_border(&groove, &[1.; 4], &[t.rgba("border"); 4]);
+        // Draggable viewport thumb.
+        let thumb_h = 10.0_f32.min(height);
+        let thumb_y = (height - thumb_h) / 2.;
+        let thumb = gsk::RoundedRect::from_rect(
+            graphene::Rect::new(thumb_x as f32, thumb_y, thumb_w as f32, thumb_h),
+            thumb_h / 2.,
+        );
+        let thumb_fill = gdk::RGBA::new(accent.red(), accent.green(), accent.blue(), 0.38);
+        let thumb_border = gdk::RGBA::new(accent.red(), accent.green(), accent.blue(), 0.85);
+        snapshot.push_rounded_clip(&thumb);
+        snapshot.append_color(&thumb_fill, thumb.bounds());
+        snapshot.pop();
+        snapshot.append_border(&thumb, &[1.; 4], &[thumb_border; 4]);
+    }
+
+    fn draw_track(&self, snapshot: &gtk::Snapshot, width: f32, height: f32) {
+        let t = self.tokens.get();
+        let (left, track_width) = self.track_rect();
+        let (left, track_width) = (left as f32, track_width as f32);
+        let vp = self.timeline_viewport.get();
         // `.timeline-filmstrip`: inset by `--timeline-inset` on every side.
         let strip = graphene::Rect::new(left, left, track_width, height - 2. * left);
         let rounded = gsk::RoundedRect::from_rect(strip, t.number("r-xs"));
         snapshot.push_rounded_clip(&rounded);
         match self.filmstrip.borrow().clone() {
-            Some(texture) => snapshot.append_texture(&texture, &strip),
+            Some(texture) => {
+                // Stretch/offset the full-source strip to the active viewport so zooming
+                // and panning feel immediate even before the zoomed tiles finish decoding.
+                let full_w = track_width * (vp.duration_ms / vp.span_ms.max(1.)) as f32;
+                let full_x = left - (vp.start_ms / vp.span_ms.max(1.)) as f32 * track_width;
+                snapshot.append_texture(
+                    &texture,
+                    &graphene::Rect::new(full_x, strip.y(), full_w, strip.height()),
+                );
+            }
             None => snapshot.append_color(&t.rgba("n-6"), &strip),
         }
+        if vp.is_zoomed()
+            && let Some((z_start, z_span, texture)) = self.zoom_filmstrip.borrow().clone()
+        {
+            let span = vp.span_ms.max(1.);
+            let zx = left + ((z_start as f64 - vp.start_ms) / span) as f32 * track_width;
+            let zw = (z_span as f64 / span) as f32 * track_width;
+            if zw > 1. {
+                snapshot.append_texture(
+                    &texture,
+                    &graphene::Rect::new(zx, strip.y(), zw, strip.height()),
+                );
+            }
+        }
         snapshot.pop();
-        let duration = self.duration().max(1) as f32;
-        let x = |time: f64| left + time as f32 / duration * track_width;
+        let x = |time: f64| {
+            let ratio = vp.ratio_of(time).unwrap_or(0.) as f32;
+            left + ratio * track_width
+        };
         let (start, end) = self.trim.get();
         // `.timeline-excluded`: a canvas-tinted veil outside the trim.
         let canvas = t.rgba("surface-canvas");
@@ -2663,26 +3409,34 @@ impl State {
         } else {
             gdk::RGBA::new(245. / 255., 245. / 255., 247. / 255., 0.76)
         };
-        snapshot.append_color(&veil, &graphene::Rect::new(0., 0., x(start), height));
-        let right = x(end);
-        snapshot.append_color(
-            &veil,
-            &graphene::Rect::new(right, 0., left * 2. + track_width - right, height),
-        );
+        let total_w = width.max(left * 2. + track_width);
+        let left_veil_w = x(start).clamp(0., total_w);
+        if left_veil_w > 0. {
+            snapshot.append_color(&veil, &graphene::Rect::new(0., 0., left_veil_w, height));
+        }
+        let right = x(end).clamp(0., total_w);
+        if total_w > right {
+            snapshot.append_color(
+                &veil,
+                &graphene::Rect::new(right, 0., total_w - right, height),
+            );
+        }
         // `.timeline-playhead`: a 2 px text-colour line with a rounded tab.
         let head = x(self.playhead.get() as f64);
-        let ink = t.rgba("text");
-        snapshot.append_color(&ink, &graphene::Rect::new(head - 1., 0., 2., height));
-        let tab = gsk::RoundedRect::new(
-            graphene::Rect::new(head - 5., 0., 10., 6.),
-            graphene::Size::new(3., 3.),
-            graphene::Size::new(3., 3.),
-            graphene::Size::new(1., 1.),
-            graphene::Size::new(1., 1.),
-        );
-        snapshot.push_rounded_clip(&tab);
-        snapshot.append_color(&ink, tab.bounds());
-        snapshot.pop();
+        if head >= left - 6. && head <= left + track_width + 6. {
+            let ink = t.rgba("text");
+            snapshot.append_color(&ink, &graphene::Rect::new(head - 1., 0., 2., height));
+            let tab = gsk::RoundedRect::new(
+                graphene::Rect::new(head - 5., 0., 10., 6.),
+                graphene::Size::new(3., 3.),
+                graphene::Size::new(3., 3.),
+                graphene::Size::new(1., 1.),
+                graphene::Size::new(1., 1.),
+            );
+            snapshot.push_rounded_clip(&tab);
+            snapshot.append_color(&ink, tab.bounds());
+            snapshot.pop();
+        }
     }
 }
 

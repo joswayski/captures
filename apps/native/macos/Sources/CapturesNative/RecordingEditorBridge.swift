@@ -13,6 +13,7 @@ struct NativeRecordingEditorSnapshot {
     let hasMicrophoneAudio: Bool
     /// Frames the source capture dropped, for shipping's header warning.
     let droppedFrames: UInt64
+    let sourceFramesPerSecond: UInt16?
 
     var durationMilliseconds: UInt64 {
         (source["duration_ms"] as? NSNumber)?.uint64Value ?? 0
@@ -37,6 +38,9 @@ struct NativeRecordingEditorSnapshot {
         self.hasSystemAudio = hasSystemAudio
         self.hasMicrophoneAudio = hasMicrophoneAudio
         droppedFrames = (value["dropped_frames"] as? NSNumber)?.uint64Value ?? 0
+        let rawFPS = (value["source_frames_per_second"] as? NSNumber)?.uint16Value
+            ?? (source["frames_per_second"] as? NSNumber)?.uint16Value
+        sourceFramesPerSecond = rawFPS.flatMap { $0 > 0 ? $0 : nil }
     }
 }
 
@@ -95,6 +99,12 @@ struct RecordingPlaybackImage {
 
 struct RecordingSourceImage {
     let positionMilliseconds: UInt64
+    let image: CGImage
+}
+
+struct RecordingTimelineRangeImage {
+    let startMilliseconds: UInt64
+    let spanMilliseconds: UInt64
     let image: CGImage
 }
 
@@ -276,6 +286,128 @@ struct NativeRecordingTimelineDrag {
         value = output.drag
         return output.time_ms
     }
+
+    mutating func update(pointerX: Double, trackLeft: Double,
+                         trackWidth: Double, spanMilliseconds: Double) -> Double? {
+        var output = CapturesRecordingTimelineTrimUpdate()
+        guard captures_recording_timeline_trim_update_in_span_v1(value, pointerX, trackLeft,
+                                                                  trackWidth, spanMilliseconds,
+                                                                  &output) else { return nil }
+        value = output.drag
+        return output.time_ms
+    }
+}
+
+struct NativeRecordingTimelineViewport: Equatable {
+    static let minimumVisibleSpanMilliseconds: Double = 200
+    static let buttonZoomFactor: Double = 2.0
+    static let wheelZoomFactor: Double = 1.25
+
+    var startMilliseconds: Double
+    var spanMilliseconds: Double
+    var durationMilliseconds: Double
+
+    static func full(durationMilliseconds: Double) -> NativeRecordingTimelineViewport {
+        let duration = max(1, durationMilliseconds.isFinite ? durationMilliseconds : 1)
+        return NativeRecordingTimelineViewport(startMilliseconds: 0, spanMilliseconds: duration,
+                                               durationMilliseconds: duration)
+    }
+
+    private var raw: CapturesRecordingTimelineViewport {
+        CapturesRecordingTimelineViewport(start_ms: startMilliseconds, span_ms: spanMilliseconds,
+                                          duration_ms: durationMilliseconds)
+    }
+
+    private init(raw: CapturesRecordingTimelineViewport) {
+        startMilliseconds = raw.start_ms
+        spanMilliseconds = raw.span_ms
+        durationMilliseconds = raw.duration_ms
+    }
+
+    init(startMilliseconds: Double, spanMilliseconds: Double, durationMilliseconds: Double) {
+        let duration = max(1, durationMilliseconds.isFinite ? durationMilliseconds : 1)
+        let minSpan = min(duration, Self.minimumVisibleSpanMilliseconds)
+        let span = min(duration, max(minSpan, spanMilliseconds.isFinite ? spanMilliseconds : duration))
+        let maxStart = max(0, duration - span)
+        let start = min(maxStart, max(0, startMilliseconds.isFinite ? startMilliseconds : 0))
+        self.startMilliseconds = start
+        self.spanMilliseconds = span
+        self.durationMilliseconds = duration
+    }
+
+    var isZoomed: Bool { spanMilliseconds < durationMilliseconds - 0.5 }
+    var canZoomIn: Bool { spanMilliseconds > min(durationMilliseconds, Self.minimumVisibleSpanMilliseconds) + 0.5 }
+    var zoomFactor: Double { durationMilliseconds / max(1, spanMilliseconds) }
+    var formattedZoom: String {
+        guard isZoomed else { return "1×" }
+        let z = zoomFactor
+        let rounded = z.rounded()
+        if z >= 10 || abs(z - rounded) < 0.05 {
+            return "\(UInt64(max(1, rounded)))×"
+        }
+        return String(format: "%.1f×", z)
+    }
+
+    func zoomAt(factor: Double, anchorRatio: Double) -> NativeRecordingTimelineViewport {
+        var output = CapturesRecordingTimelineViewport()
+        guard captures_recording_timeline_viewport_zoom_at_v1(raw, factor, anchorRatio, &output) else {
+            return self
+        }
+        return NativeRecordingTimelineViewport(raw: output)
+    }
+
+    func zoomAround(timeMilliseconds: Double, factor: Double) -> NativeRecordingTimelineViewport {
+        var output = CapturesRecordingTimelineViewport()
+        guard captures_recording_timeline_viewport_zoom_around_time_v1(raw, factor, timeMilliseconds, &output) else {
+            return self
+        }
+        return NativeRecordingTimelineViewport(raw: output)
+    }
+
+    func panned(by deltaMilliseconds: Double) -> NativeRecordingTimelineViewport {
+        var output = CapturesRecordingTimelineViewport()
+        guard captures_recording_timeline_viewport_pan_v1(raw, deltaMilliseconds, &output) else {
+            return self
+        }
+        return NativeRecordingTimelineViewport(raw: output)
+    }
+
+    func pannedToStart(_ start: Double) -> NativeRecordingTimelineViewport {
+        NativeRecordingTimelineViewport(startMilliseconds: start, spanMilliseconds: spanMilliseconds,
+                                        durationMilliseconds: durationMilliseconds)
+    }
+
+    func ensuringVisible(_ timeMilliseconds: Double) -> NativeRecordingTimelineViewport {
+        var output = CapturesRecordingTimelineViewport()
+        guard captures_recording_timeline_viewport_ensure_visible_v1(raw, timeMilliseconds, &output) else {
+            return self
+        }
+        return NativeRecordingTimelineViewport(raw: output)
+    }
+
+    func followingPlayhead(_ timeMilliseconds: Double) -> NativeRecordingTimelineViewport {
+        var output = CapturesRecordingTimelineViewport()
+        guard captures_recording_timeline_viewport_follow_playhead_v1(raw, timeMilliseconds, &output) else {
+            return self
+        }
+        return NativeRecordingTimelineViewport(raw: output)
+    }
+
+    func ratio(milliseconds: Double) -> Double? {
+        var output = 0.0
+        guard captures_recording_timeline_viewport_ratio_v1(raw, milliseconds, &output) else {
+            return nil
+        }
+        return output
+    }
+
+    func time(atX x: Double, trackLeft: Double, trackWidth: Double) -> Double? {
+        var output = 0.0
+        guard captures_recording_timeline_viewport_time_at_x_v1(raw, x, trackLeft, trackWidth, &output) else {
+            return nil
+        }
+        return output
+    }
 }
 
 enum NativeRecordingTimeline {
@@ -292,6 +424,10 @@ enum NativeRecordingTimeline {
         guard captures_recording_timeline_time_at_x_v1(x, trackLeft, trackWidth,
                                                        durationMilliseconds, &output) else { return nil }
         return output
+    }
+
+    static func frameStepMilliseconds(sourceFramesPerSecond: UInt16?) -> UInt64 {
+        captures_recording_timeline_frame_step_ms_v1(sourceFramesPerSecond ?? 0)
     }
 }
 
@@ -334,7 +470,7 @@ final class NativeRecordingEditorPlayback {
               let width = (metadata["width"] as? NSNumber)?.uint32Value,
               let height = (metadata["height"] as? NSNumber)?.uint32Value,
               let framesPerSecond = (metadata["frames_per_second"] as? NSNumber)?.uint16Value,
-              width > 0, height > 0, framesPerSecond > 0, framesPerSecond <= 30 else { return nil }
+              width > 0, height > 0, framesPerSecond > 0, framesPerSecond <= 120 else { return nil }
         self.handle = handle
         self.isOpaque = isOpaque
         self.metadata = RecordingPlaybackMetadata(startPositionMilliseconds: start,
@@ -390,6 +526,8 @@ final class NativeRecordingEditorThumbnails {
     let frameHeight: UInt32
     let spriteWidth: UInt32
     let spriteHeight: UInt32
+    let startMilliseconds: UInt64
+    let spanMilliseconds: UInt64
 
     init?(handle: OpaquePointer, metadata: [String: Any], isOpaque: Bool = false) {
         guard let frameCount = (metadata["frame_count"] as? NSNumber)?.uint32Value,
@@ -402,6 +540,8 @@ final class NativeRecordingEditorThumbnails {
         self.handle = handle; self.isOpaque = isOpaque; self.frameCount = frameCount
         self.frameWidth = frameWidth; self.frameHeight = frameHeight
         self.spriteWidth = spriteWidth; self.spriteHeight = spriteHeight
+        startMilliseconds = (metadata["start_ms"] as? NSNumber)?.uint64Value ?? 0
+        spanMilliseconds = (metadata["span_ms"] as? NSNumber)?.uint64Value ?? 0
     }
 
     deinit { captures_recording_editor_thumbnails_free_v1(handle) }
@@ -499,9 +639,21 @@ final class NativeRecordingEditorSession {
         }
         let isOpaque = (snapshot.source["mime_type"] as? String) != "image/gif"
         let session = NativeRecordingEditorSession(handle: handle, isOpaque: isOpaque)
-        let frame = try session.presentation(snapshot)
+        let richSnapshot = session.snapshotV2() ?? snapshot
+        let frame = try session.presentation(richSnapshot)
         return (session, RecordingEditorPresentation(snapshot: frame.snapshot,
             image: frame.image, originalSavePath: try session.originalSavePath()))
+    }
+
+    private func snapshotV2() -> NativeRecordingEditorSnapshot? {
+        guard let response = "{\"operation\":\"snapshot\"}".withCString({
+            captures_recording_editor_request_v2(handle, $0)
+        }) else { return nil }
+        defer { captures_settings_free_v1(response) }
+        guard let value = try? AppBridge.decode(Data(bytes: response, count: strlen(response))) else {
+            return nil
+        }
+        return NativeRecordingEditorSnapshot(value)
     }
 
     private func originalSavePath() throws -> String? {
@@ -587,11 +739,12 @@ final class NativeRecordingEditorSession {
     /// reopening its decoders or audio device.
     func playback(positionMilliseconds: UInt64, soundEnabled: Bool,
                   loop: RecordingPlaybackLoopControl,
+                  playbackRate: Double = 1.0,
                   cancel: NativeRecordingEditorCancel) throws -> NativeRecordingEditorPlayback {
         var response: UnsafeMutablePointer<CChar>?
-        let handle = captures_recording_editor_playback_open_v3(
-            self.handle, positionMilliseconds, soundEnabled, loop.handle, cancel.handle,
-            &response)
+        let handle = captures_recording_editor_playback_open_v4(
+            self.handle, positionMilliseconds, soundEnabled, loop.handle, playbackRate,
+            cancel.handle, &response)
         return try playbackStream(handle: handle, response: response, soundEnabled: soundEnabled)
     }
 
@@ -662,6 +815,19 @@ final class NativeRecordingEditorSession {
     func thumbnails(cancel: NativeRecordingEditorCancel) throws -> NativeRecordingEditorThumbnails {
         var response: UnsafeMutablePointer<CChar>?
         let handle = captures_recording_editor_thumbnails_v1(self.handle, cancel.handle, &response)
+        return try thumbnailsResult(handle: handle, response: response)
+    }
+
+    func thumbnailsRange(startMilliseconds: UInt64, spanMilliseconds: UInt64,
+                         cancel: NativeRecordingEditorCancel) throws -> NativeRecordingEditorThumbnails {
+        var response: UnsafeMutablePointer<CChar>?
+        let handle = captures_recording_editor_thumbnails_range_v1(
+            self.handle, startMilliseconds, spanMilliseconds, cancel.handle, &response)
+        return try thumbnailsResult(handle: handle, response: response)
+    }
+
+    private func thumbnailsResult(handle: OpaquePointer?,
+                                  response: UnsafeMutablePointer<CChar>?) throws -> NativeRecordingEditorThumbnails {
         defer { captures_settings_free_v1(response) }
         guard let response else {
             captures_recording_editor_thumbnails_free_v1(handle)
@@ -773,7 +939,7 @@ protocol RecordingEditorWorking: AnyObject {
     func comparison(cancel: NativeRecordingEditorCancel,
                     completion: @escaping (Result<RecordingEditorComparison, Error>) -> Void)
     func playback(positionMilliseconds: UInt64, loopStartMilliseconds: UInt64,
-                  soundEnabled: Bool,
+                  soundEnabled: Bool, playbackRate: Double,
                   loop: RecordingPlaybackLoopControl, cancel: NativeRecordingEditorCancel,
                   started: @escaping (RecordingPlaybackMetadata) -> Void,
                   frame: @escaping (RecordingPlaybackImage) -> Void,
@@ -782,6 +948,9 @@ protocol RecordingEditorWorking: AnyObject {
                      completion: @escaping (Result<RecordingSourceImage, Error>) -> Void)
     func thumbnails(cancel: NativeRecordingEditorCancel,
                     completion: @escaping (Result<CGImage, Error>) -> Void)
+    func thumbnailsRange(startMilliseconds: UInt64, spanMilliseconds: UInt64,
+                         cancel: NativeRecordingEditorCancel,
+                         completion: @escaping (Result<RecordingTimelineRangeImage, Error>) -> Void)
     func save(destination: String, export: [String: Any], cancel: NativeRecordingEditorCancel,
               progress: @escaping (RecordingEditorProgress) -> Void,
               completion: @escaping (Result<RecordingEditorSaveResult, Error>) -> Void)
@@ -789,6 +958,20 @@ protocol RecordingEditorWorking: AnyObject {
                          progress: @escaping (RecordingEditorProgress) -> Void,
                          completion: @escaping (Result<RecordingReplaceResult, Error>) -> Void)
     func close()
+}
+
+extension RecordingEditorWorking {
+    func playback(positionMilliseconds: UInt64, loopStartMilliseconds: UInt64,
+                  soundEnabled: Bool,
+                  loop: RecordingPlaybackLoopControl, cancel: NativeRecordingEditorCancel,
+                  started: @escaping (RecordingPlaybackMetadata) -> Void,
+                  frame: @escaping (RecordingPlaybackImage) -> Void,
+                  completion: @escaping (Result<RecordingPlaybackCompletion, Error>) -> Void) {
+        playback(positionMilliseconds: positionMilliseconds,
+                 loopStartMilliseconds: loopStartMilliseconds,
+                 soundEnabled: soundEnabled, playbackRate: 1.0, loop: loop, cancel: cancel,
+                 started: started, frame: frame, completion: completion)
+    }
 }
 
 final class RecordingEditorWorker: RecordingEditorWorking {
@@ -869,7 +1052,7 @@ final class RecordingEditorWorker: RecordingEditorWorking {
     }
 
     func playback(positionMilliseconds: UInt64, loopStartMilliseconds: UInt64,
-                  soundEnabled: Bool,
+                  soundEnabled: Bool, playbackRate: Double,
                   loop: RecordingPlaybackLoopControl, cancel: NativeRecordingEditorCancel,
                   started: @escaping (RecordingPlaybackMetadata) -> Void,
                   frame: @escaping (RecordingPlaybackImage) -> Void,
@@ -892,6 +1075,7 @@ final class RecordingEditorWorker: RecordingEditorWorking {
                 // and never restarts a lap without frames.
                 let playback = try session.playback(positionMilliseconds: positionMilliseconds,
                                                     soundEnabled: soundEnabled, loop: loop,
+                                                    playbackRate: playbackRate,
                                                     cancel: cancel)
                 let metadata = playback.metadata
                 DispatchQueue.main.async { started(metadata) }
@@ -936,6 +1120,26 @@ final class RecordingEditorWorker: RecordingEditorWorking {
                     throw AppBridgeError.backend("The recording editor is closed.")
                 }
                 return try session.thumbnails(cancel: cancel).image()
+            }
+            DispatchQueue.main.async { completion(result) }
+        }
+    }
+
+    func thumbnailsRange(startMilliseconds: UInt64, spanMilliseconds: UInt64,
+                         cancel: NativeRecordingEditorCancel,
+                         completion: @escaping (Result<RecordingTimelineRangeImage, Error>) -> Void) {
+        let storage = storage
+        enqueue {
+            let result = Result { () throws -> RecordingTimelineRangeImage in
+                guard let session = storage.session else {
+                    throw AppBridgeError.backend("The recording editor is closed.")
+                }
+                let thumbnails = try session.thumbnailsRange(startMilliseconds: startMilliseconds,
+                                                             spanMilliseconds: spanMilliseconds,
+                                                             cancel: cancel)
+                return RecordingTimelineRangeImage(startMilliseconds: thumbnails.startMilliseconds,
+                                                   spanMilliseconds: thumbnails.spanMilliseconds,
+                                                   image: try thumbnails.image())
             }
             DispatchQueue.main.async { completion(result) }
         }
@@ -1050,6 +1254,85 @@ enum RecordingEditorCopy {
         let muted: Bool
         let deltaLabel: String?
         let deltaSmaller: Bool
+    }
+
+    struct PlaybackSpeeds: Equatable {
+        let speeds: [Double]
+        let defaultIndex: Int
+        let mutedNote: String
+        let choices: [Choice]
+    }
+
+    struct TimelineTick: Equatable {
+        let timeMilliseconds: Double
+        let ratio: Double
+        let major: Bool
+        let label: String?
+    }
+
+    struct TimelineRuler: Equatable {
+        let ticks: [TimelineTick]
+        let zoomLabel: String
+    }
+
+    static let playbackSpeeds: PlaybackSpeeds = {
+        let fallbackSpeeds = [0.05, 0.1, 0.15, 0.2, 0.25, 0.35, 0.5, 0.75, 1.0, 1.25, 1.5, 2.0]
+        let fallbackChoices = fallbackSpeeds.map { rate -> Choice in
+            let label = rate == 1.0 ? "1×" : "\(rate)×"
+            let description = rate < 0.5 ? "Muted" : (rate == 1.0 ? "Normal" : "")
+            return Choice(value: "\(rate)", label: label, description: description)
+        }
+        guard let value = request(["operation": "playback_speeds"]) else {
+            return PlaybackSpeeds(speeds: fallbackSpeeds, defaultIndex: 8,
+                                  mutedNote: "Audio muted below 0.5×", choices: fallbackChoices)
+        }
+        let speeds = (value["speeds"] as? [NSNumber])?.map { $0.doubleValue } ?? fallbackSpeeds
+        let defaultIndex = (value["default_index"] as? NSNumber)?.intValue ?? 8
+        let mutedNote = value["muted_note"] as? String ?? "Audio muted below 0.5×"
+        let choices = (value["choices"] as? [[String: Any]])?.map {
+            Choice(value: $0["value"] as? String ?? "",
+                   label: $0["label"] as? String ?? "",
+                   description: $0["description"] as? String ?? "")
+        } ?? fallbackChoices
+        return PlaybackSpeeds(speeds: speeds.isEmpty ? fallbackSpeeds : speeds,
+                              defaultIndex: max(0, min(defaultIndex, max(0, speeds.count - 1))),
+                              mutedNote: mutedNote,
+                              choices: choices.isEmpty ? fallbackChoices : choices)
+    }()
+
+    static func preciseTime(_ milliseconds: UInt64) -> String {
+        // Matches `captures_app::recording_timeline::format_precise_time` exactly.
+        let totalSeconds = milliseconds / 1_000
+        let ms = milliseconds % 1_000
+        let hours = totalSeconds / 3_600
+        let minutes = (totalSeconds % 3_600) / 60
+        let seconds = totalSeconds % 60
+        if hours > 0 {
+            return String(format: "%llu:%02llu:%02llu.%03llu", hours, minutes, seconds, ms)
+        }
+        return String(format: "%llu:%02llu.%03llu", minutes, seconds, ms)
+    }
+
+    static func timelineTicks(viewport: NativeRecordingTimelineViewport,
+                              trackWidth: Double) -> TimelineRuler {
+        guard let value = request([
+            "operation": "timeline_ticks",
+            "start_ms": viewport.startMilliseconds,
+            "span_ms": viewport.spanMilliseconds,
+            "duration_ms": viewport.durationMilliseconds,
+            "track_width": trackWidth,
+        ]) else {
+            return TimelineRuler(ticks: [], zoomLabel: "1×")
+        }
+        let ticks = (value["ticks"] as? [[String: Any]])?.compactMap { entry -> TimelineTick? in
+            guard let time = (entry["time_ms"] as? NSNumber)?.doubleValue,
+                  let ratio = (entry["ratio"] as? NSNumber)?.doubleValue,
+                  let major = entry["major"] as? Bool else { return nil }
+            return TimelineTick(timeMilliseconds: time, ratio: ratio, major: major,
+                                label: entry["label"] as? String)
+        } ?? []
+        let zoomLabel = value["zoom_label"] as? String ?? "1×"
+        return TimelineRuler(ticks: ticks, zoomLabel: zoomLabel)
     }
 
     static func request(_ object: [String: Any]) -> [String: Any]? {

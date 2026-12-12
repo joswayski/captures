@@ -31,6 +31,7 @@ pub(super) struct Presented {
     pub defaults: SaveDefaults,
     pub frame: Arc<Frame>,
     pub duration_ms: u64,
+    pub source_fps: Option<u16>,
     pub edit: EditSpec,
     pub position_ms: u64,
     pub width: u32,
@@ -63,6 +64,7 @@ impl Presented {
             defaults: session.save_defaults(directory),
             frame,
             duration_ms: snapshot.editor.source.duration_ms.unwrap_or(0),
+            source_fps: snapshot.source_frames_per_second,
             edit: snapshot.editor.edit.clone(),
             position_ms: snapshot.editor.position_ms,
             width: snapshot.editor.source.width,
@@ -127,13 +129,22 @@ pub(super) enum Job {
     Preview,
     Compare(u64, CancelToken),
     Thumbnails(CancelToken),
+    ThumbnailsRange,
     Play {
         generation: u64,
         position_ms: u64,
+        playback_rate: f64,
         cancel: CancelToken,
     },
     Reveal(PathBuf),
     Close,
+}
+
+pub(super) struct ZoomStripRequest {
+    pub generation: u64,
+    pub start_ms: u64,
+    pub span_ms: u64,
+    pub cancel: CancelToken,
 }
 
 pub(super) struct PlaybackFrame {
@@ -154,6 +165,12 @@ pub(super) enum Outcome {
     Preview(u64, Box<Presented>, Option<String>),
     Comparison(u64, Result<super::compare::Encoded, String>),
     Thumbnails(Result<Arc<Frame>, String>),
+    ZoomThumbnails {
+        generation: u64,
+        start_ms: u64,
+        span_ms: u64,
+        result: Result<Arc<Frame>, String>,
+    },
     Progress(ExportProgress),
     Saved(Result<Saved, String>),
     Revealed(Result<(), String>),
@@ -269,10 +286,13 @@ pub(super) struct Worker {
     pub cancel: Option<CancelToken>,
     pub playback_cancel: Option<CancelToken>,
     pub thumbnail_cancel: Option<CancelToken>,
+    pub zoom_thumbnail_cancel: Option<CancelToken>,
     pub comparison_cancel: Option<CancelToken>,
     source_cancel: CancelToken,
     /// One pending scrub/trim request, rather than a queue of stale decodes.
     pending_preview: Arc<Mutex<Option<PreviewRequest>>>,
+    /// One pending zoomed filmstrip request, coalesced across rapid zoom/pan.
+    pending_zoom_strip: Arc<Mutex<Option<ZoomStripRequest>>>,
     /// Bounded to one frame even while a modal dialog blocks the UI loop.
     pub latest: Arc<Mutex<Option<PlaybackFrame>>>,
     pub looping: Arc<AtomicBool>,
@@ -293,6 +313,8 @@ impl Worker {
         let frames = latest.clone();
         let pending_preview: Arc<Mutex<Option<PreviewRequest>>> = Arc::new(Mutex::new(None));
         let requests = pending_preview.clone();
+        let pending_zoom_strip: Arc<Mutex<Option<ZoomStripRequest>>> = Arc::new(Mutex::new(None));
+        let zoom_requests = pending_zoom_strip.clone();
         let looping = Arc::new(AtomicBool::new(false));
         let loop_flag = looping.clone();
         let source_cancel = CancelToken::default();
@@ -418,22 +440,67 @@ impl Worker {
                                     .map(|strip| Arc::new(Frame::new(strip.pixels()))),
                             )
                         }
+                        Job::ThumbnailsRange => {
+                            let Some(request) =
+                                zoom_requests.lock().expect("zoom strip mailbox").take()
+                            else {
+                                continue;
+                            };
+                            if request.cancel.is_cancelled() {
+                                continue;
+                            }
+                            let Some(session) = session.as_ref() else {
+                                continue;
+                            };
+                            let result = session
+                                .timeline_thumbnails_range(
+                                    request.start_ms,
+                                    request.span_ms,
+                                    &request.cancel,
+                                )
+                                .map(|strip| {
+                                    (
+                                        strip.start_ms,
+                                        strip.span_ms,
+                                        Arc::new(Frame::new(strip.pixels())),
+                                    )
+                                });
+                            if request.cancel.is_cancelled() {
+                                continue;
+                            }
+                            match result {
+                                Ok((start_ms, span_ms, frame)) => Outcome::ZoomThumbnails {
+                                    generation: request.generation,
+                                    start_ms,
+                                    span_ms,
+                                    result: Ok(frame),
+                                },
+                                Err(error) => Outcome::ZoomThumbnails {
+                                    generation: request.generation,
+                                    start_ms: request.start_ms,
+                                    span_ms: request.span_ms,
+                                    result: Err(error),
+                                },
+                            }
+                        }
                         Job::Reveal(path) => {
                             Outcome::Revealed(crate::history::reveal(&path.to_string_lossy()))
                         }
                         Job::Play {
                             generation,
                             position_ms,
+                            playback_rate,
                             cancel,
                         } => {
                             let Some(session) = session.as_ref() else {
                                 continue;
                             };
                             let result = (|| {
-                                let mut playback = session.looping_source_playback(
+                                let mut playback = session.looping_source_playback_at_rate(
                                     position_ms,
                                     true,
                                     loop_flag.clone(),
+                                    playback_rate,
                                     &cancel,
                                 )?;
                                 let recycler = playback.recycler();
@@ -582,9 +649,11 @@ impl Worker {
             cancel: None,
             playback_cancel: None,
             thumbnail_cancel: None,
+            zoom_thumbnail_cancel: None,
             comparison_cancel: None,
             source_cancel,
             pending_preview,
+            pending_zoom_strip,
             latest,
             looping,
         })
@@ -602,13 +671,32 @@ impl Worker {
         }
     }
 
+    pub fn zoom_thumbnails(&self, request: ZoomStripRequest) {
+        if self
+            .pending_zoom_strip
+            .lock()
+            .expect("zoom strip mailbox")
+            .replace(request)
+            .is_none()
+        {
+            let _ = self.jobs.send(Job::ThumbnailsRange);
+        }
+    }
+
     pub fn close(&mut self) {
         self.source_cancel.cancel();
         if let Some(cancel) = self.comparison_cancel.take() {
             cancel.cancel();
         }
         self.pending_preview.lock().expect("preview mailbox").take();
+        self.pending_zoom_strip
+            .lock()
+            .expect("zoom strip mailbox")
+            .take();
         if let Some(cancel) = self.thumbnail_cancel.take() {
+            cancel.cancel();
+        }
+        if let Some(cancel) = self.zoom_thumbnail_cancel.take() {
             cancel.cancel();
         }
         if let Some(cancel) = &self.cancel {

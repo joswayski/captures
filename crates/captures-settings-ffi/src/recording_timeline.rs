@@ -1,8 +1,8 @@
 //! Allocation-free recording timeline geometry for native hosts.
 
 use captures_app::recording_timeline::{
-    TimelineTrimDrag, TimelineTrimEdge, TimelineTrimUpdate, timeline_ratio,
-    timeline_time_at_client_x,
+    TimelineTrimDrag, TimelineTrimEdge, TimelineTrimUpdate, TimelineViewport, frame_step_ms,
+    timeline_ratio, timeline_time_at_client_x,
 };
 
 /// # Safety
@@ -96,6 +96,172 @@ pub unsafe extern "C" fn captures_recording_timeline_trim_update_v1(
     // SAFETY: caller supplies writable output; update has no borrowed state.
     unsafe { output.write(update) };
     true
+}
+
+/// Apply one trim-handle pointer sample within a zoomed viewport span.
+///
+/// # Safety
+/// Output is null or writable aligned update storage. False leaves it untouched.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn captures_recording_timeline_trim_update_in_span_v1(
+    drag: TimelineTrimDrag,
+    client_x: f64,
+    track_left: f64,
+    track_width: f64,
+    span_ms: f64,
+    output: *mut TimelineTrimUpdate,
+) -> bool {
+    if output.is_null() {
+        return false;
+    }
+    let Some(update) = drag.update_in_span(client_x, track_left, track_width, span_ms) else {
+        return false;
+    };
+    // SAFETY: caller supplies writable output; update has no borrowed state.
+    unsafe { output.write(update) };
+    true
+}
+
+/// Zoom a timeline viewport around normalized `anchor_ratio` (`0..=1`).
+///
+/// # Safety
+/// Output is null or writable aligned viewport storage. False leaves it untouched.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn captures_recording_timeline_viewport_zoom_at_v1(
+    viewport: TimelineViewport,
+    factor: f64,
+    anchor_ratio: f64,
+    output: *mut TimelineViewport,
+) -> bool {
+    if output.is_null() || !factor.is_finite() || factor <= 0. {
+        return false;
+    }
+    // SAFETY: caller supplies writable output; viewport is plain data.
+    unsafe { output.write(viewport.zoom_at(factor, anchor_ratio)) };
+    true
+}
+
+/// Zoom a timeline viewport keeping `time_ms` fixed when visible, or centering on it.
+///
+/// # Safety
+/// Output is null or writable aligned viewport storage. False leaves it untouched.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn captures_recording_timeline_viewport_zoom_around_time_v1(
+    viewport: TimelineViewport,
+    factor: f64,
+    time_ms: f64,
+    output: *mut TimelineViewport,
+) -> bool {
+    if output.is_null() || !factor.is_finite() || factor <= 0. {
+        return false;
+    }
+    // SAFETY: caller supplies writable output; viewport is plain data.
+    unsafe { output.write(viewport.zoom_around_time(factor, time_ms)) };
+    true
+}
+
+/// Pan a timeline viewport by `delta_ms` milliseconds, clamped to the duration.
+///
+/// # Safety
+/// Output is null or writable aligned viewport storage. False leaves it untouched.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn captures_recording_timeline_viewport_pan_v1(
+    viewport: TimelineViewport,
+    delta_ms: f64,
+    output: *mut TimelineViewport,
+) -> bool {
+    if output.is_null() || !delta_ms.is_finite() {
+        return false;
+    }
+    // SAFETY: caller supplies writable output; viewport is plain data.
+    unsafe { output.write(viewport.pan_by_ms(delta_ms)) };
+    true
+}
+
+/// Reveal `time_ms` when it lies outside the zoomed viewport.
+///
+/// # Safety
+/// Output is null or writable aligned viewport storage. False leaves it untouched.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn captures_recording_timeline_viewport_ensure_visible_v1(
+    viewport: TimelineViewport,
+    time_ms: f64,
+    output: *mut TimelineViewport,
+) -> bool {
+    if output.is_null() || !time_ms.is_finite() {
+        return false;
+    }
+    // SAFETY: caller supplies writable output; viewport is plain data.
+    unsafe { output.write(viewport.ensure_visible(time_ms)) };
+    true
+}
+
+/// Page the zoomed viewport smoothly during playback to keep `time_ms` in view.
+///
+/// # Safety
+/// Output is null or writable aligned viewport storage. False leaves it untouched.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn captures_recording_timeline_viewport_follow_playhead_v1(
+    viewport: TimelineViewport,
+    time_ms: f64,
+    output: *mut TimelineViewport,
+) -> bool {
+    if output.is_null() || !time_ms.is_finite() {
+        return false;
+    }
+    // SAFETY: caller supplies writable output; viewport is plain data.
+    unsafe { output.write(viewport.follow_playhead(time_ms)) };
+    true
+}
+
+/// Unclamped viewport ratio (`0` = left edge, `1` = right edge) for `time_ms`.
+///
+/// # Safety
+/// Output is null or writable aligned double storage. False leaves it untouched.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn captures_recording_timeline_viewport_ratio_v1(
+    viewport: TimelineViewport,
+    time_ms: f64,
+    output: *mut f64,
+) -> bool {
+    if output.is_null() {
+        return false;
+    }
+    let Some(ratio) = viewport.ratio_of(time_ms) else {
+        return false;
+    };
+    // SAFETY: caller supplies writable output.
+    unsafe { output.write(ratio) };
+    true
+}
+
+/// Map `client_x` within `[track_left, track_left + track_width]` to a visible time.
+///
+/// # Safety
+/// Output is null or writable aligned double storage. False leaves it untouched.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn captures_recording_timeline_viewport_time_at_x_v1(
+    viewport: TimelineViewport,
+    client_x: f64,
+    track_left: f64,
+    track_width: f64,
+    output: *mut f64,
+) -> bool {
+    if output.is_null() {
+        return false;
+    }
+    let Some(time_ms) = viewport.time_at_x(client_x, track_left, track_width) else {
+        return false;
+    };
+    // SAFETY: caller supplies writable output.
+    unsafe { output.write(time_ms) };
+    true
+}
+
+/// One source-frame step in milliseconds (`source_fps == 0` means unknown -> 33 ms).
+#[unsafe(no_mangle)]
+pub extern "C" fn captures_recording_timeline_frame_step_ms_v1(source_fps: u16) -> u64 {
+    frame_step_ms((source_fps > 0).then_some(source_fps))
 }
 
 #[cfg(test)]
@@ -227,5 +393,39 @@ mod tests {
         assert_eq!(drag, sentinel);
         assert_eq!(update.drag, sentinel);
         assert_eq!(update.time_ms, 18.);
+    }
+
+    #[test]
+    fn viewport_and_span_trim_abi_roundtrip() {
+        let vp = TimelineViewport::full(10_000.);
+        let mut zoomed = vp;
+        let mut ratio = -1.;
+        let mut time = -1.;
+        unsafe {
+            assert!(captures_recording_timeline_viewport_zoom_at_v1(
+                vp,
+                4.,
+                0.5,
+                &mut zoomed
+            ));
+            assert_eq!(zoomed.span_ms, 2_500.);
+            assert_eq!(zoomed.start_ms, 3_750.);
+            assert!(captures_recording_timeline_viewport_ratio_v1(
+                zoomed, 5_000., &mut ratio
+            ));
+            assert!((ratio - 0.5).abs() < 1e-9);
+            assert!(captures_recording_timeline_viewport_time_at_x_v1(
+                zoomed, 500., 0., 1_000., &mut time
+            ));
+            assert!((time - 5_000.).abs() < 1e-9);
+            assert!(!captures_recording_timeline_viewport_zoom_at_v1(
+                vp,
+                0.,
+                0.5,
+                &mut zoomed
+            ));
+        }
+        assert_eq!(captures_recording_timeline_frame_step_ms_v1(0), 33);
+        assert_eq!(captures_recording_timeline_frame_step_ms_v1(60), 16);
     }
 }

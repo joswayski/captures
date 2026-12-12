@@ -1070,6 +1070,30 @@ bool captures_recording_timeline_trim_begin_v1(uint8_t edge, double pointer_x,
 bool captures_recording_timeline_trim_update_v1(CapturesRecordingTimelineTrimDrag drag,
     double client_x, double track_left, double track_width,
     CapturesRecordingTimelineTrimUpdate *output);
+bool captures_recording_timeline_trim_update_in_span_v1(CapturesRecordingTimelineTrimDrag drag,
+    double client_x, double track_left, double track_width, double span_ms,
+    CapturesRecordingTimelineTrimUpdate *output);
+typedef struct {
+    double start_ms, span_ms, duration_ms;
+} CapturesRecordingTimelineViewport;
+bool captures_recording_timeline_viewport_zoom_at_v1(CapturesRecordingTimelineViewport viewport,
+    double factor, double anchor_ratio, CapturesRecordingTimelineViewport *output);
+bool captures_recording_timeline_viewport_zoom_around_time_v1(
+    CapturesRecordingTimelineViewport viewport, double factor, double time_ms,
+    CapturesRecordingTimelineViewport *output);
+bool captures_recording_timeline_viewport_pan_v1(CapturesRecordingTimelineViewport viewport,
+    double delta_ms, CapturesRecordingTimelineViewport *output);
+bool captures_recording_timeline_viewport_ensure_visible_v1(
+    CapturesRecordingTimelineViewport viewport, double time_ms,
+    CapturesRecordingTimelineViewport *output);
+bool captures_recording_timeline_viewport_follow_playhead_v1(
+    CapturesRecordingTimelineViewport viewport, double time_ms,
+    CapturesRecordingTimelineViewport *output);
+bool captures_recording_timeline_viewport_ratio_v1(CapturesRecordingTimelineViewport viewport,
+    double time_ms, double *output);
+bool captures_recording_timeline_viewport_time_at_x_v1(CapturesRecordingTimelineViewport viewport,
+    double client_x, double track_left, double track_width, double *output);
+uint64_t captures_recording_timeline_frame_step_ms_v1(uint16_t source_fps);
 
 /* UI-thread-safe pure recording editor copy shared with the wgpu host, ported
  * from the shipping Tauri editor. JSON operations: title {mime_type} ->
@@ -1230,6 +1254,10 @@ CapturesRecordingEditorPlayback *captures_recording_editor_playback_open_v3(
     const CapturesRecordingEditorSession *session, uint64_t position_ms, bool sound,
     const CapturesRecordingEditorPlaybackLoop *looping,
     const CapturesRecordingEditorCancel *cancel, char **output_json);
+CapturesRecordingEditorPlayback *captures_recording_editor_playback_open_v4(
+    const CapturesRecordingEditorSession *session, uint64_t position_ms, bool sound,
+    const CapturesRecordingEditorPlaybackLoop *looping, double playback_rate,
+    const CapturesRecordingEditorCancel *cancel, char **output_json);
 CapturesRecordingEditorFrame *captures_recording_editor_playback_next_v1(
     CapturesRecordingEditorPlayback *playback, char **output_json);
 void captures_recording_editor_playback_free_v1(
@@ -1247,6 +1275,9 @@ void captures_recording_editor_playback_free_v1(
 typedef struct CapturesRecordingEditorThumbnails CapturesRecordingEditorThumbnails;
 CapturesRecordingEditorThumbnails *captures_recording_editor_thumbnails_v1(
     const CapturesRecordingEditorSession *session,
+    const CapturesRecordingEditorCancel *cancel, char **output_json);
+CapturesRecordingEditorThumbnails *captures_recording_editor_thumbnails_range_v1(
+    const CapturesRecordingEditorSession *session, uint64_t start_ms, uint64_t span_ms,
     const CapturesRecordingEditorCancel *cancel, char **output_json);
 bool captures_recording_editor_thumbnails_pixels_v1(
     const CapturesRecordingEditorThumbnails *thumbnails, CapturesRegionPixels *output);

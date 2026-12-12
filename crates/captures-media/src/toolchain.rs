@@ -45,6 +45,13 @@ impl CancelToken {
 const PLAYBACK_MAX_WIDTH: u32 = 1_280;
 const PLAYBACK_MAX_HEIGHT: u32 = 720;
 const PLAYBACK_MAX_FRAMES_PER_SECOND: u16 = 30;
+const PLAYBACK_SLOW_MAX_SOURCE_FPS: u16 = 120;
+pub const MIN_PLAYBACK_RATE: f64 = 0.05;
+pub const MAX_PLAYBACK_RATE: f64 = 2.0;
+/// Audio plays pitch-preserved through `atempo` from 0.5× up to 2×; slower
+/// rates stay video-only so frame-level slow motion starts cleanly without
+/// stretched-audio artifacts or buffer lag.
+pub const MIN_AUDIO_PLAYBACK_RATE: f64 = 0.5;
 const PLAYBACK_POLL_INTERVAL: Duration = Duration::from_millis(10);
 const PLAYBACK_MAX_DIAGNOSTIC_BYTES: usize = 64 * 1024;
 /// zlib level for preview PNGs that are decoded at once and deleted.
@@ -112,6 +119,7 @@ pub struct MediaPlayback {
     width: u32,
     height: u32,
     frames_per_second: u16,
+    playback_rate: f64,
     start_position_ms: u64,
     cancel: CancelToken,
     shared: Arc<PlaybackShared>,
@@ -142,6 +150,11 @@ impl MediaPlayback {
     #[must_use]
     pub const fn frames_per_second(&self) -> u16 {
         self.frames_per_second
+    }
+
+    #[must_use]
+    pub const fn playback_rate(&self) -> f64 {
+        self.playback_rate
     }
 
     #[must_use]
@@ -463,6 +476,15 @@ pub struct RecordingSegmentInput {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct TimelineSpriteSpec {
+    pub duration_ms: u64,
+    pub frame_count: u16,
+    pub frame_width: u32,
+    pub frame_height: u32,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct TimelineRangeSpriteSpec {
+    pub start_ms: u64,
     pub duration_ms: u64,
     pub frame_count: u16,
     pub frame_width: u32,
@@ -1006,6 +1028,27 @@ impl MediaToolchain {
         spec: TimelineSpriteSpec,
         cancel: &CancelToken,
     ) -> Result<(), MediaToolError> {
+        self.create_timeline_range_sprite(
+            input,
+            destination,
+            TimelineRangeSpriteSpec {
+                start_ms: 0,
+                duration_ms: spec.duration_ms,
+                frame_count: spec.frame_count,
+                frame_width: spec.frame_width,
+                frame_height: spec.frame_height,
+            },
+            cancel,
+        )
+    }
+
+    pub fn create_timeline_range_sprite(
+        &self,
+        input: &Path,
+        destination: &Path,
+        spec: TimelineRangeSpriteSpec,
+        cancel: &CancelToken,
+    ) -> Result<(), MediaToolError> {
         if spec.duration_ms == 0
             || spec.frame_count == 0
             || spec.frame_width < 2
@@ -1026,7 +1069,7 @@ impl MediaToolchain {
                     "mp4" | "m4v" | "mov" | "webm" | "mkv"
                 )
             });
-        // For multi-second seekable recordings, decoding every frame with `fps=`
+        // For multi-second seekable ranges, decoding every frame with `fps=`
         // decodes thousands of 4K frames just to emit 12 tiny tiles. Fast input
         // seeks decode one keyframe per tile instead, falling back on error.
         if seekable_video
@@ -1039,8 +1082,9 @@ impl MediaToolchain {
             let mut graph = Vec::with_capacity(usize::from(spec.frame_count) + 1);
             let mut inputs = String::new();
             for index in 0..spec.frame_count {
-                let sample_ms =
-                    spec.duration_ms.saturating_mul(u64::from(index) * 2 + 1) / (count * 2);
+                let sample_ms = spec.start_ms.saturating_add(
+                    spec.duration_ms.saturating_mul(u64::from(index) * 2 + 1) / (count * 2),
+                );
                 // Each input only decodes one keyframe: cap to 1 decoder thread
                 // and skip audio/subtitle/data streams so 12 concurrent inputs
                 // don't spawn ~100+ threads or multi-frame DPB pools.
@@ -1099,8 +1143,11 @@ impl MediaToolchain {
             }
         }
         let frames_per_second = f64::from(spec.frame_count) * 1_000.0 / spec.duration_ms as f64;
+        // Pad the tail by cloning the final frame so short or end-of-clip zoomed
+        // ranges always supply all `frame_count` tiles to `tile=Nx1`.
         let filter = format!(
-            "fps={frames_per_second:.6},scale={}:{}:force_original_aspect_ratio=increase,crop={}:{},tile={}x1",
+            "trim=duration={},tpad=stop_mode=clone:stop_duration=1,fps={frames_per_second:.6},scale={}:{}:force_original_aspect_ratio=increase,crop={}:{},setsar=1,tile={}x1",
+            seconds(spec.duration_ms),
             spec.frame_width,
             spec.frame_height,
             spec.frame_width,
@@ -1108,8 +1155,12 @@ impl MediaToolchain {
             spec.frame_count,
         );
         let mut command = media_command(&self.ffmpeg);
+        command.args(["-hide_banner", "-loglevel", "error", "-y"]);
+        if spec.start_ms > 0 {
+            command.args(["-ss", &seconds(spec.start_ms)]);
+        }
         command
-            .args(["-hide_banner", "-loglevel", "error", "-y", "-i"])
+            .args(["-an", "-sn", "-dn", "-i"])
             .arg(input)
             .args([
                 "-frames:v",
@@ -1699,7 +1750,17 @@ impl MediaToolchain {
         position_ms: u64,
         cancel: &CancelToken,
     ) -> Result<MediaPlayback, MediaToolError> {
-        self.playback_inner(input, probe, edit, spec, position_ms, cancel, false, None)
+        self.playback_inner(
+            input,
+            probe,
+            edit,
+            spec,
+            position_ms,
+            cancel,
+            false,
+            None,
+            1.0,
+        )
     }
 
     /// Start persistent raw-RGBA and PCM decoders for accepted video and audio
@@ -1714,7 +1775,17 @@ impl MediaToolchain {
         position_ms: u64,
         cancel: &CancelToken,
     ) -> Result<MediaPlayback, MediaToolError> {
-        self.playback_inner(input, probe, edit, spec, position_ms, cancel, true, None)
+        self.playback_inner(
+            input,
+            probe,
+            edit,
+            spec,
+            position_ms,
+            cancel,
+            true,
+            None,
+            1.0,
+        )
     }
 
     /// Start playback that continues gaplessly from the accepted trim end back
@@ -1735,6 +1806,38 @@ impl MediaToolchain {
         looping: Arc<AtomicBool>,
         cancel: &CancelToken,
     ) -> Result<MediaPlayback, MediaToolError> {
+        self.looping_playback_at_rate(
+            input,
+            probe,
+            edit,
+            spec,
+            position_ms,
+            request_audio,
+            looping,
+            1.0,
+            cancel,
+        )
+    }
+
+    /// Start looping playback paced at `playback_rate` (from
+    /// [`MIN_PLAYBACK_RATE`] `0.05×` up to [`MAX_PLAYBACK_RATE`] `2.0×`).
+    /// Slower rates preserve source frames up to 120 FPS while keeping the
+    /// presented frame cadence at most 30 FPS; audio plays pitch-preserved
+    /// from [`MIN_AUDIO_PLAYBACK_RATE`] (`0.5×`) upward and stays muted below
+    /// that threshold.
+    #[allow(clippy::too_many_arguments)]
+    pub fn looping_playback_at_rate(
+        &self,
+        input: &Path,
+        probe: &ProbeResult,
+        edit: &EditSpec,
+        spec: &ExportSpec,
+        position_ms: u64,
+        request_audio: bool,
+        looping: Arc<AtomicBool>,
+        playback_rate: f64,
+        cancel: &CancelToken,
+    ) -> Result<MediaPlayback, MediaToolError> {
         self.playback_inner(
             input,
             probe,
@@ -1744,6 +1847,7 @@ impl MediaToolchain {
             cancel,
             request_audio,
             Some(looping),
+            playback_rate,
         )
     }
 
@@ -1758,9 +1862,17 @@ impl MediaToolchain {
         cancel: &CancelToken,
         request_audio: bool,
         looping: Option<Arc<AtomicBool>>,
+        playback_rate: f64,
     ) -> Result<MediaPlayback, MediaToolError> {
         if cancel.is_cancelled() {
             return Err(MediaToolError::Cancelled);
+        }
+        if !playback_rate.is_finite()
+            || !(MIN_PLAYBACK_RATE..=MAX_PLAYBACK_RATE).contains(&playback_rate)
+        {
+            return Err(MediaToolError::InvalidEdit(format!(
+                "playback speed must stay between {MIN_PLAYBACK_RATE}x and {MAX_PLAYBACK_RATE}x"
+            )));
         }
         validate_edit_spec(probe, edit)?;
         let attempts = export_attempts(probe, edit, spec)?;
@@ -1772,9 +1884,14 @@ impl MediaToolchain {
         }
         let (planned_width, planned_height) = preview_dimensions(probe, edit, spec, attempt);
         let (width, height) = fit_playback_dimensions(planned_width, planned_height);
-        let frames_per_second = attempt
-            .frames_per_second
-            .clamp(1, PLAYBACK_MAX_FRAMES_PER_SECOND);
+        let max_source_fps = if (playback_rate - 1.0).abs() < 1e-6 {
+            PLAYBACK_MAX_FRAMES_PER_SECOND
+        } else {
+            (f64::from(PLAYBACK_MAX_FRAMES_PER_SECOND) / playback_rate)
+                .floor()
+                .clamp(1.0, f64::from(PLAYBACK_SLOW_MAX_SOURCE_FPS)) as u16
+        };
+        let frames_per_second = attempt.frames_per_second.clamp(1, max_source_fps);
         // Drop excess frames before cropping/scaling so 60–240 FPS recordings
         // don't Lanczos-scale frames that `fps=30` immediately discards, and
         // scale straight to the playback dimensions in one pass.
@@ -1802,13 +1919,16 @@ impl MediaToolchain {
         };
         let gate = Arc::new(LapGate::new(looping));
         let processes = Arc::new(PlaybackProcesses::default());
-        let audible = request_audio && accepted_audio_is_audible(edit, attempt);
+        let audible = request_audio
+            && playback_rate >= MIN_AUDIO_PLAYBACK_RATE
+            && accepted_audio_is_audible(edit, attempt);
         let audio_filter = audible.then(|| audio_filter(edit, attempt)).transpose()?;
         let mut audio = if let Some(audio_filter) = audio_filter {
             Some(self.start_playback_audio(
                 input,
                 audio_filter,
                 timing,
+                playback_rate,
                 &gate,
                 &processes,
                 cancel,
@@ -1848,6 +1968,7 @@ impl MediaToolchain {
         let reader = PlaybackVideoReader {
             frame_size,
             frames_per_second,
+            playback_rate,
             timing,
             audio_clock: audio.as_ref().map(|audio| audio.output.producer_control()),
             cancel: cancel.clone(),
@@ -1861,6 +1982,7 @@ impl MediaToolchain {
             width,
             height,
             frames_per_second,
+            playback_rate,
             start_position_ms,
             cancel: cancel.clone(),
             shared,
@@ -1872,11 +1994,13 @@ impl MediaToolchain {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn start_playback_audio(
         &self,
         input: &Path,
         accepted_filter: String,
         timing: LapTiming,
+        playback_rate: f64,
         gate: &Arc<LapGate>,
         processes: &Arc<PlaybackProcesses>,
         cancel: &CancelToken,
@@ -1888,6 +2012,7 @@ impl MediaToolchain {
             ffmpeg: self.ffmpeg.clone(),
             input: input.to_owned(),
             accepted_filter,
+            playback_rate,
             format,
         };
         let first = processes.spawn(
@@ -1912,6 +2037,7 @@ impl MediaToolchain {
                 &spawn_lap,
                 &reader_gate,
                 timing,
+                playback_rate,
                 producer,
                 &reader_control,
                 &reader_cancel,
@@ -2707,11 +2833,35 @@ fn accepted_audio_is_audible(edit: &EditSpec, attempt: &VideoAttempt) -> bool {
                 && edit.audio.microphone_volume.clamp(0.0, 2.0) > 0.0))
 }
 
+fn scaled_wall_ms(source_ms: u64, playback_rate: f64) -> u64 {
+    ((source_ms as f64) / playback_rate)
+        .round()
+        .clamp(0.0, u64::MAX as f64) as u64
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
 fn playback_audio_filter(accepted_filter: &str, playback_duration_ms: u64) -> String {
-    format!(
-        "{accepted_filter};[audio_out]apad,atrim=duration={},asetpts=N/SR/TB[playback_audio]",
-        seconds(playback_duration_ms)
-    )
+    playback_audio_filter_at_rate(accepted_filter, playback_duration_ms, 1.0)
+}
+
+fn playback_audio_filter_at_rate(
+    accepted_filter: &str,
+    playback_duration_ms: u64,
+    playback_rate: f64,
+) -> String {
+    if (playback_rate - 1.0).abs() < 1e-6 {
+        format!(
+            "{accepted_filter};[audio_out]apad,atrim=duration={},asetpts=N/SR/TB[playback_audio]",
+            seconds(playback_duration_ms)
+        )
+    } else {
+        let wall_duration_ms = scaled_wall_ms(playback_duration_ms, playback_rate).max(1);
+        format!(
+            "{accepted_filter};[audio_out]apad,atrim=duration={},atempo={playback_rate:.4},apad,atrim=duration={},asetpts=N/SR/TB[playback_audio]",
+            seconds(playback_duration_ms),
+            seconds(wall_duration_ms),
+        )
+    }
 }
 
 fn export_attempts(
@@ -3592,12 +3742,15 @@ struct PlaybackAudioCommand {
     ffmpeg: PathBuf,
     input: PathBuf,
     accepted_filter: String,
+    playback_rate: f64,
     format: AudioOutputFormat,
 }
 
 impl PlaybackAudioCommand {
     fn command(&self, start_ms: u64, duration_ms: u64) -> Command {
-        let filter = playback_audio_filter(&self.accepted_filter, duration_ms);
+        let filter =
+            playback_audio_filter_at_rate(&self.accepted_filter, duration_ms, self.playback_rate);
+        let wall_duration_ms = scaled_wall_ms(duration_ms, self.playback_rate).max(1);
         let mut command = media_command(&self.ffmpeg);
         command.args(["-hide_banner", "-loglevel", "error"]);
         if start_ms > 0 {
@@ -3606,7 +3759,7 @@ impl PlaybackAudioCommand {
         command
             .args(["-vn", "-sn", "-dn", "-i"])
             .arg(&self.input)
-            .args(["-t", &seconds(duration_ms)])
+            .args(["-t", &seconds(wall_duration_ms)])
             .args(["-filter_complex", &filter, "-map", "[playback_audio]"])
             .args(["-vn", "-c:a", "pcm_f32le", "-f", "f32le"])
             .args(["-ar", &self.format.sample_rate.to_string()])
@@ -3630,6 +3783,7 @@ enum VideoLapEnd {
 struct PlaybackVideoReader {
     frame_size: usize,
     frames_per_second: u16,
+    playback_rate: f64,
     timing: LapTiming,
     audio_clock: Option<AudioProducerControl>,
     cancel: CancelToken,
@@ -3765,7 +3919,10 @@ impl PlaybackVideoReader {
             }
             let elapsed_ms = frame_index.saturating_mul(1_000) / u64::from(self.frames_per_second);
             let position_ms = lap_start_ms.saturating_add(elapsed_ms);
-            let timeline_ms = timeline_base_ms.saturating_add(elapsed_ms);
+            let timeline_ms = scaled_wall_ms(
+                timeline_base_ms.saturating_add(elapsed_ms),
+                self.playback_rate,
+            );
             frame_index = frame_index.saturating_add(1);
             if position_ms >= self.timing.end_ms {
                 reuse = Some(pixels);
@@ -3793,7 +3950,10 @@ impl PlaybackVideoReader {
             }
             if next.is_none()
                 && self.gate.looping()
-                && self.timing.end_ms.saturating_sub(position_ms) <= 2_000
+                && scaled_wall_ms(
+                    self.timing.end_ms.saturating_sub(position_ms),
+                    self.playback_rate,
+                ) <= 2_000
             {
                 // Pre-roll the next lap as this one approaches its end: its
                 // decoder opens, seeks and decodes while the final seconds play,
@@ -6942,5 +7102,287 @@ mod tests {
             frames += 1.0;
         }
         Ok(((left_sum / frames).sqrt(), (right_sum / frames).sqrt()))
+    }
+
+    fn find_real_media_tools() -> Option<(MediaToolchain, std::path::PathBuf, std::path::PathBuf)> {
+        let env_ffmpeg = std::env::var_os("CAPTURES_TEST_FFMPEG").map(std::path::PathBuf::from);
+        let env_ffprobe = std::env::var_os("CAPTURES_TEST_FFPROBE").map(std::path::PathBuf::from);
+        if let (Some(ffmpeg), Some(ffprobe)) = (env_ffmpeg, env_ffprobe)
+            && ffmpeg.is_file()
+            && ffprobe.is_file()
+        {
+            return Some((
+                MediaToolchain::new(ffmpeg.clone(), ffprobe.clone()),
+                ffmpeg,
+                ffprobe,
+            ));
+        }
+        let ffmpeg = std::path::PathBuf::from("ffmpeg");
+        let ffprobe = std::path::PathBuf::from("ffprobe");
+        let ffmpeg_ok = std::process::Command::new(&ffmpeg)
+            .arg("-version")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|status| status.success());
+        let ffprobe_ok = std::process::Command::new(&ffprobe)
+            .arg("-version")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|status| status.success());
+        if ffmpeg_ok && ffprobe_ok {
+            Some((
+                MediaToolchain::new(ffmpeg.clone(), ffprobe.clone()),
+                ffmpeg,
+                ffprobe,
+            ))
+        } else {
+            None
+        }
+    }
+
+    fn sample_image_pixel_rgb(
+        ffmpeg: &std::path::Path,
+        image: &std::path::Path,
+        x: u32,
+        y: u32,
+    ) -> [u8; 3] {
+        let output = std::process::Command::new(ffmpeg)
+            .args(["-hide_banner", "-loglevel", "error", "-i"])
+            .arg(image)
+            .args([
+                "-vf",
+                &format!("crop=1:1:{x}:{y},format=rgb24"),
+                "-frames:v",
+                "1",
+                "-f",
+                "rawvideo",
+                "-",
+            ])
+            .output()
+            .expect("image pixel sampled");
+        assert!(output.status.success(), "image pixel sampled");
+        output.stdout[..3].try_into().expect("one RGB pixel")
+    }
+
+    #[test]
+    fn playback_audio_filter_scales_wall_duration_for_non_unit_rates() {
+        let base = "[0:a]volume=1.0000[audio_out]";
+        let unit = super::playback_audio_filter_at_rate(base, 1_000, 1.0);
+        assert!(!unit.contains("atempo="));
+        assert!(unit.contains("atrim=duration=1.000"));
+        let half = super::playback_audio_filter_at_rate(base, 1_000, 0.5);
+        assert!(half.contains("atrim=duration=1.000,atempo=0.5000,apad,atrim=duration=2.000"));
+        let double = super::playback_audio_filter_at_rate(base, 1_000, 2.0);
+        assert!(double.contains("atrim=duration=1.000,atempo=2.0000,apad,atrim=duration=0.500"));
+    }
+
+    #[test]
+    fn playback_rate_validates_bounds_paces_slow_motion_and_preserves_60fps_frames() {
+        use std::sync::{Arc, atomic::AtomicBool};
+
+        let Some((tools, ffmpeg, _ffprobe)) = find_real_media_tools() else {
+            return;
+        };
+        let directory = tempfile::tempdir().unwrap();
+        let source = directory.path().join("sixty.mp4");
+        assert!(
+            std::process::Command::new(&ffmpeg)
+                .args([
+                    "-hide_banner",
+                    "-loglevel",
+                    "error",
+                    "-y",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "testsrc2=size=64x48:rate=60:duration=0.5",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "sine=frequency=440:sample_rate=48000:duration=0.5",
+                    "-c:v",
+                    "mpeg4",
+                    "-q:v",
+                    "2",
+                    "-c:a",
+                    "aac",
+                ])
+                .arg(&source)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let probe = tools.probe(&source).unwrap();
+        let edit = EditSpec::default();
+        let spec = ExportSpec {
+            format: ExportFormat::Mp4,
+            quality: QualityPreset::Preserve,
+            max_size_bytes: None,
+            frames_per_second: None,
+            gif_max_colors: None,
+        };
+        let cancel = CancelToken::default();
+        let looping = Arc::new(AtomicBool::new(false));
+
+        for invalid in [0.0, 0.04, 2.01, f64::NAN, f64::INFINITY] {
+            let err = tools
+                .looping_playback_at_rate(
+                    &source,
+                    &probe,
+                    &edit,
+                    &spec,
+                    0,
+                    false,
+                    looping.clone(),
+                    invalid,
+                    &cancel,
+                )
+                .err()
+                .expect("invalid rate must be rejected");
+            assert!(matches!(err, MediaToolError::InvalidEdit(_)), "{invalid}");
+        }
+
+        // At 0.05× on a 60 fps clip with audio, playback stays silent (muted below 0.5×),
+        // preserves all 60 source fps (~16 ms per source frame -> ~333 ms wall clock per frame).
+        let mut slow = tools
+            .looping_playback_at_rate(
+                &source,
+                &probe,
+                &edit,
+                &spec,
+                0,
+                true,
+                looping.clone(),
+                0.05,
+                &cancel,
+            )
+            .unwrap();
+        assert!(!slow.audio_enabled());
+        assert_eq!(slow.playback_rate(), 0.05);
+        assert_eq!(slow.frames_per_second(), 60);
+        let first = slow.next_frame().unwrap().unwrap();
+        let started = std::time::Instant::now();
+        let second = slow.next_frame().unwrap().unwrap();
+        let delta = started.elapsed();
+        assert_eq!(first.position_ms, 0);
+        assert!(second.position_ms > 0 && second.position_ms <= 25);
+        assert!(
+            delta >= std::time::Duration::from_millis(200),
+            "0.05x must pace frames slowly, got {delta:?}"
+        );
+        drop(slow);
+
+        // At 2.0×, decoder caps to 15 source fps so wall-clock rate stays at 30 fps.
+        let fast = tools
+            .looping_playback_at_rate(
+                &source, &probe, &edit, &spec, 0, false, looping, 2.0, &cancel,
+            )
+            .unwrap();
+        assert_eq!(fast.frames_per_second(), 15);
+        assert_eq!(fast.playback_rate(), 2.0);
+        drop(fast);
+    }
+
+    #[test]
+    fn timeline_range_sprite_extracts_zoomed_window_and_end_tail() {
+        let Some((tools, ffmpeg, _ffprobe)) = find_real_media_tools() else {
+            return;
+        };
+        let directory = tempfile::tempdir().unwrap();
+        let source = directory.path().join("colors.mp4");
+        assert!(
+            std::process::Command::new(&ffmpeg)
+                .args([
+                    "-hide_banner",
+                    "-loglevel",
+                    "error",
+                    "-y",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "color=red:size=80x48:rate=30:duration=0.5",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "color=green:size=80x48:rate=30:duration=0.5",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "color=blue:size=80x48:rate=30:duration=0.5",
+                    "-filter_complex",
+                    "[0:v][1:v][2:v]concat=n=3:v=1:a=0",
+                    "-c:v",
+                    "mpeg4",
+                    "-q:v",
+                    "2",
+                    "-an",
+                ])
+                .arg(&source)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let cancel = CancelToken::default();
+
+        // Zoomed middle window covering green (500..1000) and blue (1000..1500).
+        let mid_out = directory.path().join("mid.png");
+        tools
+            .create_timeline_range_sprite(
+                &source,
+                &mid_out,
+                super::TimelineRangeSpriteSpec {
+                    start_ms: 500,
+                    duration_ms: 1_000,
+                    frame_count: 12,
+                    frame_width: 40,
+                    frame_height: 24,
+                },
+                &cancel,
+            )
+            .unwrap();
+        let mid_probe = tools.probe(&mid_out).unwrap();
+        assert_eq!(
+            (mid_probe.metadata.width, mid_probe.metadata.height),
+            (480, 24)
+        );
+        let first_tile = sample_image_pixel_rgb(&ffmpeg, &mid_out, 20, 12);
+        let last_tile = sample_image_pixel_rgb(&ffmpeg, &mid_out, 460, 12);
+        assert!(
+            first_tile[1] > 100 && first_tile[0] < 40 && first_tile[2] < 40,
+            "first tile should be green: {first_tile:?}"
+        );
+        assert!(
+            last_tile[2] > 200 && last_tile[0] < 40 && last_tile[1] < 40,
+            "last tile should be blue: {last_tile:?}"
+        );
+
+        // Very end tail (last 200ms): must still emit all 12 blue tiles without failing.
+        let tail_out = directory.path().join("tail.png");
+        tools
+            .create_timeline_range_sprite(
+                &source,
+                &tail_out,
+                super::TimelineRangeSpriteSpec {
+                    start_ms: 1_300,
+                    duration_ms: 200,
+                    frame_count: 12,
+                    frame_width: 40,
+                    frame_height: 24,
+                },
+                &cancel,
+            )
+            .unwrap();
+        let tail_probe = tools.probe(&tail_out).unwrap();
+        assert_eq!(
+            (tail_probe.metadata.width, tail_probe.metadata.height),
+            (480, 24)
+        );
+        let tail_pixel = sample_image_pixel_rgb(&ffmpeg, &tail_out, 460, 12);
+        assert!(
+            tail_pixel[2] > 200 && tail_pixel[0] < 40 && tail_pixel[1] < 40,
+            "tail tile should be blue: {tail_pixel:?}"
+        );
     }
 }

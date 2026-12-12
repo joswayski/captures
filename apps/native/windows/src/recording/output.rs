@@ -181,7 +181,8 @@ impl Target {
     pub fn is_select(self) -> bool {
         matches!(
             self,
-            Self::Format
+            Self::PlaybackSpeed
+                | Self::Format
                 | Self::Resolution
                 | Self::Fps
                 | Self::GifWidth
@@ -365,6 +366,9 @@ impl Recording {
     }
 
     pub fn output_value(&self, target: Target) -> String {
+        if target == Target::PlaybackSpeed {
+            return ui::format_playback_speed(self.preview.playback_rate);
+        }
         if target.is_number() {
             return String::from_utf16_lossy(
                 self.output.fields[target.field_index()].editor.units(),
@@ -382,6 +386,9 @@ impl Recording {
     }
 
     pub fn output_choices(&self, target: Target) -> Vec<ui::Choice> {
+        if target == Target::PlaybackSpeed {
+            return ui::playback_speed_choices();
+        }
         let Some(p) = &self.presented else {
             return vec![];
         };
@@ -419,6 +426,9 @@ impl Recording {
     }
 
     pub fn output_selected(&self, target: Target) -> usize {
+        if target == Target::PlaybackSpeed {
+            return ui::playback_speed_index(self.preview.playback_rate);
+        }
         let v = &self.output.values;
         match target {
             Target::Format => [VideoFormat::Mp4, VideoFormat::Gif, VideoFormat::WebM]
@@ -445,6 +455,11 @@ impl Recording {
 
     pub fn choose_output(&mut self, target: Target, index: usize) {
         if !self.enabled(target) || index >= self.output_choices(target).len() {
+            return;
+        }
+        if target == Target::PlaybackSpeed {
+            self.set_playback_rate(ui::PLAYBACK_SPEEDS[index]);
+            self.close_output_menu();
             return;
         }
         let non_mp4 = self.output.values.format != VideoFormat::Mp4;

@@ -22,6 +22,12 @@ const HALF: f32 = 100.;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tip {
     Play,
+    PlaybackSpeed,
+    StepBack,
+    StepForward,
+    TimelineZoomOut,
+    TimelineZoomReset,
+    TimelineZoomIn,
     TrimStart,
     TrimEnd,
     /// "Est. size" under Maximum file size.
@@ -51,6 +57,12 @@ impl Recording {
         match tip {
             Tip::Play if self.preview.playing => "Pause (Space)".into(),
             Tip::Play => "Play (Space)".into(),
+            Tip::PlaybackSpeed => "Preview playback speed ([ / ]) · preview only".into(),
+            Tip::StepBack => "Previous frame (, or ←)".into(),
+            Tip::StepForward => "Next frame (. or →)".into(),
+            Tip::TimelineZoomOut => "Zoom out timeline (- or Ctrl+Scroll)".into(),
+            Tip::TimelineZoomReset => "Reset timeline zoom (0)".into(),
+            Tip::TimelineZoomIn => "Zoom in timeline (+ or Ctrl+Scroll)".into(),
             Tip::TrimStart => "Trim start · I sets it at the playhead".into(),
             Tip::TrimEnd => "Trim end · O sets it at the playhead".into(),
             Tip::Estimate => "Estimated saved file size for the current edits and settings".into(),
@@ -78,6 +90,12 @@ impl Recording {
     fn tip_anchor(&self, tip: Tip) -> Option<Rect> {
         let target = match tip {
             Tip::Play => Target::Play,
+            Tip::PlaybackSpeed => Target::PlaybackSpeed,
+            Tip::StepBack => Target::StepBack,
+            Tip::StepForward => Target::StepForward,
+            Tip::TimelineZoomOut => Target::TimelineZoomOut,
+            Tip::TimelineZoomReset => Target::TimelineZoomReset,
+            Tip::TimelineZoomIn => Target::TimelineZoomIn,
             Tip::TrimStart => Target::TrimStart,
             Tip::TrimEnd => Target::TrimEnd,
             Tip::Copy => Target::Copy,
@@ -114,6 +132,12 @@ impl Recording {
     pub(super) fn tip_at(&self, x: f32, y: f32) -> Option<Tip> {
         [
             Tip::Play,
+            Tip::PlaybackSpeed,
+            Tip::StepBack,
+            Tip::StepForward,
+            Tip::TimelineZoomOut,
+            Tip::TimelineZoomReset,
+            Tip::TimelineZoomIn,
             Tip::TrimStart,
             Tip::TrimEnd,
             Tip::Estimate,

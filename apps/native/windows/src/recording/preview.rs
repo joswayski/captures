@@ -143,7 +143,6 @@ impl Frame {
     }
 }
 
-#[derive(Default)]
 pub(super) struct Preview {
     pub frame: Option<Arc<Frame>>,
     bitmap: RefCell<Option<(ID2D1Bitmap1, D2D1_ALPHA_MODE)>>,
@@ -156,6 +155,24 @@ pub(super) struct Preview {
     pub hovered: bool,
     pub generation: u64,
     pub position_ms: u64,
+    pub playback_rate: f64,
+}
+
+impl Default for Preview {
+    fn default() -> Self {
+        Self {
+            frame: None,
+            bitmap: RefCell::new(None),
+            stale: Cell::new(false),
+            actual: false,
+            scroll: (0., 0.),
+            playing: false,
+            hovered: false,
+            generation: 0,
+            position_ms: 0,
+            playback_rate: 1.0,
+        }
+    }
 }
 
 impl Preview {
@@ -204,8 +221,36 @@ impl Recording {
         {
             self.preview.position_ms = frame.position_ms;
             self.set_preview_frame(frame.frame);
+            if self.timeline.viewport.is_zoomed() {
+                let vp = self.timeline.viewport;
+                let next = vp.follow_playhead(frame.position_ms as f64);
+                if (next.start_ms - vp.start_ms).abs() > 0.5 {
+                    self.set_timeline_viewport(next, true);
+                }
+            }
             self.dirty[TIMELINE] = true;
         }
+    }
+
+    pub(super) fn set_playback_rate(&mut self, rate: f64) {
+        let rate = rate.clamp(
+            captures_media::MIN_PLAYBACK_RATE,
+            captures_media::MAX_PLAYBACK_RATE,
+        );
+        if (rate - self.preview.playback_rate).abs() < 1e-6 {
+            return;
+        }
+        self.preview.playback_rate = rate;
+        self.dirty[slot(Target::PlaybackSpeed)] = true;
+        self.events.push(Event::OutputValue(Target::PlaybackSpeed));
+        if self.preview.playing {
+            self.start_preview();
+        }
+    }
+
+    pub(super) fn step_playback_speed_by(&mut self, delta: i32) {
+        let next = ui::step_playback_speed(self.preview.playback_rate, delta);
+        self.set_playback_rate(next);
     }
 
     pub(super) fn stop_preview(&mut self) {
@@ -226,6 +271,7 @@ impl Recording {
         let job = Job::Play {
             generation: self.preview.generation,
             position_ms: self.preview.position_ms,
+            playback_rate: self.preview.playback_rate,
             cancel: cancel.clone(),
         };
         if self.worker.jobs.send(job).is_err() {
@@ -272,16 +318,26 @@ impl Recording {
         self.rects[slot(Target::Fit)] = Rect::new(track.x + 4., track.y + 4., seg_w, segment);
         self.rects[slot(Target::Actual)] =
             Rect::new(track.x + 4. + seg_w, track.y + 4., seg_w, segment);
-        self.rects[slot(Target::Loop)] = Rect::new(
-            right - track.w - self.t.n("s-4") - 116.,
-            track.y + 4.,
-            116.,
-            segment,
-        );
+        let loop_x = right - track.w - self.t.n("s-4") - 116.;
+        self.rects[slot(Target::Loop)] = Rect::new(loop_x, track.y + 4., 116., segment);
+        let speed_w = 72.;
+        let speed_x = if self.shown(Target::Loop) {
+            loop_x - self.t.n("s-3") - speed_w
+        } else {
+            right - track.w - self.t.n("s-4") - speed_w
+        };
+        self.rects[slot(Target::PlaybackSpeed)] =
+            Rect::new(speed_x, track.y + 4., speed_w, segment);
         self.clamp_preview_scroll();
         self.place_play();
         self.dirty[PREVIEW] = true;
-        for target in [Target::Play, Target::Loop, Target::Fit, Target::Actual] {
+        for target in [
+            Target::Play,
+            Target::PlaybackSpeed,
+            Target::Loop,
+            Target::Fit,
+            Target::Actual,
+        ] {
             self.dirty[slot(target)] = true;
         }
         self.layout_timeline();
@@ -588,6 +644,51 @@ impl Recording {
                 (r.h - text.height) / 2.,
                 color,
             )?;
+        } else if target == Target::PlaybackSpeed {
+            let active = (self.preview.playback_rate - 1.0).abs() > 1e-6;
+            let open = self.menu_target() == Some(Target::PlaybackSpeed);
+            gfx::fill_round(
+                dc,
+                all,
+                t.n("r-md"),
+                t.color(if active || open {
+                    "surface-active"
+                } else if hovered {
+                    "surface-hover"
+                } else {
+                    "surface-raised"
+                }),
+            )?;
+            if active || open || hovered {
+                gfx::border(
+                    dc,
+                    all,
+                    t.n("r-md"),
+                    1.,
+                    t.color(if open { "theme-accent" } else { "border" }),
+                )?;
+            }
+            let label = ui::format_playback_speed(self.preview.playback_rate);
+            let text = self.g.text(t, Style::Control, &label, r.w - 20.)?;
+            let color = t.color(if active || open || hovered {
+                "text"
+            } else {
+                "text-subtle"
+            });
+            let chevron_w = 12.;
+            let gap = 5.;
+            let total = text.width + gap + chevron_w;
+            let x = ((r.w - total) / 2.).max(t.n("s-3"));
+            gfx::text(dc, &text, x, (r.h - text.height) / 2., color)?;
+            gfx::icon(
+                dc,
+                &self.g.factory,
+                if open { "chevron-up" } else { "chevron-down" },
+                &[],
+                (x + text.width + gap, (r.h - chevron_w) / 2., chevron_w),
+                1.8,
+                color,
+            )?;
         } else {
             let selected = self.toggled(target) == Some(true);
             gfx::fill_round(
@@ -701,6 +802,7 @@ mod tests {
             },
             frame: frame(1920, 1080),
             duration_ms: 6000,
+            source_fps: Some(30),
             edit: captures_media::EditSpec::default(),
             position_ms: 0,
             width: 1920,
@@ -1876,5 +1978,87 @@ mod tests {
         std::fs::remove_dir_all(profile).unwrap();
         std::fs::remove_dir_all(src_profile).unwrap();
         std::fs::remove_dir_all(err_profile).unwrap();
+    }
+
+    #[test]
+    fn timeline_zoom_frame_step_and_playback_speed_work_without_dirtying_export() {
+        let (mut w, profile) = fixture();
+        w.presented.as_mut().unwrap().source_fps = Some(60);
+        w.layout().unwrap();
+        let none = (false, false, false);
+
+        // Default speed is 1×; changing speed is preview-only and never dirties Save.
+        w.saved_fingerprint = Some((w.destination(), w.make_copy));
+        assert!(!w.enabled(Target::Save));
+        assert_eq!(w.output_value(Target::PlaybackSpeed), "1×");
+        assert_eq!(w.output_choices(Target::PlaybackSpeed).len(), 12);
+        assert_eq!(w.output_choices(Target::PlaybackSpeed)[0].label, "0.05×");
+        w.choose_output(Target::PlaybackSpeed, 0);
+        assert!((w.preview.playback_rate - 0.05).abs() < 1e-9);
+        assert_eq!(w.output_value(Target::PlaybackSpeed), "0.05×");
+        assert!(
+            !w.enabled(Target::Save),
+            "speed change must not dirty export"
+        );
+
+        // [ / ] step playback speed cleanly through the preset ladder.
+        w.set_focus(None, false);
+        assert!(w.editor_key(VK_OEM_6, none, false));
+        assert!((w.preview.playback_rate - 0.1).abs() < 1e-9);
+        assert!(w.editor_key(VK_OEM_4, none, false));
+        assert!((w.preview.playback_rate - 0.05).abs() < 1e-9);
+
+        // Frame stepping uses source FPS (60 fps -> 16 ms) via buttons and , / . keys.
+        w.seek_timeline(1000);
+        w.activate(Target::StepForward);
+        assert_eq!(w.preview.position_ms, 1016);
+        assert!(w.editor_key(VK_OEM_COMMA, none, false));
+        assert_eq!(w.preview.position_ms, 1000);
+        assert!(w.editor_key(VK_OEM_PERIOD, none, false));
+        assert_eq!(w.preview.position_ms, 1016);
+
+        // Zooming in reveals the pan bar, enables zoom-out/reset, and refines scrubbing.
+        assert!(!w.timeline.viewport.is_zoomed());
+        assert!(!w.enabled(Target::TimelineZoomOut));
+        assert!(!w.enabled(Target::TimelineZoomReset));
+        assert!(w.enabled(Target::TimelineZoomIn));
+        w.activate(Target::TimelineZoomIn);
+        w.activate(Target::TimelineZoomIn);
+        assert!(w.timeline.viewport.is_zoomed());
+        assert!((w.timeline.viewport.zoom() - 4.0).abs() < 0.05);
+        assert!(w.timeline_pan_bar().h > 0.);
+        assert!(w.enabled(Target::TimelineZoomOut));
+        assert!(w.enabled(Target::TimelineZoomReset));
+
+        // Wheel zoom with Ctrl and horizontal pan with Shift+Wheel / HWHEEL over timeline.
+        let track = w.timeline_track();
+        let before_span = w.timeline.viewport.span_ms;
+        assert!(w.timeline_wheel(
+            WM_MOUSEWHEEL,
+            track.x + track.w * 0.5,
+            track.y + track.h * 0.5,
+            1.0,
+            true,
+            false,
+        ));
+        assert!(w.timeline.viewport.span_ms < before_span);
+        let before_start = w.timeline.viewport.start_ms;
+        assert!(w.timeline_wheel(
+            WM_MOUSEHWHEEL,
+            track.x + track.w * 0.5,
+            track.y + track.h * 0.5,
+            1.0,
+            false,
+            false,
+        ));
+        assert!(w.timeline.viewport.start_ms > before_start);
+
+        // Reset restores 1× full duration and hides pan bar.
+        w.activate(Target::TimelineZoomReset);
+        assert!(!w.timeline.viewport.is_zoomed());
+        assert_eq!(w.timeline_pan_bar().h, 0.);
+
+        drop(w);
+        std::fs::remove_dir_all(profile).unwrap();
     }
 }
