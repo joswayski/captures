@@ -117,6 +117,9 @@
   --glass-shadow: 0 20px 52px rgba(0, 0, 0, 0.5), 0 2px 8px rgba(0, 0, 0, 0.3);
   /* Mini preview cards and their stack toolbar. */
   --thumbnail-card-shadow: 0 8px 20px rgba(0, 0, 0, 0.42), 0 2px 6px rgba(0, 0, 0, 0.24);
+  /* The stack toolbar sits 16px from its window's edge, so its shadow must
+     fade out within that margin or the window cuts it off in a hard line. */
+  --thumbnail-control-shadow: 0 4px 8px rgba(0, 0, 0, 0.36), 0 1px 3px rgba(0, 0, 0, 0.24);
   /* Silhouette for compact HUD tooltips so the caret and pill share one shadow. */
   --tooltip-shadow: drop-shadow(0 4px 10px rgba(0, 0, 0, 0.32));
   --tooltip-shadow-compact: drop-shadow(0 2px 6px rgba(0, 0, 0, 0.24));

@@ -6379,7 +6379,9 @@ tilt from the shipping values instead of approximations:
 - **Box shadows.** `prepare.mjs` exports every `box-shadow` token plus the preview's
   `--thumbnail-card-shadow` (read from the shipping rule). Cards (expanded, pile and
   exiting), card icon buttons (`--shadow-sm`), main actions (`--shadow-md`), the
-  editor control and pill, stack toolbar buttons, overflow cues (`--glass-shadow`)
+  editor control and pill, stack toolbar buttons (`--thumbnail-control-shadow`,
+  which fades within the toolbar's 16 px window margin; GTK uses `--shadow-sm`),
+  overflow cues (`--glass-shadow`)
   and the capture guidance chip draw them (AppKit's present editor pill keeps only
   its accent glow, without `--shadow-sm`). AppKit uses one masked shadow sublayer
   per layer (`shadowRadius` = blur / 2, clipped outside the element like CSS);

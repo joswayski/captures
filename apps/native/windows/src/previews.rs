@@ -2374,7 +2374,7 @@ impl Stack {
     ) -> Result<()> {
         // Minimize's hover is the "Collapse" morph, on the resting glass.
         let hot = self.hot == Some(hit) && hit == Hit::ClearAll;
-        gfx::shadow(dc, r, t.n("r-md"), t.shadow("thumbnail-card-shadow"))?;
+        gfx::shadow(dc, r, t.n("r-md"), t.shadow("thumbnail-control-shadow"))?;
         let fill = if hot {
             "glass-raised-solid"
         } else {
@@ -6778,6 +6778,20 @@ mod tests {
         s.sync_focus();
         assert_eq!(s.focus, Some(Hit::Expand));
         assert_eq!(s.tip_targets(), [None, None]);
+    }
+
+    #[test]
+    fn toolbar_shadow_fades_inside_the_window() {
+        use captures_settings::MiniPreviewPlacement as P;
+        let tokens = crate::appearance::tokens(Some("dark"), &Default::default());
+        let bleed = gfx::shadow_bleed(tokens.shadow("thumbnail-control-shadow"));
+        for placement in [P::BottomLeft, P::BottomRight, P::TopLeft, P::TopRight] {
+            let s = stack(placement, &[false, false]);
+            for r in [s.clear_rect(), s.minimize_rect()] {
+                assert!(r.top - bleed >= 0., "{placement:?} clips above");
+                assert!(r.bottom + bleed <= s.height, "{placement:?} clips below");
+            }
+        }
     }
 
     #[test]

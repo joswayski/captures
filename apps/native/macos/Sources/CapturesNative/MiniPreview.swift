@@ -186,7 +186,7 @@ final class MiniPreviewButton: NSButton {
 
     /// The CSS `box-shadow` token under this control: `shadow-sm` on
     /// `.icon-button`s, `shadow-md` on the main actions and
-    /// `thumbnail-card-shadow` on the stack toolbar.
+    /// `thumbnail-control-shadow` on the stack toolbar.
     var boxShadowToken: String? { didSet { refreshBoxShadow() } }
     var boxShadowLayerCount: Int { layer?.sublayers?.filter { $0.name == BoxShadowLayers.layerName }.count ?? 0 }
 
@@ -2207,7 +2207,7 @@ final class MiniPreviewView: NSView {
             }
             collapse.growsFromTrailingEdge = rightAnchor
             collapse.hoverLabel = "Collapse"
-            clear.boxShadowToken = "thumbnail-card-shadow"; collapse.boxShadowToken = "thumbnail-card-shadow"
+            clear.boxShadowToken = "thumbnail-control-shadow"; collapse.boxShadowToken = "thumbnail-control-shadow"
             addSubview(collapse); addSubview(clear)
             collapseButton = collapse; clearButton = clear
         }
