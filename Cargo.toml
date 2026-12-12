@@ -17,7 +17,11 @@ members = [
     "crates/captures-session",
     "crates/captures-video",
 ]
-exclude = ["crates/vendor/arboard", "crates/vendor/global-hotkey"]
+exclude = [
+    "crates/vendor/arboard",
+    "crates/vendor/global-hotkey",
+    "crates/vendor/tray-icon",
+]
 resolver = "2"
 
 [patch.crates-io]

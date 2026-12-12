@@ -179,6 +179,9 @@ The root, native wgpu and native GTK workspaces use the existing `global-hotkey`
 0.8.0 dependency from `crates/vendor/global-hotkey`, with an X11 ungrab-flush fix
 and an X11 event thread that blocks instead of polling every 50 ms, until upstream
 releases them. See its `PATCHES.md` for provenance and removal criteria.
+The native Windows workspace likewise uses `tray-icon` 0.25.1 from
+`crates/vendor/tray-icon`, with 0.27's fix for a tray leave timer that kept
+waking the app about 64 times a second after a hover or click on the icon.
 
 The JS/TS toolchain uses Vite 8 (Rolldown/Oxc), Vitest 5, stable native Go
 TypeScript 7 (`tsc`), Oxlint and Oxfmt. Node 24/npm 11 remain the runtime and

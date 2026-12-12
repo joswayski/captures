@@ -11,6 +11,10 @@ publish = false
 # workspace's toolchain, lockfile, dependencies or packaging.
 [workspace]
 
+[patch.crates-io]
+# 0.25.1 with 0.27's fix for a tray leave timer that kept firing; see its PATCHES.md.
+tray-icon = { path = "../../../crates/vendor/tray-icon" }
+
 [build-dependencies]
 winresource = "0.1"
 
