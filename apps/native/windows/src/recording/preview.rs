@@ -1809,7 +1809,14 @@ mod tests {
         let second_gen = w.timeline.generation;
         assert!(second_gen > first_gen);
 
+        // Later steps redraw only the timeline, not the preview, the footer
+        // or the output panel.
+        w.dirty = [false; COUNT];
         assert!(w.timeline_pointer(WM_MOUSEMOVE, track.x + track.w * 0.75, y));
+        assert_eq!(
+            (0..COUNT).filter(|&i| w.dirty[i]).collect::<Vec<_>>(),
+            [TIMELINE]
+        );
         let latest_gen = w.timeline.generation;
         assert!(latest_gen > second_gen);
         assert_eq!(w.preview.position_ms, 4500);

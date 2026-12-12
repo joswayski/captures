@@ -88,8 +88,9 @@ impl Recording {
         } else {
             self.timeline.end = value;
         }
-        self.saved = None;
-        self.saved_fingerprint = None;
+        // Show in Folder and Save change when a saved state is dropped, even
+        // mid-drag, where `seek_timeline` leaves the footer alone.
+        let unsaved = self.saved.take().is_some() | self.saved_fingerprint.take().is_some();
         self.edited_during_save = true;
         // The export end is exclusive; accept a preview inside the trim
         // without changing that boundary or comparison's frame identity.
@@ -98,12 +99,23 @@ impl Recording {
         } else {
             value
         });
+        if unsaved {
+            self.refresh_footer();
+        }
         self.events.push(Event::Range(target));
         self.layout_timeline();
     }
 
     pub(super) fn seek_timeline(&mut self, position_ms: u64) {
-        self.cancel_compare();
+        // The first seek cancels the comparison and greys Play and Save.
+        // While its decode is pending nothing restarts the comparison
+        // (`schedule_compare` waits) or changes the footer, so each later
+        // step of a scrub or trim drag redraws only the timeline, not the
+        // preview and every control.
+        let first = !self.timeline.pending;
+        if first {
+            self.cancel_compare();
+        }
         let Some(p) = self.presented.as_ref() else {
             return;
         };
@@ -118,7 +130,9 @@ impl Recording {
         // source's final presentation interval bounds this shared seek path.
         let position_ms = position_ms.min(p.duration_ms.saturating_sub(1));
         self.timeline.resume |= self.preview.playing;
-        self.stop_preview();
+        if self.preview.playing {
+            self.stop_preview();
+        }
         self.preview.position_ms = position_ms;
         self.timeline.generation += 1;
         self.timeline.pending = true;
@@ -136,7 +150,9 @@ impl Recording {
             output: self.output.values.clone(),
         });
         self.dirty[TIMELINE] = true;
-        self.refresh_footer();
+        if first {
+            self.refresh_footer();
+        }
     }
 
     pub(super) fn timeline_pointer(&mut self, msg: u32, x: f32, y: f32) -> bool {
@@ -177,6 +193,9 @@ impl Recording {
             } else {
                 return false;
             }
+            // Play and Save hold their look from here (`steady_while_dragging`).
+            self.dirty[slot(Target::Play)] = true;
+            self.dirty[slot(Target::Save)] = true;
             unsafe {
                 let _ = SetFocus(Some(self.hwnd));
                 SetCapture(self.hwnd);
