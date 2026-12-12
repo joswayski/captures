@@ -253,17 +253,6 @@ pub fn ids() -> Vec<String> {
     })
 }
 
-/// Whether [`ids`] would return any, without collecting them.
-pub fn has_ids() -> bool {
-    EDITORS.with(|e| {
-        e.try_borrow().is_ok_and(|e| {
-            e.iter()
-                .filter(|editor| !editor.closing)
-                .any(|editor| editor.present_ids().next().is_some())
-        })
-    })
-}
-
 /// Each open screenshot editor's artifact and window, for an update restart.
 pub fn handles() -> Vec<(String, HWND)> {
     EDITORS.with(|e| {

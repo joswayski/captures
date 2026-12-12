@@ -169,7 +169,7 @@ mod tests {
         assert_eq!(present["result"]["title"], "Captures update available");
         assert!(present["result"]["notes"].is_null());
         assert!(present["result"].get("reveal_notes").is_none());
-        assert_eq!(present["result"]["card_height"], 192.0);
+        assert_eq!(present["result"]["card_height"], 152.0);
         let loading = call(r#"{"operation":"present","status":null}"#);
         assert_eq!(loading["result"]["title"], "Loading update details");
 

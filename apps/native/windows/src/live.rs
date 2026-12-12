@@ -620,14 +620,15 @@ fn opened(options: &Options) {
 }
 
 /// The previews, editors and Preferences that are open, for an update
-/// restart or a renderer recovery.
+/// restart or a renderer recovery: one entry per editor window, by the
+/// capture it opened, not every capture it shows as a layer.
 fn open_windows() -> RestartIntent {
     RestartIntent {
         restore_preferences: crate::host::with_host(|h| h.hwnd).is_some(),
         preview_artifact_ids: crate::previews::ids(),
-        capture_windows: crate::editor::ids()
+        capture_windows: crate::editor::handles()
             .into_iter()
-            .map(|artifact_id| RestartCaptureWindow::ScreenshotEditor {
+            .map(|(artifact_id, _)| RestartCaptureWindow::ScreenshotEditor {
                 artifact_id,
                 source_artifact_id: None,
             })
@@ -806,6 +807,14 @@ fn restore(options: &Options, restart: &RestartIntent) {
             .position(|(_, stacking)| !stacking.and_then(|s| s.below).is_some_and(waiting))
             .unwrap_or(0);
         let (window, stacking) = pending.remove(index);
+        // Older intents listed each capture an editor showed, so one may
+        // already be on screen; opening it again would bring that editor
+        // to the front.
+        if let Some(RestartCaptureWindow::ScreenshotEditor { artifact_id, .. }) = window
+            && crate::editor::ids().contains(artifact_id)
+        {
+            continue;
+        }
         let behind = stacking.and_then(|s| s.below).map(|below| {
             reopened
                 .get(&below)
@@ -947,7 +956,8 @@ fn service_updates() {
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct UpdateInputs {
     capture_active: bool,
-    /// Shipping's `open_captures_will_close`: a capture or editor is open.
+    /// An editor is open, which the update closes and reopens. A capture
+    /// in progress is not: Update waits for it to finish.
     will_close: bool,
     /// The notice is up (its schedule and refresh depend on it).
     notice: bool,
@@ -958,7 +968,7 @@ impl UpdateInputs {
         let capture_active = crate::capture::active() || crate::recorder::active();
         Self {
             capture_active,
-            will_close: capture_active || crate::editor::has_ids() || crate::recording::has_ids(),
+            will_close: !crate::editor::handles().is_empty() || crate::recording::has_ids(),
             notice: crate::update_notice::visible(),
         }
     }

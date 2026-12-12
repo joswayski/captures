@@ -1484,8 +1484,8 @@ mod tests {
         worker.status = CheckStatus::Available {
             release: release.clone(),
         };
-        // One Update downloads, verifies and installs, and the restart note
-        // reads the same whether or not captures are open.
+        // One Update downloads, verifies and installs; the note says open
+        // captures reopen only while some are open.
         let offered = worker.notice(true, false, false).unwrap();
         let total_size = crate::update_notice::format_update_size(104_000_000);
         let partial_size = crate::update_notice::format_update_size(26_000_000);
@@ -1501,16 +1501,22 @@ mod tests {
         let update = offered.footer.as_ref().unwrap().primary.clone().unwrap();
         assert_eq!(
             (update.label.as_str(), update.action.clone()),
-            ("Update", crate::update_notice::Action::Install)
+            ("Update and restart", crate::update_notice::Action::Install)
         );
-        for open_captures in [false, true] {
+        for (open_captures, note) in [
+            (false, None),
+            (
+                true,
+                Some(crate::update_notice::open_captures_warning(true)),
+            ),
+        ] {
             assert_eq!(
                 worker
                     .notice(true, open_captures, false)
                     .unwrap()
                     .footer_note
                     .as_deref(),
-                Some(crate::update_notice::RESTART_NOTE)
+                note
             );
         }
         // A verified package is still the offered update: no second card.
@@ -1518,7 +1524,7 @@ mod tests {
             release: release.clone(),
             sha256: String::new(),
         };
-        assert_eq!(worker.notice(true, true, false).unwrap(), offered);
+        assert_eq!(worker.notice(true, false, false).unwrap(), offered);
         // The list stays on screen while the update downloads.
         worker.status = CheckStatus::Downloading {
             release: release.clone(),

@@ -2239,9 +2239,10 @@ final class Workbench: NSObject, NSApplicationDelegate, NSTableViewDataSource, N
         // A capture leaves an open notice on screen, so it can be captured
         // like any window (as on Windows), but holds a new one until it ends.
         if captureBusy, updateNotice?.model.visible != true { return }
-        // Shipping's `will_close_open_captures`: only an open capture or
-        // editor makes the install warning true. Refreshes the notice when it changes.
-        checks.setOpenCaptures(captureBusy || liveController?.snapshotUpdateWindows().isEmpty == false)
+        // Shipping's `will_close_open_captures`: only an open editor, which
+        // the update closes and reopens, adds the note. A capture in progress
+        // does not: Update waits for it. Refreshes the notice when it changes.
+        checks.setOpenCaptures(liveController?.snapshotUpdateWindows().isEmpty == false)
         guard let presentation = checks.notice else { return }
         if updateNotice == nil {
             let controller = UpdateNoticeController(tokens: tokens, tray: "none")

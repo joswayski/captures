@@ -910,10 +910,10 @@ pub fn stop() {
 }
 
 /// A capture or editor is open: Update now closes or reopens it.
+/// An editor is open, which the update closes and reopens. A capture in
+/// progress is not: Update waits for it to finish.
 fn will_close(host: &Host) -> bool {
-    capture_active(host).is_some()
-        || !host.editors.borrow().is_empty()
-        || !host.recordings.borrow().is_empty()
+    !host.editors.borrow().is_empty() || !host.recordings.borrow().is_empty()
 }
 
 impl Resident {
