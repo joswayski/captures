@@ -736,17 +736,21 @@ fn persist_portal_screenshot(
     persist_screenshot(root, image, mode).map(Some)
 }
 
-/// Match screenshot preview Trash: move the explicit export, then let the host
-/// dismiss the preview. Never delete private History or rewrite its metadata.
-/// The expected path binds the action to the export the user actually saw.
+/// Match preview Trash for screenshots and recordings: move the explicit
+/// export, then let the host dismiss the preview. Never delete private History
+/// or rewrite its metadata. The expected path binds the action to the export
+/// the user actually saw.
 fn trash_preview(
     root: &Path,
     id: &str,
     expected_path: Option<&Path>,
     move_to_trash: impl FnOnce(&Path) -> Result<(), String>,
 ) -> Result<Response, Error> {
-    let item = screenshot(root, id)?;
-    let path = item.entry.saved_path.as_deref().map(Path::new);
+    let entry = captures_history::load_entry(root, id, Utc::now())
+        .ok()
+        .flatten()
+        .ok_or(Error::Missing)?;
+    let path = entry.saved_path.as_deref().map(Path::new);
     if path != expected_path {
         return Err(Error::Trash(
             "the saved export changed; refresh and try again".into(),
@@ -777,7 +781,18 @@ fn move_export_to_trash(path: &Path) -> Result<(), String> {
             .join()
             .map_err(|_| "the Windows Trash worker stopped".to_owned())?
     }
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(target_os = "macos")]
+    {
+        // The default asks Finder through osascript, which needs an Apple
+        // Events permission Captures does not request; when macOS refuses it,
+        // the deleted preview comes back as "Trash failed". NSFileManager
+        // needs no permission.
+        use trash::macos::{DeleteMethod, TrashContextExtMacos};
+        let mut context = trash::TrashContext::default();
+        context.set_delete_method(DeleteMethod::NsFileManager);
+        context.delete(path).map_err(|error| error.to_string())
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     trash::delete(path).map_err(|error| error.to_string())
 }
 
@@ -1102,7 +1117,17 @@ mod tests {
                 "repeat Save does not create another export directory"
             );
 
-            fs::remove_file(&path).unwrap();
+            // Delete on the saved recording's preview moves only its export,
+            // as for a screenshot; a later Save recreates it.
+            let recycled = output.path().join("recycled");
+            let response = trash_preview(root.path(), &entry.id, Some(&path), |actual| {
+                assert_eq!(actual, path);
+                fs::rename(actual, &recycled).map_err(|error| error.to_string())
+            })
+            .unwrap();
+            assert!(matches!(response, Response::PreviewTrashed { id } if id == entry.id));
+            assert_eq!(fs::read(&recycled).unwrap(), media);
+            assert_eq!(fs::read(&private).unwrap(), media);
             let Response::Saved {
                 path: recreated, ..
             } = save_recording(root.path(), &entry.id, output.path()).unwrap()
