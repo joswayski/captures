@@ -293,15 +293,8 @@ impl XcapRecordingSegment {
         #[cfg(target_os = "windows")]
         let source = source_rect(options, display)?;
         #[cfg(target_os = "windows")]
-        let (recorder, receiver) = crate::windows_wgc::WgcRecorder::start(
-            &display.id,
-            options.frames_per_second,
-            options.show_cursor && !options.highlight_clicks,
-        )?;
-        #[cfg(target_os = "windows")]
-        let native_cursor = recorder.captures_cursor();
-        #[cfg(not(target_os = "windows"))]
-        let native_cursor = false;
+        let (recorder, receiver) =
+            crate::windows_wgc::WgcRecorder::start(&display.id, options.frames_per_second)?;
         #[cfg(not(target_os = "windows"))]
         let monitor = find_monitor(&display.id)?;
         #[cfg(not(target_os = "windows"))]
@@ -366,8 +359,7 @@ impl XcapRecordingSegment {
         };
         let (width, height) = transform.dimensions();
         let source_is_overlay_space = matches!(options.target, RecordingTarget::Region { .. });
-        let show_overlay_cursor = options.show_cursor && !native_cursor;
-        let pointer_overlay = (show_overlay_cursor || options.highlight_clicks).then(|| {
+        let pointer_overlay = (options.show_cursor || options.highlight_clicks).then(|| {
             PointerOverlay::new(
                 PointerLayout::for_capture(
                     PointerCaptureSpace {
@@ -381,7 +373,7 @@ impl XcapRecordingSegment {
                     width,
                     height,
                 ),
-                show_overlay_cursor,
+                options.show_cursor,
                 options.highlight_clicks,
             )
         });

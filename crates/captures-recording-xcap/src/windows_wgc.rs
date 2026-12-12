@@ -72,7 +72,6 @@ pub(crate) struct WgcRecorder {
     context: ID3D11DeviceContext,
     gpu_target: Arc<Mutex<Option<GpuTexture>>>,
     size: (u32, u32),
-    captures_cursor: bool,
 }
 
 /// A texture shared between the frame pool's callback and the encoder,
@@ -88,29 +87,21 @@ unsafe impl Sync for GpuTexture {}
 impl WgcRecorder {
     /// Starts capturing the display xcap identifies as `display_id`. Frames
     /// arrive on the receiver, which hands each one over before the next.
-    /// When `capture_cursor` is true, asks WGC to composite the cursor on the
-    /// GPU so the hardware encoder can stay on its zero-readback NV12 path.
     pub(crate) fn start(
         display_id: &str,
         frames_per_second: u16,
-        capture_cursor: bool,
     ) -> XcapRecordingResult<(Self, Receiver<Frame>)> {
         let monitor = find_monitor(display_id).ok_or(XcapRecordingError::TargetUnavailable)?;
         *SPARE.lock() = Some(Vec::new());
-        Self::create(monitor, frames_per_second, capture_cursor).map_err(|error| {
+        Self::create(monitor, frames_per_second).map_err(|error| {
             *SPARE.lock() = None;
             XcapRecordingError::Capture(error.to_string())
         })
     }
 
-    pub(crate) fn captures_cursor(&self) -> bool {
-        self.captures_cursor
-    }
-
     fn create(
         monitor: HMONITOR,
         frames_per_second: u16,
-        capture_cursor: bool,
     ) -> windows::core::Result<(Self, Receiver<Frame>)> {
         let item: GraphicsCaptureItem = unsafe {
             factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()?
@@ -156,12 +147,7 @@ impl WgcRecorder {
         let session = frame_pool.CreateCaptureSession(&item)?;
         // Best effort, like xcap: older builds lack these.
         let _ = session.SetIsBorderRequired(false);
-        let captures_cursor = if capture_cursor {
-            session.SetIsCursorCaptureEnabled(true).is_ok()
-        } else {
-            let _ = session.SetIsCursorCaptureEnabled(false);
-            false
-        };
+        let _ = session.SetIsCursorCaptureEnabled(false);
         // Windows 11 24H2 and later also stop composing the frames we skip.
         let _ = session.SetMinUpdateInterval(TimeSpan {
             Duration: i64::try_from(min_gap.as_nanos() / 100).unwrap_or(0),
@@ -177,7 +163,6 @@ impl WgcRecorder {
                 u32::try_from(size.Width).unwrap_or(0),
                 u32::try_from(size.Height).unwrap_or(0),
             ),
-            captures_cursor,
         };
         recorder.session.StartCapture()?;
         Ok((recorder, receiver))
