@@ -5071,7 +5071,7 @@ final class RecordingEditorTests: XCTestCase {
         XCTAssertEqual(speeds.speeds.last, 2.0)
         XCTAssertEqual(speeds.speeds[speeds.defaultIndex], 1.0)
         XCTAssertEqual(RecordingEditorCopy.preciseTime(90_234), "1:30.234")
-        XCTAssertEqual(NativeRecordingTimeline.frameStepMilliseconds(sourceFramesPerSecond: 60), 17)
+        XCTAssertEqual(NativeRecordingTimeline.frameStepMilliseconds(sourceFramesPerSecond: 60), 16)
         XCTAssertEqual(NativeRecordingTimeline.frameStepMilliseconds(sourceFramesPerSecond: nil), 33)
 
         var vp = NativeRecordingTimelineViewport.full(durationMilliseconds: 10_000)
@@ -5113,11 +5113,11 @@ final class RecordingEditorTests: XCTestCase {
         XCTAssertEqual(caption.stringValue, "0:01.000 / 1:30.000")
         XCTAssertFalse(controller.dirty)
 
-        worker.requestResult = .success(try presentation(position: 1_017, revision: 1,
+        worker.requestResult = .success(try presentation(position: 1_016, revision: 1,
                                                          durationMilliseconds: 90_000,
                                                          sourceFramesPerSecond: 60))
         stepForward.performClick(nil)
-        XCTAssertEqual((worker.requests.last?["position_ms"] as? NSNumber)?.uint64Value, 1_017)
+        XCTAssertEqual((worker.requests.last?["position_ms"] as? NSNumber)?.uint64Value, 1_016)
 
         // Choose 0.05× speed; preview-only, never marks editor dirty.
         speedMenu.selectItem(at: 0)

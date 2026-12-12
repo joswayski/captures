@@ -2839,11 +2839,6 @@ fn scaled_wall_ms(source_ms: u64, playback_rate: f64) -> u64 {
         .clamp(0.0, u64::MAX as f64) as u64
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
-fn playback_audio_filter(accepted_filter: &str, playback_duration_ms: u64) -> String {
-    playback_audio_filter_at_rate(accepted_filter, playback_duration_ms, 1.0)
-}
-
 fn playback_audio_filter_at_rate(
     accepted_filter: &str,
     playback_duration_ms: u64,
@@ -4318,15 +4313,15 @@ mod tests {
     #[cfg(any(target_os = "windows", target_os = "linux"))]
     use super::{
         CAPTURE_MASTER_BITS_PER_PIXEL_PERCENT, RecordingAssemblyKind, RecordingSegmentInput,
-        openh264_bitrate, playback_audio_filter,
+        openh264_bitrate,
     };
     use super::{
         CancelToken, MediaToolError, MediaToolchain, RecordingAudioLayout, VideoAttempt,
         aac_centered_stereo_layout_filter, aac_output_layout_filter, accepted_audio_is_audible,
         audio_edit_is_identity, audio_filter, commit_temporary, escape_concat_path,
         export_attempts, export_preserves_source_bytes, fit_even, fit_playback_dimensions,
-        gif_export_filter, gif_filter, preset_video_bitrate, preview_dimensions,
-        preview_video_filter, read_bounded_diagnostics, read_complete_frame,
+        gif_export_filter, gif_filter, playback_audio_filter_at_rate, preset_video_bitrate,
+        preview_dimensions, preview_video_filter, read_bounded_diagnostics, read_complete_frame,
         recording_segment_audio_graph, seconds, validate_edit_spec, visual_edit_is_identity,
         webm_header,
     };
@@ -5897,7 +5892,7 @@ mod tests {
         };
         let attempt = export_attempts(&probe, &edit, &spec).unwrap().remove(0);
         let accepted = audio_filter(&edit, &attempt).expect("accepted audio filter");
-        let filter = playback_audio_filter(&accepted, 500);
+        let filter = playback_audio_filter_at_rate(&accepted, 500, 1.0);
         let output = std::process::Command::new(&ffmpeg)
             .args(["-hide_banner", "-loglevel", "error", "-ss", "0.250"])
             .arg("-i")
@@ -6009,9 +6004,10 @@ mod tests {
             gif_max_colors: None,
         };
         let attempt = export_attempts(&probe, &edit, &spec).unwrap().remove(0);
-        let filter = playback_audio_filter(
+        let filter = playback_audio_filter_at_rate(
             &audio_filter(&edit, &attempt).expect("accepted audio filter"),
             800,
+            1.0,
         );
         let output = std::process::Command::new(&ffmpeg)
             .args(["-hide_banner", "-loglevel", "error", "-ss", "0.100"])
@@ -7169,12 +7165,12 @@ mod tests {
     #[test]
     fn playback_audio_filter_scales_wall_duration_for_non_unit_rates() {
         let base = "[0:a]volume=1.0000[audio_out]";
-        let unit = super::playback_audio_filter_at_rate(base, 1_000, 1.0);
+        let unit = playback_audio_filter_at_rate(base, 1_000, 1.0);
         assert!(!unit.contains("atempo="));
         assert!(unit.contains("atrim=duration=1.000"));
-        let half = super::playback_audio_filter_at_rate(base, 1_000, 0.5);
+        let half = playback_audio_filter_at_rate(base, 1_000, 0.5);
         assert!(half.contains("atrim=duration=1.000,atempo=0.5000,apad,atrim=duration=2.000"));
-        let double = super::playback_audio_filter_at_rate(base, 1_000, 2.0);
+        let double = playback_audio_filter_at_rate(base, 1_000, 2.0);
         assert!(double.contains("atrim=duration=1.000,atempo=2.0000,apad,atrim=duration=0.500"));
     }
 
