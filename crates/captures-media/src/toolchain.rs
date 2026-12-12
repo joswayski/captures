@@ -770,13 +770,10 @@ impl MediaToolchain {
             return Err(MediaToolError::IncompleteMetadata);
         }
         if segments.len() == 1 {
-            let parent = destination.parent().unwrap_or_else(|| Path::new("."));
-            fs::create_dir_all(parent)?;
-            return match fs::hard_link(&segments[0], destination) {
-                Ok(()) => Ok(()),
-                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Err(error.into()),
-                Err(_) => atomic_copy(&segments[0], destination),
-            };
+            // Copy rather than hard-link: a link changes the source's ctime,
+            // and recovery treats any change to its sources as a changed
+            // draft. `fs::copy` clones on APFS, btrfs and XFS anyway.
+            return atomic_copy(&segments[0], destination);
         }
         let parent = destination.parent().unwrap_or_else(|| Path::new("."));
         fs::create_dir_all(parent)?;

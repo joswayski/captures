@@ -1052,6 +1052,28 @@ mod tests {
     }
 
     #[test]
+    fn single_segment_video_recovers_without_touching_its_source() {
+        // Most interrupted recordings have one segment, which assembly can
+        // pass through unchanged; doing so must not alter the draft that the
+        // post-assembly identity recheck compares against.
+        let Some((_base, recovery, id)) = fixture(RecordingKind::Video) else {
+            return;
+        };
+        let store = DraftStore::new(recovery.root.clone());
+        let mut manifest = store.load(&id).unwrap();
+        let tail = manifest.segments.pop().unwrap();
+        fs::remove_file(recovery.root.join(&id).join(tail.relative_path)).unwrap();
+        store.save(&manifest).unwrap();
+        let accepted = identity(&recovery, &id);
+        let saved = recovery
+            .recover(&id, &accepted, &CancelToken::default(), |_| {})
+            .unwrap();
+        assert_eq!(saved.status, "recovered");
+        assert_eq!(saved.entry.kind, ArtifactKind::Video);
+        assert!(saved.path.is_file());
+    }
+
+    #[test]
     fn surviving_microphone_does_not_invent_system_audio() {
         let Some((_base, recovery, id)) = fixture(RecordingKind::Video) else {
             return;
