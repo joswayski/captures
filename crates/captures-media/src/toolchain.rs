@@ -4317,11 +4317,11 @@ mod tests {
     use super::MediaPlayback;
     #[cfg(any(target_os = "windows", target_os = "linux"))]
     use super::{
-        CAPTURE_MASTER_BITS_PER_PIXEL_PERCENT, MediaToolError, RecordingAssemblyKind,
-        RecordingSegmentInput, openh264_bitrate, playback_audio_filter,
+        CAPTURE_MASTER_BITS_PER_PIXEL_PERCENT, RecordingAssemblyKind, RecordingSegmentInput,
+        openh264_bitrate, playback_audio_filter,
     };
     use super::{
-        CancelToken, MediaToolchain, RecordingAudioLayout, VideoAttempt,
+        CancelToken, MediaToolError, MediaToolchain, RecordingAudioLayout, VideoAttempt,
         aac_centered_stereo_layout_filter, aac_output_layout_filter, accepted_audio_is_audible,
         audio_edit_is_identity, audio_filter, commit_temporary, escape_concat_path,
         export_attempts, export_preserves_source_bytes, fit_even, fit_playback_dimensions,
