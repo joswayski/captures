@@ -4348,6 +4348,9 @@ struct Previews {
     tokens: Tokens,
     scale: f32,
     px: (u32, u32),
+    /// Where `place_window` put the window (x, y, width, height in
+    /// pixels): it moves there with the next committed frame.
+    moving: Option<(i32, i32, i32, i32)>,
     target: Option<(
         IDCompositionTarget,
         IDCompositionVisual2,
@@ -4528,7 +4531,6 @@ pub fn show(
         // hears it.
         previews.off = false;
         previews.place_on_pointer_monitor()?;
-        previews.render()?;
         previews.animate();
         Ok(())
     });
@@ -4704,7 +4706,8 @@ pub fn settings_changed(settings: &captures_settings::AppSettings) {
         previews.tokens =
             crate::appearance::tokens(previews.options.appearance.as_deref(), settings);
         let off = !settings.show_mini_previews;
-        if off != previews.off {
+        let toggled = off != previews.off;
+        if toggled {
             previews.off = off;
             if off {
                 previews.set_passthrough(false);
@@ -4715,10 +4718,13 @@ pub fn settings_changed(settings: &captures_settings::AppSettings) {
             {
                 eprintln!("Could not show the mini previews again: {error}");
             }
-            previews.sync_visibility();
         }
         if let Err(error) = previews.render() {
             eprintln!("Could not restyle the mini previews: {error}");
+        }
+        // Shown again only once drawn where it belongs.
+        if toggled {
+            previews.sync_visibility();
         }
         previews.animate();
     });
@@ -4751,6 +4757,7 @@ impl Previews {
             tokens,
             scale: 1.,
             px: (0, 0),
+            moving: None,
             target: None,
             options: options.clone(),
             root: options
@@ -4800,15 +4807,24 @@ impl Previews {
         self.place()
     }
 
-    /// Size and place the window with `thumbnail_geometry` on its display.
+    /// Size and place the window with `thumbnail_geometry` on its display,
+    /// draw it there, then show or hide it, so a stack shown again never
+    /// flashes its previous frame.
     fn place(&mut self) -> Result<()> {
         self.place_window()?;
+        let drawn = self.render();
         self.sync_visibility();
-        Ok(())
+        drawn
     }
 
-    /// `place` without re-deciding visibility, which reads the settings
-    /// file: a carried pile moves on every pointer move and stays shown.
+    /// Size the window and its surface for `thumbnail_geometry` without
+    /// re-deciding visibility, which reads the settings file: a carried
+    /// pile moves on every pointer move and stays shown. The window moves
+    /// with the next [`Self::render`], right before its frame is committed:
+    /// moving it first showed the previous frame in the moved window, so a
+    /// bottom-anchored stack that shrank (a card dropped into another app
+    /// or closed) jumped down a slot, cutting off its newest card, for a
+    /// frame.
     fn place_window(&mut self) -> Result<()> {
         unsafe {
             let monitor = self.monitor;
@@ -4862,15 +4878,12 @@ impl Previews {
                 (preview::THUMBNAIL_WIDTH * scale).round() as u32,
                 (geometry.height * scale).round() as u32,
             );
-            SetWindowPos(
-                self.hwnd,
-                Some(HWND_TOPMOST),
+            self.moving = Some((
                 (geometry.x * scale).round() as i32,
                 (geometry.y * scale).round() as i32,
                 px.0 as i32,
                 px.1 as i32,
-                SWP_NOACTIVATE,
-            )?;
+            ));
             if (px != self.px || self.target.is_none()) && !self.off {
                 let dcomp = self.g.dcomp.clone().ok_or_else(Error::empty)?;
                 let surface = self.g.surface(px.0, px.1)?;
@@ -4888,7 +4901,19 @@ impl Previews {
                 self.px = px;
             }
         }
+        // Turned off, nothing draws: move the hidden window now.
+        if self.target.is_none() {
+            self.position()?;
+        }
         Ok(())
+    }
+
+    /// Move the window where `place_window` put it.
+    fn position(&mut self) -> Result<()> {
+        let Some((x, y, w, h)) = self.moving.take() else {
+            return Ok(());
+        };
+        unsafe { SetWindowPos(self.hwnd, Some(HWND_TOPMOST), x, y, w, h, SWP_NOACTIVATE) }
     }
 
     fn sync_visibility(&self) {
@@ -4915,9 +4940,14 @@ impl Previews {
         self.stack.sync_minimize(now_ms());
         self.stack.sync_tips(&self.tokens, crate::tooltip::now_ms());
         let (stack, g, t) = (&self.stack, &self.g, &self.tokens);
-        gfx::draw_surface(surface, self.px, (self.scale, self.scale), 0., |dc| {
+        let drawn = gfx::draw_surface(surface, self.px, (self.scale, self.scale), 0., |dc| {
             stack.paint(dc, g, t)
-        })?;
+        });
+        // The window moves with the frame drawn for it; one that failed to
+        // draw still moves.
+        let moved = self.position();
+        drawn?;
+        moved?;
         unsafe { self.g.dcomp.as_ref().ok_or_else(Error::empty)?.Commit() }
     }
 
@@ -4931,8 +4961,7 @@ impl Previews {
             self.sync_visibility();
             return Ok(());
         }
-        self.place()?;
-        self.render()
+        self.place()
     }
 
     fn run(&mut self, hit: Hit) {
