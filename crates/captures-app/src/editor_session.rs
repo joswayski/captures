@@ -538,47 +538,93 @@ pub struct EditorSession {
 }
 
 /// An image no shown document draws, kept as the rectangle where it differs
-/// from `base`, a same-size image in the session's `assets`. A brush stroke
-/// on a 4K capture keeps its stroke's bounds for undo instead of another
-/// 33 MB copy; undo and redo rebuild the image from `base`.
+/// from `base`, a same-size image in the session's `assets`. Each row of the
+/// rectangle is stored, zstd-compressed, as a mask of the pixels that differ
+/// from `base` followed by those pixels. A brush stroke on a 4K capture keeps
+/// a few KB for undo instead of another 33 MB copy, and so does a wand click
+/// or long stroke whose rectangle spans most of the image; undo and redo
+/// rebuild the image from `base`.
 struct ColdAsset {
     base: String,
     x: u32,
     y: u32,
-    patch: RgbaImage,
+    width: u32,
+    height: u32,
+    compressed: Vec<u8>,
 }
 
 impl ColdAsset {
-    /// `image` as the `rect` (from [`difference`]) where it differs from `base`.
-    fn new(base: String, image: &RgbaImage, rect: Option<(u32, u32, u32, u32)>) -> Self {
+    /// `image` as the `rect` (from [`difference`]) where it differs from
+    /// `base_pixels`, the decoded `base`.
+    fn new(
+        base: String,
+        image: &RgbaImage,
+        base_pixels: &RgbaImage,
+        rect: Option<(u32, u32, u32, u32)>,
+    ) -> std::io::Result<Self> {
+        use std::io::Write;
+
         let (x, y, width, height) = rect.unwrap_or_default();
         let stride = image.width() as usize * 4;
-        let row = width as usize * 4;
-        let mut patch = Vec::with_capacity(row * height as usize);
-        for line in y..y + height {
-            let start = line as usize * stride + x as usize * 4;
-            patch.extend_from_slice(&image.as_raw()[start..start + row]);
+        let columns = x as usize * 4..(x + width) as usize * 4;
+        let mut encoder = zstd::stream::write::Encoder::new(Vec::new(), 1)?;
+        let mut mask = vec![0_u8; width as usize];
+        let mut changed = Vec::new();
+        for line in y as usize..(y + height) as usize {
+            let row = &image.as_raw()[line * stride..][columns.clone()];
+            let base_row = &base_pixels.as_raw()[line * stride..][columns.clone()];
+            changed.clear();
+            for ((pixel, base_pixel), differs) in row
+                .chunks_exact(4)
+                .zip(base_row.chunks_exact(4))
+                .zip(&mut mask)
+            {
+                *differs = u8::from(pixel != base_pixel);
+                if *differs != 0 {
+                    changed.extend_from_slice(pixel);
+                }
+            }
+            encoder.write_all(&mask)?;
+            encoder.write_all(&changed)?;
         }
-        Self {
+        let mut compressed = encoder.finish()?;
+        compressed.shrink_to_fit();
+        Ok(Self {
             base,
             x,
             y,
-            patch: RgbaImage::from_raw(width, height, patch)
-                .expect("the patch holds width * height pixels"),
-        }
+            width,
+            height,
+            compressed,
+        })
     }
 
-    /// Paste the kept rectangle over a copy of `base`'s pixels.
-    fn rebuild(&self, mut image: RgbaImage) -> RgbaImage {
+    /// Paste the kept pixels over a copy of `base`'s pixels.
+    fn rebuild(&self, mut image: RgbaImage) -> Option<RgbaImage> {
+        use std::io::Read;
+
         let stride = image.width() as usize * 4;
-        let row = self.patch.width() as usize * 4;
-        if row > 0 {
-            for (line, pixels) in self.patch.as_raw().chunks_exact(row).enumerate() {
-                let start = (self.y as usize + line) * stride + self.x as usize * 4;
-                image.as_mut()[start..start + row].copy_from_slice(pixels);
+        let columns = self.x as usize * 4..(self.x + self.width) as usize * 4;
+        let mut decoder = zstd::stream::read::Decoder::new(&self.compressed[..]).ok()?;
+        let mut mask = vec![0_u8; self.width as usize];
+        let mut changed = Vec::new();
+        for line in self.y as usize..(self.y + self.height) as usize {
+            decoder.read_exact(&mut mask).ok()?;
+            changed.resize(mask.iter().filter(|differs| **differs != 0).count() * 4, 0);
+            decoder.read_exact(&mut changed).ok()?;
+            let row = image
+                .as_mut()
+                .get_mut(line * stride..)?
+                .get_mut(columns.clone())?;
+            let differing = row
+                .chunks_exact_mut(4)
+                .zip(&mask)
+                .filter(|(_, differs)| **differs != 0);
+            for ((pixel, _), value) in differing.zip(changed.chunks_exact(4)) {
+                pixel.copy_from_slice(value);
             }
         }
-        image
+        Some(image)
     }
 }
 
@@ -1404,7 +1450,7 @@ impl EditorSession {
         }
         let cold = self.cold.get(source)?;
         let base = Arc::unwrap_or_clone(self.decoded_asset(&cold.base)?);
-        Some(Arc::new(cold.rebuild(base)))
+        cold.rebuild(base).map(Arc::new)
     }
 
     /// Drop decoded images no longer referenced by any undo/redo state,
@@ -1474,15 +1520,16 @@ impl EditorSession {
                         .assets
                         .get(base)
                         .filter(|pixels| pixels.dimensions() == image.dimensions())?;
-                    Some((base, difference(image, pixels)))
+                    Some((base, pixels, difference(image, pixels)))
                 })
-                .min_by_key(|(_, rect)| {
+                .min_by_key(|(_, _, rect)| {
                     rect.map_or(0, |(_, _, width, height)| {
                         u64::from(width) * u64::from(height)
                     })
                 });
-            if let Some((base, rect)) = closest {
-                let cold = ColdAsset::new(base.clone(), image, rect);
+            if let Some((base, pixels, rect)) = closest
+                && let Ok(cold) = ColdAsset::new(base.clone(), image, pixels, rect)
+            {
                 self.cold.insert(key.clone(), cold);
                 self.assets.remove(&key);
             }
@@ -3644,15 +3691,18 @@ fn retained_asset_pixels(
     assets: &BTreeMap<String, Arc<RgbaImage>>,
     cold: &BTreeMap<String, ColdAsset>,
 ) -> Result<u64, String> {
-    let images = assets.values().map(|image| image.dimensions());
-    let patches = cold.values().map(|cold| cold.patch.dimensions());
-    images
-        .chain(patches)
-        .try_fold(0_u64, |total, (width, height)| {
-            total
-                .checked_add(u64::from(width) * u64::from(height))
-                .ok_or_else(|| "Editor images exceed the total decoded-pixel limit.".into())
-        })
+    let images = assets
+        .values()
+        .map(|image| u64::from(image.width()) * u64::from(image.height()));
+    // A kept difference counts its compressed bytes at four a pixel.
+    let patches = cold
+        .values()
+        .map(|cold| (cold.compressed.len() as u64).div_ceil(4));
+    images.chain(patches).try_fold(0_u64, |total, pixels| {
+        total
+            .checked_add(pixels)
+            .ok_or_else(|| "Editor images exceed the total decoded-pixel limit.".into())
+    })
 }
 
 fn validate_import_dimensions(width: u32, height: u32, retained: u64) -> Result<(), String> {
@@ -4241,6 +4291,56 @@ mod tests {
             })
             .unwrap();
         assert_eq!(editor.assets.len() + editor.cold.len(), 4);
+    }
+
+    #[test]
+    fn undo_keeps_whole_image_wand_steps_small_and_rebuilds_them_exactly() {
+        let dir = tempfile::tempdir().unwrap();
+        let history_root = dir.path().join("history");
+        // Four colors spread across the whole image, so each wand click below
+        // changes a rectangle as large as the image.
+        let colors = [[200, 30, 40], [30, 200, 40], [40, 30, 200], [220, 220, 220]];
+        let image = RgbaImage::from_fn(120, 80, |x, y| {
+            let [red, green, blue] = colors[((x / 3 + y / 2) % 4) as usize];
+            image::Rgba([red, green, blue, 255])
+        });
+        let saved =
+            crate::persist_screenshot(&history_root, &image, captures_capture::CaptureMode::Region)
+                .unwrap();
+        let mut editor = EditorSession::open(OpenRequest {
+            history_root,
+            drafts_root: dir.path().join("drafts"),
+            artifact_id: saved.entry.id,
+            source_artifact_id: None,
+        })
+        .unwrap();
+        let mut frames = vec![(*editor.pixels()).clone()];
+        for color in 0..3 {
+            editor
+                .execute(Request::RemoveImageBackground {
+                    point: Point {
+                        x: f64::from(color * 3) + 0.5,
+                        y: 0.5,
+                    },
+                    tolerance: 0.,
+                    contiguous: false,
+                })
+                .unwrap();
+            frames.push((*editor.pixels()).clone());
+        }
+        assert!(frames.windows(2).all(|pair| pair[0] != pair[1]));
+        // Decoded: the current step and the original it started from. Two
+        // whole-image steps kept as raw rectangles would add 2 x 9,600 pixels.
+        let retained = retained_asset_pixels(&editor.assets, &editor.cold).unwrap();
+        assert!(retained < 2 * 9_600 + 4_800, "{retained} pixels retained");
+        for expected in frames.iter().rev().skip(1) {
+            editor.execute(Request::Undo).unwrap();
+            assert!(*editor.pixels() == *expected);
+        }
+        for expected in frames.iter().skip(1) {
+            editor.execute(Request::Redo).unwrap();
+            assert!(*editor.pixels() == *expected);
+        }
     }
 
     #[test]
