@@ -386,7 +386,7 @@ final class UpdateNoticeTests: XCTestCase {
                     try write(view, "update-\(name)-\(appearance)")
                     continue
                 }
-                XCTAssertGreaterThan(maximum, 0, "six skipped releases overflow the card")
+                XCTAssertGreaterThan(maximum, 0, "seven skipped releases overflow the card")
                 XCTAssertFalse(scroll.bottomFade.isHidden)
                 XCTAssertEqual(scroll.bottomFade.frame.height, min(16, scroll.contentView.frame.height / 4), accuracy: 0.5)
                 XCTAssertEqual(scroll.bottomFade.color, tokens.color("surface-raised"), "an update's list fades into its card")

@@ -1381,12 +1381,20 @@ fn highlights_fixture(long: bool) -> UpdateStatus {
                     "Red flags for taken shortcuts — If another app already claims your shortcut, the recorder turns red with a warning.",
                 ],
             ),
+            entry(
+                "2026.11.2107",
+                "2026.11.21.7",
+                &[
+                    "History finds captures by name — Search now matches the names you give captures, not only their dates.",
+                    "Quieter launch notice — The notice that Captures is running now leaves after five seconds.",
+                ],
+            ),
         ]);
     }
     UpdateStatus::Available {
-        current_version: if long { "2026.11.2107" } else { "2026.11.2110" }.into(),
+        current_version: if long { "2026.11.2106" } else { "2026.11.2110" }.into(),
         current_display_version: if long {
-            "2026.11.21.7"
+            "2026.11.21.6"
         } else {
             "2026.11.21.10"
         }
