@@ -18,7 +18,7 @@ const UPDATE_HEADER_HEIGHT: f64 = 67.0;
 /// The hairline over the change list, its gaps, and the footer bar's
 /// padding around one row of buttons.
 const NOTES_CHROME: f64 = 85.0;
-/// The footer bar's restart note above its buttons.
+/// The footer bar's open-captures note above its buttons.
 pub const FOOTER_NOTE_HEIGHT: f64 = 40.0;
 /// A plain bullet (about two lines) and its gap.
 const NOTE_HEIGHT: f64 = 44.0;
@@ -29,11 +29,6 @@ const MAX_HEIGHT: f64 = 560.0;
 pub const WARNING_HEIGHT: f64 = 56.0;
 pub const STATUS_HEIGHT: f64 = 56.0;
 const ERROR_HEIGHT: f64 = 96.0;
-
-/// The footer bar's note while an update the app installs itself is offered.
-/// It always shows, so it does not come and go as captures open and close.
-pub const RESTART_NOTE: &str =
-    "Captures restarts to finish. Open captures reopen, unsaved screenshot edits included.";
 
 /// Shipping `openCapturesUpdateWarning`, shown when the update closes open
 /// captures: an update the app installs itself reopens them, while a manual
@@ -902,10 +897,10 @@ pub fn card_height(status: Option<&UpdateStatus>, show_changelog: bool) -> f64 {
         let notes = if notes > 0.0 { notes } else { NOTES_CHROME };
         return (UPDATE_HEADER_HEIGHT + notes + note).min(MAX_HEIGHT);
     }
-    // Progress takes the footer bar's note and buttons: the same height as
-    // an offered update without its list.
+    // Progress takes the footer bar's buttons: the same height as an offered
+    // update without its list or note. `ViewState::follow` holds a taller one.
     if let Some(UpdateStatus::Downloading { .. } | UpdateStatus::Restarting { .. }) = status {
-        return UPDATE_HEADER_HEIGHT + NOTES_CHROME + FOOTER_NOTE_HEIGHT;
+        return UPDATE_HEADER_HEIGHT + NOTES_CHROME;
     }
     let body = match status {
         Some(UpdateStatus::Error { .. }) => ERROR_HEIGHT,
@@ -914,17 +909,16 @@ pub fn card_height(status: Option<&UpdateStatus>, show_changelog: bool) -> f64 {
     (COMPACT_HEIGHT + body).min(MAX_HEIGHT)
 }
 
-/// The footer bar's note for an offered update: what Update does to open
-/// captures. A manual download only mentions them while some are open.
+/// The footer bar's note for an offered update: what Update does to the
+/// captures open now. With none open there is nothing to say; the button
+/// already says Captures restarts.
 fn footer_note(status: &UpdateStatus) -> Option<String> {
     match status {
         UpdateStatus::Available {
-            installable: true, ..
-        } => Some(RESTART_NOTE.to_owned()),
-        UpdateStatus::Available {
+            installable,
             will_close_open_captures: true,
             ..
-        } => Some(open_captures_warning(false).to_owned()),
+        } => Some(open_captures_warning(*installable).to_owned()),
         _ => None,
     }
 }
@@ -1166,7 +1160,7 @@ pub fn present(status: Option<&UpdateStatus>, view: &ViewState) -> Presentation 
                 })
             );
             Some(if installable {
-                button("Update", enabled, Action::Install)
+                button("Update and restart", enabled, Action::Install)
             } else {
                 // Opens the release page in the browser.
                 Button {
@@ -1875,9 +1869,8 @@ mod tests {
         };
         assert_eq!(
             card_height(Some(&status), true),
-            // Header, list chrome and footer bar, a highlight, two bullets,
-            // the restart note.
-            67.0 + 85.0 + 66.0 + 2.0 * 44.0 + 40.0
+            // Header, list chrome and footer bar, a highlight, two bullets.
+            67.0 + 85.0 + 66.0 + 2.0 * 44.0
         );
         assert_eq!(version_link("0.1.0"), None);
         assert_eq!(version_link("2026.11.2202"), None);
@@ -2107,14 +2100,14 @@ mod tests {
         let footer = p.footer.unwrap();
         assert_eq!(footer.dismiss.label, "Not now");
         let update = footer.primary.unwrap();
-        assert_eq!(update.label, "Update");
+        assert_eq!(update.label, "Update and restart");
         assert_eq!(update.action, Action::Install);
         assert!(update.trailing_icon.is_none());
-        // Shown with nothing open, so it does not come and go with an editor.
-        assert_eq!(p.footer_note.as_deref(), Some(RESTART_NOTE));
+        // With nothing open the button says it all: no note.
+        assert!(p.footer_note.is_none());
         assert!(!p.dismiss_blocked);
-        // Header, list chrome and footer bar, two bullets, the restart note.
-        assert_eq!(p.card_height, 67.0 + 85.0 + 2.0 * 44.0 + 40.0);
+        // Header, list chrome and footer bar, two bullets.
+        assert_eq!(p.card_height, 67.0 + 85.0 + 2.0 * 44.0);
         let link = p.version_link.unwrap();
         assert_eq!(link.text, "Version 2026.08.27.5");
         assert!(p.description.starts_with(&link.text));
@@ -2129,8 +2122,13 @@ mod tests {
         let status = fixture("closing").unwrap();
         let p = present(Some(&status), &view(false));
         assert!(p.notes.is_none());
-        // Open captures change nothing: the same restart note shows.
-        assert_eq!(p.footer_note.as_deref(), Some(RESTART_NOTE));
+        // Open captures add a note that they reopen.
+        assert_eq!(
+            p.footer_note.as_deref(),
+            Some(
+                "Your open captures will reopen after the update. Unsaved screenshot edits are kept."
+            )
+        );
         assert_eq!(p.card_height, 67.0 + 85.0 + 40.0);
         let shown = present(Some(&status), &view(true));
         assert_eq!(shown.card_height, 67.0 + 85.0 + 88.0 + 40.0);
@@ -2138,7 +2136,7 @@ mod tests {
         let notes = single.notes.as_ref().unwrap();
         assert!(!notes.stacked);
         assert!(notes.groups.iter().all(|group| group.tag.is_none()));
-        assert_eq!(single.card_height, 67.0 + 85.0 + 44.0 + 40.0);
+        assert_eq!(single.card_height, 67.0 + 85.0 + 44.0);
         let manual = present(fixture("manual").as_ref(), &view(true));
         assert_eq!(manual.description, "Version 2026.08.27.5");
         // Nothing open and nothing restarts: no note.
@@ -2206,8 +2204,8 @@ mod tests {
         assert_eq!(download.percent_label.as_deref(), Some("58%"));
         assert!(p.footer.is_none());
         assert!(p.dismiss_blocked);
-        // As tall as the offered card without its list, so nothing jumps.
-        assert_eq!(p.card_height, 67.0 + 85.0 + 40.0);
+        // As tall as the offered card without its list or note, so nothing jumps.
+        assert_eq!(p.card_height, 67.0 + 85.0);
 
         let unknown = UpdateStatus::Downloading {
             current_version: "a".into(),

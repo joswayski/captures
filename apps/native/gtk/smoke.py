@@ -2665,7 +2665,7 @@ def notices(binary, scratch):
         assert not find(app, "push button", "What’s new"), "the notice kept What's new"
         # An older release's change links that release.
         assert find(dialog, "link", "2026.08.27.3"), "no older release tag"
-        press(find(app, "push button", "Update")[0])
+        press(find(app, "push button", "Update and restart")[0])
         wait(lambda: [n for n, (role, _) in nodes(app) if role == "progress bar"],
              "download progress")
         wait(lambda: find(app, "dialog", "Captures updated"), "the restart state", timeout=15)
@@ -2741,7 +2741,7 @@ def update_notice_live(binary, scratch):
         click("Update Available — 2 changes")
         dialog = wait(lambda: find(app, "dialog", "Captures update available"), "the tray's notice")[0]
         assert not [e for e in events("update-action") if e["step"] == "Check"], "the tray rechecked"
-        press(find(dialog, "push button", "Update")[0])
+        press(find(dialog, "push button", "Update and restart")[0])
         wait(lambda: find(app, "dialog", "Updating Captures"), "the download in place")
         wait(lambda: ("Installing Update…", False) in
              [(label, on) for _, label, on in tray_menu(service)[0]], "the tray's installing row")

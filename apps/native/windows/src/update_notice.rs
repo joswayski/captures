@@ -3362,7 +3362,7 @@ mod tests {
         assert_eq!(p.description, "Version 2026.11.13.2 · 99.2 MB");
         let footer = p.footer.unwrap();
         assert_eq!(footer.dismiss.label, "Not now");
-        assert_eq!(footer.primary.unwrap().label, "Update");
+        assert_eq!(footer.primary.unwrap().label, "Update and restart");
         assert_eq!(
             p.notes.unwrap().groups[0].items[0]
                 .pull_request

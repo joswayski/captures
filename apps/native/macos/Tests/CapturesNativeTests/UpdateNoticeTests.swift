@@ -222,9 +222,8 @@ final class UpdateNoticeTests: XCTestCase {
         XCTAssertEqual(p.notes?.groups.first?.items.first?.pullNumber, 265)
         XCTAssertEqual(p.notes?.groups.first?.items.first?.pullURL, "https://github.com/joswayski/captures/pull/265")
         XCTAssertEqual(p.dismiss?.label, "Not now")
-        XCTAssertEqual(p.primary?.label, "Update")
-        XCTAssertEqual(p.footerNote,
-            "Captures restarts to finish. Open captures reopen, unsaved screenshot edits included.")
+        XCTAssertEqual(p.primary?.label, "Update and restart")
+        XCTAssertNil(p.footerNote, "with nothing open the button says it all")
         XCTAssertEqual(p.versionLink, UpdateNoticeVersionLink(text: "Version 2026.08.27.5",
             url: "https://github.com/joswayski/captures/releases/tag/v2026.08.27.5"))
         XCTAssertNil(p.notes?.groups.first?.items.first?.title)
@@ -249,12 +248,12 @@ final class UpdateNoticeTests: XCTestCase {
         model.showChangelog = false
         p = try model.presentation()
         XCTAssertNil(p.notes, "Preferences can still turn release notes off")
-        XCTAssertEqual(p.cardHeight, 192)
+        XCTAssertEqual(p.cardHeight, 152)
 
         try model.load(fixture: "closing")
         XCTAssertEqual(try model.presentation().footerNote,
-            "Captures restarts to finish. Open captures reopen, unsaved screenshot edits included.",
-            "open captures change nothing: the same note shows")
+            "Your open captures will reopen after the update. Unsaved screenshot edits are kept.",
+            "open captures add a note that they reopen")
 
         try model.load(fixture: "restarting")
         p = try model.presentation()
