@@ -194,13 +194,14 @@ pub fn encode_after_and_estimate(
         )
     });
     let (after, bytes) = after?;
-    let baseline = baseline.map_err(|error| error.to_string())?.len() as u64;
-    editor_export::store_lossless_png_bytes(image, baseline);
+    let baseline = baseline.map_err(|error| error.to_string())?;
+    let baseline_bytes = baseline.len() as u64;
+    editor_export::store_lossless_png(image, baseline);
     Ok((
         after,
         editor_export::ExportEstimate {
             bytes,
-            baseline_bytes: Some(baseline),
+            baseline_bytes: Some(baseline_bytes),
         },
     ))
 }

@@ -5792,6 +5792,72 @@ fn a_preview_drag_carries_autosaved_edits_until_they_are_undone() {
 }
 
 #[test]
+fn autosaved_render_is_the_current_frame_whichever_frame_the_host_estimated() {
+    use captures_app::editor_export::estimate_export_arc;
+    use captures_image::{ExportFormat, ExportOptions, ExportQuality, ExportSize, PngOptions};
+    let (data, id, _) = setup();
+    let mut editor = open(data.path(), &id).unwrap();
+    let preserve = ExportOptions {
+        format: ExportFormat::Png,
+        quality: ExportQuality::Preserve,
+        quality_value: 85,
+        max_size_bytes: None,
+        png: PngOptions::default(),
+        size: ExportSize::Original,
+    };
+    let render = || {
+        let path = captures_history::editor_draft::render_path(&data.path().join("drafts"), &id);
+        fs::read(path.unwrap()).unwrap()
+    };
+    let rectangle = |x: u32| -> Request {
+        serde_json::from_value(json!({
+            "operation": "create_closed_shape",
+            "shape": "rectangle",
+            "start": {"x": x, "y": 0},
+            "end": {"x": x + 1, "y": 1},
+        }))
+        .unwrap()
+    };
+
+    // A frame estimated before the last edit must not become its render.
+    let stale = editor.pixels();
+    estimate_export_arc(&stale, preserve, None).unwrap();
+    editor.execute(crop()).unwrap();
+    editor
+        .execute(Request::AutosaveDraft { updated_at_ms: 1 })
+        .unwrap();
+    assert_ne!(editor.pixels(), stale);
+    assert_eq!(
+        render(),
+        captures_history::encode_png(&editor.pixels()).unwrap()
+    );
+
+    // Preserve and Compress estimates of the frame autosaved next agree with
+    // its render, byte for byte.
+    for (stamp, quality) in [(2, ExportQuality::Preserve), (3, ExportQuality::Compress)] {
+        editor.execute(rectangle(stamp as u32 - 2)).unwrap();
+        let frame = editor.pixels();
+        let options = ExportOptions {
+            quality,
+            ..preserve
+        };
+        let estimate = estimate_export_arc(&frame, options, None).unwrap();
+        editor
+            .execute(Request::AutosaveDraft {
+                updated_at_ms: stamp,
+            })
+            .unwrap();
+        let png = captures_history::encode_png(&frame).unwrap();
+        assert_eq!(render(), png, "{quality:?}");
+        let lossless = match quality {
+            ExportQuality::Preserve => estimate.bytes,
+            _ => estimate.baseline_bytes.unwrap(),
+        };
+        assert_eq!(lossless, png.len() as u64, "{quality:?}");
+    }
+}
+
+#[test]
 fn autosave_writes_only_new_images_and_drops_a_draft_back_at_the_capture() {
     let (data, id, original) = setup();
     let folder = data.path().join("drafts").join(&id);

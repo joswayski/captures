@@ -730,6 +730,8 @@ impl Drop for EditorSession {
         self.assets.clear();
         self.layer_clipboard = None;
         crate::editor_render::prune_oriented_asset_cache();
+        // Release the PNG an estimate kept for an autosave that never ran.
+        crate::editor_export::take_lossless_png(&self.frame.pixels);
     }
 }
 
@@ -3340,6 +3342,8 @@ impl EditorSession {
             self.persisted_render = None;
             self.has_draft = false;
             self.prune_unreferenced_assets();
+            // No render to write; release any estimate's PNG of this frame.
+            crate::editor_export::take_lossless_png(&self.frame.pixels);
             return Ok(());
         }
         self.save_draft(updated_at_ms)
@@ -3430,10 +3434,20 @@ impl EditorSession {
             .is_some_and(|saved| Arc::ptr_eq(&saved, &self.frame.pixels))
             && editor_draft::render_path(&self.drafts_root, &self.artifact_id).is_some();
         if !render_current {
-            captures_history::encode_png(&self.frame.pixels)
-                .and_then(|png| {
-                    editor_draft::save_render(&self.drafts_root, &self.artifact_id, &png)
-                })
+            // The host's export estimate usually encoded this frame already.
+            let png = match crate::editor_export::take_lossless_png(&self.frame.pixels) {
+                Some(png) => png,
+                None => {
+                    let png = captures_history::encode_png(&self.frame.pixels)
+                        .map_err(|error| error.to_string())?;
+                    crate::editor_export::store_lossless_png_bytes(
+                        &self.frame.pixels,
+                        png.len() as u64,
+                    );
+                    png
+                }
+            };
+            editor_draft::save_render(&self.drafts_root, &self.artifact_id, &png)
                 .map_err(|error| error.to_string())?;
             self.persisted_render = Some(Arc::downgrade(&self.frame.pixels));
         }
