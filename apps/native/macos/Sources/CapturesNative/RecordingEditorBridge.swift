@@ -298,6 +298,15 @@ struct NativeRecordingTimelineDrag {
     }
 }
 
+/// The shared recording preview zoom step (`captures_recording_preview_zoom_v1`).
+enum NativeRecordingPreviewZoom {
+    /// The zoom after a Cmd/Ctrl+wheel or pinch `factor`; nil is Fit, whose scale is `fit`.
+    static func next(_ zoom: Double?, fit: Double, factor: Double) -> Double? {
+        let value = captures_recording_preview_zoom_v1(zoom ?? 0, fit, factor)
+        return value.isFinite && value > 0 ? value : nil
+    }
+}
+
 struct NativeRecordingTimelineViewport: Equatable {
     static let minimumVisibleSpanMilliseconds: Double = 200
     static let buttonZoomFactor: Double = 2.0

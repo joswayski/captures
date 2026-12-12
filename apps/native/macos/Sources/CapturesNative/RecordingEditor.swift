@@ -2833,8 +2833,8 @@ final class RecordingEditorController: NSObject, NSWindowDelegate, NSTextFieldDe
 
     private func zoomPreview(by factor: Double, at point: NSPoint) {
         guard let fit = previewFitScale else { return }
-        let zoom = captures_recording_preview_zoom_v1(Double(previewZoom ?? 0), Double(fit), factor)
-        setPreviewZoom(zoom > 0 ? CGFloat(zoom) : nil, anchor: point)
+        let zoom = NativeRecordingPreviewZoom.next(previewZoom.map(Double.init), fit: Double(fit), factor: factor)
+        setPreviewZoom(zoom.map { CGFloat($0) }, anchor: point)
     }
 
     @objc private func previewDidScroll(_ notification: Notification) {
