@@ -1705,7 +1705,7 @@ impl Recording {
     /// Minimized or hidden: let go of every layer surface and the preview's
     /// bitmap, and the memory the device kept for them. The decoded frame
     /// stays, so `restore_surfaces` redraws everything as it was.
-    fn release_surfaces(&mut self) {
+    pub(crate) fn release_surfaces(&mut self) {
         if self.released || self.g.dcomp.is_none() {
             return;
         }
@@ -1730,7 +1730,7 @@ impl Recording {
 
     /// Shown again: redraw now, before the compositor shows the window. A
     /// window shown while minimized waits for its restore.
-    fn restore_surfaces(&mut self) {
+    pub(crate) fn restore_surfaces(&mut self) {
         if self.released && !unsafe { IsIconic(self.hwnd) }.as_bool() {
             self.released = false;
             if let Err(error) = self.frame() {
@@ -1946,6 +1946,24 @@ impl Recording {
             // Hidden (closing, or by another app): as minimized.
             WM_SHOWWINDOW if wp.0 == 0 => self.release_surfaces(),
             WM_SHOWWINDOW => self.restore_surfaces(),
+            // Released for being covered: redraw before coming to the front
+            // or showing, and when the occlusion watch sees it uncovered.
+            WM_WINDOWPOSCHANGING => {
+                let pos = unsafe { &*(lp.0 as *const WINDOWPOS) };
+                let flags = pos.flags.0;
+                if flags & SWP_HIDEWINDOW.0 == 0
+                    && (flags & SWP_NOZORDER.0 == 0 || flags & SWP_SHOWWINDOW.0 != 0)
+                    && crate::occlusion::take(self.hwnd)
+                {
+                    self.restore_surfaces();
+                }
+                return None;
+            }
+            crate::occlusion::WM_UNCOVERED => {
+                if unsafe { IsWindowVisible(self.hwnd) }.as_bool() {
+                    self.restore_surfaces();
+                }
+            }
             WM_SETTINGCHANGE | WM_THEMECHANGED => {
                 let settings =
                     captures_settings::load(&self.options.settings_file).unwrap_or_default();

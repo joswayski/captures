@@ -42,6 +42,8 @@ mod live;
 #[cfg(windows)]
 mod notice_motion;
 #[cfg(windows)]
+mod occlusion;
+#[cfg(windows)]
 mod panel_uia;
 #[cfg(windows)]
 mod previews;

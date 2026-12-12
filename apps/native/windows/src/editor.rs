@@ -6016,7 +6016,7 @@ impl Editor {
     /// Minimized or hidden: let go of every composition surface, the image
     /// surface included, and the memory the device kept for them. Nothing
     /// is lost: `frame` redraws them all when the window shows again.
-    fn release_surfaces(&mut self) {
+    pub(crate) fn release_surfaces(&mut self) {
         if self.released || self.dcomp.is_none() {
             return;
         }
@@ -6037,7 +6037,7 @@ impl Editor {
 
     /// Shown again: redraw now, before the compositor shows the window. A
     /// window shown while minimized waits for its restore.
-    fn restore_surfaces(&mut self) {
+    pub(crate) fn restore_surfaces(&mut self) {
         if self.released && !unsafe { IsIconic(self.hwnd) }.as_bool() {
             self.released = false;
             self.relayout = true;
@@ -6240,6 +6240,24 @@ impl Editor {
             // Hidden (closing, or by another app): as minimized.
             WM_SHOWWINDOW if wp.0 == 0 => self.release_surfaces(),
             WM_SHOWWINDOW => self.restore_surfaces(),
+            // Released for being covered: redraw before coming to the front
+            // or showing, and when the occlusion watch sees it uncovered.
+            WM_WINDOWPOSCHANGING => {
+                let pos = unsafe { &*(lp.0 as *const WINDOWPOS) };
+                let flags = pos.flags.0;
+                if flags & SWP_HIDEWINDOW.0 == 0
+                    && (flags & SWP_NOZORDER.0 == 0 || flags & SWP_SHOWWINDOW.0 != 0)
+                    && crate::occlusion::take(self.hwnd)
+                {
+                    self.restore_surfaces();
+                }
+                return None;
+            }
+            crate::occlusion::WM_UNCOVERED => {
+                if unsafe { IsWindowVisible(self.hwnd) }.as_bool() {
+                    self.restore_surfaces();
+                }
+            }
             // Only the run loop clears `woken`.
             WM_APP_WAKE => {}
             WM_APP_OUTCOME => {

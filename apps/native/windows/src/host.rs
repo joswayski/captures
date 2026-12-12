@@ -1706,9 +1706,10 @@ pub fn run(options: Options, resident: Option<captures_app::instance::Instance>)
             if !again {
                 // Returns for posted, input and sent messages alike; the
                 // drain above dispatches them and `need` is checked again.
-                // An unused device times the wait out to be released.
+                // An unused device times the wait out to be released, and
+                // open editors to be checked for being covered.
                 crate::previews::close_if_empty();
-                let timeout = crate::gfx::release_idle();
+                let timeout = crate::gfx::release_idle().min(crate::occlusion::service());
                 let _ =
                     MsgWaitForMultipleObjectsEx(None, timeout, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
             }
