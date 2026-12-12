@@ -1417,7 +1417,13 @@ fn captured(options: &Options, artifact: captures_app::Artifact) {
                 false
             }
         };
-    crate::previews::show(options, &artifact.entry, &artifact.preview_path, copied);
+    crate::previews::show(
+        options,
+        &artifact.entry,
+        &artifact.preview_path,
+        Some(artifact.image_path.as_path()),
+        copied,
+    );
 }
 
 /// The PNG behind this app's clipboard formats while it owns the clipboard.

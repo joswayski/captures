@@ -1419,29 +1419,41 @@ impl State {
         card
     }
 
-    /// Decode `preview.png` at twice the card width off the UI thread; the
-    /// full capture is never loaded to draw a card.
+    /// Decode the card's cover thumbnail off the UI thread (`568 × 320` max):
+    /// uses `preview.png` when it already covers the 2× card box, and reads
+    /// `capture.png` when History's `contain`-fitted preview would upscale.
     fn load_thumbnail(&self, card: &Rc<Card>) {
         let directory = self.history_root.join(&card.entry.id);
+        let original = matches!(card.entry.kind, captures_history::ArtifactKind::Screenshot)
+            .then(|| directory.join(captures_history::HISTORY_IMAGE_FILE));
         let weak = Rc::downgrade(card);
         glib::spawn_future_local(async move {
-            let pixbuf = gio::spawn_blocking(move || {
-                ["preview.png", "capture.png"].iter().find_map(|name| {
-                    let max_side = (pile::CARD_WIDTH * 2.) as i32;
-                    gdk::gdk_pixbuf::Pixbuf::from_file_at_scale(
-                        directory.join(name),
-                        max_side,
-                        max_side,
-                        true,
-                    )
-                    .ok()
-                    .map(|pixbuf| gdk::Texture::for_pixbuf(&pixbuf))
-                })
+            let image = gio::spawn_blocking(move || {
+                captures_history::load_mini_preview_image(
+                    &directory.join(captures_history::HISTORY_PREVIEW_FILE),
+                    original.as_deref(),
+                )
+                .ok()
             })
             .await
             .ok()
             .flatten();
-            if let (Some(card), Some(texture)) = (weak.upgrade(), pixbuf) {
+            if let (Some(card), Some(image)) = (weak.upgrade(), image) {
+                let (width, height) = image.dimensions();
+                let opaque = image.as_raw().chunks_exact(4).all(|px| px[3] == 255);
+                let format = if opaque {
+                    gdk::MemoryFormat::R8g8b8a8Premultiplied
+                } else {
+                    gdk::MemoryFormat::R8g8b8a8
+                };
+                let texture = gdk::MemoryTexture::new(
+                    width as i32,
+                    height as i32,
+                    format,
+                    &glib::Bytes::from_owned(image.into_raw()),
+                    width as usize * 4,
+                )
+                .upcast::<gdk::Texture>();
                 card.image.set_texture(Some(texture));
                 // Shipping `thumbnail-capture-highlight` once the image shows.
                 card.root.add_css_class("capture-highlight");

@@ -2468,20 +2468,11 @@ final class ScreenshotEditorController: NSObject, NSWindowDelegate, NSTableViewD
         }
     }
 
-    /// The frame within 568 × 320 pixels, as the History thumbnail a card
-    /// starts from, so the card never redraws a full-size screenshot.
+    /// The frame cover-cropped to at most 568 × 320 pixels, matching mini
+    /// previews so tall and wide captures stay sharp while editing without
+    /// redrawing a full-size screenshot.
     private static func cardThumbnail(_ image: CGImage) -> CGImage? {
-        let scale = min(1, 568 / CGFloat(image.width), 320 / CGFloat(image.height))
-        let width = max(1, Int((CGFloat(image.width) * scale).rounded()))
-        let height = max(1, Int((CGFloat(image.height) * scale).rounded()))
-        guard scale < 1 else { return image }
-        guard let space = CGColorSpace(name: CGColorSpace.sRGB),
-              let context = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8,
-                                      bytesPerRow: 0, space: space,
-                                      bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return nil }
-        context.interpolationQuality = .medium
-        context.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
-        return context.makeImage()
+        MiniPreviewController.coverThumbnail(image)
     }
     /// Called on the main thread after a close finishes with nothing queued
     /// to reopen; the owner releases this controller and builds a new one on

@@ -4512,10 +4512,11 @@ pub fn restore(options: &crate::Options, entry: &HistoryEntry) {
         .history_root
         .clone()
         .unwrap_or_else(captures_app::default_history_root);
-    let preview = root
-        .join(&entry.id)
-        .join(captures_history::HISTORY_PREVIEW_FILE);
-    show(options, entry, &preview, false);
+    let dir = root.join(&entry.id);
+    let preview = dir.join(captures_history::HISTORY_PREVIEW_FILE);
+    let original = matches!(entry.kind, captures_history::ArtifactKind::Screenshot)
+        .then(|| dir.join(captures_history::HISTORY_IMAGE_FILE));
+    show(options, entry, &preview, original.as_deref(), false);
 }
 
 /// Add a saved screenshot's card. `clipboard` is whether auto-copy put it
@@ -4524,6 +4525,7 @@ pub fn show(
     options: &crate::Options,
     entry: &HistoryEntry,
     preview: &std::path::Path,
+    original: Option<&std::path::Path>,
     clipboard: bool,
 ) {
     let settings = captures_settings::load(&options.settings_file).unwrap_or_default();
@@ -4537,7 +4539,7 @@ pub fn show(
             *p = Some(Previews::new(options, &settings)?);
         }
         let previews = p.as_mut().ok_or_else(Error::empty)?;
-        let image = image::open(preview).ok().map(|image| image.into_rgba8());
+        let image = captures_history::load_mini_preview_image(preview, original).ok();
         let g = previews.g.clone();
         previews.stack.reduced = crate::appearance::reduced_motion();
         previews.stack.push(&g, entry.clone(), image.as_ref());
@@ -4663,18 +4665,18 @@ pub fn set_suppressed(suppressed: bool) {
     });
 }
 
-/// Upload a mini preview card's bitmap, downsampling images larger than 960 px
-/// so 4K captures do not pin 33 MB VRAM each or blur at 4K on hover/drag.
+/// Upload a mini preview card's bitmap, cover-cropping images larger than the
+/// 2× card box (568 × 320) so 4K captures do not pin 33 MB VRAM each or blur
+/// at 4K on hover/drag, while tall and wide captures keep full sharpness.
 fn card_bitmap(g: &Gfx, image: &image::RgbaImage) -> Result<ID2D1Bitmap1> {
-    const MAX_CARD_EDGE: u32 = 960;
     let (w, h) = image.dimensions();
-    let max_side = w.max(h);
-    if max_side > MAX_CARD_EDGE {
-        let scale = f64::from(MAX_CARD_EDGE) / f64::from(max_side);
-        let tw = (f64::from(w) * scale).round().max(1.0) as u32;
-        let th = (f64::from(h) * scale).round().max(1.0) as u32;
-        let scaled = captures_history::thumbnail(image, tw, th);
-        crate::capture::bitmap(g, &scaled)
+    if w > captures_history::MINI_PREVIEW_WIDTH || h > captures_history::MINI_PREVIEW_HEIGHT {
+        let covered = captures_history::cover_thumbnail(
+            image,
+            captures_history::MINI_PREVIEW_WIDTH,
+            captures_history::MINI_PREVIEW_HEIGHT,
+        );
+        crate::capture::bitmap(g, &covered)
     } else {
         crate::capture::bitmap(g, image)
     }

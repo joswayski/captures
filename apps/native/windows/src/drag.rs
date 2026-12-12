@@ -117,9 +117,13 @@ pub fn prepare_with_image(
             .and_then(|png| icon(&png))
             .or_else(|| preview.map(|rgba| icon_from_image(image::DynamicImage::ImageRgba8(rgba))))
             .or_else(|| {
-                captures_history::read_image(root, id, true)
-                    .ok()
-                    .and_then(|png| icon(&png))
+                let dir = root.join(id);
+                captures_history::load_mini_preview_image(
+                    &dir.join(captures_history::HISTORY_PREVIEW_FILE),
+                    Some(&dir.join(captures_history::HISTORY_IMAGE_FILE)),
+                )
+                .ok()
+                .map(|rgba| icon_from_image(image::DynamicImage::ImageRgba8(rgba)))
             });
     Ok(Payload { path, icon })
 }

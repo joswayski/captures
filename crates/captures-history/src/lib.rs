@@ -21,6 +21,9 @@ pub const HISTORY_RETENTION_DAYS: i64 = 30;
 pub const HISTORY_IMAGE_FILE: &str = "capture.png";
 pub const HISTORY_PREVIEW_FILE: &str = "preview.png";
 pub const HISTORY_METADATA_FILE: &str = "metadata.json";
+/// Mini preview card bitmap target at 2× HiDPI (`284 × 160` logical px).
+pub const MINI_PREVIEW_WIDTH: u32 = 568;
+pub const MINI_PREVIEW_HEIGHT: u32 = 320;
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -458,11 +461,12 @@ pub fn delete_each(
 pub fn encode_png(image: &RgbaImage) -> Result<Vec<u8>, Error> {
     encode_png_with_quality(image, CompressionType::Fast, FilterType::Sub)
 }
-/// SIMD area-box thumbnail resize, ~20–50× faster than scalar
-/// `imageops::thumbnail` on 4K captures while preserving premultiplied alpha
-/// on translucent images.
-#[must_use]
-pub fn fast_thumbnail(image: &RgbaImage, width: u32, height: u32) -> RgbaImage {
+fn resize_region(
+    image: &RgbaImage,
+    crop: Option<(f64, f64, f64, f64)>,
+    width: u32,
+    height: u32,
+) -> RgbaImage {
     use fast_image_resize::{
         FilterType as ResizeFilter, PixelType, ResizeAlg, ResizeOptions, Resizer,
         images::{Image, ImageRef},
@@ -472,7 +476,7 @@ pub fn fast_thumbnail(image: &RgbaImage, width: u32, height: u32) -> RgbaImage {
     if image.width() == 0 || image.height() == 0 {
         return RgbaImage::new(width, height);
     }
-    if (image.width(), image.height()) == (width, height) {
+    if crop.is_none() && (image.width(), image.height()) == (width, height) {
         return image.clone();
     }
     let opaque = image.as_raw().chunks_exact(4).all(|pixel| pixel[3] == 255);
@@ -486,9 +490,12 @@ pub fn fast_thumbnail(image: &RgbaImage, width: u32, height: u32) -> RgbaImage {
         ),
         Image::from_slice_u8(width, height, &mut dst_buf, PixelType::U8x4),
     ) {
-        let options = ResizeOptions::new()
-            .resize_alg(ResizeAlg::Convolution(ResizeFilter::Box))
+        let mut options = ResizeOptions::new()
+            .resize_alg(ResizeAlg::Convolution(ResizeFilter::CatmullRom))
             .use_alpha(!opaque);
+        if let Some((left, top, crop_w, crop_h)) = crop {
+            options = options.crop(left, top, crop_w, crop_h);
+        }
         // A new resizer each time: one kept per thread held its scratch
         // buffers (a premultiplied copy of a translucent source, 33 MB at 4K)
         // on every thread that ever scaled one, such as each open editor's
@@ -500,7 +507,23 @@ pub fn fast_thumbnail(image: &RgbaImage, width: u32, height: u32) -> RgbaImage {
             return out;
         }
     }
+    if let Some((left, top, crop_w, crop_h)) = crop {
+        let (sw, sh) = image.dimensions();
+        let x = (left.floor().max(0.0) as u32).min(sw.saturating_sub(1));
+        let y = (top.floor().max(0.0) as u32).min(sh.saturating_sub(1));
+        let cw = (crop_w.round().max(1.0) as u32).min(sw - x);
+        let ch = (crop_h.round().max(1.0) as u32).min(sh - y);
+        let cropped = image::imageops::crop_imm(image, x, y, cw, ch).to_image();
+        return image::imageops::thumbnail(&cropped, width, height);
+    }
     image::imageops::thumbnail(image, width, height)
+}
+
+/// SIMD Catmull-Rom thumbnail resize, preserving premultiplied alpha on
+/// translucent images while keeping UI text sharper than box filtering.
+#[must_use]
+pub fn fast_thumbnail(image: &RgbaImage, width: u32, height: u32) -> RgbaImage {
+    resize_region(image, None, width, height)
 }
 
 /// Alias for [`fast_thumbnail`] kept for callers expecting `captures_history::thumbnail`.
@@ -509,23 +532,99 @@ pub fn thumbnail(image: &RgbaImage, dst_w: u32, dst_h: u32) -> RgbaImage {
     fast_thumbnail(image, dst_w, dst_h)
 }
 
-/// A live image, such as an open editor's canvas, at the mini preview's
-/// thumbnail size, scaled with a fast area filter so it can follow every frame.
+/// Centered `object-fit: cover` crop for a `target_w × target_h` surface,
+/// downscaled only when the visible cover region exceeds the target box so
+/// tall or wide captures keep full native sharpness without upscaling.
 #[must_use]
-pub fn live_thumbnail(image: &RgbaImage) -> RgbaImage {
-    if image.width() <= 568 && image.height() <= 320 {
-        return image.clone();
+pub fn cover_thumbnail(image: &RgbaImage, target_w: u32, target_h: u32) -> RgbaImage {
+    let target_w = target_w.max(1);
+    let target_h = target_h.max(1);
+    let (sw, sh) = image.dimensions();
+    if sw == 0 || sh == 0 {
+        return RgbaImage::new(target_w, target_h);
     }
-    let scale = (568.0 / f64::from(image.width())).min(320.0 / f64::from(image.height()));
-    fast_thumbnail(
+    let wratio = f64::from(target_w) / f64::from(sw);
+    let hratio = f64::from(target_h) / f64::from(sh);
+    let (left, top, exact_w, exact_h) = if wratio > hratio {
+        let h = (f64::from(sw) * f64::from(target_h) / f64::from(target_w)).min(f64::from(sh));
+        (0.0, (f64::from(sh) - h) / 2.0, f64::from(sw), h)
+    } else {
+        let w = (f64::from(sh) * f64::from(target_w) / f64::from(target_h)).min(f64::from(sw));
+        ((f64::from(sw) - w) / 2.0, 0.0, w, f64::from(sh))
+    };
+    if exact_w <= f64::from(target_w) && exact_h <= f64::from(target_h) {
+        let crop_w = (exact_w.ceil() as u32).clamp(1, sw);
+        let crop_h = (exact_h.ceil() as u32).clamp(1, sh);
+        let x = (sw - crop_w) / 2;
+        let y = (sh - crop_h) / 2;
+        if (x, y, crop_w, crop_h) == (0, 0, sw, sh) {
+            return image.clone();
+        }
+        return image::imageops::crop_imm(image, x, y, crop_w, crop_h).to_image();
+    }
+    resize_region(
         image,
-        (f64::from(image.width()) * scale).round().max(1.0) as u32,
-        (f64::from(image.height()) * scale).round().max(1.0) as u32,
+        Some((left, top, exact_w, exact_h)),
+        target_w,
+        target_h,
     )
 }
+
+/// Decode a mini preview card bitmap (`object-fit: cover` at
+/// [`MINI_PREVIEW_WIDTH`] × [`MINI_PREVIEW_HEIGHT`]).
+///
+/// Uses `preview_path` directly when it already covers the 2× card box or no
+/// higher-resolution original exists, avoiding a full-resolution decode. When
+/// History's `contain`-fitted `preview.png` is smaller than the 2× card on
+/// either axis and `image_path` has more pixels, decodes `image_path` instead
+/// and cover-crops it down to at most 568 × 320.
+pub fn load_mini_preview_image(
+    preview_path: &Path,
+    image_path: Option<&Path>,
+) -> Result<RgbaImage, Error> {
+    let preview_dims = image::image_dimensions(preview_path).ok();
+    let preview_covers =
+        preview_dims.is_some_and(|(w, h)| w >= MINI_PREVIEW_WIDTH && h >= MINI_PREVIEW_HEIGHT);
+    let original = image_path.filter(|path| *path != preview_path);
+    let prefer_original = !preview_covers
+        && original.is_some_and(
+            |path| match (preview_dims, image::image_dimensions(path).ok()) {
+                (Some((pw, ph)), Some((ow, oh))) => ow > pw || oh > ph,
+                (None, Some(_)) => true,
+                _ => false,
+            },
+        );
+    let primary = if prefer_original {
+        original.unwrap_or(preview_path)
+    } else {
+        preview_path
+    };
+    let fallback = (primary != preview_path)
+        .then_some(preview_path)
+        .or_else(|| original.filter(|path| *path != primary));
+    let opened = image::open(primary)
+        .or_else(|error| match fallback {
+            Some(path) => image::open(path),
+            None => Err(error),
+        })
+        .map_err(|error| Error::Image(error.to_string()))?;
+    Ok(cover_thumbnail(
+        &opened.into_rgba8(),
+        MINI_PREVIEW_WIDTH,
+        MINI_PREVIEW_HEIGHT,
+    ))
+}
+
+/// A live image, such as an open editor's canvas, cover-cropped to the mini
+/// preview's 2× card size so tall and wide canvases stay sharp while editing.
+#[must_use]
+pub fn live_thumbnail(image: &RgbaImage) -> RgbaImage {
+    cover_thumbnail(image, MINI_PREVIEW_WIDTH, MINI_PREVIEW_HEIGHT)
+}
 pub fn encode_thumbnail_png(image: &RgbaImage) -> Result<Vec<u8>, Error> {
-    if image.width() > 568 || image.height() > 320 {
-        let scale = (568.0 / f64::from(image.width())).min(320.0 / f64::from(image.height()));
+    if image.width() > MINI_PREVIEW_WIDTH || image.height() > MINI_PREVIEW_HEIGHT {
+        let scale = (f64::from(MINI_PREVIEW_WIDTH) / f64::from(image.width()))
+            .min(f64::from(MINI_PREVIEW_HEIGHT) / f64::from(image.height()));
         let output = fast_thumbnail(
             image,
             (f64::from(image.width()) * scale).round().max(1.0) as u32,
@@ -841,5 +940,107 @@ mod tests {
         assert_eq!(png, encode_png(&image).unwrap());
         assert_eq!(thumbnail, encode_thumbnail_png(&image).unwrap());
         assert_ne!(png, thumbnail);
+    }
+
+    #[test]
+    fn cover_thumbnail_crops_tall_and_wide_images_without_upscaling() {
+        // Tall narrow capture (349 × 1520): center band is 349 × 197 native pixels.
+        let tall = RgbaImage::from_fn(349, 1520, |_x, y| {
+            if (661..858).contains(&y) {
+                image::Rgba([20, 200, 90, 255])
+            } else {
+                image::Rgba([220, 30, 30, 255])
+            }
+        });
+        let covered = cover_thumbnail(&tall, MINI_PREVIEW_WIDTH, MINI_PREVIEW_HEIGHT);
+        assert_eq!(covered.dimensions(), (349, 197));
+        assert_eq!(*covered.get_pixel(174, 98), image::Rgba([20, 200, 90, 255]));
+        assert_eq!(*covered.get_pixel(0, 0), image::Rgba([20, 200, 90, 255]));
+
+        // Large portrait (1200 × 2400): cover-crops center and downscales to 568 × 320.
+        let big_portrait = RgbaImage::from_fn(1200, 2400, |_x, y| {
+            if (860..1540).contains(&y) {
+                image::Rgba([40, 120, 240, 255])
+            } else {
+                image::Rgba([240, 200, 20, 255])
+            }
+        });
+        let covered = cover_thumbnail(&big_portrait, MINI_PREVIEW_WIDTH, MINI_PREVIEW_HEIGHT);
+        assert_eq!(
+            covered.dimensions(),
+            (MINI_PREVIEW_WIDTH, MINI_PREVIEW_HEIGHT)
+        );
+        assert_eq!(
+            *covered.get_pixel(284, 160),
+            image::Rgba([40, 120, 240, 255])
+        );
+
+        // Wide strip (2560 × 400): center 710 × 400 band downscales to 568 × 320.
+        let wide = RgbaImage::from_fn(2560, 400, |x, _y| {
+            if (925..1635).contains(&x) {
+                image::Rgba([10, 180, 180, 255])
+            } else {
+                image::Rgba([200, 40, 140, 255])
+            }
+        });
+        let covered = cover_thumbnail(&wide, MINI_PREVIEW_WIDTH, MINI_PREVIEW_HEIGHT);
+        assert_eq!(
+            covered.dimensions(),
+            (MINI_PREVIEW_WIDTH, MINI_PREVIEW_HEIGHT)
+        );
+        assert_eq!(
+            *covered.get_pixel(284, 160),
+            image::Rgba([10, 180, 180, 255])
+        );
+
+        // Small capture (200 × 100): crops to 178 × 100 without upscaling.
+        let small = RgbaImage::from_pixel(200, 100, image::Rgba([90, 90, 90, 255]));
+        let covered = cover_thumbnail(&small, MINI_PREVIEW_WIDTH, MINI_PREVIEW_HEIGHT);
+        assert_eq!(covered.dimensions(), (178, 100));
+
+        // Live editor thumbnail uses the same cover sizing.
+        assert_eq!(live_thumbnail(&tall).dimensions(), (349, 197));
+    }
+
+    #[test]
+    fn load_mini_preview_image_prefers_original_only_when_preview_underfills_card() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let preview_path = dir.path().join(HISTORY_PREVIEW_FILE);
+        let capture_path = dir.path().join(HISTORY_IMAGE_FILE);
+
+        // Tall capture: preview.png is 73 × 320, so loader reads capture.png (349 × 1520).
+        let tall = RgbaImage::from_pixel(349, 1520, image::Rgba([30, 140, 220, 255]));
+        let (full_png, preview_png) = encode_png_and_thumbnail(&tall).unwrap();
+        fs::write(&capture_path, &full_png).unwrap();
+        fs::write(&preview_path, &preview_png).unwrap();
+        let loaded = load_mini_preview_image(&preview_path, Some(&capture_path)).unwrap();
+        assert_eq!(loaded.dimensions(), (349, 197));
+
+        // Missing capture.png falls back cleanly to preview.png.
+        fs::remove_file(&capture_path).unwrap();
+        let fallback = load_mini_preview_image(&preview_path, Some(&capture_path)).unwrap();
+        assert_eq!(fallback.dimensions(), (73, 42));
+
+        // 16:9 preview.png already covers 568 × 320: loader uses preview.png directly
+        // without decoding capture.png (verified via distinct marker colors).
+        let preview_16_9 = RgbaImage::from_pixel(568, 320, image::Rgba([11, 22, 33, 255]));
+        let original_16_9 = RgbaImage::from_pixel(1920, 1080, image::Rgba([200, 100, 50, 255]));
+        fs::write(&preview_path, encode_png(&preview_16_9).unwrap()).unwrap();
+        fs::write(&capture_path, encode_png(&original_16_9).unwrap()).unwrap();
+        let fast_path = load_mini_preview_image(&preview_path, Some(&capture_path)).unwrap();
+        assert_eq!(fast_path.dimensions(), (568, 320));
+        assert_eq!(
+            *fast_path.get_pixel(284, 160),
+            image::Rgba([11, 22, 33, 255])
+        );
+
+        // Missing preview.png falls back to capture.png.
+        fs::remove_file(&preview_path).unwrap();
+        let from_capture = load_mini_preview_image(&preview_path, Some(&capture_path)).unwrap();
+        assert_eq!(from_capture.dimensions(), (568, 320));
+        assert_eq!(
+            *from_capture.get_pixel(284, 160),
+            image::Rgba([200, 100, 50, 255])
+        );
     }
 }

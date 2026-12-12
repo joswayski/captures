@@ -3514,7 +3514,7 @@ final class MiniPreviewController {
     private let stack: NativePreviewStack
     var restartArtifactIDs: [String] { stack.ids }
     private var tokens: Tokens
-    private let imageLoader: (String) throws -> NSImage
+    private let customImageLoader: ((String) throws -> NSImage)?
     private let screenProvider: () -> [NSScreen]
     private var panel: MiniPreviewPanel?
     private var resources: [String: MiniPreviewResource] = [:]
@@ -3698,9 +3698,9 @@ final class MiniPreviewController {
     init(tokens: Tokens, policy: NativePreviewPolicy = NativePreviewPolicy(),
          stack: NativePreviewStack = NativePreviewStack(),
          screenProvider: @escaping () -> [NSScreen] = { NSScreen.screens },
-         imageLoader: @escaping (String) throws -> NSImage = MiniPreviewController.loadImage) {
+         imageLoader: ((String) throws -> NSImage)? = nil) {
         self.tokens = tokens; self.policy = policy; self.stack = stack
-        self.screenProvider = screenProvider; self.imageLoader = imageLoader
+        self.screenProvider = screenProvider; self.customImageLoader = imageLoader
     }
 
     func beginCapture(settings: MiniPreviewSettings) -> UInt64? {
@@ -3770,7 +3770,15 @@ final class MiniPreviewController {
         preparedDrags[artifact.id] = nil
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             guard let self else { return }
-            let result = Result { try self.imageLoader(artifact.previewPath) }
+            let result = Result {
+                if let customImageLoader = self.customImageLoader {
+                    return try customImageLoader(artifact.previewPath)
+                }
+                return try MiniPreviewController.loadCardImage(
+                    previewPath: artifact.previewPath,
+                    imagePath: artifact.imagePath
+                )
+            }
             DispatchQueue.main.async { [weak self] in
                 guard let self, self.pendingDecodes[artifact.id] == decodeToken,
                       self.stack.ids.contains(artifact.id) else { completion(.cancelled); return }
@@ -4407,21 +4415,123 @@ final class MiniPreviewController {
             width: geometry.width, height: geometry.height)
     }
 
-    static func loadImage(path: String) throws -> NSImage {
+    /// Mini preview card bitmap target at 2× Retina (`284 × 160` logical pt).
+    static let cardThumbnailWidth = 568
+    static let cardThumbnailHeight = 320
+
+    /// Centered `object-fit: cover` crop for a mini preview card, downscaled to
+    /// at most `targetWidth × targetHeight` without upscaling so tall and wide
+    /// captures stay sharp instead of blowing up History's `contain` thumbnail.
+    static func coverThumbnail(_ image: CGImage,
+                               targetWidth: Int = cardThumbnailWidth,
+                               targetHeight: Int = cardThumbnailHeight) -> CGImage {
+        let targetW = max(1, targetWidth), targetH = max(1, targetHeight)
+        let sw = image.width, sh = image.height
+        guard sw > 0, sh > 0 else { return image }
+        let wratio = Double(targetW) / Double(sw)
+        let hratio = Double(targetH) / Double(sh)
+        let cropW: Int
+        let cropH: Int
+        if wratio > hratio {
+            cropW = sw
+            cropH = min(sh, max(1, Int(ceil(Double(sw) * Double(targetH) / Double(targetW)))))
+        } else {
+            cropW = min(sw, max(1, Int(ceil(Double(sh) * Double(targetW) / Double(targetH)))))
+            cropH = sh
+        }
+        let cropRect = CGRect(x: (sw - cropW) / 2, y: (sh - cropH) / 2,
+                              width: cropW, height: cropH)
+        let cropped = (cropW == sw && cropH == sh) ? image : (image.cropping(to: cropRect) ?? image)
+        if cropped.width <= targetW && cropped.height <= targetH {
+            return cropped
+        }
+        let srgb = CGColorSpace(name: CGColorSpace.sRGB)!
+        let renderSpace = (cropped.colorSpace?.model == .rgb ? cropped.colorSpace : nil) ?? srgb
+        let bitmapInfo = CGImageAlphaInfo.premultipliedLast.rawValue
+        let context = CGContext(data: nil, width: targetW, height: targetH, bitsPerComponent: 8,
+                                bytesPerRow: 0, space: renderSpace, bitmapInfo: bitmapInfo)
+            ?? CGContext(data: nil, width: targetW, height: targetH, bitsPerComponent: 8,
+                         bytesPerRow: 0, space: srgb, bitmapInfo: bitmapInfo)
+        guard let context else { return cropped }
+        context.interpolationQuality = .high
+        context.draw(cropped, in: CGRect(x: 0, y: 0, width: targetW, height: targetH))
+        return context.makeImage() ?? cropped
+    }
+
+    private static func pixelSize(of path: String) -> (width: Int, height: Int)? {
+        guard let source = CGImageSourceCreateWithURL(URL(fileURLWithPath: path) as CFURL, nil),
+              let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+              let width = props[kCGImagePropertyPixelWidth] as? Int,
+              let height = props[kCGImagePropertyPixelHeight] as? Int,
+              width > 0, height > 0 else { return nil }
+        if let orientation = props[kCGImagePropertyOrientation] as? Int, (5...8).contains(orientation) {
+            return (height, width)
+        }
+        return (width, height)
+    }
+
+    private static func decodeFullImage(path: String) throws -> CGImage {
         guard let source = CGImageSourceCreateWithURL(URL(fileURLWithPath: path) as CFURL, nil) else {
             throw AppBridgeError.invalidResponse
         }
-        let options: [CFString: Any] = [
-            kCGImageSourceCreateThumbnailFromImageAlways: true,
-            kCGImageSourceCreateThumbnailWithTransform: true,
-            kCGImageSourceThumbnailMaxPixelSize: 960,
-            kCGImageSourceShouldCacheImmediately: true,
-        ]
-        guard let image = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary)
-            ?? CGImageSourceCreateImageAtIndex(source, 0,
+        let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any]
+        let orientation = props?[kCGImagePropertyOrientation] as? Int ?? 1
+        let image: CGImage?
+        if orientation != 1 {
+            let maxDim = max(props?[kCGImagePropertyPixelWidth] as? Int ?? 0,
+                             props?[kCGImagePropertyPixelHeight] as? Int ?? 0)
+            let options: [CFString: Any] = [
+                kCGImageSourceCreateThumbnailFromImageAlways: true,
+                kCGImageSourceCreateThumbnailWithTransform: true,
+                kCGImageSourceThumbnailMaxPixelSize: max(maxDim, 1),
+                kCGImageSourceShouldCacheImmediately: true,
+            ]
+            image = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary)
+                ?? CGImageSourceCreateImageAtIndex(source, 0,
+                    [kCGImageSourceShouldCacheImmediately: true] as CFDictionary)
+        } else {
+            image = CGImageSourceCreateImageAtIndex(source, 0,
                 [kCGImageSourceShouldCacheImmediately: true] as CFDictionary)
-        else { throw AppBridgeError.invalidResponse }
-        return NSImage(cgImage: image, size: NSSize(width: image.width, height: image.height))
+        }
+        guard let image else { throw AppBridgeError.invalidResponse }
+        return image
+    }
+
+    static func loadImage(path: String) throws -> NSImage {
+        let covered = coverThumbnail(try decodeFullImage(path: path))
+        return NSImage(cgImage: covered, size: NSSize(width: covered.width, height: covered.height))
+    }
+
+    static func loadCardImage(previewPath: String, imagePath: String) throws -> NSImage {
+        let previewSize = pixelSize(of: previewPath)
+        let previewCovers = previewSize.map {
+            $0.width >= cardThumbnailWidth && $0.height >= cardThumbnailHeight
+        } ?? false
+        let originalPath = (imagePath != previewPath && !imagePath.isEmpty) ? imagePath : nil
+        let preferOriginal: Bool
+        if !previewCovers, let originalPath {
+            if let previewSize, let originalSize = pixelSize(of: originalPath) {
+                preferOriginal = originalSize.width > previewSize.width
+                    || originalSize.height > previewSize.height
+            } else {
+                preferOriginal = previewSize == nil && pixelSize(of: originalPath) != nil
+            }
+        } else {
+            preferOriginal = false
+        }
+        let primary = preferOriginal ? (originalPath ?? previewPath) : previewPath
+        let fallback: String? = (primary != previewPath)
+            ? previewPath
+            : (originalPath != primary ? originalPath : nil)
+        let decoded: CGImage
+        do {
+            decoded = try decodeFullImage(path: primary)
+        } catch {
+            guard let fallback else { throw error }
+            decoded = try decodeFullImage(path: fallback)
+        }
+        let covered = coverThumbnail(decoded)
+        return NSImage(cgImage: covered, size: NSSize(width: covered.width, height: covered.height))
     }
 }
 

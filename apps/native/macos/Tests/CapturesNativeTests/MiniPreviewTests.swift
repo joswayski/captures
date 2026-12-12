@@ -2749,6 +2749,53 @@ final class MiniPreviewTests: XCTestCase {
         }
     }
 
+    func testLoadCardImageUsesOriginalForTallAndWideCapturesWithoutUpscaling() throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("captures-mini-preview-cover-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        func writePNG(width: Int, height: Int, color: NSColor, to url: URL) throws {
+            let rep = try XCTUnwrap(NSBitmapImageRep(
+                bitmapDataPlanes: nil, pixelsWide: width, pixelsHigh: height,
+                bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+                colorSpaceName: .calibratedRGB, bytesPerRow: 0, bitsPerPixel: 0))
+            NSGraphicsContext.saveGraphicsState()
+            NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: rep)
+            color.setFill()
+            NSRect(x: 0, y: 0, width: width, height: height).fill()
+            NSGraphicsContext.restoreGraphicsState()
+            let data = try XCTUnwrap(rep.representation(using: .png, properties: [:]))
+            try data.write(to: url)
+        }
+
+        let previewURL = dir.appendingPathComponent("preview.png")
+        let captureURL = dir.appendingPathComponent("capture.png")
+
+        // Tall narrow capture (349 × 1520) whose History preview.png is 73 × 320:
+        // mini preview must decode capture.png and cover-crop to 349 × 197 without upscaling.
+        try writePNG(width: 73, height: 320, color: .red, to: previewURL)
+        try writePNG(width: 349, height: 1520, color: .green, to: captureURL)
+        let tall = try MiniPreviewController.loadCardImage(
+            previewPath: previewURL.path, imagePath: captureURL.path)
+        XCTAssertEqual(tall.size, NSSize(width: 349, height: 197))
+
+        // Wide strip (2560 × 400) whose History preview.png is 568 × 89:
+        // mini preview must cover-crop and downscale capture.png to 568 × 320.
+        try writePNG(width: 568, height: 89, color: .red, to: previewURL)
+        try writePNG(width: 2560, height: 400, color: .blue, to: captureURL)
+        let wide = try MiniPreviewController.loadCardImage(
+            previewPath: previewURL.path, imagePath: captureURL.path)
+        XCTAssertEqual(wide.size, NSSize(width: 568, height: 320))
+
+        // 16:9 preview.png already covers 568 × 320: skip decoding the larger capture.png.
+        try writePNG(width: 568, height: 320, color: .yellow, to: previewURL)
+        try writePNG(width: 1920, height: 1080, color: .purple, to: captureURL)
+        let fastPath = try MiniPreviewController.loadCardImage(
+            previewPath: previewURL.path, imagePath: captureURL.path)
+        XCTAssertEqual(fastPath.size, NSSize(width: 568, height: 320))
+    }
+
     private func hoverEvent(for panel: NSWindow) throws -> NSEvent {
         try XCTUnwrap(NSEvent.mouseEvent(with: .mouseMoved, location: .zero,
             modifierFlags: [], timestamp: 1, windowNumber: panel.windowNumber, context: nil,
