@@ -104,9 +104,9 @@ final class PreviewMotionTests: XCTestCase {
         XCTAssertEqual(view.renderedArtifactIDs, ["oldest", "middle", "newest"])
         XCTAssertEqual(view.exitingArtifactIDs, ["newest"])
         XCTAssertNil(view.card(for: "newest")?.hitTest(NSPoint(x: 20, y: 20)), "an exiting card ignores input")
-        // The model already holds the destination; the backwards-filled
-        // animation holds the displayed position until the streak deadline.
-        XCTAssertEqual(oldest.frame.minY, restY + slot)
+        // Until the streak deadline the card waits where it paints, and so
+        // does the frame that takes its hover and clicks.
+        XCTAssertEqual(oldest.frame.minY, restY)
         CATransaction.flush()
         RunLoop.current.run(until: Date().addingTimeInterval(0.1))
         XCTAssertEqual((layer.presentation() ?? layer).position.y, displayedY, accuracy: 0.1,

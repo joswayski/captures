@@ -1672,9 +1672,9 @@ final class MiniPreviewTests: XCTestCase {
             let firstMove = try XCTUnwrap(layer.animation(forKey: "preview-settle-position"))
             CATransaction.flush()
             RunLoop.current.run(until: Date().addingTimeInterval(0.05))
-            // A valid rendered zero while the model already targets one slot.
+            // The held card paints, and AppKit hit-tests it, in its own slot.
             XCTAssertEqual((layer.presentation() ?? layer).position.y, original, accuracy: 0.1)
-            XCTAssertEqual(abs(layer.position.y - original), 176, accuracy: 0.1)
+            XCTAssertEqual(layer.position.y, original, accuracy: 0.1)
             XCTAssertNotNil(view.playExit(for: "middle", kind: .dust))
             XCTAssertEqual(middle.frame.minY, middleOrigin, accuracy: 0.1,
                            "the exiting card must freeze its presentation too")
@@ -1689,6 +1689,40 @@ final class MiniPreviewTests: XCTestCase {
                            "a shorter second exit must not advance the first dust deadline")
             RunLoop.current.run(until: Date().addingTimeInterval(0.1))
             XCTAssertEqual((layer.presentation() ?? layer).position.y, original, accuracy: 0.1)
+        }
+    }
+
+    func testSettlingCardsTakeThePointerInTheSlotTheyPaint() throws {
+        _ = NSApplication.shared
+        let motionPreference = NativeMotion.motionPreference
+        NativeMotion.motionPreference = { false }
+        defer { NativeMotion.motionPreference = motionPreference }
+        for topAnchor in [false, true] {
+            let panel = fixturePanel(ids: ["top", "middle", "bottom"], images: [
+                "top": solidImage(.systemBlue), "middle": solidImage(.systemOrange),
+                "bottom": solidImage(.systemPurple)], topAnchor: topAnchor)
+            defer { panel.close() }
+            panel.orderFrontRegardless(); panel.display()
+            let view = panel.previewView
+            let top = try XCTUnwrap(view.card(for: "top"))
+            let middle = try XCTUnwrap(view.card(for: "middle"))
+            let topSlot = top.frame, middleSlot = middle.frame
+            // The card that hover and clicks reach at the middle of `slot`.
+            func card(at slot: NSRect) -> MiniPreviewCardView? {
+                let point = view.convert(NSPoint(x: slot.midX, y: slot.midY), from: top.superview)
+                var hit = view.hitTest(view.superview.map { view.convert(point, to: $0) } ?? point)
+                while let current = hit, !(current is MiniPreviewCardView) { hit = current.superview }
+                return hit as? MiniPreviewCardView
+            }
+            XCTAssertNotNil(view.playExit(for: "bottom", kind: .dust))
+            view.settleSurvivors(into: "bottom", after: 0.3)
+            // While the deleted card plays, the older cards wait in the slots they paint.
+            XCTAssertTrue(card(at: topSlot) === top, "top anchor \(topAnchor)")
+            XCTAssertTrue(card(at: middleSlot) === middle, "top anchor \(topAnchor)")
+            // Their frames follow the slide and land one slot toward the anchor.
+            try waitUntil { top.layer?.animation(forKey: "preview-settle-position") == nil }
+            XCTAssertEqual(top.frame.minY, middleSlot.minY, accuracy: 0.5, "top anchor \(topAnchor)")
+            XCTAssertTrue(card(at: middleSlot) === top, "top anchor \(topAnchor)")
         }
     }
 

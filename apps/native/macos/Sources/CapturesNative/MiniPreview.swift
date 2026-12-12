@@ -1389,6 +1389,36 @@ final class MiniPreviewCardView: NSView, NSDraggingSource {
         refreshChrome()
     }
 
+    /// The frame origin the running settle's `toValue` lands on, set with it.
+    fileprivate var settleLanding = NSPoint.zero
+
+    /// The frame origin the card rests at: where its settle lands, or where it is.
+    fileprivate var settledOrigin: NSPoint {
+        layer?.animation(forKey: "preview-settle-position") == nil ? frame.origin : settleLanding
+    }
+
+    /// AppKit hit-tests clicks and tracks hover against the frame, but the
+    /// settle slides only the layer: keep the frame where the slide draws the
+    /// card. Lands it and returns false once the slide has ended.
+    fileprivate func followSettle() -> Bool {
+        guard let layer, let move = layer.animation(forKey: "preview-settle-position") as? CABasicAnimation,
+              let from = (move.fromValue as? NSValue)?.pointValue,
+              let to = (move.toValue as? NSValue)?.pointValue else { return false }
+        let now = layer.convertTime(CACurrentMediaTime(), from: nil)
+        let progress = move.duration > 0 ? min(1, max(0, (now - move.beginTime) / move.duration)) : 1
+        let eased = progress < 1
+            ? CGFloat(NativeMotion.ease(move.timingFunction ?? CAMediaTimingFunction(name: .linear), progress)) : 1
+        // Measured from the landing, not the backing layer's position, which
+        // is not usable while the card reattaches to a rebuilt stack.
+        let origin = NSPoint(x: settleLanding.x + (from.x - to.x) * (1 - eased),
+                             y: settleLanding.y + (from.y - to.y) * (1 - eased))
+        CATransaction.begin(); CATransaction.setDisableActions(true)
+        if origin != frame.origin { setFrameOrigin(origin) }
+        if progress >= 1 { layer.removeAnimation(forKey: "preview-settle-position") }
+        CATransaction.commit()
+        return progress < 1
+    }
+
     /// Pointer hover (once unlocked) or key-window focus within keeps chrome up.
     fileprivate func refreshChrome() {
         guard !isExiting else { return }
@@ -2051,6 +2081,8 @@ final class MiniPreviewView: NSView {
     private(set) var dragOut: (id: String, pose: CapturesPreviewDragPose)?
     /// Cards sit off their rest slots (a reorder or a closing slot).
     private var transientLayout = false
+    /// Moves settling cards' frames with their slide (`followSettles`).
+    private var settleTimer: Timer?
     private var reorderTimer: Timer?
     /// A reorder settled with the card at a new position: commit it.
     var reorderCommitted: (String, Int) -> Void = { _, _ in }
@@ -2266,6 +2298,7 @@ final class MiniPreviewView: NSView {
     deinit {
         NotificationCenter.default.removeObserver(self)
         carryTimer?.invalidate()
+        settleTimer?.invalidate()
         stopReorder()
     }
 
@@ -2287,16 +2320,10 @@ final class MiniPreviewView: NSView {
             tooltipOwner = nil
             tooltipView.dismiss(duration: 0, timing: nil) { true }
         }
-        // A card can begin leaving at the first settle frame, when its model
-        // frame already holds the target but its presentation is still zero.
-        // Freeze the presentation before building the dust source or streak.
-        if let layer = card.layer, layer.animation(forKey: "preview-settle-position") != nil {
-            let from = (layer.presentation() ?? layer).position
-            let delta = NSPoint(x: from.x - layer.position.x, y: from.y - layer.position.y)
-            CATransaction.begin(); CATransaction.setDisableActions(true)
-            card.setFrameOrigin(NSPoint(x: card.frame.minX + delta.x, y: card.frame.minY + delta.y))
+        // A settling card leaves from where its slide has drawn it. Freeze
+        // it there before building the dust source or streak.
+        if let layer = card.layer, card.followSettle() {
             layer.removeAnimation(forKey: "preview-settle-position")
-            CATransaction.commit()
         }
         // Paint above the survivors that slide into the slot.
         // Clear all has no settlers; retain its presentation tree until frozen.
@@ -2359,7 +2386,7 @@ final class MiniPreviewView: NSView {
                   let layout = restLayouts[id], let layer = card.layer,
                   !card.isExiting || exits.contains(id) else { continue }
             let shift = CGFloat(layout.y - oldLayout.y)
-            let oldOrigin = card.frame.origin
+            let oldOrigin = card.settledOrigin
             let presentation = layer.presentation()?.position
             // CALayer's installed animations are read-only. Retarget a copy.
             let move = layer.animation(forKey: "preview-settle-position")?.copy() as? CABasicAnimation
@@ -2395,8 +2422,12 @@ final class MiniPreviewView: NSView {
                 }
                 move.toValue = NSValue(point: NSPoint(x: to.pointValue.x + origin.x - oldOrigin.x,
                     y: to.pointValue.y + origin.y - oldOrigin.y))
-                if move.duration > 0 { destination.add(move, forKey: "preview-settle-position") }
-                else { destination.removeAnimation(forKey: "preview-settle-position") }
+                if move.duration > 0 {
+                    card.settleLanding = origin
+                    destination.add(move, forKey: "preview-settle-position")
+                } else {
+                    destination.removeAnimation(forKey: "preview-settle-position")
+                }
             }
             card.isHoverLocked = { [weak self] in self?.hoverLock.locked == true }
             card.stackCount = { [weak self] in self?.artifactIDs.count ?? 1 }
@@ -2424,14 +2455,15 @@ final class MiniPreviewView: NSView {
             }
         }
         CATransaction.commit()
+        followSettles()
         if let window { installKeyViewLoop(in: window) }
     }
 
     /// Older cards slide one slot toward the stack anchor into `id`'s slot
     /// after `delay`: bottom-anchored stacks move them down, top-anchored up.
     /// Retarget from the current presentation, holding it until the latest
-    /// exit is ready. The model frame accumulates the destination for all holes.
-    /// Cards already leaving keep their place.
+    /// exit is ready. The landing accumulates the destination for all holes;
+    /// the frame follows the slide. Cards already leaving keep their place.
     func settleSurvivors(into id: String, after delay: Double) {
         guard let index = artifactIDs.firstIndex(of: id) else { return }
         let older = Array(artifactIDs[..<index])
@@ -2440,10 +2472,11 @@ final class MiniPreviewView: NSView {
         for id in older where !exitingArtifactIDs.contains(id) {
             guard let card = cards[id], let layer = card.layer else { continue }
             let from = (layer.presentation() ?? layer).position
+            let landing = card.settledOrigin
             let ready = layer.convertTime(CACurrentMediaTime(), from: nil) + max(0, delay)
             let start = max(ready, layer.animation(forKey: "preview-settle-position")?.beginTime ?? ready)
             CATransaction.begin(); CATransaction.setDisableActions(true)
-            card.setFrameOrigin(NSPoint(x: card.frame.minX, y: card.frame.minY + shift))
+            card.setFrameOrigin(NSPoint(x: landing.x, y: landing.y + shift))
             layer.removeAnimation(forKey: "preview-settle-position")
             if settle.duration > 0 {
                 let move = CABasicAnimation(keyPath: "position")
@@ -2452,10 +2485,28 @@ final class MiniPreviewView: NSView {
                 move.duration = settle.duration
                 move.timingFunction = settle.timing
                 move.beginTime = start
-                move.fillMode = .backwards
+                // `followSettle` lands the frame before it removes the slide.
+                move.fillMode = .both
+                move.isRemovedOnCompletion = false
+                card.settleLanding = card.frame.origin
                 layer.add(move, forKey: "preview-settle-position")
             }
             CATransaction.commit()
+        }
+        followSettles()
+    }
+
+    /// Keep sliding cards' frames on their drawn slots each display frame
+    /// (`MiniPreviewCardView.followSettle`) until every settle has landed.
+    private func followSettles() {
+        var sliding = false
+        for card in cards.values where card.followSettle() { sliding = true }
+        if !sliding {
+            settleTimer?.invalidate(); settleTimer = nil
+        } else if settleTimer == nil {
+            let timer = Timer(timeInterval: 1.0 / 60, repeats: true) { [weak self] _ in self?.followSettles() }
+            RunLoop.main.add(timer, forMode: .common)
+            settleTimer = timer
         }
     }
 
@@ -3007,7 +3058,7 @@ final class MiniPreviewView: NSView {
             guard let card = cards[id], let rest = restLayouts[id] else { continue }
             var y = CGFloat(rest.y) + (reorderOffsets[id] ?? 0)
             if let dragIndex, index < dragIndex { y += shift }
-            guard card.frame.minY != y else { continue }
+            guard card.settledOrigin.y != y else { continue }
             card.layer?.removeAnimation(forKey: "preview-settle-position")
             card.setFrameOrigin(NSPoint(x: card.frame.minX, y: y))
         }
