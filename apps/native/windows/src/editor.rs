@@ -5647,18 +5647,36 @@ impl Editor {
 
     /// The image scaled into its rect, as the compositor would show it.
     fn paint_image(&self, dc: &ID2D1DeviceContext, scale: f32, (x, y): (f32, f32)) -> Result<()> {
-        let (Some(pixels), Some(r)) = (&self.image, self.image_rect()) else {
+        let Some(r) = self.image_rect() else {
             return Ok(());
         };
+        let dest = rect(
+            (x * scale).round(),
+            (y * scale).round(),
+            (x * scale).round() + r.width as f32 * scale,
+            (y * scale).round() + r.height as f32 * scale,
+        );
         unsafe {
-            let bitmap = bitmap(dc, &pixels.bgra, (pixels.width, pixels.height))?;
+            let bitmap = match (&self.image, &self.presented) {
+                (Some(pixels), _) => bitmap(dc, &pixels.bgra, (pixels.width, pixels.height))?,
+                // A window keeps no copy (its taskbar thumbnail): the
+                // committed frame, first shrunk to the size it shows at.
+                (None, Some(p)) => {
+                    let (fw, fh) = p.frame.dimensions();
+                    let w = ((dest.right - dest.left).ceil() as u32).clamp(1, fw);
+                    let h = ((dest.bottom - dest.top).ceil() as u32).clamp(1, fh);
+                    let small;
+                    let frame = if (w, h) == (fw, fh) {
+                        &*p.frame
+                    } else {
+                        small = image::imageops::thumbnail(&*p.frame, w, h);
+                        &small
+                    };
+                    bitmap(dc, &convert(frame, (0, 0, w, h)), (w, h))?
+                }
+                (None, None) => return Ok(()),
+            };
             let target: &ID2D1RenderTarget = dc;
-            let dest = rect(
-                (x * scale).round(),
-                (y * scale).round(),
-                (x * scale).round() + r.width as f32 * scale,
-                (y * scale).round() + r.height as f32 * scale,
-            );
             target.DrawBitmap(
                 &bitmap,
                 Some(&dest),
@@ -6010,6 +6028,7 @@ impl Editor {
             return;
         }
         self.released = true;
+        crate::thumbnail::set_iconic(self.hwnd, true);
         for (i, slot) in self.surfaces.iter_mut().enumerate() {
             if slot.take().is_some() {
                 if let Some(visual) = &self.visuals[i] {
@@ -6029,6 +6048,7 @@ impl Editor {
     pub(crate) fn restore_surfaces(&mut self) {
         if self.released && !unsafe { IsIconic(self.hwnd) }.as_bool() {
             self.released = false;
+            crate::thumbnail::set_iconic(self.hwnd, false);
             self.relayout = true;
             self.present();
         }
@@ -6221,7 +6241,9 @@ impl Editor {
             WM_SIZE => {
                 if lp.0 & 0xffff != 0 && (lp.0 >> 16) & 0xffff != 0 {
                     // A restore redraws what minimizing released.
-                    self.released = false;
+                    if std::mem::take(&mut self.released) {
+                        crate::thumbnail::set_iconic(self.hwnd, false);
+                    }
                     self.relayout = true;
                     self.present();
                 }
@@ -6246,6 +6268,25 @@ impl Editor {
                 if unsafe { IsWindowVisible(self.hwnd) }.as_bool() {
                     self.restore_surfaces();
                 }
+            }
+            // Released: the taskbar's thumbnail and Peek, painted offscreen.
+            crate::thumbnail::WM_DWMSENDICONICTHUMBNAIL
+            | crate::thumbnail::WM_DWMSENDICONICLIVEPREVIEWBITMAP => {
+                let clear = self.t.color("surface-canvas");
+                let sent = crate::thumbnail::send(
+                    self.hwnd,
+                    msg,
+                    lp,
+                    &self.g,
+                    (self.w, self.h),
+                    self.scale,
+                    clear,
+                    |dc| self.paint(dc, self.scale),
+                );
+                if let Err(error) = sent {
+                    eprintln!("editor thumbnail: {error}");
+                }
+                return Some(LRESULT(0));
             }
             // Only the run loop clears `woken`.
             WM_APP_WAKE => {}

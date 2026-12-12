@@ -1790,6 +1790,7 @@ impl Recording {
             return;
         }
         self.released = true;
+        crate::thumbnail::set_iconic(self.hwnd, true);
         for layer in &mut self.layers {
             if layer.surface.take().is_some() {
                 let _ = unsafe { layer.visual.SetContent(None) };
@@ -1813,6 +1814,7 @@ impl Recording {
     pub(crate) fn restore_surfaces(&mut self) {
         if self.released && !unsafe { IsIconic(self.hwnd) }.as_bool() {
             self.released = false;
+            crate::thumbnail::set_iconic(self.hwnd, false);
             if let Err(error) = self.frame() {
                 eprintln!("recording frame: {error}");
             }
@@ -2080,6 +2082,28 @@ impl Recording {
                 if unsafe { IsWindowVisible(self.hwnd) }.as_bool() {
                     self.restore_surfaces();
                 }
+            }
+            // Released: the taskbar's thumbnail and Peek, painted offscreen.
+            crate::thumbnail::WM_DWMSENDICONICTHUMBNAIL
+            | crate::thumbnail::WM_DWMSENDICONICLIVEPREVIEWBITMAP => {
+                let sent = crate::thumbnail::send(
+                    self.hwnd,
+                    msg,
+                    lp,
+                    &self.g,
+                    (self.width, self.height),
+                    1.,
+                    self.t.color("surface-canvas"),
+                    |dc| self.paint(dc),
+                );
+                if let Err(error) = sent {
+                    eprintln!("recording thumbnail: {error}");
+                }
+                // Painting decoded the preview's bitmap again; let it go.
+                if self.released {
+                    self.preview.release_bitmap();
+                }
+                return Some(LRESULT(0));
             }
             WM_SETTINGCHANGE | WM_THEMECHANGED => {
                 let settings =

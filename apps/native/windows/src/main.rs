@@ -68,6 +68,8 @@ mod startup_notice;
 // The editing model builds everywhere so its tests run on any OS.
 mod textfield;
 #[cfg(windows)]
+mod thumbnail;
+#[cfg(windows)]
 mod tokens;
 #[cfg(windows)]
 mod tooltip;
