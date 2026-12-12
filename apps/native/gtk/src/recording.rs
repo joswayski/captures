@@ -31,7 +31,6 @@ use gtk::{gdk, gio, glib, graphene, gsk};
 use image::RgbaImage;
 
 use crate::editor::compare::Compare;
-use crate::editor::controls::Choice;
 use crate::switch::TokenSwitch;
 use crate::tokens::{self, LiveTokens, Tokens};
 use crate::wake::{Outbox, Wake};
@@ -469,6 +468,10 @@ struct State {
     pinch_viewport: Cell<Option<TimelineViewport>>,
     /// Preview-only playback speed (`0.05..=2.0`, default `1.0`).
     playback_rate: Cell<f64>,
+    /// A pointer holds the speed slider; playback restarts on release.
+    speed_dragging: Cell<bool>,
+    /// The rate changed during that drag while playing.
+    speed_restart_pending: Cell<bool>,
     /// Staged trim and playhead (source-relative ms) while the session is
     /// behind; applied after `LIVE_APPLY_DELAY_MS` of quiet.
     trim: Cell<(f64, f64)>,
@@ -544,7 +547,9 @@ struct Widgets {
     crop_handles: [(CropDragHandle, gtk::Scale); 8],
     play: gtk::Button,
     play_icon: Icon,
-    speed: Rc<Choice>,
+    speed: gtk::Scale,
+    speed_row: gtk::Box,
+    speed_value: gtk::Label,
     loop_button: gtk::Button,
     fit: gtk::Button,
     actual: gtk::Button,
@@ -597,6 +602,17 @@ const HANDLE_WIDTH: i32 = 8;
 const HANDLE_OVERHANG: i32 = 3;
 /// The focus target over each drawn 11 pt crop handle.
 const CROP_HANDLE_SIZE: i32 = 12;
+/// The playback speed slider's track width.
+const SPEED_SLIDER_WIDTH: i32 = 120;
+
+fn playback_speed_tooltip(rate: f64) -> String {
+    let mut tooltip = String::from("Preview playback speed ([ / ]) · preview only");
+    if rate + 1e-6 < captures_media::MIN_AUDIO_PLAYBACK_RATE {
+        tooltip.push_str(" · ");
+        tooltip.push_str(ui::PLAYBACK_SPEED_MUTED_NOTE);
+    }
+    tooltip
+}
 
 pub fn build(app: &gtk::Application, tokens: Rc<Tokens>, options: Options) -> RecordingEditor {
     let window = gtk::ApplicationWindow::builder()
@@ -659,28 +675,71 @@ pub fn build(app: &gtk::Application, tokens: Rc<Tokens>, options: Options) -> Re
     let heading = label("Preview", "recording-preview-heading");
     heading.set_hexpand(true);
     toolbar.append(&heading);
-    let speed = Choice::new(None, "Playback speed", false, {
+    // A percent slider (the layer quick bar's restyled `.range-slider`) with
+    // a fixed-width readout after it.
+    let speed_row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    speed_row.add_css_class("recording-speed");
+    speed_row.set_valign(gtk::Align::Center);
+    let speed = gtk::Scale::new(
+        gtk::Orientation::Horizontal,
+        Some(&gtk::Adjustment::new(
+            f64::from(ui::PLAYBACK_SPEED_DEFAULT_PERCENT),
+            f64::from(ui::PLAYBACK_SPEED_MIN_PERCENT),
+            f64::from(ui::PLAYBACK_SPEED_MAX_PERCENT),
+            f64::from(ui::PLAYBACK_SPEED_STEP_PERCENT),
+            25.,
+            0.,
+        )),
+    );
+    speed.add_css_class("range-slider");
+    speed.set_draw_value(false);
+    speed.set_digits(0);
+    speed.set_round_digits(0);
+    speed.set_valign(gtk::Align::Center);
+    speed.set_size_request(SPEED_SLIDER_WIDTH, -1);
+    let speed_text = ui::format_playback_speed(1.);
+    speed.update_property(&[
+        gtk::accessible::Property::Label("Playback speed"),
+        gtk::accessible::Property::ValueText(&speed_text),
+    ]);
+    speed.connect_value_changed({
         let state_cell = state_cell.clone();
-        move |value| {
-            if let Some(state) = state_cell.borrow().upgrade()
-                && let Ok(rate) = value.parse::<f64>()
-            {
-                state.set_playback_rate(rate);
+        move |scale| {
+            if let Some(state) = state_cell.borrow().upgrade() {
+                state.set_playback_rate(ui::playback_speed_rate(scale.value()));
             }
         }
     });
-    speed.set_described(
-        ui::playback_speed_choices()
-            .into_iter()
-            .map(|c| [c.value, c.label, c.description])
-            .collect(),
-    );
-    speed.set("1");
-    speed.set_tooltip("Preview playback speed ([ / ])");
-    speed.root.add_css_class("recording-speed");
-    speed.root.set_hexpand(false);
-    speed.root.set_valign(gtk::Align::Center);
-    toolbar.append(&speed.root);
+    // A pointer drag changes the rate live but restarts playback once, on
+    // release. Capture phase sees the release before the range's gestures.
+    let speed_events = gtk::EventControllerLegacy::new();
+    speed_events.set_propagation_phase(gtk::PropagationPhase::Capture);
+    speed_events.connect_event({
+        let state_cell = state_cell.clone();
+        move |_, event| {
+            if let Some(state) = state_cell.borrow().upgrade() {
+                match event.event_type() {
+                    gdk::EventType::ButtonPress | gdk::EventType::TouchBegin => {
+                        state.speed_dragging.set(true);
+                    }
+                    gdk::EventType::ButtonRelease
+                    | gdk::EventType::TouchEnd
+                    | gdk::EventType::TouchCancel
+                    | gdk::EventType::GrabBroken => state.finish_speed_drag(),
+                    _ => {}
+                }
+            }
+            glib::Propagation::Proceed
+        }
+    });
+    speed.add_controller(speed_events);
+    speed_row.append(&speed);
+    let speed_value = label(&speed_text, "recording-speed-value");
+    speed_value.set_xalign(1.);
+    speed_value.set_width_chars(4);
+    speed_row.append(&speed_value);
+    speed_row.set_tooltip_text(Some(&playback_speed_tooltip(1.)));
+    toolbar.append(&speed_row);
     let (loop_button, _, _) = icon_button("loop", "Loop preview", &["recording-loop"]);
     toolbar.append(&loop_button);
     let zoom = gtk::Box::new(gtk::Orientation::Horizontal, 0);
@@ -719,8 +778,10 @@ pub fn build(app: &gtk::Application, tokens: Rc<Tokens>, options: Options) -> Re
     play.add_css_class("recording-play");
     let play_icon = Icon::new("resume", 22).with_stroke(2.);
     play.set_child(Some(&play_icon));
-    play.set_halign(gtk::Align::Center);
-    play.set_valign(gtk::Align::Center);
+    // Bottom-left of the visible media (`get-child-position`), clear of
+    // what the user inspects; the viewport corner until a frame is drawn.
+    play.set_halign(gtk::Align::Start);
+    play.set_valign(gtk::Align::End);
     play.set_tooltip_text(Some("Play (Space)"));
     play.update_property(&[
         gtk::accessible::Property::Label("Play preview"),
@@ -1109,6 +1170,8 @@ pub fn build(app: &gtk::Application, tokens: Rc<Tokens>, options: Options) -> Re
         pan_drag: Cell::default(),
         pinch_viewport: Cell::default(),
         playback_rate: Cell::new(1.0),
+        speed_dragging: Cell::default(),
+        speed_restart_pending: Cell::default(),
         trim: Cell::new((0., 1.)),
         playhead: Cell::new(0),
         sought: Cell::default(),
@@ -1157,6 +1220,8 @@ pub fn build(app: &gtk::Application, tokens: Rc<Tokens>, options: Options) -> Re
             play,
             play_icon,
             speed,
+            speed_row,
+            speed_value,
             loop_button,
             fit,
             actual,
@@ -1415,16 +1480,28 @@ impl State {
             }
             let (x, y, width, height) = state.image_bounds.get();
             if child == state.w.play.upcast_ref::<gtk::Widget>() {
-                // Shipping keeps Play clear of the centered compare handle.
-                if !state.compare.handle.is_visible() {
+                // Bottom-left of the visible media, out of the way of what
+                // the user scrubs to inspect.
+                let preview = &state.w.preview;
+                let (pw, ph) = (preview.width() as f32, preview.height() as f32);
+                let (left, right) = (x.max(0.), (x + width).min(pw));
+                let (top, bottom) = (y.max(0.), (y + height).min(ph));
+                if right <= left || bottom <= top {
                     return None;
                 }
+                let tokens = state.tokens.get();
+                let inset = tokens.number("s-4");
+                // Above the comparison's Before label and range strip.
+                let lift = if state.compare.handle.is_visible() {
+                    tokens.number("s-5") + 40.
+                } else {
+                    inset
+                };
                 let (_, natural) = child.preferred_size();
                 let (w, h) = (natural.width(), natural.height());
-                let bottom = y + height - state.tokens.get().number("s-5") - 40.;
                 return Some(gdk::Rectangle::new(
-                    (x + width / 2.) as i32 - w / 2,
-                    bottom as i32 - h,
+                    (left + inset) as i32,
+                    (bottom - lift) as i32 - h,
                     w,
                     h,
                 ));
@@ -2510,34 +2587,44 @@ impl State {
     }
 
     fn set_playback_rate(self: &Rc<Self>, rate: f64) {
-        let clamped = rate.clamp(
-            captures_media::MIN_PLAYBACK_RATE,
-            captures_media::MAX_PLAYBACK_RATE,
-        );
-        let formatted = format!("{clamped:.2}");
-        let value = formatted.trim_end_matches('0').trim_end_matches('.');
-        self.playback_rate.set(clamped);
-        self.w.speed.set(value);
-        let non_unit = (clamped - 1.0).abs() > 1e-6;
-        set_class(&self.w.speed.root, "active", non_unit);
-        let muted = clamped + 1e-6 < captures_media::MIN_AUDIO_PLAYBACK_RATE;
-        self.w.speed.set_tooltip(&if muted {
-            format!(
-                "Preview playback speed: {} ({}) · [ / ]",
-                ui::format_playback_speed(clamped),
-                ui::PLAYBACK_SPEED_MUTED_NOTE
-            )
-        } else {
-            format!(
-                "Preview playback speed: {} · [ / ]",
-                ui::format_playback_speed(clamped)
-            )
-        });
-        if self.playing.borrow().is_some() {
-            let resume_at = self.playhead.get();
-            self.stop_playback();
-            self.start_playback_from(resume_at);
+        let rate = ui::playback_speed_rate(rate * 100.);
+        let changed = (self.playback_rate.get() - rate).abs() > 1e-9;
+        self.playback_rate.set(rate);
+        let percent = f64::from(ui::playback_speed_percent(rate));
+        if (self.w.speed.value() - percent).abs() > 1e-9 {
+            // Snaps a dragged position; re-enters here unchanged.
+            self.w.speed.set_value(percent);
         }
+        let text = ui::format_playback_speed(rate);
+        self.w.speed_value.set_label(&text);
+        self.w
+            .speed
+            .update_property(&[gtk::accessible::Property::ValueText(&text)]);
+        self.w
+            .speed_row
+            .set_tooltip_text(Some(&playback_speed_tooltip(rate)));
+        if !changed || self.playing.borrow().is_none() {
+            return;
+        }
+        if self.speed_dragging.get() {
+            self.speed_restart_pending.set(true);
+        } else {
+            self.restart_playback();
+        }
+    }
+
+    /// The pointer left the speed slider: apply a rate dragged while playing.
+    fn finish_speed_drag(self: &Rc<Self>) {
+        self.speed_dragging.set(false);
+        if self.speed_restart_pending.replace(false) && self.playing.borrow().is_some() {
+            self.restart_playback();
+        }
+    }
+
+    fn restart_playback(self: &Rc<Self>) {
+        let resume_at = self.playhead.get();
+        self.stop_playback();
+        self.start_playback_from(resume_at);
     }
 
     fn set_playing_ui(self: &Rc<Self>, playing: bool) {
@@ -3287,7 +3374,11 @@ impl State {
         snapshot.append_texture(&texture, &bounds);
         snapshot.pop();
         snapshot.append_border(&rounded, &[1.; 4], &[t.rgba("border"); 4]);
-        self.image_bounds.set((bounds.x(), bounds.y(), dw, dh));
+        let drawn = (bounds.x(), bounds.y(), dw, dh);
+        if self.image_bounds.replace(drawn) != drawn {
+            // Play follows the media's corner.
+            self.w.viewport.queue_allocate();
+        }
         if let Some((crop, _)) = crop_view {
             self.draw_crop(snapshot, &bounds, scale, crop);
         } else if comparing {

@@ -1368,11 +1368,16 @@ final class RecordingEditorTests: XCTestCase {
                 .first { $0.title == "Compare" })
             XCTAssertLessThanOrEqual(frame(sound).maxX + gap, frame(loop).minX,
                                      "the speaker must not overlap Loop at width \(size.width)")
+            let speed = try XCTUnwrap(descendants(in: controller.root).compactMap { $0 as? TokenSlider }
+                .first { $0.accessibilityLabel() == "Playback speed" })
+            XCTAssertLessThanOrEqual(frame(speed).maxX + gap, frame(sound).minX,
+                                     "the speed slider and its percent must not overlap the speaker")
             XCTAssertLessThanOrEqual(frame(loop).maxX + gap, frame(fit).minX,
                                      "Loop must not overlap Fit at width \(size.width)")
             XCTAssertTrue(frame(viewport).insetBy(dx: -1, dy: -1).contains(frame(play)),
                           "Play overlays the preview media at width \(size.width)")
-            XCTAssertEqual(frame(play).midX, frame(viewport).midX, accuracy: 1)
+            XCTAssertLessThan(frame(play).maxX, frame(viewport).midX,
+                              "Play sits in the media's corner, clear of the middle")
         }
     }
 
@@ -5067,9 +5072,11 @@ final class RecordingEditorTests: XCTestCase {
     func testTimelineZoomFrameStepAndPlaybackSpeed() throws {
         _ = NSApplication.shared
         let speeds = RecordingEditorCopy.playbackSpeeds
-        XCTAssertEqual(speeds.speeds.first, 0.05)
-        XCTAssertEqual(speeds.speeds.last, 2.0)
-        XCTAssertEqual(speeds.speeds[speeds.defaultIndex], 1.0)
+        XCTAssertEqual(speeds.minPercent, 5)
+        XCTAssertEqual(speeds.maxPercent, 200)
+        XCTAssertEqual(speeds.defaultPercent, 100)
+        XCTAssertEqual(speeds.snapped(37), 35)
+        XCTAssertEqual(speeds.label(250), "200%")
         XCTAssertEqual(RecordingEditorCopy.preciseTime(90_234), "1:30.234")
         XCTAssertEqual(NativeRecordingTimeline.frameStepMilliseconds(sourceFramesPerSecond: 60), 16)
         XCTAssertEqual(NativeRecordingTimeline.frameStepMilliseconds(sourceFramesPerSecond: nil), 33)
@@ -5105,7 +5112,8 @@ final class RecordingEditorTests: XCTestCase {
             .first { $0.accessibilityLabel() == "Reset timeline zoom" })
         let stepForward = try XCTUnwrap(descendants(in: controller.root).compactMap { $0 as? CaptureButton }
             .first { $0.accessibilityLabel() == "Step forward one frame" })
-        let speedMenu = try popup("Playback speed", in: controller.root)
+        let speedSlider = try XCTUnwrap(descendants(in: controller.root).compactMap { $0 as? TokenSlider }
+            .first { $0.accessibilityLabel() == "Playback speed" })
 
         zoomIn.performClick(nil)
         XCTAssertTrue(timeline.viewport.isZoomed)
@@ -5119,9 +5127,11 @@ final class RecordingEditorTests: XCTestCase {
         stepForward.performClick(nil)
         XCTAssertEqual((worker.requests.last?["position_ms"] as? NSNumber)?.uint64Value, 1_016)
 
-        // Choose 0.05× speed; preview-only, never marks editor dirty.
-        speedMenu.selectItem(at: 0)
-        _ = speedMenu.sendAction(speedMenu.action, to: speedMenu.target)
+        // Slide to 5%; preview-only, never marks editor dirty.
+        speedSlider.doubleValue = 3
+        _ = speedSlider.sendAction(speedSlider.action, to: speedSlider.target)
+        XCTAssertEqual(speedSlider.doubleValue, 5)
+        XCTAssertEqual(speedSlider.accessibilityValueDescription(), "5%")
         XCTAssertFalse(controller.dirty)
         let play = try button("Play", in: controller.root)
         play.performClick(nil)
@@ -5136,6 +5146,7 @@ final class RecordingEditorTests: XCTestCase {
         controller.window.sendEvent(keyEvent)
         worker.completePlayback(.success(.cancelled))
         XCTAssertEqual(worker.playbackRates.last ?? 0, 0.1, accuracy: 0.0001)
+        XCTAssertEqual(speedSlider.doubleValue, 10)
         play.performClick(nil)
         worker.completePlayback(.success(.cancelled))
 

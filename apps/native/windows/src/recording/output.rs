@@ -181,8 +181,7 @@ impl Target {
     pub fn is_select(self) -> bool {
         matches!(
             self,
-            Self::PlaybackSpeed
-                | Self::Format
+            Self::Format
                 | Self::Resolution
                 | Self::Fps
                 | Self::GifWidth
@@ -386,9 +385,6 @@ impl Recording {
     }
 
     pub fn output_choices(&self, target: Target) -> Vec<ui::Choice> {
-        if target == Target::PlaybackSpeed {
-            return ui::playback_speed_choices();
-        }
         let Some(p) = &self.presented else {
             return vec![];
         };
@@ -426,9 +422,6 @@ impl Recording {
     }
 
     pub fn output_selected(&self, target: Target) -> usize {
-        if target == Target::PlaybackSpeed {
-            return ui::playback_speed_index(self.preview.playback_rate);
-        }
         let v = &self.output.values;
         match target {
             Target::Format => [VideoFormat::Mp4, VideoFormat::Gif, VideoFormat::WebM]
@@ -455,11 +448,6 @@ impl Recording {
 
     pub fn choose_output(&mut self, target: Target, index: usize) {
         if !self.enabled(target) || index >= self.output_choices(target).len() {
-            return;
-        }
-        if target == Target::PlaybackSpeed {
-            self.set_playback_rate(ui::PLAYBACK_SPEEDS[index]);
-            self.close_output_menu();
             return;
         }
         let non_mp4 = self.output.values.format != VideoFormat::Mp4;
@@ -738,6 +726,25 @@ impl Recording {
         let Some(t) = self.focus.filter(|&t| self.enabled(t)) else {
             return false;
         };
+        if t == Target::PlaybackSpeed {
+            let steps = match key {
+                VK_LEFT | VK_DOWN | VK_OEM_4 => -1,
+                VK_RIGHT | VK_UP | VK_OEM_6 => 1,
+                VK_NEXT => -5,
+                VK_PRIOR => 5,
+                VK_HOME => {
+                    self.set_playback_speed_percent(ui::PLAYBACK_SPEED_MIN_PERCENT.into());
+                    return true;
+                }
+                VK_END => {
+                    self.set_playback_speed_percent(ui::PLAYBACK_SPEED_MAX_PERCENT.into());
+                    return true;
+                }
+                _ => return false,
+            };
+            self.step_playback_speed_by(steps);
+            return true;
+        }
         if t.is_volume() {
             let (v, _, _) = self.volume_range(t).expect("volume");
             let next = match key {
@@ -844,11 +851,17 @@ impl Recording {
         }
         if let Some(t) = self.output.slider {
             if matches!(msg, WM_MOUSEMOVE | WM_LBUTTONDOWN | WM_LBUTTONDBLCLK) {
-                let r = self.volume_track(t);
-                self.set_volume(t, range::value_at(((x - r.x) / r.w).into(), 0., 200., 1.));
+                if t == Target::PlaybackSpeed {
+                    self.set_playback_speed_percent(self.playback_speed_at(x));
+                } else {
+                    let r = self.volume_track(t);
+                    self.set_volume(t, range::value_at(((x - r.x) / r.w).into(), 0., 200., 1.));
+                }
             }
             if msg == WM_LBUTTONUP {
                 self.output.slider = None;
+                self.dirty[slot(t)] = true;
+                self.apply_playback_rate();
                 unsafe {
                     let _ = ReleaseCapture();
                 }
@@ -877,7 +890,7 @@ impl Recording {
         let Some(t) = self.hit(x, y).filter(|&t| self.enabled(t)) else {
             return false;
         };
-        if !t.is_volume() && !t.is_number() {
+        if !t.is_volume() && !t.is_number() && t != Target::PlaybackSpeed {
             return false;
         }
         self.set_focus(Some(t), false);
@@ -886,7 +899,19 @@ impl Recording {
             SetCapture(self.hwnd);
         }
         let r = self.target_rect(t);
-        if t.is_volume() {
+        if t == Target::PlaybackSpeed {
+            // The percent label beside the track only focuses the slider.
+            let track = self.playback_speed_track();
+            if x <= track.x + track.w + 7. {
+                self.output.slider = Some(t);
+                self.dirty[slot(t)] = true;
+                self.set_playback_speed_percent(self.playback_speed_at(x));
+            } else {
+                unsafe {
+                    let _ = ReleaseCapture();
+                }
+            }
+        } else if t.is_volume() {
             self.output.slider = Some(t);
             let track = self.volume_track(t);
             self.set_volume(

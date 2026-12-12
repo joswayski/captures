@@ -1265,11 +1265,22 @@ enum RecordingEditorCopy {
         let deltaSmaller: Bool
     }
 
+    /// Preview playback speed slider, in percent of real time.
     struct PlaybackSpeeds: Equatable {
-        let speeds: [Double]
-        let defaultIndex: Int
+        let minPercent: Double
+        let maxPercent: Double
+        let stepPercent: Double
+        let defaultPercent: Double
         let mutedNote: String
-        let choices: [Choice]
+
+        /// Any slider position snapped to a step within the range.
+        func snapped(_ percent: Double) -> Double {
+            guard percent.isFinite else { return defaultPercent }
+            return min(maxPercent, max(minPercent, (percent / stepPercent).rounded() * stepPercent))
+        }
+
+        /// Matches `recording_editor_ui::format_playback_speed` (`25%`).
+        func label(_ percent: Double) -> String { "\(Int(snapped(percent)))%" }
     }
 
     struct TimelineTick: Equatable {
@@ -1285,28 +1296,15 @@ enum RecordingEditorCopy {
     }
 
     static let playbackSpeeds: PlaybackSpeeds = {
-        let fallbackSpeeds = [0.05, 0.1, 0.15, 0.2, 0.25, 0.35, 0.5, 0.75, 1.0, 1.25, 1.5, 2.0]
-        let fallbackChoices = fallbackSpeeds.map { rate -> Choice in
-            let label = rate == 1.0 ? "1×" : "\(rate)×"
-            let description = rate < 0.5 ? "Muted" : (rate == 1.0 ? "Normal" : "")
-            return Choice(value: "\(rate)", label: label, description: description)
+        let value = request(["operation": "playback_speeds"])
+        func number(_ key: String, _ fallback: Double) -> Double {
+            (value?[key] as? NSNumber)?.doubleValue ?? fallback
         }
-        guard let value = request(["operation": "playback_speeds"]) else {
-            return PlaybackSpeeds(speeds: fallbackSpeeds, defaultIndex: 8,
-                                  mutedNote: "Audio muted below 0.5×", choices: fallbackChoices)
-        }
-        let speeds = (value["speeds"] as? [NSNumber])?.map { $0.doubleValue } ?? fallbackSpeeds
-        let defaultIndex = (value["default_index"] as? NSNumber)?.intValue ?? 8
-        let mutedNote = value["muted_note"] as? String ?? "Audio muted below 0.5×"
-        let choices = (value["choices"] as? [[String: Any]])?.map {
-            Choice(value: $0["value"] as? String ?? "",
-                   label: $0["label"] as? String ?? "",
-                   description: $0["description"] as? String ?? "")
-        } ?? fallbackChoices
-        return PlaybackSpeeds(speeds: speeds.isEmpty ? fallbackSpeeds : speeds,
-                              defaultIndex: max(0, min(defaultIndex, max(0, speeds.count - 1))),
-                              mutedNote: mutedNote,
-                              choices: choices.isEmpty ? fallbackChoices : choices)
+        return PlaybackSpeeds(minPercent: number("min_percent", 5),
+                              maxPercent: number("max_percent", 200),
+                              stepPercent: max(1, number("step_percent", 5)),
+                              defaultPercent: number("default_percent", 100),
+                              mutedNote: value?["muted_note"] as? String ?? "Muted below 50%")
     }()
 
     static func preciseTime(_ milliseconds: UInt64) -> String {

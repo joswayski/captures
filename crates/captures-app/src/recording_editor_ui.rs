@@ -20,13 +20,14 @@ pub const ESTIMATE_HELP: &str = "Estimated saved file size for the current edits
 pub const DELTA_HELP: &str = "Change versus the original recording file";
 pub const GIF_FRAME_RATES: [u16; 7] = [8, 10, 12, 15, 20, 24, 30];
 pub const GIF_MAXIMUM_WIDTHS: [u32; 5] = [320, 480, 640, 800, 1200];
-/// Preview playback speeds, from 0.05× frame-inspection slow motion to 2×.
-/// Preview-only; exported recordings keep their original timing.
-pub const PLAYBACK_SPEEDS: [f64; 12] = [
-    0.05, 0.1, 0.15, 0.2, 0.25, 0.35, 0.5, 0.75, 1.0, 1.25, 1.5, 2.0,
-];
-pub const DEFAULT_PLAYBACK_SPEED_INDEX: usize = 8;
-pub const PLAYBACK_SPEED_MUTED_NOTE: &str = "Muted below 0.5×";
+/// Preview playback speed slider, in percent of real time: 5% frame-inspection
+/// slow motion to 200%, in 5% steps. Preview-only; exported recordings keep
+/// their original timing.
+pub const PLAYBACK_SPEED_MIN_PERCENT: u32 = 5;
+pub const PLAYBACK_SPEED_MAX_PERCENT: u32 = 200;
+pub const PLAYBACK_SPEED_STEP_PERCENT: u32 = 5;
+pub const PLAYBACK_SPEED_DEFAULT_PERCENT: u32 = 100;
+pub const PLAYBACK_SPEED_MUTED_NOTE: &str = "Muted below 50%";
 /// Shipping `.timeline-track` height and handle/label geometry, in points.
 pub const TIMELINE_TRACK_HEIGHT: f32 = 76.;
 /// Time ruler strip directly above the timeline track, in points.
@@ -521,64 +522,33 @@ fn quality_value(quality: QualityPreset) -> &'static str {
     }
 }
 
-/// Compact numeric label for a preview playback rate (`0.05×`, `0.25×`, `1×`, `1.5×`).
-pub fn format_playback_speed(rate: f64) -> String {
-    let clamped = if rate.is_finite() {
-        rate.clamp(
-            captures_media::MIN_PLAYBACK_RATE,
-            captures_media::MAX_PLAYBACK_RATE,
-        )
-    } else {
-        1.0
-    };
-    let formatted = format!("{clamped:.2}");
-    let trimmed = formatted.trim_end_matches('0').trim_end_matches('.');
-    format!("{trimmed}×")
-}
-
-/// Nearest preset index in [`PLAYBACK_SPEEDS`] for `rate`.
-pub fn playback_speed_index(rate: f64) -> usize {
+/// Slider percent for a preview playback rate (`0.25` → `25`), snapped to
+/// [`PLAYBACK_SPEED_STEP_PERCENT`] within the slider's range.
+pub fn playback_speed_percent(rate: f64) -> u32 {
     if !rate.is_finite() {
-        return DEFAULT_PLAYBACK_SPEED_INDEX;
+        return PLAYBACK_SPEED_DEFAULT_PERCENT;
     }
-    PLAYBACK_SPEEDS
-        .iter()
-        .enumerate()
-        .min_by(|(_, a), (_, b)| (*a - rate).abs().total_cmp(&(*b - rate).abs()))
-        .map_or(DEFAULT_PLAYBACK_SPEED_INDEX, |(index, _)| index)
+    let step = f64::from(PLAYBACK_SPEED_STEP_PERCENT);
+    let snapped = ((rate * 100.) / step).round() * step;
+    (snapped as u32).clamp(PLAYBACK_SPEED_MIN_PERCENT, PLAYBACK_SPEED_MAX_PERCENT)
 }
 
-/// Step to a slower (`delta < 0`) or faster (`delta > 0`) preset playback speed.
+/// Playback rate for a slider position in percent (any value; it snaps).
+pub fn playback_speed_rate(percent: f64) -> f64 {
+    f64::from(playback_speed_percent(percent / 100.)) / 100.
+}
+
+/// Percent label for a preview playback rate (`5%`, `25%`, `100%`, `150%`).
+pub fn format_playback_speed(rate: f64) -> String {
+    format!("{}%", playback_speed_percent(rate))
+}
+
+/// Step the playback rate slower (`delta < 0`) or faster (`delta > 0`) by
+/// `delta` slider steps.
 pub fn step_playback_speed(current_rate: f64, delta: i32) -> f64 {
-    let index = playback_speed_index(current_rate) as isize;
-    let next = (index + delta as isize).clamp(0, (PLAYBACK_SPEEDS.len() - 1) as isize) as usize;
-    PLAYBACK_SPEEDS[next]
-}
-
-/// Dropdown choices for the preview playback-speed picker.
-pub fn playback_speed_choices() -> Vec<Choice> {
-    PLAYBACK_SPEEDS
-        .iter()
-        .map(|&rate| {
-            let formatted = format!("{rate:.2}");
-            let value = formatted
-                .trim_end_matches('0')
-                .trim_end_matches('.')
-                .to_owned();
-            let description = if rate + 1e-6 < captures_media::MIN_AUDIO_PLAYBACK_RATE {
-                "Muted".to_owned()
-            } else if (rate - 1.0).abs() < 1e-6 {
-                "Normal".to_owned()
-            } else {
-                String::new()
-            };
-            Choice {
-                value,
-                label: format_playback_speed(rate),
-                description,
-            }
-        })
-        .collect()
+    let percent = i64::from(playback_speed_percent(current_rate))
+        + i64::from(delta) * i64::from(PLAYBACK_SPEED_STEP_PERCENT);
+    playback_speed_rate(percent as f64)
 }
 
 /// Every menu the hosts build, with shipping labels and descriptions.
@@ -910,26 +880,29 @@ mod tests {
     }
 
     #[test]
-    fn playback_speeds_cover_0_05x_to_2x_with_clean_labels_and_stepping() {
-        assert_eq!(PLAYBACK_SPEEDS[0], 0.05);
-        assert_eq!(PLAYBACK_SPEEDS[DEFAULT_PLAYBACK_SPEED_INDEX], 1.0);
-        assert_eq!(*PLAYBACK_SPEEDS.last().unwrap(), 2.0);
-        assert_eq!(format_playback_speed(0.05), "0.05×");
-        assert_eq!(format_playback_speed(0.1), "0.1×");
-        assert_eq!(format_playback_speed(0.25), "0.25×");
-        assert_eq!(format_playback_speed(1.0), "1×");
-        assert_eq!(format_playback_speed(1.5), "1.5×");
-        assert_eq!(format_playback_speed(2.0), "2×");
-        assert_eq!(step_playback_speed(1.0, -1), 0.75);
-        assert_eq!(step_playback_speed(1.0, 1), 1.25);
+    fn playback_speed_slider_runs_5_to_200_percent_in_5_percent_steps() {
+        assert_eq!(playback_speed_rate(5.), 0.05);
+        assert_eq!(playback_speed_rate(0.), 0.05);
+        assert_eq!(playback_speed_rate(250.), 2.0);
+        assert_eq!(playback_speed_rate(37.), 0.35);
+        assert_eq!(playback_speed_rate(38.), 0.4);
+        assert_eq!(format_playback_speed(0.05), "5%");
+        assert_eq!(format_playback_speed(0.25), "25%");
+        assert_eq!(format_playback_speed(1.0), "100%");
+        assert_eq!(format_playback_speed(1.5), "150%");
+        assert_eq!(format_playback_speed(f64::NAN), "100%");
+        assert_eq!(step_playback_speed(1.0, -1), 0.95);
+        assert_eq!(step_playback_speed(1.0, 2), 1.1);
         assert_eq!(step_playback_speed(0.05, -1), 0.05);
         assert_eq!(step_playback_speed(2.0, 1), 2.0);
-
-        let choices = playback_speed_choices();
-        assert_eq!(choices.len(), PLAYBACK_SPEEDS.len());
-        assert_eq!(choices[0].label, "0.05×");
-        assert_eq!(choices[0].description, "Muted");
-        assert_eq!(choices[DEFAULT_PLAYBACK_SPEED_INDEX].description, "Normal");
-        assert!(choices[6].description.is_empty()); // 0.5× keeps audio
+        // Every slider rate is one the player accepts.
+        assert_eq!(
+            playback_speed_rate(f64::from(PLAYBACK_SPEED_MIN_PERCENT)),
+            captures_media::MIN_PLAYBACK_RATE
+        );
+        assert_eq!(
+            playback_speed_rate(f64::from(PLAYBACK_SPEED_MAX_PERCENT)),
+            captures_media::MAX_PLAYBACK_RATE
+        );
     }
 }
