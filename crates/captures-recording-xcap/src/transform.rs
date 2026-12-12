@@ -92,14 +92,22 @@ impl FrameTransform {
         rgb
     }
 
+    /// The selected area of `frame` as packed RGB at the output size. A
+    /// frame of exactly the selection's size is that area already, cropped
+    /// by its source (a portal Region, see `PortalVideoSource::crop_to`).
     pub fn rgb_into(&mut self, frame: &RgbaImage, rgb: &mut Vec<u8>) {
         let width = self.output_width as usize;
         // Every byte is overwritten below, so a reused buffer is not
         // cleared (zero-filling 25 MB per 4K frame cost about 4 ms).
         rgb.resize(width * self.output_height as usize * 3, 0);
+        let (x, y) = if frame.dimensions() == (self.source.width, self.source.height) {
+            (0, 0)
+        } else {
+            (self.source.x, self.source.y)
+        };
         if self.source.width == self.output_width && self.source.height == self.output_height {
             let stride = frame.width() as usize * 4;
-            let start = self.source.y as usize * stride + self.source.x as usize * 4;
+            let start = y as usize * stride + x as usize * 4;
             if let Some(raw) = frame.as_raw().get(start..) {
                 copy_rgb(raw, stride, width, rgb);
             }
@@ -120,13 +128,7 @@ impl FrameTransform {
         // A cropped view clamps the filter at the crop edge; a crop option
         // would blend in pixels from outside the recorded area.
         let (Ok(source), Ok(mut output)) = (
-            CroppedImage::new(
-                &frame,
-                self.source.x,
-                self.source.y,
-                self.source.width,
-                self.source.height,
-            ),
+            CroppedImage::new(&frame, x, y, self.source.width, self.source.height),
             Image::from_slice_u8(
                 self.output_width,
                 self.output_height,
@@ -286,6 +288,35 @@ mod tests {
             for (index, output) in rgb.chunks_exact(3).enumerate() {
                 let (x, y) = (index as u32 % 150 + 7, index as u32 / 150 + 5);
                 assert_eq!(output, &pixel(x, y, salt).0[..3], "pixel ({x}, {y})");
+            }
+        }
+    }
+
+    #[test]
+    fn a_frame_cropped_by_its_source_encodes_like_the_whole_frame() {
+        let frame = RgbaImage::from_fn(400, 300, |x, y| {
+            Rgba([(x * 5) as u8, (y * 3) as u8, (x * 7 + y * 11) as u8, 255])
+        });
+        let rect = FrameRect {
+            x: 37,
+            y: 21,
+            width: 160,
+            height: 90,
+        };
+        let cropped =
+            image::imageops::crop_imm(&frame, rect.x, rect.y, rect.width, rect.height).to_image();
+        for scaled in [false, true] {
+            let mut transform =
+                FrameTransform::new(rect, MaxResolution::Original, 400, 300).expect("crop");
+            if scaled {
+                transform.output_width = 100;
+                transform.output_height = 56;
+            }
+            let whole = transform.rgb(&frame);
+            assert_eq!(transform.rgb(&cropped), whole, "scaled: {scaled}");
+            if !scaled {
+                // The selection's corner, not the frame's.
+                assert_eq!(&whole[..3], &cropped.get_pixel(0, 0).0[..3]);
             }
         }
     }

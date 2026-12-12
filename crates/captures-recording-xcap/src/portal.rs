@@ -40,6 +40,8 @@ use pw::{
 };
 use xcap::Frame;
 
+use crate::transform::FrameRect;
+
 const DESKTOP: &str = "org.freedesktop.portal.Desktop";
 const DESKTOP_PATH: &str = "/org/freedesktop/portal/desktop";
 const SCREENCAST: &str = "org.freedesktop.portal.ScreenCast";
@@ -460,6 +462,15 @@ pub struct PortalVideoSource {
     worker: Option<thread::JoinHandle<()>>,
     warning: Arc<Mutex<Option<String>>>,
     dropped: Arc<AtomicU64>,
+    region: Arc<Mutex<Option<SelectedRegion>>>,
+}
+
+/// A Region chosen on frames of `(width, height)`, in their pixels.
+#[derive(Clone, Copy)]
+struct SelectedRegion {
+    width: u32,
+    height: u32,
+    rect: FrameRect,
 }
 
 impl PortalVideoSource {
@@ -483,8 +494,10 @@ impl PortalVideoSource {
         let (tx, frames) = mpsc::sync_channel(1);
         let warning = Arc::new(Mutex::new(None));
         let dropped = Arc::new(AtomicU64::new(0));
+        let region = Arc::new(Mutex::new(None));
         let thread_warning = warning.clone();
         let thread_dropped = dropped.clone();
+        let thread_region = region.clone();
         let worker = thread::Builder::new()
             .name("captures-portal-video".into())
             .spawn(move || {
@@ -497,6 +510,7 @@ impl PortalVideoSource {
                     tx,
                     thread_warning.clone(),
                     thread_dropped,
+                    thread_region,
                 ) {
                     *thread_warning.lock() = Some(problem);
                 }
@@ -508,9 +522,22 @@ impl PortalVideoSource {
                 worker: Some(worker),
                 warning,
                 dropped,
+                region,
             },
             frames,
         ))
+    }
+
+    /// Deliver only `rect` of frames that are `width` x `height`, the
+    /// selected Region, instead of the whole display: a small Region of a
+    /// 4K display then converts and passes on a fraction of each frame.
+    /// Rotated frames and frames of another size still arrive whole.
+    pub(crate) fn crop_to(&self, width: u32, height: u32, rect: FrameRect) {
+        *self.region.lock() = Some(SelectedRegion {
+            width,
+            height,
+            rect,
+        });
     }
 
     pub fn warning(&self) -> Option<String> {
@@ -597,6 +624,7 @@ struct VideoData {
     frames: SyncSender<Frame>,
     dropped: Arc<AtomicU64>,
     warning: Arc<Mutex<Option<String>>>,
+    region: Arc<Mutex<Option<SelectedRegion>>>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -609,6 +637,7 @@ fn video_loop(
     frames: SyncSender<Frame>,
     warning: Arc<Mutex<Option<String>>>,
     dropped: Arc<AtomicU64>,
+    region: Arc<Mutex<Option<SelectedRegion>>>,
 ) -> Result<(), String> {
     pw::init();
     let main_loop = pw::main_loop::MainLoopRc::new(None).map_err(error)?;
@@ -684,6 +713,7 @@ fn video_loop(
             frames,
             dropped,
             warning,
+            region,
         })
         .state_changed(move |_, data, _, state| {
             if let StreamState::Error(problem) = state {
@@ -773,6 +803,7 @@ fn video_loop(
                 let bytes = plane
                     .data()
                     .ok_or_else(|| error("video buffer has no CPU mapping"))?;
+                let crop = region_crop(crop, width, height, transform, *data.region.lock());
                 let frame =
                     decode_frame_cropped(bytes, format, width, height, offset, size, stride, crop)?;
                 orient_frame(frame, transform).map(Some)
@@ -1054,6 +1085,31 @@ fn decode_frame_cropped(
         .ok_or_else(|| error("invalid decoded video frame"))
 }
 
+/// The buffer area to decode: the compositor's `crop` (else the whole
+/// `width` x `height` buffer), narrowed to the selected `region` when the
+/// frame is unrotated and has the size the Region was chosen on. Otherwise
+/// the frame is decoded whole and the encoder crops it.
+fn region_crop(
+    crop: Option<(i32, i32, u32, u32)>,
+    width: u32,
+    height: u32,
+    transform: u32,
+    region: Option<SelectedRegion>,
+) -> Option<(i32, i32, u32, u32)> {
+    let (x, y, frame_width, frame_height) = crop.unwrap_or((0, 0, width, height));
+    let Some(region) = region.filter(|region| {
+        transform == 0 && (region.width, region.height) == (frame_width, frame_height)
+    }) else {
+        return crop;
+    };
+    let rect = region.rect;
+    let offset = |origin: i32, by: u32| i32::try_from(by).ok()?.checked_add(origin);
+    match (offset(x, rect.x), offset(y, rect.y)) {
+        (Some(x), Some(y)) => Some((x, y, rect.width, rect.height)),
+        _ => crop,
+    }
+}
+
 fn rotate_pooled_frame(frame: RgbaImage, clockwise_90: bool) -> RgbaImage {
     const TILE: usize = 32;
     let width = frame.width() as usize;
@@ -1207,6 +1263,61 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    #[test]
+    fn a_selected_region_decodes_only_its_pixels_of_unrotated_frames() {
+        let (width, height, stride, offset) = (12_u32, 9_u32, 52_i32, 4_usize);
+        let raw: Vec<u8> = (0..offset + stride as usize * height as usize)
+            .map(|index| (index * 7 % 251) as u8)
+            .collect();
+        let size = stride as usize * height as usize;
+        let decode = |crop| {
+            decode_frame_cropped(
+                &raw,
+                VideoFormat::BGRx,
+                width,
+                height,
+                offset,
+                size,
+                stride,
+                crop,
+            )
+            .unwrap()
+        };
+        let rect = FrameRect {
+            x: 3,
+            y: 2,
+            width: 4,
+            height: 5,
+        };
+        // Without and with a compositor crop: the Region is in the frame the
+        // compositor's crop leaves, so its origin shifts by the crop's.
+        for compositor in [None, Some((1, 2, 10, 7))] {
+            let (_, _, frame_width, frame_height) = compositor.unwrap_or((0, 0, width, height));
+            let region = Some(SelectedRegion {
+                width: frame_width,
+                height: frame_height,
+                rect,
+            });
+            let crop = region_crop(compositor, width, height, 0, region);
+            let expected = image::imageops::crop_imm(&decode(compositor), 3, 2, 4, 5).to_image();
+            assert_eq!(decode(crop), expected, "compositor crop {compositor:?}");
+            // Rotated, or chosen on another frame size: decoded whole.
+            assert_eq!(
+                region_crop(compositor, width, height, 1, region),
+                compositor
+            );
+            let resized = region.map(|region| SelectedRegion {
+                width: region.width - 1,
+                ..region
+            });
+            assert_eq!(
+                region_crop(compositor, width, height, 0, resized),
+                compositor
+            );
+            assert_eq!(region_crop(compositor, width, height, 0, None), compositor);
         }
     }
 

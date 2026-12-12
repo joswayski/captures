@@ -503,6 +503,9 @@ impl XcapRecordingSegment {
             first_image.height(),
         )
         .ok_or(XcapRecordingError::InvalidTarget)?;
+        if region.is_some() {
+            source.crop_to(first_image.width(), first_image.height(), source_rect);
+        }
         if let Some(parent) = output_path.parent() {
             fs::create_dir_all(parent)?;
         }
