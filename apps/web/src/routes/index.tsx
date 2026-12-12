@@ -3,6 +3,7 @@ import { createServerFn } from "@tanstack/react-start";
 import { getRequestHeader, setResponseHeader } from "@tanstack/react-start/server";
 import { detectPreviewDownloadIdFromRequest } from "../detectPreviewDownload";
 import Home from "../pages/Home";
+import { HERO_AVIF } from "../ProductGallery";
 
 const HOMEPAGE_HINT_HEADERS = "User-Agent, Sec-CH-UA-Platform, Sec-CH-UA-Mobile";
 
@@ -27,6 +28,11 @@ const getCookingPreviewShas = createServerFn({ method: "GET" }).handler(async ()
 });
 
 export const Route = createFileRoute("/")({
+  // React does not preload an <img> inside <picture>, so preload the hero's
+  // AVIF here; browsers without AVIF skip this and load the JPEG.
+  head: () => ({
+    links: [{ rel: "preload", as: "image", type: "image/avif", href: HERO_AVIF }],
+  }),
   loader: async () => {
     const [previewDownloadId, cookingShas] = await Promise.all([
       getPreviewDownloadId(),

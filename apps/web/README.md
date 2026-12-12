@@ -4,7 +4,9 @@ Minimal work-in-progress page with a download for the visitor's OS
 (same stable `preview` release assets as the root README), a short product
 screenshot gallery (the stills in `docs/images/`, shared with the README; each
 shot shows in full: one large still with the rest in pairs below it, wider
-than the text column on desktop; tap one for a larger, zoomable view), a
+than the text column on desktop; tap one for a larger, zoomable view; browsers
+with AVIF load each still's same-size `.avif` sibling, about 60% smaller, so
+refresh both with `magick STILL.jpg -strip -quality 65 STILL.avif`), a
 View source link to [the repo](https://github.com/joswayski/captures), and
 recent changes from `main`.
 Phones, tablets, Chrome OS, and other systems without a matching installer see a

@@ -344,6 +344,12 @@
     outline-offset: 3px;
   }
 
+  /* The AVIF <picture> wrappers stay out of layout; the <img> is the box. */
+  .product-gallery-shot picture,
+  .product-lightbox-viewport picture {
+    display: contents;
+  }
+
   .product-gallery-shot img {
     display: block;
     width: 100%;

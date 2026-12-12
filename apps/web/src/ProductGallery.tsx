@@ -1,20 +1,30 @@
 import { useCallback, useId, useState, type MouseEvent } from "react";
 
+import captureSelectionAvif from "../../../docs/images/capture-selection.avif";
 import captureSelection from "../../../docs/images/capture-selection.jpg";
+import collapsedMiniPreviewsAvif from "../../../docs/images/collapsed-mini-previews.avif";
 import collapsedMiniPreviews from "../../../docs/images/collapsed-mini-previews.jpg";
+import preferencesAvif from "../../../docs/images/preferences.avif";
 import preferences from "../../../docs/images/preferences.jpg";
+import screenshotEditorAvif from "../../../docs/images/screenshot-editor.avif";
 import screenshotEditor from "../../../docs/images/screenshot-editor.jpg";
+import videoEditorAvif from "../../../docs/images/video-editor.avif";
 import videoEditor from "../../../docs/images/video-editor.jpg";
 import ProductLightbox from "./ProductLightbox";
-import { PRODUCT_SHOTS, type ProductShot } from "./productShots";
+import { PRODUCT_SHOTS, type ProductShot, type ShotSources } from "./productShots";
 
+// Browsers with AVIF take the sibling `.avif` (about 60% fewer bytes than the
+// JPEG); the rest, and the README, keep the JPEG.
 const SHOT_SRC = {
-  "capture-selection.jpg": captureSelection,
-  "collapsed-mini-previews.jpg": collapsedMiniPreviews,
-  "preferences.jpg": preferences,
-  "screenshot-editor.jpg": screenshotEditor,
-  "video-editor.jpg": videoEditor,
-} as const satisfies Record<ProductShot["file"], string>;
+  "capture-selection.jpg": { avif: captureSelectionAvif, jpg: captureSelection },
+  "collapsed-mini-previews.jpg": { avif: collapsedMiniPreviewsAvif, jpg: collapsedMiniPreviews },
+  "preferences.jpg": { avif: preferencesAvif, jpg: preferences },
+  "screenshot-editor.jpg": { avif: screenshotEditorAvif, jpg: screenshotEditor },
+  "video-editor.jpg": { avif: videoEditorAvif, jpg: videoEditor },
+} as const satisfies Record<ProductShot["file"], ShotSources>;
+
+/** The hero still's AVIF, preloaded by the homepage route. */
+export const HERO_AVIF = SHOT_SRC[PRODUCT_SHOTS[0].file].avif;
 
 /**
  * Anybase-style layout: the first still spans the gallery, the rest sit in
@@ -61,15 +71,18 @@ export default function ProductGallery() {
                   aria-label={`Open larger view: ${shot.title}`}
                   onClick={(event) => open(index, event)}
                 >
-                  <img
-                    src={SHOT_SRC[shot.file]}
-                    alt={shot.alt}
-                    width={shot.width}
-                    height={shot.height}
-                    decoding="async"
-                    loading={index < 1 ? "eager" : "lazy"}
-                    draggable={false}
-                  />
+                  <picture>
+                    <source type="image/avif" srcSet={SHOT_SRC[shot.file].avif} />
+                    <img
+                      src={SHOT_SRC[shot.file].jpg}
+                      alt={shot.alt}
+                      width={shot.width}
+                      height={shot.height}
+                      decoding="async"
+                      loading={index < 1 ? "eager" : "lazy"}
+                      draggable={false}
+                    />
+                  </picture>
                 </button>
                 <figcaption className="product-gallery-caption">
                   <span className="block font-medium text-ink">{shot.title}</span>
@@ -83,7 +96,7 @@ export default function ProductGallery() {
 
       <ProductLightbox
         open={openIndex !== null}
-        src={SHOT_SRC[openShot.file]}
+        sources={SHOT_SRC[openShot.file]}
         shot={openShot}
         onClose={handleClose}
         suppressFocusRing={openedByPointer}

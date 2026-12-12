@@ -1,6 +1,6 @@
 import { useEffect, useId, useRef, useState, type PointerEvent as ReactPointerEvent } from "react";
 
-import type { ProductShot } from "./productShots";
+import type { ProductShot, ShotSources } from "./productShots";
 import {
   FIT_TRANSFORM,
   MAX_SCALE,
@@ -22,7 +22,7 @@ import {
 
 type ProductLightboxProps = {
   open: boolean;
-  src: string;
+  sources: ShotSources;
   shot: ProductShot;
   onClose: () => void;
   suppressFocusRing?: boolean;
@@ -30,7 +30,7 @@ type ProductLightboxProps = {
 
 export default function ProductLightbox({
   open,
-  src,
+  sources,
   shot,
   onClose,
   suppressFocusRing = false,
@@ -151,7 +151,7 @@ export default function ProductLightbox({
       observer.disconnect();
       imageEl.removeEventListener("load", updateSize);
     };
-  }, [open, src]);
+  }, [open, sources]);
 
   useEffect(() => {
     if (!open) return;
@@ -181,7 +181,7 @@ export default function ProductLightbox({
 
     viewportEl.addEventListener("wheel", onWheel, { passive: false });
     return () => viewportEl.removeEventListener("wheel", onWheel);
-  }, [open, src]);
+  }, [open, sources]);
 
   function handlePointerDown(event: ReactPointerEvent<HTMLDivElement>) {
     if (event.pointerType === "mouse" && event.button !== 0) return;
@@ -365,16 +365,19 @@ export default function ProductLightbox({
         onPointerCancel={handlePointerCancel}
         onLostPointerCapture={handlePointerCancel}
       >
-        <img
-          ref={imageRef}
-          className={settling ? "product-lightbox-image is-settling" : "product-lightbox-image"}
-          src={src}
-          alt={shot.alt}
-          width={shot.width}
-          height={shot.height}
-          draggable={false}
-          style={{ transform: `translate(${zoom.x}px, ${zoom.y}px) scale(${zoom.scale})` }}
-        />
+        <picture>
+          <source type="image/avif" srcSet={sources.avif} />
+          <img
+            ref={imageRef}
+            className={settling ? "product-lightbox-image is-settling" : "product-lightbox-image"}
+            src={sources.jpg}
+            alt={shot.alt}
+            width={shot.width}
+            height={shot.height}
+            draggable={false}
+            style={{ transform: `translate(${zoom.x}px, ${zoom.y}px) scale(${zoom.scale})` }}
+          />
+        </picture>
       </div>
       <p className="product-lightbox-hint">
         {shot.title}
