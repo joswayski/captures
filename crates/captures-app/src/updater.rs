@@ -609,7 +609,9 @@ fn http_client(redirect: Policy) -> Result<Client, Error> {
     ensure_tls_provider();
     Client::builder()
         .connect_timeout(Duration::from_secs(10))
-        .timeout(Duration::from_secs(600))
+        // The blocking client applies this to each read, not the whole body:
+        // it is how long a stalled download (or Quit) waits, not a size cap.
+        .timeout(Duration::from_secs(60))
         .redirect(redirect)
         .user_agent(concat!("Captures-Native/", env!("CARGO_PKG_VERSION")))
         .build()
