@@ -32,7 +32,7 @@ bzip2 = "0.6"
 plist = "1"
 qbsdiff = "1.4.4"
 aws-lc-rs.workspace = true
-reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls-webpki-roots-no-provider"] }
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "gzip", "rustls-tls-webpki-roots-no-provider"] }
 resvg = { version = "0.48.1", default-features = false, features = ["text"] }
 roxmltree = "0.21"
 rustls.workspace = true

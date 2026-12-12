@@ -1178,6 +1178,55 @@ mod tests {
     }
 
     #[test]
+    fn metadata_is_requested_compressed_and_decoded() {
+        // gzip of `{"version":"2026.12.12"}`: the live manifest is about 131 KB
+        // and checked every five minutes, about 34 KB compressed.
+        const GZIP: [u8; 42] = [
+            0x1f, 0x8b, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0xff, 0xab, 0x56, 0x2a, 0x4b,
+            0x2d, 0x2a, 0xce, 0xcc, 0xcf, 0x53, 0xb2, 0x52, 0x32, 0x32, 0x30, 0x32, 0xd3, 0x33,
+            0x34, 0x02, 0x22, 0xa5, 0x5a, 0x00, 0x03, 0x9b, 0xe5, 0x23, 0x18, 0x00, 0x00, 0x00,
+        ];
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = Url::parse(&format!(
+            "http://{}/native.json",
+            listener.local_addr().unwrap()
+        ))
+        .unwrap();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(&mut stream);
+            let mut accepts = String::new();
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                if let Some(value) = line.to_ascii_lowercase().strip_prefix("accept-encoding:") {
+                    accepts = value.trim().to_owned();
+                }
+                if line == "\r\n" || line.is_empty() {
+                    break;
+                }
+            }
+            write!(
+                stream,
+                "HTTP/1.1 200 Test\r\nContent-Encoding: gzip\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                GZIP.len()
+            )
+            .unwrap();
+            stream.write_all(&GZIP).unwrap();
+            accepts
+        });
+        let bytes = fetch_metadata(
+            &http_client(Policy::none()).unwrap(),
+            &url,
+            MAX_MANIFEST_BYTES,
+            &CancelToken::default(),
+        )
+        .unwrap();
+        assert_eq!(bytes, br#"{"version":"2026.12.12"}"#);
+        assert!(server.join().unwrap().contains("gzip"));
+    }
+
+    #[test]
     fn real_http_check_and_download_use_the_signed_target_not_server_order() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
