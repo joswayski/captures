@@ -929,8 +929,7 @@ impl Recording {
         }
         match target {
             Target::CompareHide | Target::CompareShow => self.activate_compare(target),
-            Target::TrimStart | Target::TrimEnd => {}
-            Target::PlaybackSpeed => self.toggle_output_menu(Target::PlaybackSpeed),
+            Target::TrimStart | Target::TrimEnd | Target::PlaybackSpeed => {}
             Target::StepBack => self.step_frames(-1),
             Target::StepForward => self.step_frames(1),
             Target::TimelineZoomOut => self.zoom_timeline_step(false),
@@ -2107,7 +2106,8 @@ impl Recording {
                         || self.timeline.scrubbing
                         || self.timeline.pan_drag.is_some()
                         || self.crop_drag.is_some()
-                        || self.compare.dragging;
+                        || self.compare.dragging
+                        || self.output.slider.is_some();
                     self.hover_tip(if dragging { None } else { self.tip_at(x, y) });
                 } else if msg != WM_LBUTTONUP {
                     self.dismiss_tip();
@@ -2198,7 +2198,10 @@ impl Recording {
             }
             WM_CAPTURECHANGED => {
                 self.compare.dragging = false;
-                self.output.slider = None;
+                if self.output.slider.take() == Some(Target::PlaybackSpeed) {
+                    self.dirty[slot(Target::PlaybackSpeed)] = true;
+                    self.apply_playback_rate();
+                }
                 self.end_crop_drag();
                 self.end_timeline_drag();
                 self.dragging = false;

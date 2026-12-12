@@ -1701,34 +1701,14 @@ popover.captures-menu .choice-description {
   font-size: var(--text-md);
   font-weight: var(--weight-medium);
 }
-.captures .recording-speed button.select-trigger {
-  min-height: 26px;
-  min-width: 54px;
-  padding: 0 var(--s-3);
-  border: 1px solid transparent;
-  border-radius: var(--r-pill);
+/* The speed slider reuses `.range-slider`; the readout keeps a fixed width. */
+.captures .recording-speed scale.range-slider {
+  padding: 0;
+}
+.captures .recording-speed .recording-speed-value {
   color: var(--text-subtle);
-  background: transparent;
   font-size: var(--text-sm);
   font-weight: var(--weight-medium);
-  font-feature-settings: "tnum";
-}
-.captures .recording-speed button.select-trigger:hover {
-  color: var(--text);
-  background: var(--surface-hover);
-}
-.captures .recording-speed.active button.select-trigger,
-.captures .recording-speed button.select-trigger.open {
-  border-color: var(--border);
-  color: var(--text);
-  background: var(--surface-active);
-}
-.captures .recording-speed button.select-trigger:focus-visible {
-  box-shadow: var(--focus-ring-tight);
-}
-popover.captures-menu.choice-menu button.choice-option.choice-option-compact {
-  min-height: 24px;
-  padding: 2px var(--s-4);
   font-feature-settings: "tnum";
 }
 .captures button.recording-loop {

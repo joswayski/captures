@@ -57,7 +57,14 @@ impl Recording {
         match tip {
             Tip::Play if self.preview.playing => "Pause (Space)".into(),
             Tip::Play => "Play (Space)".into(),
-            Tip::PlaybackSpeed => "Preview playback speed ([ / ]) · preview only".into(),
+            Tip::PlaybackSpeed => {
+                let tip = "Preview playback speed ([ / ]) · preview only";
+                if ui::playback_speed_percent(self.preview.playback_rate) < 50 {
+                    format!("{tip} · {}", ui::PLAYBACK_SPEED_MUTED_NOTE)
+                } else {
+                    tip.into()
+                }
+            }
             Tip::StepBack => "Previous frame (, or ←)".into(),
             Tip::StepForward => "Next frame (. or →)".into(),
             Tip::TimelineZoomOut => "Zoom out timeline (- or Ctrl+Scroll)".into(),

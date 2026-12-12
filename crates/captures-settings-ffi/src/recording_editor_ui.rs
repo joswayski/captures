@@ -115,10 +115,11 @@ fn respond(bytes: &[u8]) -> Result<Value, String> {
                 json!({"label": recording_timeline::format_precise_time(ms)})
             }
             Request::PlaybackSpeeds => json!({
-                "speeds": recording_editor_ui::PLAYBACK_SPEEDS,
-                "default_index": recording_editor_ui::DEFAULT_PLAYBACK_SPEED_INDEX,
+                "min_percent": recording_editor_ui::PLAYBACK_SPEED_MIN_PERCENT,
+                "max_percent": recording_editor_ui::PLAYBACK_SPEED_MAX_PERCENT,
+                "step_percent": recording_editor_ui::PLAYBACK_SPEED_STEP_PERCENT,
+                "default_percent": recording_editor_ui::PLAYBACK_SPEED_DEFAULT_PERCENT,
                 "muted_note": recording_editor_ui::PLAYBACK_SPEED_MUTED_NOTE,
-                "choices": recording_editor_ui::playback_speed_choices(),
             }),
             Request::TimelineTicks {
                 start_ms,
@@ -375,9 +376,11 @@ mod tests {
             "1:05.432"
         );
         let speeds = call(json!({"operation":"playback_speeds"}));
-        assert_eq!(speeds["result"]["speeds"][0], 0.05);
-        assert_eq!(speeds["result"]["default_index"], 8);
-        assert_eq!(speeds["result"]["choices"][0]["label"], "0.05×");
+        assert_eq!(speeds["result"]["min_percent"], 5);
+        assert_eq!(speeds["result"]["max_percent"], 200);
+        assert_eq!(speeds["result"]["step_percent"], 5);
+        assert_eq!(speeds["result"]["default_percent"], 100);
+        assert_eq!(speeds["result"]["muted_note"], "Muted below 50%");
         let ticks = call(json!({
             "operation": "timeline_ticks",
             "start_ms": 1_000.0,

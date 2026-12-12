@@ -10,6 +10,13 @@ use windows::core::Result;
 use windows_numerics::Matrix3x2;
 
 use super::*;
+use captures_app::controls::range;
+
+/// The toolbar speed slider: track width, thumb radius (the track's inset so
+/// the thumb stays inside the control), and the fixed "200%" label width.
+const SPEED_TRACK_W: f32 = 96.;
+const SPEED_THUMB: f32 = 7.;
+const SPEED_LABEL_W: f32 = 38.;
 
 enum FramePixels {
     Opaque(Arc<RgbaImage>),
@@ -157,6 +164,8 @@ pub(super) struct Preview {
     pub generation: u64,
     pub position_ms: u64,
     pub playback_rate: f64,
+    /// The rate the running playback job was started at.
+    playing_rate: f64,
 }
 
 impl Default for Preview {
@@ -172,6 +181,7 @@ impl Default for Preview {
             generation: 0,
             position_ms: 0,
             playback_rate: 1.0,
+            playing_rate: 1.0,
         }
     }
 }
@@ -243,8 +253,20 @@ impl Recording {
         }
         self.preview.playback_rate = rate;
         self.dirty[slot(Target::PlaybackSpeed)] = true;
+        self.events.push(Event::Range(Target::PlaybackSpeed));
         self.events.push(Event::OutputValue(Target::PlaybackSpeed));
-        if self.preview.playing {
+        // A slider drag updates the label live and restarts playback once,
+        // on release (`apply_playback_rate`), not at every step.
+        if self.output.slider != Some(Target::PlaybackSpeed) {
+            self.apply_playback_rate();
+        }
+    }
+
+    /// Restart a playing preview at the stored rate if it runs at another.
+    pub(super) fn apply_playback_rate(&mut self) {
+        if self.preview.playing
+            && (self.preview.playing_rate - self.preview.playback_rate).abs() > 1e-6
+        {
             self.start_preview();
         }
     }
@@ -252,6 +274,43 @@ impl Recording {
     pub(super) fn step_playback_speed_by(&mut self, delta: i32) {
         let next = ui::step_playback_speed(self.preview.playback_rate, delta);
         self.set_playback_rate(next);
+    }
+
+    /// The speed slider's `(percent, min, max)`, as UIA's RangeValue.
+    pub fn playback_speed_range(&self, target: Target) -> Option<(f64, f64, f64)> {
+        (target == Target::PlaybackSpeed).then(|| {
+            (
+                f64::from(ui::playback_speed_percent(self.preview.playback_rate)),
+                f64::from(ui::PLAYBACK_SPEED_MIN_PERCENT),
+                f64::from(ui::PLAYBACK_SPEED_MAX_PERCENT),
+            )
+        })
+    }
+
+    /// Set the speed from a slider position in percent; it snaps to 5% steps.
+    pub fn set_playback_speed_percent(&mut self, percent: f64) {
+        if !self.enabled(Target::PlaybackSpeed) || !percent.is_finite() {
+            return;
+        }
+        self.set_playback_rate(ui::playback_speed_rate(percent));
+    }
+
+    /// The speed slider's percent under pointer `x`.
+    pub(super) fn playback_speed_at(&self, x: f32) -> f64 {
+        let track = self.playback_speed_track();
+        range::value_at(
+            ((x - track.x) / track.w).into(),
+            ui::PLAYBACK_SPEED_MIN_PERCENT.into(),
+            ui::PLAYBACK_SPEED_MAX_PERCENT.into(),
+            ui::PLAYBACK_SPEED_STEP_PERCENT.into(),
+        )
+    }
+
+    /// The speed slider's 4 px track: thumb-radius inset on the left, its
+    /// fixed-width percent label on the right (`layout_preview`).
+    pub(super) fn playback_speed_track(&self) -> Rect {
+        let r = self.target_rect(Target::PlaybackSpeed);
+        Rect::new(r.x + SPEED_THUMB, r.y + r.h / 2. - 2., SPEED_TRACK_W, 4.)
     }
 
     pub(super) fn stop_preview(&mut self) {
@@ -284,6 +343,7 @@ impl Recording {
         }
         self.worker.playback_cancel = Some(cancel);
         self.preview.playing = true;
+        self.preview.playing_rate = self.preview.playback_rate;
         self.place_play();
         self.dirty[slot(Target::Play)] = true;
         self.events.push(Event::Name(Target::Play));
@@ -318,9 +378,11 @@ impl Recording {
             Rect::new(track.x + 4. + seg_w, track.y + 4., seg_w, segment);
         let loop_x = right - track.w - self.t.n("s-4") - 116.;
         self.rects[slot(Target::Loop)] = Rect::new(loop_x, track.y + 4., 116., segment);
-        let speed_w = 72.;
+        // The speed slider: a thumb-inset track, then its percent label at a
+        // fixed width so the track holds still as the value changes.
+        let speed_w = SPEED_THUMB + SPEED_TRACK_W + SPEED_THUMB + self.t.n("s-2") + SPEED_LABEL_W;
         let speed_x = if self.shown(Target::Loop) {
-            loop_x - self.t.n("s-3") - speed_w
+            loop_x - self.t.n("s-4") - speed_w
         } else {
             right - track.w - self.t.n("s-4") - speed_w
         };
@@ -434,14 +496,20 @@ impl Recording {
         };
     }
 
+    /// Play sits in the bottom-left corner of the visible media, out of the
+    /// way of what a scrub inspects; compare keeps it above its label strip.
     pub(super) fn place_play(&mut self) {
         let media = self.preview_media();
+        let view = self.preview_view();
+        let inset = self.t.n("s-4");
+        let left = media.x.max(view.x);
+        let bottom = (media.y + media.h).min(view.y + view.h);
         self.rects[slot(Target::Play)] = Rect::new(
-            media.x + media.w / 2. - 28.,
+            left + inset,
             if self.compare_visible() {
                 media.y + media.h - self.t.n("s-5") - 40. - 56.
             } else {
-                media.y + media.h / 2. - 28.
+                bottom - inset - 56.
             },
             56.,
             56.,
@@ -467,13 +535,28 @@ impl Recording {
         )
     }
 
+    /// `place_play` keeps Play inside the visible media, so this only scrolls
+    /// when that is impossible (compare's strip offset while zoomed, or media
+    /// smaller than the button), and then only along the clipped axis by the
+    /// least distance, so it does not fight the corner placement.
     pub(super) fn reveal_play(&mut self) {
         let view = self.preview_view();
         let button = self.target_rect(Target::Play);
         let clipped = self.play_clip();
+        let delta = |a: f32, b: f32, n: f32, size: f32| {
+            if a < b {
+                a - b
+            } else {
+                (a + n - b - size).max(0.)
+            }
+        };
         if clipped.w < button.w || clipped.h < button.h {
-            self.preview.scroll.0 += button.x + button.w / 2. - view.x - view.w / 2.;
-            self.preview.scroll.1 += button.y + button.h / 2. - view.y - view.h / 2.;
+            if clipped.w < button.w {
+                self.preview.scroll.0 += delta(button.x, view.x, button.w, view.w);
+            }
+            if clipped.h < button.h {
+                self.preview.scroll.1 += delta(button.y, view.y, button.h, view.h);
+            }
             self.clamp_preview_scroll();
             self.place_play();
             self.dirty[PREVIEW] = true;
@@ -679,49 +762,51 @@ impl Recording {
                 color,
             )?;
         } else if target == Target::PlaybackSpeed {
-            let active = (self.preview.playback_rate - 1.0).abs() > 1e-6;
-            let open = self.menu_target() == Some(Target::PlaybackSpeed);
+            // The output volume sliders' track and thumb, then the percent.
+            let track = self.playback_speed_track();
+            let (x, y) = (track.x - r.x, track.y - r.y);
+            let percent = ui::playback_speed_percent(self.preview.playback_rate);
+            let fraction = range::fraction(
+                percent.into(),
+                ui::PLAYBACK_SPEED_MIN_PERCENT.into(),
+                ui::PLAYBACK_SPEED_MAX_PERCENT.into(),
+            ) as f32;
+            let head = x + track.w * fraction;
+            gfx::fill_round(dc, gfx::rect(x, y, x + track.w, y + 4.), 2., t.color("n-6"))?;
             gfx::fill_round(
                 dc,
-                all,
-                t.n("r-md"),
-                t.color(if active || open {
-                    "surface-active"
-                } else if hovered {
-                    "surface-hover"
-                } else {
-                    "surface-raised"
-                }),
+                gfx::rect(x, y, head, y + 4.),
+                2.,
+                t.color("theme-accent"),
             )?;
-            if active || open || hovered {
-                gfx::border(
-                    dc,
-                    all,
-                    t.n("r-md"),
-                    1.,
-                    t.color(if open { "theme-accent" } else { "border" }),
-                )?;
-            }
-            let label = ui::format_playback_speed(self.preview.playback_rate);
-            let text = self.g.text(t, Style::Control, &label, r.w - 20.)?;
-            let color = t.color(if active || open || hovered {
-                "text"
+            let radius = if hovered || self.output.slider == Some(target) {
+                SPEED_THUMB * 1.08
             } else {
-                "text-subtle"
-            });
-            let chevron_w = 12.;
-            let gap = 5.;
-            let total = text.width + gap + chevron_w;
-            let x = ((r.w - total) / 2.).max(t.n("s-3"));
-            gfx::text(dc, &text, x, (r.h - text.height) / 2., color)?;
-            gfx::icon(
+                SPEED_THUMB
+            };
+            let thumb = gfx::rect(
+                head - radius,
+                y + 2. - radius,
+                head + radius,
+                y + 2. + radius,
+            );
+            gfx::shadow(dc, thumb, radius, t.shadow("shadow-sm"))?;
+            gfx::fill_round(dc, thumb, radius, t.color("surface-raised"))?;
+            gfx::border(dc, thumb, radius, 1., t.color("border-strong"))?;
+            if self.focus == Some(target) && self.focus_visible {
+                gfx::ring(dc, thumb, radius, 2., 4., t.color("theme-accent"))?;
+            }
+            self.draw_text(
                 dc,
-                &self.g.factory,
-                if open { "chevron-up" } else { "chevron-down" },
-                &[],
-                (x + text.width + gap, (r.h - chevron_w) / 2., chevron_w),
-                1.8,
-                color,
+                Style::Control,
+                &ui::format_playback_speed(self.preview.playback_rate),
+                Rect::new(r.w - SPEED_LABEL_W, 0., SPEED_LABEL_W, r.h),
+                if percent == ui::PLAYBACK_SPEED_DEFAULT_PERCENT {
+                    "text-subtle"
+                } else {
+                    "text"
+                },
+                true,
             )?;
         } else {
             let selected = self.toggled(target) == Some(true);
@@ -761,7 +846,7 @@ impl Recording {
             }
             gfx::text(dc, &text, x + icon_width, (r.h - text.height) / 2., color)?;
         }
-        if self.focus == Some(target) && self.focus_visible {
+        if self.focus == Some(target) && self.focus_visible && target != Target::PlaybackSpeed {
             gfx::ring(
                 dc,
                 all,
@@ -2047,26 +2132,82 @@ mod tests {
         w.layout().unwrap();
         let none = (false, false, false);
 
-        // Default speed is 1×; changing speed is preview-only and never dirties Save.
+        // Play sits in the bottom-left corner of the visible media.
+        let (media, view, play) = (
+            w.preview_media(),
+            w.preview_view(),
+            w.target_rect(Target::Play),
+        );
+        let inset = w.t.n("s-4");
+        assert_eq!(play.x, media.x.max(view.x) + inset);
+        assert_eq!(
+            play.y + play.h,
+            (media.y + media.h).min(view.y + view.h) - inset
+        );
+        assert_eq!((play.w, play.h), (56., 56.));
+
+        // Default speed is 100%; changing speed is preview-only and never dirties Save.
         w.saved_fingerprint = Some((w.destination(), w.make_copy));
         assert!(!w.enabled(Target::Save));
-        assert_eq!(w.output_value(Target::PlaybackSpeed), "1×");
-        assert_eq!(w.output_choices(Target::PlaybackSpeed).len(), 12);
-        assert_eq!(w.output_choices(Target::PlaybackSpeed)[0].label, "0.05×");
-        w.choose_output(Target::PlaybackSpeed, 0);
+        assert_eq!(w.output_value(Target::PlaybackSpeed), "100%");
+        assert_eq!(
+            w.playback_speed_range(Target::PlaybackSpeed),
+            Some((100., 5., 200.))
+        );
+        assert!(!Target::PlaybackSpeed.is_select());
+        assert_eq!(
+            w.tip_label(tips::Tip::PlaybackSpeed),
+            "Preview playback speed ([ / ]) · preview only"
+        );
+
+        // [ steps one 5% step down from 100%.
+        w.set_focus(None, false);
+        assert!(w.editor_key(VK_OEM_4, none, false));
+        assert_eq!(w.output_value(Target::PlaybackSpeed), "95%");
+        assert!(w.editor_key(VK_OEM_6, none, false));
+        assert!((w.preview.playback_rate - 1.0).abs() < 1e-9);
+
+        // Dragging the slider to its left end gives 5%, live, and plays on
+        // at the old rate until the release restarts it once.
+        let track = w.playback_speed_track();
+        let y = track.y + 2.;
+        w.preview.playing = true;
+        w.preview.playing_rate = 1.0;
+        assert!(w.output_pointer(WM_LBUTTONDOWN, track.x + track.w / 2., y));
+        assert_eq!(w.output.slider, Some(Target::PlaybackSpeed));
+        assert!(w.output_pointer(WM_MOUSEMOVE, track.x - 40., y));
         assert!((w.preview.playback_rate - 0.05).abs() < 1e-9);
-        assert_eq!(w.output_value(Target::PlaybackSpeed), "0.05×");
+        assert_eq!(w.output_value(Target::PlaybackSpeed), "5%");
+        assert!(
+            (w.preview.playing_rate - 1.0).abs() < 1e-9,
+            "no restart mid-drag"
+        );
+        w.preview.playing = false;
+        assert!(w.output_pointer(WM_LBUTTONUP, track.x - 40., y));
+        assert_eq!(w.output.slider, None);
+        assert_eq!(
+            w.tip_label(tips::Tip::PlaybackSpeed),
+            format!(
+                "Preview playback speed ([ / ]) · preview only · {}",
+                ui::PLAYBACK_SPEED_MUTED_NOTE
+            )
+        );
         assert!(
             !w.enabled(Target::Save),
             "speed change must not dirty export"
         );
 
-        // [ / ] step playback speed cleanly through the preset ladder.
-        w.set_focus(None, false);
-        assert!(w.editor_key(VK_OEM_6, none, false));
-        assert!((w.preview.playback_rate - 0.1).abs() < 1e-9);
-        assert!(w.editor_key(VK_OEM_4, none, false));
+        // Focused, arrows step 5% and Page Up/Down step 25%.
+        w.set_focus(Some(Target::PlaybackSpeed), true);
+        w.key(VK_RIGHT);
+        assert_eq!(w.output_value(Target::PlaybackSpeed), "10%");
+        w.key(VK_PRIOR);
+        assert_eq!(w.output_value(Target::PlaybackSpeed), "35%");
+        w.key(VK_LEFT);
+        assert_eq!(w.output_value(Target::PlaybackSpeed), "30%");
+        w.set_playback_speed_percent(5.);
         assert!((w.preview.playback_rate - 0.05).abs() < 1e-9);
+        w.set_focus(None, false);
 
         // Frame stepping uses source FPS (60 fps -> 16 ms) via buttons and , / . keys.
         w.seek_timeline(1000);

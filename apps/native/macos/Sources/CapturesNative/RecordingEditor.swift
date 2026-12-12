@@ -1411,8 +1411,10 @@ final class RecordingEditorController: NSObject, NSWindowDelegate, NSTextFieldDe
     /// Shipping previews through an unmuted `<video>`: Sound starts on.
     private var playbackSoundEnabled = true
     private var playbackAudioEnabled: Bool?
-    private var playbackSpeedIndex = RecordingEditorCopy.playbackSpeeds.defaultIndex
-    private var playbackRate: Double { RecordingEditorCopy.playbackSpeeds.speeds[playbackSpeedIndex] }
+    private var playbackSpeedPercent = RecordingEditorCopy.playbackSpeeds.defaultPercent
+    private var playbackRate: Double { playbackSpeedPercent / 100 }
+    /// The rate the running playback session started with.
+    private var playbackSessionRate = 1.0
     private var zoomStripWork: DispatchWorkItem?
     private var zoomStripCancel: NativeRecordingEditorCancel?
     private var lastRequestedZoomRange: (UInt64, UInt64)?
@@ -1561,8 +1563,11 @@ final class RecordingEditorController: NSObject, NSWindowDelegate, NSTextFieldDe
     private let playbackLoop = RecordingPreviewToggle(title: "Loop preview", leadingIcon: "loop")
     /// Speaker toggle: mutes or unmutes preview playback, never the export.
     private var soundButton: CaptureButton!
-    /// Preview-only playback speed selector (0.05×–2×), never changes export.
-    private let playbackSpeed = ClosurePopUpButton()
+    /// Preview-only playback speed slider (5%–200%), never changes export.
+    private let playbackSpeed = TokenSlider(value: RecordingEditorCopy.playbackSpeeds.defaultPercent,
+        minValue: RecordingEditorCopy.playbackSpeeds.minPercent,
+        maxValue: RecordingEditorCopy.playbackSpeeds.maxPercent, target: nil, action: nil)
+    private let playbackSpeedLabel = NSTextField(labelWithString: "")
     private var destinationDirectory = ""
     private var compressQuality = "highest"
     private var estimating = false
@@ -1669,8 +1674,8 @@ final class RecordingEditorController: NSObject, NSWindowDelegate, NSTextFieldDe
         playbackPositionMilliseconds = nil; playbackReachedEOF = false; playbackFramePresented = false
         playbackLoopEnabled = false; playbackLoopControl = nil; playbackLoop.state = .off
         playbackSoundEnabled = true; playbackAudioEnabled = nil
-        playbackSpeedIndex = RecordingEditorCopy.playbackSpeeds.defaultIndex
-        playbackSpeed.selectItem(at: playbackSpeedIndex)
+        playbackSpeedPercent = RecordingEditorCopy.playbackSpeeds.defaultPercent
+        playbackSpeed.doubleValue = playbackSpeedPercent
         cancelZoomedThumbnails()
         // Custom persisted choices belong to this open, not the next artifact.
         let gifMenus = RecordingEditorCopy.menus(gif: true, baseWidth: 320, baseHeight: 180)
@@ -2055,18 +2060,15 @@ final class RecordingEditorController: NSObject, NSWindowDelegate, NSTextFieldDe
         soundButton.icon = .shipping("volume"); soundButton.iconSide = 18
         soundButton.setAccessibilityLabel("Mute preview"); soundButton.toolTip = "Mute preview"
         playbackSpeed.tokens = tokens
-        for choice in RecordingEditorCopy.playbackSpeeds.choices {
-            playbackSpeed.addItem(withTitle: choice.label)
-            if let item = playbackSpeed.lastItem {
-                item.representedObject = choice.value
-                item.toolTip = choice.description.isEmpty ? nil : choice.description
-            }
-        }
-        playbackSpeed.selectItem(at: playbackSpeedIndex)
+        playbackSpeed.isContinuous = true
         playbackSpeed.target = self; playbackSpeed.action = #selector(playbackSpeedChanged)
         playbackSpeed.setAccessibilityLabel("Playback speed")
-        playbackSpeed.toolTip = "Preview playback speed ([ / ]). Audio is muted below 0.5×. Does not affect the saved file."
+        playbackSpeed.toolTip = "Preview playback speed ([ / ]). Audio is muted below 50%. Does not affect the saved file."
         previewPanel.addSubview(playbackSpeed)
+        style(playbackSpeedLabel, size: "text-xs", color: "text-subtle", parent: previewPanel)
+        playbackSpeedLabel.font = .capturesMonoDigits(ofSize: tokens.number("text-xs"), weight: .regular)
+        playbackSpeedLabel.alignment = .right
+        playbackSpeedLabel.setAccessibilityElement(false)
         // Fixed-width digits keep the time from shifting while it changes.
         style(timeLabel, size: "text-xs", color: "text-subtle", parent: previewPanel)
         timeLabel.font = .capturesMonoDigits(ofSize: tokens.number("text-xs"), weight: .regular)
@@ -2151,7 +2153,7 @@ final class RecordingEditorController: NSObject, NSWindowDelegate, NSTextFieldDe
         style(gifFrameRateLabel, size: "text-xs", color: "text-subtle", parent: gifPanel)
         style(gifMaximumWidthLabel, size: "text-xs", color: "text-subtle", parent: gifPanel)
         // Shipping `RangeSlider` tracks and thumbs.
-        for slider in [systemVolumeSlider, microphoneVolumeSlider] {
+        for slider in [systemVolumeSlider, microphoneVolumeSlider, playbackSpeed] {
             slider.tokens = tokens
         }
         // Shipping `CustomSelect` triggers; the filename format sits inside its field.
@@ -2497,10 +2499,13 @@ final class RecordingEditorController: NSObject, NSWindowDelegate, NSTextFieldDe
         soundButton.frame = NSRect(x: playbackLoop.frame.minX - tokens.number("s-2") - speaker,
                                    y: controlY, width: speaker, height: speaker)
         let speedRight = (soundButton.isHidden ? playbackLoop.frame.minX : soundButton.frame.minX)
-            - tokens.number("s-2")
-        let speedWidth: CGFloat = 76
-        playbackSpeed.frame = NSRect(x: speedRight - speedWidth, y: controlY,
-                                     width: speedWidth, height: tokens.number("h-sm"))
+            - tokens.number("s-3")
+        // Fixed-width digits fit "200%" without the slider shifting.
+        let speedLabelWidth: CGFloat = 38, speedWidth: CGFloat = 96
+        playbackSpeedLabel.frame = NSRect(x: speedRight - speedLabelWidth, y: (toolbarHeight - 18) / 2,
+                                          width: speedLabelWidth, height: 18)
+        playbackSpeed.frame = NSRect(x: playbackSpeedLabel.frame.minX - tokens.number("s-2") - speedWidth,
+                                     y: controlY, width: speedWidth, height: tokens.number("h-sm"))
         previewTitle.frame = NSRect(x: padding, y: (toolbarHeight - 18) / 2, width: 56, height: 18)
         // Viewport: the media fits inside a padded, sunken well.
         previewScroll.frame = NSRect(x: padding, y: radius + padding,
@@ -2513,16 +2518,19 @@ final class RecordingEditorController: NSObject, NSWindowDelegate, NSTextFieldDe
         previewNote.frame = NSRect(x: padding, y: y, width: max(0, width - padding * 2), height: 16)
     }
 
-    /// Positions the overlay play control over the presented media.
+    /// Positions the overlay play control in the bottom-left corner of the
+    /// visible media, so it never covers the middle of the frame.
     private func layoutOverlayPlay(imageRect: NSRect) {
         let size = tokens.number("s-12") - tokens.number("s-4")
+        let inset = tokens.number("s-4")
         let visible = previewScroll.convert(imageRect.intersection(previewCanvas.visibleRect),
                                             from: previewCanvas)
         let viewportRect = previewViewport.convert(visible, from: previewScroll)
         let bounds = previewViewport.convert(previewScroll.bounds, from: previewScroll)
-        var center = NSPoint(x: viewportRect.midX, y: viewportRect.midY)
+        var center = NSPoint(x: viewportRect.minX + inset + size / 2,
+                             y: viewportRect.maxY - inset - size / 2)
         if comparison != nil {
-            // Keep play clear of the centered comparison divider, as shipping does.
+            // Keep play above the comparison's bottom strip.
             center.y = viewportRect.maxY - tokens.number("s-5") - tokens.number("s-10") - size / 2
         }
         if viewportRect.isEmpty { center = NSPoint(x: bounds.midX, y: bounds.midY) }
@@ -3595,33 +3603,33 @@ final class RecordingEditorController: NSObject, NSWindowDelegate, NSTextFieldDe
         updateControls()
     }
 
-    /// Preview-only playback rate (0.05×–2×), never alters the exported file.
+    /// Preview-only playback rate (5%–200%), never alters the exported file.
+    /// A pointer drag updates the rate live and restarts playback once, on release.
     @objc private func playbackSpeedChanged() {
         guard presentation != nil, localPreviewToggles, !pickerOpen else {
-            playbackSpeed.selectItem(at: playbackSpeedIndex)
+            playbackSpeed.doubleValue = playbackSpeedPercent
             return
         }
-        let next = playbackSpeed.indexOfSelectedItem
-        guard (0..<RecordingEditorCopy.playbackSpeeds.speeds.count).contains(next),
-              next != playbackSpeedIndex else { return }
-        playbackSpeedIndex = next
-        if playbackState == .playing {
-            pausePlayback { [weak self] in self?.startPlayback(preservingTrim: true) }
-        }
-        updateControls()
+        let releasing = !playbackSpeed.isPointerTracking || NSApp.currentEvent?.type == .leftMouseUp
+        setPlaybackSpeed(playbackSpeed.doubleValue, restart: releasing)
     }
 
     private func stepPlaybackSpeed(delta: Int) {
         guard presentation != nil, localPreviewToggles, !pickerOpen else { return }
-        let count = RecordingEditorCopy.playbackSpeeds.speeds.count
-        let next = max(0, min(count - 1, playbackSpeedIndex + delta))
-        guard next != playbackSpeedIndex else { return }
-        playbackSpeedIndex = next
-        playbackSpeed.selectItem(at: playbackSpeedIndex)
-        if playbackState == .playing {
+        let speeds = RecordingEditorCopy.playbackSpeeds
+        setPlaybackSpeed(playbackSpeedPercent + Double(delta) * speeds.stepPercent, restart: true)
+    }
+
+    private func setPlaybackSpeed(_ percent: Double, restart: Bool) {
+        let next = RecordingEditorCopy.playbackSpeeds.snapped(percent)
+        playbackSpeed.doubleValue = next
+        let changed = next != playbackSpeedPercent
+        playbackSpeedPercent = next
+        if changed { updateControls() }
+        // The running session keeps the rate it started with until restarted.
+        if restart, playbackState == .playing, playbackSessionRate != playbackRate {
             pausePlayback { [weak self] in self?.startPlayback(preservingTrim: true) }
         }
-        updateControls()
     }
 
     private func stepFrame(direction: Int) {
@@ -3710,6 +3718,7 @@ final class RecordingEditorController: NSObject, NSWindowDelegate, NSTextFieldDe
         let loop = RecordingPlaybackLoopControl(enabled: playbackLoopEnabled)
         let soundEnabled = playbackSoundEnabled
         let rate = playbackRate
+        playbackSessionRate = rate
         let current = generation
         playbackState = .playing; playbackCancel = cancel; playbackLoopControl = loop
         playbackReachedEOF = false; playbackAudioEnabled = nil
@@ -4803,10 +4812,12 @@ final class RecordingEditorController: NSObject, NSWindowDelegate, NSTextFieldDe
             : (playbackSoundEnabled ? "Mute preview" : "Unmute preview")
         soundButton.isEnabled = audible && presentation != nil && localPreviewToggles && !pickerOpen
         playbackSpeed.isHidden = presentation == nil
+        playbackSpeedLabel.isHidden = playbackSpeed.isHidden
         playbackSpeed.isEnabled = presentation != nil && localPreviewToggles && !pickerOpen
-        if playbackSpeed.indexOfSelectedItem != playbackSpeedIndex {
-            playbackSpeed.selectItem(at: playbackSpeedIndex)
-        }
+        if !playbackSpeed.isPointerTracking { playbackSpeed.doubleValue = playbackSpeedPercent }
+        playbackSpeedLabel.stringValue = RecordingEditorCopy.playbackSpeeds.label(playbackSpeedPercent)
+        playbackSpeedLabel.textColor = tokens.color(playbackSpeed.isEnabled ? "text-subtle" : "text-faint")
+        playbackSpeed.setAccessibilityValueDescription(playbackSpeedLabel.stringValue)
         systemVolume.isEnabled = editable && !gif && systemAudio.state == .on
         microphoneVolume.isEnabled = editable && !gif && microphoneAudio.state == .on
         systemVolumeSlider.isEnabled = systemVolume.isEnabled
@@ -5055,8 +5066,8 @@ final class RecordingEditorController: NSObject, NSWindowDelegate, NSTextFieldDe
         playbackPositionMilliseconds = nil; playbackReachedEOF = false; playbackFramePresented = false
         playbackLoopEnabled = false; playbackLoopControl = nil; playbackLoop.state = .off
         playbackSoundEnabled = true; playbackAudioEnabled = nil
-        playbackSpeedIndex = RecordingEditorCopy.playbackSpeeds.defaultIndex
-        playbackSpeed.selectItem(at: playbackSpeedIndex)
+        playbackSpeedPercent = RecordingEditorCopy.playbackSpeeds.defaultPercent
+        playbackSpeed.doubleValue = playbackSpeedPercent
         cancelZoomedThumbnails()
         gifFramesPerSecond = 15; gifFrameRate.selectItem(withTitle: "15 FPS")
         gifMaximumWidth = 800; gifMaximumWidthControl.selectItem(withTitle: "800 px")

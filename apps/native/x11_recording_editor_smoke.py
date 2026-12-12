@@ -397,7 +397,7 @@ def main():
 
     def dominant(path, channel, at=None, window=None):
         if at is None:
-            # Away from the centered play button and the fixture's white box.
+            # Away from the bottom-left play button and the fixture's white box.
             x, y = image_point(window or editor, .75, .75)
             # Measuring may scroll the page; retake the shot at that position.
             run("import", "-window", window or editor, str(path))
@@ -1099,7 +1099,7 @@ def main():
             click(editor, *image_point(editor, .98, .97))
             shot(editor, "comparison-gif-before")
             # Sample one side only: clear of the divider, the Hide pill, the
-            # size badges and the play button that sits below center.
+            # size badges and the bottom-left play button above the strip.
             x0, y0, x1, y1 = visible_rect(editor, "Preview image")
             span = x1 - x0
             colors = {}

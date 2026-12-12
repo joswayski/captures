@@ -32,6 +32,7 @@ fn range(w: &Recording, target: Target) -> Option<(f64, f64, f64)> {
     w.crop_range(target)
         .or_else(|| w.compare_range(target))
         .or_else(|| w.volume_range(target))
+        .or_else(|| w.playback_speed_range(target))
         .or_else(|| {
             w.trim_range(target)
                 .map(|(v, min, max)| (v as f64, min as f64, max as f64))
@@ -169,6 +170,10 @@ impl IRawElementProviderSimple_Impl for Node_Impl {
                 pattern == UIA_ExpandCollapsePatternId || pattern == UIA_ValuePatternId
             }
             Id::Control(t) if t.is_number() => pattern == UIA_ValuePatternId,
+            // Speed adds a read-only Value for its "25%" text.
+            Id::Control(Target::PlaybackSpeed) => {
+                pattern == UIA_RangeValuePatternId || pattern == UIA_ValuePatternId
+            }
             Id::Control(t) if t.is_volume() => pattern == UIA_RangeValuePatternId,
             Id::Control(t) if t.is_check() => pattern == UIA_TogglePatternId,
             Id::Option(_, _) => {
@@ -204,7 +209,9 @@ impl IRawElementProviderSimple_Impl for Node_Impl {
                         Id::Root => UIA_WindowControlTypeId,
                         Id::Control(t) if t.is_select() => UIA_ComboBoxControlTypeId,
                         Id::Control(t) if t.is_number() => UIA_EditControlTypeId,
-                        Id::Control(t) if t.is_volume() => UIA_SliderControlTypeId,
+                        Id::Control(t) if t.is_volume() || t == Target::PlaybackSpeed => {
+                            UIA_SliderControlTypeId
+                        }
                         Id::Control(t) if t.is_check() => UIA_CheckBoxControlTypeId,
                         Id::Option(_, _) => UIA_ListItemControlTypeId,
                         Id::Control(Target::Filename) => UIA_EditControlTypeId,
@@ -593,6 +600,8 @@ impl IRangeValueProvider_Impl for Node_Impl {
             }
             if target.is_volume() {
                 w.set_volume(target, value);
+            } else if target == Target::PlaybackSpeed {
+                w.set_playback_speed_percent(value);
             } else if matches!(target, Target::CropHandle(_)) {
                 w.set_crop_range(target, value);
             } else if target == Target::CompareSplit {
@@ -618,6 +627,9 @@ impl IRangeValueProvider_Impl for Node_Impl {
         })
     }
     fn SmallChange(&self) -> Result<f64> {
+        if self.id == Id::Control(Target::PlaybackSpeed) {
+            return Ok(captures_app::recording_editor_ui::PLAYBACK_SPEED_STEP_PERCENT.into());
+        }
         if self.id == Id::Control(Target::CompareSplit) {
             return Ok(captures_app::compression_compare::KEY_STEP * 100.);
         }
@@ -635,6 +647,9 @@ impl IRangeValueProvider_Impl for Node_Impl {
         })
     }
     fn LargeChange(&self) -> Result<f64> {
+        if self.id == Id::Control(Target::PlaybackSpeed) {
+            return Ok((5 * captures_app::recording_editor_ui::PLAYBACK_SPEED_STEP_PERCENT).into());
+        }
         if self.id == Id::Control(Target::CompareSplit) {
             return Ok(captures_app::compression_compare::PAGE_STEP * 100.);
         }
