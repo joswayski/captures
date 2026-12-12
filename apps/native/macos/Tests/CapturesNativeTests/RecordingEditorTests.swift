@@ -2696,6 +2696,8 @@ final class RecordingEditorTests: XCTestCase {
         let start = try field("Trim start milliseconds", in: controller.root)
         let position = try playhead(in: controller.root)
         let width = timeline.bounds.width - 20
+        let save = try button("Save new copy", in: controller.root)
+        let saveLook = save.isEnabled
         XCTAssertTrue(timeline.beginDrag(edge: .start, at: 10))
         XCTAssertEqual(worker.requests.first?["position_ms"] as? UInt64, 0, "press seeks without trim mutation")
         timeline.continueDrag(at: 12.999)
@@ -2709,7 +2711,10 @@ final class RecordingEditorTests: XCTestCase {
         XCTAssertTrue(start.isEnabled)
         pump(until: { !start.isEnabled })
         XCTAssertFalse(start.isEnabled || position.isEnabled)
-        XCTAssertFalse(try button("Save new copy", in: controller.root).isEnabled)
+        // Save keeps its look for the whole drag, but refuses until the frame lands.
+        XCTAssertEqual(save.isEnabled, saveLook)
+        save.performClick(nil)
+        XCTAssertTrue(worker.saves.isEmpty)
         worker.completeRequest(.success(try presentation(position: 0, revision: 1)))
         XCTAssertEqual(worker.requests.count, 2)
         XCTAssertEqual(worker.requests.last?["position_ms"] as? UInt64, 800)
@@ -2786,13 +2791,18 @@ final class RecordingEditorTests: XCTestCase {
                 timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: controller.window.windowNumber,
                 context: nil, eventNumber: 1, clickCount: 1, pressure: 1))
         }
+        let save = try button("Save new copy", in: controller.root)
+        let saveLook = save.isEnabled
         timeline.mouseDown(with: try pointer(.leftMouseDown, 0.2))
         XCTAssertEqual(worker.requests.map { $0["position_ms"] as? UInt64 }, [400])
         XCTAssertTrue(timeline.seekEnabled, "track stays live while decoding")
         pump(until: { !timeline.editingEnabled }) // A decode greys controls only past its grace.
         XCTAssertTrue(timeline.seekEnabled)
         XCTAssertFalse(timeline.editingEnabled, "trim edits wait for decoding")
-        XCTAssertFalse(try button("Save new copy", in: controller.root).isEnabled)
+        // Save keeps its look for the whole scrub, but refuses until the frame lands.
+        XCTAssertEqual(save.isEnabled, saveLook)
+        save.performClick(nil)
+        XCTAssertTrue(worker.saves.isEmpty)
         XCTAssertFalse(controller.comparisonApplies, "a comparison cannot interrupt the held scrub")
         timeline.mouseDragged(with: try pointer(.leftMouseDragged, 0.75))
         timeline.mouseDragged(with: try pointer(.leftMouseDragged, 0.2))
