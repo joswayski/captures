@@ -1052,6 +1052,24 @@ mod tests {
     }
 
     #[test]
+    fn recovers_a_single_segment_without_tripping_its_own_change_check() {
+        let Some((_base, recovery, id)) = fixture(RecordingKind::Video) else {
+            return;
+        };
+        let store = DraftStore::new(recovery.root.clone());
+        let (mut manifest, _) = recovery.read(&id).unwrap();
+        let removed = manifest.segments.pop().unwrap();
+        fs::remove_file(recovery.root.join(&id).join(removed.relative_path)).unwrap();
+        store.save(&manifest).unwrap();
+        let identity = identity(&recovery, &id);
+        let saved = recovery
+            .recover(&id, &identity, &CancelToken::default(), |_| {})
+            .unwrap();
+        assert_eq!(saved.status, "recovered");
+        assert!(saved.path.is_file());
+    }
+
+    #[test]
     fn surviving_microphone_does_not_invent_system_audio() {
         let Some((_base, recovery, id)) = fixture(RecordingKind::Video) else {
             return;
