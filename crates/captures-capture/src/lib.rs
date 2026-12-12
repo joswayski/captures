@@ -21,6 +21,8 @@ mod windows_grab;
 mod x11;
 
 pub use backend::XcapBackend;
+#[cfg(target_os = "windows")]
+pub use cursor::forget_pointer_cursor_images;
 pub use cursor::{
     CursorImage, CursorPatch, PointerCursor, draw_frozen_capture_cursor, overlay_pointer_cursor,
     overlay_pointer_cursor_in_crop, overlay_pointer_cursor_on_window, pointer_cursor,

@@ -286,6 +286,13 @@ pub fn pointer_cursor() -> Option<PointerCursor> {
     crate::windows_cursor::pointer_cursor()
 }
 
+/// Drops the cursor images [`pointer_cursor_image`] cached, so a recording
+/// shows a pointer size or color change made since the last one.
+#[cfg(target_os = "windows")]
+pub fn forget_pointer_cursor_images() {
+    crate::windows_cursor::forget_cursor_images()
+}
+
 /// Returns the current OS cursor bitmap without deep-cloning cached cursor pixels.
 pub fn pointer_cursor_image() -> Option<std::sync::Arc<CursorImage>> {
     #[cfg(target_os = "windows")]

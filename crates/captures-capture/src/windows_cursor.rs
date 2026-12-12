@@ -46,7 +46,7 @@ fn from_bitmaps(
 }
 
 #[cfg(target_os = "windows")]
-pub(crate) use win32::{pointer_cursor, pointer_cursor_image};
+pub(crate) use win32::{forget_cursor_images, pointer_cursor, pointer_cursor_image};
 
 #[cfg(target_os = "windows")]
 mod win32 {
@@ -104,10 +104,21 @@ mod win32 {
         if unsafe { GetCursorInfo(&mut info) } == 0 || info.flags & CURSOR_SHOWING == 0 {
             return None;
         }
+        // Read fresh: Windows keeps a system cursor's handle when the user
+        // changes pointer size or color, so a cached image would be stale.
         Some(PointerCursor {
             position: (info.ptScreenPos.x, info.ptScreenPos.y),
-            image: Some((*cursor_image(info.hCursor)?).clone()),
+            image: Some(read_cursor(info.hCursor)?),
         })
+    }
+
+    /// Start a recording without images cached before it, which could
+    /// predate a pointer size or color change.
+    pub(crate) fn forget_cursor_images() {
+        CURSOR_CACHE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
     }
 
     pub(crate) fn pointer_cursor_image() -> Option<Arc<crate::CursorImage>> {
@@ -138,10 +149,23 @@ mod win32 {
                 return Some(cloned);
             }
         }
+        let image = Arc::new(read_cursor(handle)?);
+        let mut cache = CURSOR_CACHE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        cache.retain(|(cached_key, _)| *cached_key != key);
+        if cache.len() >= MAX_CACHED_CURSORS {
+            cache.remove(0);
+        }
+        cache.push((key, Arc::clone(&image)));
+        Some(image)
+    }
+
+    fn read_cursor(handle: HICON) -> Option<crate::CursorImage> {
         // SAFETY: handle is a live cursor. CopyIcon gives us a snapshot
         // independent of future cursor changes; owned wrappers release it and
         // GetIconInfo's bitmaps. Its out parameter is initialized and writable.
-        let image = unsafe {
+        unsafe {
             let icon = OwnedIcon(CopyIcon(handle));
             if icon.0.is_null() {
                 return None;
@@ -158,17 +182,7 @@ mod win32 {
                 Some(read_bitmap(bitmaps.0.hbmColor)?)
             };
             super::from_bitmaps(color, mask, (bitmaps.0.xHotspot, bitmaps.0.yHotspot))
-        }?;
-        let image = Arc::new(image);
-        let mut cache = CURSOR_CACHE
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        cache.retain(|(cached_key, _)| *cached_key != key);
-        if cache.len() >= MAX_CACHED_CURSORS {
-            cache.remove(0);
         }
-        cache.push((key, Arc::clone(&image)));
-        Some(image)
     }
 
     fn read_bitmap(bitmap: HBITMAP) -> Option<image::RgbaImage> {

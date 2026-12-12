@@ -9,6 +9,7 @@ impl PointerSource {
     pub fn new() -> Self {
         #[cfg(target_os = "windows")]
         {
+            captures_capture::forget_pointer_cursor_images();
             Self {}
         }
         #[cfg(target_os = "linux")]
