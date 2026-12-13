@@ -26,6 +26,7 @@
 - Native hosts are AppKit (macOS), Win32 + DirectComposition/Direct2D/DirectWrite/UI Automation (Windows, Rust `windows` crate, `apps/native/windows`) and GTK4 (Linux, `apps/native/gtk`), each with Captures' token-drawn controls rather than stock widgets. The egui/wgpu workbench gets only fixes that keep CI green; no new UI polish. A platform switches only after feature, Tauri screenshot, real-hardware performance (at least the egui host) and accessibility parity, and never reaches production without the owner's approval.
 - Deliver the native rewrite in cross-platform feature slices, not a complete macOS app followed by ports. Follow `docs/native-rewrite.md`; record macOS, Windows, X11, and Wayland implementation/verification status in each slice's commit messages. Stubs and unverified hosts do not complete a parity gate.
 - Keep this file concise and update it when a recurring repository convention or correction should persist across future work.
+- Use the AWS CLI for AWS work, never the AWS MCP server: it doesn't work in Amp. Orbs have no AWS credentials, so run the CLI from an Amp thread on one of the owner's runners, which have it configured: the Mac (`Joses-MacBook-Pro-2.local`) or the Windows PC (`desktop`). Start that thread with `create_thread` and `executor: runner`.
 
 ## Visual design
 
