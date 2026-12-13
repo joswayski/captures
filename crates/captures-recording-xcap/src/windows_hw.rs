@@ -777,13 +777,15 @@ impl Gpu {
     }
 }
 
+type OverlaySpan = ((u32, u32, u32, u32), usize, usize);
+
 /// Reusable scratch buffers for compositing the pointer/click sub-region on CPU
 /// without allocating a full-frame RGB buffer.
 struct OverlayCanvas {
     rgb: Vec<u8>,
     upload: Vec<u8>,
-    region_spans: Vec<((u32, u32, u32, u32), usize, usize)>,
-    upload_spans: Vec<((u32, u32, u32, u32), usize, usize)>,
+    region_spans: Vec<OverlaySpan>,
+    upload_spans: Vec<OverlaySpan>,
 }
 
 impl OverlayCanvas {

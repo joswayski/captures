@@ -2620,8 +2620,10 @@ mod tests {
         assert_eq!(accepted.editor.edit, &short_edit);
         assert_eq!(accepted.editor.preview_export.max_size_bytes, None);
         assert_eq!(accepted.save_export.max_size_bytes, Some(100_000));
-        assert!(!Arc::ptr_eq(&session.frame(), &initial_frame));
-        assert!(!Arc::ptr_eq(&session.frame(), &before_budget_frame));
+        // Neither trimming the tail nor setting a save-only byte budget changes
+        // the preview frame at position 0, so the session reuses its Arc.
+        assert!(Arc::ptr_eq(&session.frame(), &initial_frame));
+        assert!(Arc::ptr_eq(&session.frame(), &before_budget_frame));
 
         let destination = data.path().join("capped.mp4");
         let accepted_save_export = accepted.save_export.clone();
