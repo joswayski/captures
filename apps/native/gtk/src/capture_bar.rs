@@ -280,6 +280,9 @@ impl Bar {
         aspect.set("free");
         // Shipping's select keeps its content width inside the 150 px picker.
         aspect.root.set_halign(gtk::Align::Start);
+        // Center on the row like the segments; the taller primary button
+        // would otherwise leave the select at the row's top.
+        aspect.root.set_valign(gtk::Align::Center);
         aspect_box.append(&aspect.root);
         top.append(&aspect_box);
 
@@ -292,6 +295,7 @@ impl Bar {
         picker.set(display);
         picker.set_sensitive(several);
         picker.root.set_hexpand(true);
+        picker.root.set_valign(gtk::Align::Center);
         display_box.append(&picker.root);
         display_box.set_visible(false);
         top.append(&display_box);
