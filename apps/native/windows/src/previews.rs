@@ -4916,7 +4916,15 @@ impl Previews {
                 y,
                 w,
                 h,
-                SWP_NOACTIVATE | SWP_NOREDRAW,
+                // Capture UI is open: a stack Include mini previews in
+                // captures keeps on screen moves under the topmost overlay
+                // rather than re-raising above it (a hover's collapse
+                // relayouts as the overlay takes the pointer).
+                if self.suppressed {
+                    SWP_NOACTIVATE | SWP_NOREDRAW | SWP_NOZORDER
+                } else {
+                    SWP_NOACTIVATE | SWP_NOREDRAW
+                },
             )
         }
     }
