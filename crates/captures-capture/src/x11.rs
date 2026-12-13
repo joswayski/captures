@@ -73,20 +73,32 @@ impl WindowRecord {
 /// server does not know fails the fields that need it, as in xcap.
 pub(crate) fn windows() -> Result<Vec<WindowRecord>, String> {
     let (conn, _) = x11rb::connect(None).map_err(|error| error.to_string())?;
-    let atom = |name: &[u8]| -> Option<Atom> {
-        let atom = conn.intern_atom(true, name).ok()?.reply().ok()?.atom;
-        (atom != u32::from(AtomEnum::NONE)).then_some(atom)
-    };
-    let stacking = atom(b"_NET_CLIENT_LIST_STACKING")
-        .ok_or_else(|| "_NET_CLIENT_LIST_STACKING not supported".to_owned())?;
-    let state = [
-        atom(b"_NET_WM_STATE"),
-        atom(b"_NET_WM_STATE_HIDDEN"),
-        atom(b"_NET_WM_STATE_MAXIMIZED_VERT"),
-        atom(b"_NET_WM_STATE_MAXIMIZED_HORZ"),
+    let atom_names: [&[u8]; 8] = [
+        b"_NET_CLIENT_LIST_STACKING",
+        b"_NET_WM_STATE",
+        b"_NET_WM_STATE_HIDDEN",
+        b"_NET_WM_STATE_MAXIMIZED_VERT",
+        b"_NET_WM_STATE_MAXIMIZED_HORZ",
+        b"_NET_WM_NAME",
+        b"UTF8_STRING",
+        b"COMPOUND_TEXT",
     ];
-    let (net_wm_name, utf8) = (atom(b"_NET_WM_NAME"), atom(b"UTF8_STRING"));
-    let compound_text = atom(b"COMPOUND_TEXT");
+    let cookies = atom_names.map(|name| conn.intern_atom(true, name).ok());
+    let [
+        stacking,
+        wm_state,
+        wm_state_hidden,
+        wm_state_max_v,
+        wm_state_max_h,
+        net_wm_name,
+        utf8,
+        compound_text,
+    ] = cookies.map(|cookie| {
+        let atom = cookie?.reply().ok()?.atom;
+        (atom != u32::from(AtomEnum::NONE)).then_some(atom)
+    });
+    let stacking = stacking.ok_or_else(|| "_NET_CLIENT_LIST_STACKING not supported".to_owned())?;
+    let state = [wm_state, wm_state_hidden, wm_state_max_v, wm_state_max_h];
 
     let mut ids: Vec<Window> = Vec::new();
     for screen in &conn.setup().roots {
@@ -391,7 +403,7 @@ impl X11OutputGrabber {
                 .ok()?
             }
         };
-        let (depth, mut pixels) = image_reply_pixels(packet)?;
+        let (depth, data_len) = image_reply_header(&packet)?;
         let setup = conn.setup();
         let bits_per_pixel = setup
             .pixmap_formats
@@ -402,38 +414,72 @@ impl X11OutputGrabber {
             return None;
         }
         // xcap reads the byte order from the bitmap bit order; keep it so the
-        // pixels stay identical on every server.
-        if setup.bitmap_format_bit_order == ImageOrder::LSB_FIRST {
-            for pixel in pixels.chunks_exact_mut(4) {
-                pixel.swap(0, 2);
-                pixel[3] = 255;
-            }
-        } else {
-            for pixel in pixels.chunks_exact_mut(4) {
-                pixel[3] = 255;
-            }
-        }
+        // pixels stay identical on every server. Fuse the 32-byte header shift
+        // and BGRA->RGBA swizzle into one forward pass (source is always 32
+        // bytes ahead of destination), halving 4K RAM traffic.
+        let pixels = image_reply_rgba(
+            packet,
+            data_len,
+            setup.bitmap_format_bit_order == ImageOrder::LSB_FIRST,
+        );
         RgbaImage::from_raw(rect.2.into(), rect.3.into(), pixels)
     }
 }
 
-/// A raw `GetImage` reply's depth and pixel data, in the reply's own buffer:
-/// the 32-byte header (type 1, depth, sequence, length in 4-byte units,
-/// visual, padding) is shifted out instead of copying the data elsewhere.
-fn image_reply_pixels(mut packet: Vec<u8>) -> Option<(u8, Vec<u8>)> {
-    const HEADER: usize = 32;
-    let header = packet.get(..HEADER)?;
+const IMAGE_REPLY_HEADER: usize = 32;
+
+fn image_reply_header(packet: &[u8]) -> Option<(u8, usize)> {
+    let header = packet.get(..IMAGE_REPLY_HEADER)?;
     if header[0] != 1 {
         return None;
     }
     let depth = header[1];
     let length = u32::from_ne_bytes(header[4..8].try_into().ok()?);
     let data = usize::try_from(length).ok()?.checked_mul(4)?;
-    let end = HEADER.checked_add(data)?;
+    let end = IMAGE_REPLY_HEADER.checked_add(data)?;
     if packet.len() < end {
         return None;
     }
-    packet.copy_within(HEADER..end, 0);
+    Some((depth, data))
+}
+
+fn image_reply_rgba(mut packet: Vec<u8>, data_len: usize, lsb_first: bool) -> Vec<u8> {
+    let pixel_count = data_len / 4;
+    if lsb_first {
+        for i in 0..pixel_count {
+            let src = IMAGE_REPLY_HEADER + i * 4;
+            let dst = i * 4;
+            let px = u32::from_le_bytes([
+                packet[src],
+                packet[src + 1],
+                packet[src + 2],
+                packet[src + 3],
+            ]);
+            let swizzled = ((px & 0x00ff_00ff).rotate_left(16) | (px & 0xff00_ff00)) | 0xff00_0000;
+            packet[dst..dst + 4].copy_from_slice(&swizzled.to_le_bytes());
+        }
+    } else {
+        for i in 0..pixel_count {
+            let src = IMAGE_REPLY_HEADER + i * 4;
+            let dst = i * 4;
+            packet[dst] = packet[src];
+            packet[dst + 1] = packet[src + 1];
+            packet[dst + 2] = packet[src + 2];
+            packet[dst + 3] = 255;
+        }
+    }
+    packet.truncate(data_len);
+    packet
+}
+
+/// A raw `GetImage` reply's depth and pixel data, in the reply's own buffer:
+/// the 32-byte header (type 1, depth, sequence, length in 4-byte units,
+/// visual, padding) is shifted out instead of copying the data elsewhere.
+#[cfg(test)]
+fn image_reply_pixels(mut packet: Vec<u8>) -> Option<(u8, Vec<u8>)> {
+    let (depth, data) = image_reply_header(&packet)?;
+    let end = IMAGE_REPLY_HEADER + data;
+    packet.copy_within(IMAGE_REPLY_HEADER..end, 0);
     packet.truncate(data);
     Some((depth, packet))
 }

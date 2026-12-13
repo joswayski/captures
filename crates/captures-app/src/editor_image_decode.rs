@@ -682,9 +682,9 @@ fn hdr_to_srgb(image: &DynamicImage, primaries: &ColorProfile, hlg: bool) -> Rgb
         let g = m1[0] * linear[0] + m1[1] * linear[1] + m1[2] * linear[2];
         let b = m2[0] * linear[0] + m2[1] * linear[1] + m2[2] * linear[2];
         [
-            (srgb_oetf(r.clamp(0., 1.)) * 255.).round() as u8,
-            (srgb_oetf(g.clamp(0., 1.)) * 255.).round() as u8,
-            (srgb_oetf(b.clamp(0., 1.)) * 255.).round() as u8,
+            linear_to_srgb_u8(r),
+            linear_to_srgb_u8(g),
+            linear_to_srgb_u8(b),
             a_byte,
         ]
     };
@@ -805,6 +805,27 @@ fn srgb_oetf(value: f32) -> f32 {
     } else {
         1.055 * value.powf(1. / 2.4) - 0.055
     }
+}
+
+/// Fast 8-bit sRGB OETF for linear values (clamped to `[0, 1]`). Uses the exact
+/// linear slope for dark values and a 16 KiB L1-resident LUT above the knee,
+/// avoiding millions of `powf()` calls per HDR frame.
+fn linear_to_srgb_u8(linear: f32) -> u8 {
+    const LUT_MAX: usize = 16_384;
+    static LUT: std::sync::OnceLock<Box<[u8; LUT_MAX + 1]>> = std::sync::OnceLock::new();
+    let v = linear.clamp(0.0, 1.0);
+    if v <= 0.003_130_8 {
+        return (v * (12.92 * 255.0)).round() as u8;
+    }
+    let lut = LUT.get_or_init(|| {
+        let mut table = Box::new([0_u8; LUT_MAX + 1]);
+        for (i, slot) in table.iter_mut().enumerate() {
+            let x = i as f32 / LUT_MAX as f32;
+            *slot = (srgb_oetf(x) * 255.0).round() as u8;
+        }
+        table
+    });
+    lut[(v * LUT_MAX as f32).round() as usize]
 }
 
 /// Original CMYK JPEG samples as ICC ink amounts (0 = no ink). Adobe CMYK

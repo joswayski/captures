@@ -1950,7 +1950,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
             }
             _ => {}
         }
-        let before = panel_uia::watch(panel_uia::Window::Feedback);
+        let before = panel_uia::watch_msg(panel_uia::Window::Feedback, msg);
         let handled = with_feedback(|f| f.handle(msg, wp, lp)).flatten();
         if handled.is_some() {
             panel_uia::raise(panel_uia::Window::Feedback, before);

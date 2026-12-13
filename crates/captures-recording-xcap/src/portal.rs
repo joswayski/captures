@@ -1050,22 +1050,24 @@ fn decode_frame_cropped(
         for (row, output_row) in output.chunks_exact_mut(out_row_bytes).enumerate() {
             let start = (crop_y + row) * stride + x_offset;
             let input = &source[start..start + out_row_bytes];
-            for (dst, src) in output_row.chunks_exact_mut(4).zip(input.chunks_exact(4)) {
-                dst[0] = src[0];
-                dst[1] = src[1];
-                dst[2] = src[2];
-                dst[3] = 255;
+            let (src_pixels, _) = input.as_chunks::<4>();
+            let (dst_pixels, _) = output_row.as_chunks_mut::<4>();
+            for (dst, src) in dst_pixels.iter_mut().zip(src_pixels) {
+                let px = u32::from_le_bytes(*src) | 0xff00_0000;
+                *dst = px.to_le_bytes();
             }
         }
     } else if format == VideoFormat::BGRx {
         for (row, output_row) in output.chunks_exact_mut(out_row_bytes).enumerate() {
             let start = (crop_y + row) * stride + x_offset;
             let input = &source[start..start + out_row_bytes];
-            for (dst, src) in output_row.chunks_exact_mut(4).zip(input.chunks_exact(4)) {
-                dst[0] = src[2];
-                dst[1] = src[1];
-                dst[2] = src[0];
-                dst[3] = 255;
+            let (src_pixels, _) = input.as_chunks::<4>();
+            let (dst_pixels, _) = output_row.as_chunks_mut::<4>();
+            for (dst, src) in dst_pixels.iter_mut().zip(src_pixels) {
+                let px = u32::from_le_bytes(*src);
+                let swizzled =
+                    ((px & 0x00ff_00ff).rotate_left(16) | (px & 0xff00_ff00)) | 0xff00_0000;
+                *dst = swizzled.to_le_bytes();
             }
         }
     } else {
@@ -1073,11 +1075,12 @@ fn decode_frame_cropped(
         for (row, output_row) in output.chunks_exact_mut(out_row_bytes).enumerate() {
             let start = (crop_y + row) * stride + x_offset;
             let input = &source[start..start + out_row_bytes];
-            for (dst, src) in output_row.chunks_exact_mut(4).zip(input.chunks_exact(4)) {
-                dst[0] = src[2];
-                dst[1] = src[1];
-                dst[2] = src[0];
-                dst[3] = src[3];
+            let (src_pixels, _) = input.as_chunks::<4>();
+            let (dst_pixels, _) = output_row.as_chunks_mut::<4>();
+            for (dst, src) in dst_pixels.iter_mut().zip(src_pixels) {
+                let px = u32::from_le_bytes(*src);
+                let swizzled = (px & 0x00ff_00ff).rotate_left(16) | (px & 0xff00_ff00);
+                *dst = swizzled.to_le_bytes();
             }
         }
     }

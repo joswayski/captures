@@ -4177,7 +4177,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
             let _ = UiaReturnRawElementProvider(hwnd, WPARAM(0), LPARAM(0), None);
         }
     }
-    let before = panel_uia::watch(Window::Capture);
+    let before = panel_uia::watch_msg(Window::Capture, msg);
     let handled = CAPTURE.with(|c| {
         let mut c = c.try_borrow_mut().ok()?;
         c.as_mut()?.handle(hwnd, msg, wp, lp)

@@ -77,7 +77,12 @@ fn copy_export(root: &Path, source: &Path, name: &str) -> Result<PathBuf, Error>
     let destination = root.join(EXPORTS).join(uuid::Uuid::new_v4().to_string());
     fs::create_dir_all(&destination)?;
     let path = destination.join(name);
-    fs::copy(source, &path)?;
+    // Source and `.preview-drag-exports` share the History volume: hard-linking
+    // avoids synchronously copying multi-hundred-MB recordings before a drag
+    // starts, while still keeping the exported inode alive if the entry is trashed.
+    if fs::hard_link(source, &path).is_err() {
+        fs::copy(source, &path)?;
+    }
     Ok(fs::canonicalize(path)?)
 }
 

@@ -1143,10 +1143,11 @@ impl MediaToolchain {
             }
         }
         let frames_per_second = f64::from(spec.frame_count) * 1_000.0 / spec.duration_ms as f64;
-        // Pad the tail by cloning the final frame so short or end-of-clip zoomed
-        // ranges always supply all `frame_count` tiles to `tile=Nx1`.
+        // Pad the tail by cloning the final thumbnail tile (after fps+scale so
+        // `tpad` never clones 60-240 full-resolution 4K frames) so short or
+        // end-of-clip zoomed ranges always supply all `frame_count` tiles.
         let filter = format!(
-            "trim=duration={},tpad=stop_mode=clone:stop_duration=1,fps={frames_per_second:.6},scale={}:{}:force_original_aspect_ratio=increase,crop={}:{},setsar=1,tile={}x1",
+            "trim=duration={},fps={frames_per_second:.6},scale={}:{}:force_original_aspect_ratio=increase,crop={}:{},setsar=1,tpad=stop_mode=clone:stop_duration=1,tile={}x1",
             seconds(spec.duration_ms),
             spec.frame_width,
             spec.frame_height,
@@ -3520,8 +3521,16 @@ fn run_command(
             ));
         }
     };
-    let stderr_reader =
-        thread::spawn(move || read_bounded_diagnostics(&mut stderr, PLAYBACK_MAX_DIAGNOSTIC_BYTES));
+    let done = Arc::new((Mutex::new(false), Condvar::new()));
+    let done_stderr = Arc::clone(&done);
+    let stderr_reader = thread::spawn(move || {
+        let result = read_bounded_diagnostics(&mut stderr, PLAYBACK_MAX_DIAGNOSTIC_BYTES);
+        if let Ok(mut finished) = done_stderr.0.lock() {
+            *finished = true;
+            done_stderr.1.notify_all();
+        }
+        result
+    });
     let mut exit_poll = ExitPoll::default();
     loop {
         if cancel.is_cancelled() {
@@ -3537,7 +3546,7 @@ fn run_command(
                 })??;
                 return complete_child(status, &stderr);
             }
-            Ok(None) => exit_poll.wait(),
+            Ok(None) => exit_poll.wait_or_notify(&done),
             Err(error) => {
                 let _ = child.kill();
                 let _ = child.wait();
@@ -3596,6 +3605,7 @@ fn run_command_stdout_bounded(
             "failed to capture media tool errors".to_owned(),
         ));
     };
+    let done = Arc::new((Mutex::new(false), Condvar::new()));
     let reserve = initial_capacity.min(max_stdout_bytes);
     let stdout_reader = thread::spawn(move || -> io::Result<Vec<u8>> {
         let mut bytes = Vec::with_capacity(reserve);
@@ -3604,8 +3614,15 @@ fn run_command_stdout_bounded(
             .read_to_end(&mut bytes)?;
         Ok(bytes)
     });
-    let stderr_reader =
-        thread::spawn(move || read_bounded_diagnostics(&mut stderr, PLAYBACK_MAX_DIAGNOSTIC_BYTES));
+    let done_stderr = Arc::clone(&done);
+    let stderr_reader = thread::spawn(move || {
+        let result = read_bounded_diagnostics(&mut stderr, PLAYBACK_MAX_DIAGNOSTIC_BYTES);
+        if let Ok(mut finished) = done_stderr.0.lock() {
+            *finished = true;
+            done_stderr.1.notify_all();
+        }
+        result
+    });
     let mut exit_poll = ExitPoll::default();
     loop {
         if cancel.is_cancelled() {
@@ -3631,7 +3648,7 @@ fn run_command_stdout_bounded(
                 }
                 return Ok(stdout);
             }
-            Ok(None) => exit_poll.wait(),
+            Ok(None) => exit_poll.wait_or_notify(&done),
             Err(error) => {
                 let _ = child.kill();
                 let _ = child.wait();
@@ -3646,7 +3663,8 @@ fn run_command_stdout_bounded(
 /// Waits between checks for a media tool's exit and for cancellation. Probes,
 /// muxes and stream copies finish in a few milliseconds, so the wait starts
 /// short and doubles up to the 50 ms that bounds cancellation latency for long
-/// encodes.
+/// encodes. When a reader thread signals EOF on `done`, the wait wakes
+/// immediately instead of sleeping through the rest of the poll interval.
 pub(crate) struct ExitPoll(Duration);
 
 impl ExitPoll {
@@ -3654,6 +3672,20 @@ impl ExitPoll {
 
     pub(crate) fn wait(&mut self) {
         thread::sleep(self.0);
+        self.0 = (self.0 * 2).min(Self::LONGEST);
+    }
+
+    fn wait_or_notify(&mut self, done: &(Mutex<bool>, Condvar)) {
+        let Ok(guard) = done.0.lock() else {
+            self.wait();
+            return;
+        };
+        if *guard {
+            drop(guard);
+            thread::sleep(Duration::from_millis(1));
+            return;
+        }
+        let _ = done.1.wait_timeout(guard, self.0);
         self.0 = (self.0 * 2).min(Self::LONGEST);
     }
 }
@@ -3965,6 +3997,7 @@ impl PlaybackVideoReader {
         let Ok(mut state) = self.shared.state.lock() else {
             return false;
         };
+        const OFFER_WAIT_CAP: Duration = Duration::from_millis(50);
         while state.frame.is_some() {
             if self.stopped() {
                 return false;
@@ -3973,17 +4006,17 @@ impl PlaybackVideoReader {
                 match audio_clock.position_ms(0) {
                     Some(elapsed) if elapsed >= timeline_ms => break,
                     Some(elapsed) => {
-                        Duration::from_millis(timeline_ms - elapsed).min(PLAYBACK_POLL_INTERVAL)
+                        Duration::from_millis(timeline_ms - elapsed).min(OFFER_WAIT_CAP)
                     }
-                    None => PLAYBACK_POLL_INTERVAL,
+                    None => OFFER_WAIT_CAP,
                 }
             } else if present_at.is_some_and(|present_at| Instant::now() >= present_at) {
                 break;
             } else {
-                present_at.map_or(PLAYBACK_POLL_INTERVAL, |present_at| {
+                present_at.map_or(OFFER_WAIT_CAP, |present_at| {
                     present_at
                         .saturating_duration_since(Instant::now())
-                        .min(PLAYBACK_POLL_INTERVAL)
+                        .min(OFFER_WAIT_CAP)
                 })
             };
             let Ok((next, _)) = self.shared.changed.wait_timeout(state, wait) else {

@@ -823,7 +823,11 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
             }
             _ => {}
         }
-        let before = panel_uia::watch(panel_uia::Window::Setup);
+        let before = if msg == WM_TIMER && wp.0 == PULSE_TIMER {
+            None
+        } else {
+            panel_uia::watch_msg(panel_uia::Window::Setup, msg)
+        };
         let handled = with_setup(|s| s.handle(msg, wp, lp)).flatten();
         if handled == Some(false) {
             panel_uia::raise(panel_uia::Window::Setup, before);

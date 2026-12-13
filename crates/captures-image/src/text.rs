@@ -72,12 +72,16 @@ pub struct TextRenderer {
     /// so text they cover shapes identically on every machine.
     fonts: FontSystem,
     raster: SwashCache,
+    raster_len: usize,
+    raster_bytes: usize,
     platform: PlatformFonts,
     /// Supplied plus platform faces, built the first time a line needs it.
     platform_fonts: Option<FontSystem>,
     /// Separate glyph cache for `platform_fonts` so `fontdb::ID` values from
     /// the two font systems can never collide.
     platform_raster: SwashCache,
+    platform_raster_len: usize,
+    platform_raster_bytes: usize,
     /// Exact supplied family names for O(1) lookup in `shape_line`.
     supplied_families: HashSet<String>,
     /// [`TextRenderer::measure_line`] results grouped by style so cache hits
@@ -192,9 +196,13 @@ impl TextRenderer {
         Ok(Self {
             fonts: FontSystem::new_with_locale_and_db_and_fallback(LOCALE.into(), db, SuppliedOnly),
             raster: SwashCache::new(),
+            raster_len: 0,
+            raster_bytes: 0,
             platform,
             platform_fonts: None,
             platform_raster: SwashCache::new(),
+            platform_raster_len: 0,
+            platform_raster_bytes: 0,
             supplied_families,
             measured: Vec::new(),
             measured_count: 0,
@@ -400,30 +408,40 @@ impl TextRenderer {
         let Self {
             fonts,
             raster,
+            raster_len,
+            raster_bytes,
             platform_fonts,
             platform_raster,
+            platform_raster_len,
+            platform_raster_bytes,
             ..
         } = self;
-        let (fonts, raster) = if platform {
+        let (fonts, raster, tracked_len, tracked_bytes) = if platform {
             (
                 platform_fonts
                     .as_mut()
                     .expect("the line was shaped with platform fonts"),
                 platform_raster,
+                platform_raster_len,
+                platform_raster_bytes,
             )
         } else {
-            (fonts, raster)
+            (fonts, raster, raster_len, raster_bytes)
         };
-        if raster.image_cache.len() >= MAX_RASTER_GLYPHS
-            || raster
+        let current_len = raster.image_cache.len();
+        if current_len != *tracked_len {
+            *tracked_bytes = raster
                 .image_cache
                 .values()
                 .flatten()
                 .map(|image| image.data.len())
-                .sum::<usize>()
-                > MAX_RASTER_BYTES
-        {
+                .sum();
+            *tracked_len = current_len;
+        }
+        if current_len >= MAX_RASTER_GLYPHS || *tracked_bytes > MAX_RASTER_BYTES {
             raster.image_cache.clear();
+            *tracked_len = 0;
+            *tracked_bytes = 0;
         }
         if outline_width.is_some() && raster.outline_command_cache.len() >= MAX_RASTER_GLYPHS {
             raster.outline_command_cache.clear();

@@ -797,13 +797,32 @@ final class EditorDrawOverlay: EditorViewportGestureView {
         return NativeBrushRing.hover(overImage: overImage, stroking: stroking, panning: panning)
     }
 
+    private func brushRingDirtyRect(at point: NSPoint?) -> NSRect? {
+        guard let point, canvasSize.width > 0 else { return nil }
+        let scale = presentedImageRect.width / canvasSize.width
+        let radius = NativeBrushRing.diameter(size: brushDiameter, scale: scale) / 2 + 4
+        return NSRect(x: point.x - radius, y: point.y - radius,
+                      width: radius * 2, height: radius * 2).integral
+    }
+
+    private func invalidateBrushRing(from oldPoint: NSPoint?, to newPoint: NSPoint?) {
+        if let oldRect = brushRingDirtyRect(at: oldPoint) { setNeedsDisplay(oldRect) }
+        if let newRect = brushRingDirtyRect(at: newPoint) { setNeedsDisplay(newRect) }
+    }
+
     private func updateBrushHover(_ point: NSPoint?) {
         guard shape.isBackgroundBrush else {
-            if brushHoverPoint != nil { brushHoverPoint = nil; needsDisplay = true }
+            if let old = brushHoverPoint {
+                brushHoverPoint = nil
+                invalidateBrushRing(from: old, to: nil)
+            }
             return
         }
-        brushHoverPoint = point
-        needsDisplay = true
+        let previous = brushHoverPoint
+        if previous != point {
+            brushHoverPoint = point
+            invalidateBrushRing(from: previous, to: point)
+        }
         switch brushHover(at: point) {
         case .ring?: NativeBrushRing.blankCursor.set()
         case .notAllowed?: NSCursor.operationNotAllowed.set()
@@ -2452,6 +2471,7 @@ final class ScreenshotEditorController: NSObject, NSWindowDelegate, NSTableViewD
     var draftSaved: (String) -> Void = { _ in }
     private var pendingCanvas: (artifactID: String, image: NSImage)?
     private var canvasMiniaturized = false
+    private var canvasOccluded = false
     private var swappingCanvasImage = false
     private var canvasScaling = false
 
@@ -2646,11 +2666,12 @@ final class ScreenshotEditorController: NSObject, NSWindowDelegate, NSTableViewD
 
     func windowDidResize(_ notification: Notification) { layoutEditor() }
 
-    /// While miniaturized, the canvas shows the frame scaled to the pixels it
-    /// covers, so Core Animation and the window server let go of their
-    /// full-size copies (33 MB each for a 4K canvas) and the Dock tile looks
-    /// the same. The comparison's After image goes too. Restoring shows the
-    /// committed frame again; the document itself never changes.
+    /// While miniaturized or occluded (covered, hidden, or on another Space),
+    /// the canvas shows the frame scaled to the pixels it covers, so Core
+    /// Animation and the window server let go of their full-size copies (33 MB
+    /// each for a 4K canvas) and the Dock tile looks the same. The comparison's
+    /// After image goes too. Restoring shows the committed frame again; the
+    /// document itself never changes.
     func windowDidMiniaturize(_ notification: Notification) {
         canvasMiniaturized = true
         showMiniaturizedCanvas()
@@ -2658,6 +2679,21 @@ final class ScreenshotEditorController: NSObject, NSWindowDelegate, NSTableViewD
 
     func windowDidDeminiaturize(_ notification: Notification) {
         canvasMiniaturized = false
+        if !canvasOccluded { restoreFullCanvas() }
+    }
+
+    func windowDidChangeOcclusionState(_ notification: Notification) {
+        let occluded = !window.occlusionState.contains(.visible)
+        guard occluded != canvasOccluded else { return }
+        canvasOccluded = occluded
+        if occluded {
+            showMiniaturizedCanvas()
+        } else if !canvasMiniaturized {
+            restoreFullCanvas()
+        }
+    }
+
+    private func restoreFullCanvas() {
         if let editedImage, preview.image !== editedImage,
            !drawOverlay.pixelPreviewVisible, !selectionOverlay.pixelPreviewVisible {
             swapCanvasImage(editedImage)
@@ -8222,9 +8258,8 @@ final class ScreenshotEditorController: NSObject, NSWindowDelegate, NSTableViewD
         preview.image = editedImage
         cancelViewportPan()
         viewportCanvasSize = NSSize(width: presentation.image.width, height: presentation.image.height)
-        // An edit that lands while miniaturized (one queued before) keeps
-        // the small canvas.
-        if canvasMiniaturized { showMiniaturizedCanvas() }
+        // An edit that lands while miniaturized or occluded keeps the small canvas.
+        if canvasMiniaturized || canvasOccluded { showMiniaturizedCanvas() }
         drawOverlay.canvasSize = NSSize(width: snapshot.width, height: snapshot.height)
         selectionOverlay.canvasSize = drawOverlay.canvasSize
         // A staged crop does not survive a change of canvas size.

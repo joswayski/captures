@@ -193,6 +193,7 @@ struct AudioShared {
     producer_eof: AtomicBool,
     /// The decoder finished a lap and waits for the loop decision.
     producer_waiting: AtomicBool,
+    has_producer_error: AtomicBool,
     producer_error: Mutex<Option<String>>,
     output_error: AtomicU8,
     stop: AtomicBool,
@@ -205,6 +206,7 @@ impl AudioShared {
             queued_samples: AtomicUsize::new(0),
             producer_eof: AtomicBool::new(false),
             producer_waiting: AtomicBool::new(false),
+            has_producer_error: AtomicBool::new(false),
             producer_error: Mutex::new(None),
             output_error: AtomicU8::new(OUTPUT_ERROR_NONE),
             stop: AtomicBool::new(false),
@@ -331,14 +333,18 @@ impl PreparedAudioOutput {
     }
 
     pub(crate) fn check_error(&self) -> Result<(), MediaToolError> {
-        let producer_error = self
-            .shared
-            .producer_error
-            .lock()
-            .map_err(|_| MediaToolError::Process("audio playback state was poisoned".to_owned()))?
-            .clone();
-        if let Some(error) = producer_error {
-            return Err(MediaToolError::Process(error));
+        if self.shared.has_producer_error.load(Ordering::Acquire) {
+            let producer_error = self
+                .shared
+                .producer_error
+                .lock()
+                .map_err(|_| {
+                    MediaToolError::Process("audio playback state was poisoned".to_owned())
+                })?
+                .clone();
+            if let Some(error) = producer_error {
+                return Err(MediaToolError::Process(error));
+            }
         }
         match self.shared.output_error.load(Ordering::Acquire) {
             OUTPUT_ERROR_NONE => Ok(()),
@@ -394,6 +400,7 @@ impl AudioProducerControl {
     pub(crate) fn fail(&self, error: String) {
         if let Ok(mut failure) = self.0.producer_error.lock() {
             *failure = Some(error);
+            self.0.has_producer_error.store(true, Ordering::Release);
         }
     }
 

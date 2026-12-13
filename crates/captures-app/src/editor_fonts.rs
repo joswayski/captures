@@ -18,7 +18,18 @@ pub fn bundled() -> FontAssets {
 }
 
 pub(crate) fn is_bundled(assets: &FontAssets) -> bool {
-    assets == bundled_ref()
+    let bundled = bundled_ref();
+    if assets.families != bundled.families || assets.files.len() != bundled.files.len() {
+        return false;
+    }
+    assets
+        .files
+        .iter()
+        .zip(&bundled.files)
+        .all(|((ak, av), (bk, bv))| {
+            ak == bk
+                && ((std::ptr::eq(av.as_ptr(), bv.as_ptr()) && av.len() == bv.len()) || av == bv)
+        })
 }
 
 fn bundled_ref() -> &'static FontAssets {

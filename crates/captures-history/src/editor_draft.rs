@@ -381,7 +381,9 @@ pub fn discard(drafts: &Path, artifact_id: &str) -> Result<(), Error> {
 pub fn save_render(drafts: &Path, artifact_id: &str, png: &[u8]) -> Result<(), Error> {
     validate_component_id(artifact_id)?;
     let path = drafts.join(artifact_id).join(RENDER_FILE);
-    write_atomically(&path, png).inspect_err(|_| {
+    // `render.png` is a regenerable drag cache; atomic rename prevents partial
+    // files without stalling the editor worker on a drive-cache flush.
+    write_atomically_with_sync(&path, png, false).inspect_err(|_| {
         let _ = fs::remove_file(&path);
     })
 }
@@ -457,13 +459,19 @@ fn rewrite_asset_urls(
 }
 
 fn write_atomically(path: &Path, bytes: &[u8]) -> Result<(), Error> {
+    write_atomically_with_sync(path, bytes, true)
+}
+
+fn write_atomically_with_sync(path: &Path, bytes: &[u8], sync: bool) -> Result<(), Error> {
     let parent = path.parent().ok_or_else(|| {
         Error::Invalid("the edited screenshot path has no destination folder".to_owned())
     })?;
     fs::create_dir_all(parent)?;
     let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
     temporary.write_all(bytes)?;
-    temporary.as_file().sync_all()?;
+    if sync {
+        temporary.as_file().sync_all()?;
+    }
     temporary
         .persist(path)
         .map_err(|error| Error::Io(error.error))?;

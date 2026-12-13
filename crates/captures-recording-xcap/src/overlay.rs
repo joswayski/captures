@@ -569,9 +569,21 @@ fn draw_click(
     let thickness = 3.5;
     let alpha = (0.9 * (1.0 - progress)).max(0.0);
     let boundary = radius.ceil() as i32 + 1;
+    let inner = (radius - thickness).max(0.0);
+    let outer = radius + thickness;
+    let min_d2 = (inner * inner).floor() as i32;
+    let max_d2 = (outer * outer).ceil() as i32;
     for y in -boundary..=boundary {
+        let yy = y * y;
+        if yy > max_d2 {
+            continue;
+        }
         for x in -boundary..=boundary {
-            let distance = f64::from(x * x + y * y).sqrt();
+            let d2 = x * x + yy;
+            if d2 < min_d2 || d2 > max_d2 {
+                continue;
+            }
+            let distance = f64::from(d2).sqrt();
             if (distance - radius).abs() <= thickness {
                 blend_pixel(
                     rgb,
@@ -599,6 +611,36 @@ fn draw_cursor(
     draw_cursor_with_scale(rgb, width, height, position, scale, patch);
 }
 
+fn rasterize_cursor(scale: i32) -> Vec<(i32, i32, [u8; 3])> {
+    let mut pixels = Vec::new();
+    for (polygon, color) in [
+        (&CURSOR_OUTLINE, [24, 24, 24]),
+        (&CURSOR_FILL, [248, 248, 248]),
+    ] {
+        let scaled = polygon.map(|(x, y)| (x * scale, y * scale));
+        let max_x = scaled.iter().map(|(x, _)| *x).max().unwrap_or_default();
+        let max_y = scaled.iter().map(|(_, y)| *y).max().unwrap_or_default();
+        for y in 0..=max_y {
+            for x in 0..=max_x {
+                if point_in_polygon(x, y, &scaled) {
+                    pixels.push((x, y, color));
+                }
+            }
+        }
+    }
+    pixels
+}
+
+fn cached_cursor_pixels(scale: i32) -> Option<&'static [(i32, i32, [u8; 3])]> {
+    static SCALE_1: std::sync::OnceLock<Vec<(i32, i32, [u8; 3])>> = std::sync::OnceLock::new();
+    static SCALE_2: std::sync::OnceLock<Vec<(i32, i32, [u8; 3])>> = std::sync::OnceLock::new();
+    match scale {
+        1 => Some(SCALE_1.get_or_init(|| rasterize_cursor(1))),
+        2 => Some(SCALE_2.get_or_init(|| rasterize_cursor(2))),
+        _ => None,
+    }
+}
+
 fn draw_cursor_with_scale(
     rgb: &mut [u8],
     width: u32,
@@ -607,57 +649,32 @@ fn draw_cursor_with_scale(
     scale: i32,
     mut patch: Option<&mut OverlayPatch>,
 ) {
-    draw_polygon(
-        rgb,
-        width,
-        height,
-        position,
-        &CURSOR_OUTLINE,
-        scale,
-        [24, 24, 24],
-        patch.as_deref_mut(),
-    );
-    draw_polygon(
-        rgb,
-        width,
-        height,
-        position,
-        &CURSOR_FILL,
-        scale,
-        [248, 248, 248],
-        patch,
-    );
-}
-
-#[allow(clippy::too_many_arguments)]
-fn draw_polygon(
-    rgb: &mut [u8],
-    width: u32,
-    height: u32,
-    origin: (i32, i32),
-    polygon: &[(i32, i32); 7],
-    scale: i32,
-    color: [u8; 3],
-    mut patch: Option<&mut OverlayPatch>,
-) {
-    let scaled = polygon.map(|(x, y)| (x * scale, y * scale));
-    let max_x = scaled.iter().map(|(x, _)| *x).max().unwrap_or_default();
-    let max_y = scaled.iter().map(|(_, y)| *y).max().unwrap_or_default();
-    for y in 0..=max_y {
-        for x in 0..=max_x {
-            if point_in_polygon(x, y, &scaled) {
-                blend_pixel(
-                    rgb,
-                    width,
-                    height,
-                    origin.0 + x,
-                    origin.1 + y,
-                    color,
-                    1.0,
-                    patch.as_deref_mut(),
-                );
-            }
+    if let Some(pixels) = cached_cursor_pixels(scale) {
+        for &(dx, dy, color) in pixels {
+            blend_pixel(
+                rgb,
+                width,
+                height,
+                position.0 + dx,
+                position.1 + dy,
+                color,
+                1.0,
+                patch.as_deref_mut(),
+            );
         }
+        return;
+    }
+    for (dx, dy, color) in rasterize_cursor(scale) {
+        blend_pixel(
+            rgb,
+            width,
+            height,
+            position.0 + dx,
+            position.1 + dy,
+            color,
+            1.0,
+            patch.as_deref_mut(),
+        );
     }
 }
 
@@ -708,8 +725,13 @@ fn blend_pixel(
             .pixels
             .push((index, [destination[0], destination[1], destination[2]]));
     }
+    if alpha >= 1.0 {
+        destination.copy_from_slice(&color);
+        return;
+    }
+    let inv = 1.0 - alpha;
     for channel in 0..3 {
-        destination[channel] = (f64::from(destination[channel]) * (1.0 - alpha)
+        destination[channel] = (f64::from(destination[channel]) * inv
             + f64::from(color[channel]) * alpha)
             .round()
             .clamp(0.0, 255.0) as u8;

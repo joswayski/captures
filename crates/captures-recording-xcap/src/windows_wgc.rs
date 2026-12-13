@@ -71,6 +71,7 @@ pub(crate) struct WgcRecorder {
     d3d: ID3D11Device,
     context: ID3D11DeviceContext,
     gpu_target: Arc<Mutex<Option<GpuTexture>>>,
+    frame_gen: Arc<std::sync::atomic::AtomicU64>,
     size: (u32, u32),
 }
 
@@ -120,6 +121,7 @@ impl WgcRecorder {
             size,
         )?;
         let gpu_target = Arc::new(Mutex::new(None));
+        let frame_gen = Arc::new(std::sync::atomic::AtomicU64::new(0));
         // Three quarters of the recording interval: the encoder still finds
         // a new frame at every tick, and a 240 Hz desktop is read at about
         // 80 Hz for a 60 fps recording instead of 240 Hz.
@@ -129,6 +131,7 @@ impl WgcRecorder {
             device: d3d.clone(),
             context: context.clone(),
             gpu_target: gpu_target.clone(),
+            frame_gen: frame_gen.clone(),
             state: Mutex::new(ReaderState {
                 staging: None,
                 last_read: None,
@@ -159,6 +162,7 @@ impl WgcRecorder {
             d3d,
             context,
             gpu_target,
+            frame_gen,
             size: (
                 u32::try_from(size.Width).unwrap_or(0),
                 u32::try_from(size.Height).unwrap_or(0),
@@ -170,6 +174,10 @@ impl WgcRecorder {
 
     pub(crate) fn device(&self) -> (&ID3D11Device, &ID3D11DeviceContext) {
         (&self.d3d, &self.context)
+    }
+
+    pub(crate) fn frame_generation(&self) -> Arc<std::sync::atomic::AtomicU64> {
+        Arc::clone(&self.frame_gen)
     }
 
     /// Stops reading frames back to the CPU. From now on each frame is
@@ -242,6 +250,7 @@ struct Reader {
     context: ID3D11DeviceContext,
     /// Set once the hardware encoder takes frames on the GPU.
     gpu_target: Arc<Mutex<Option<GpuTexture>>>,
+    frame_gen: Arc<std::sync::atomic::AtomicU64>,
     state: Mutex<ReaderState>,
     min_gap: Duration,
     sender: SyncSender<Frame>,
@@ -307,6 +316,8 @@ impl Reader {
                 .GetInterface()?
         };
         unsafe { self.context.CopyResource(&target.0, &source) };
+        self.frame_gen
+            .fetch_add(1, std::sync::atomic::Ordering::Release);
         Ok(())
     }
 

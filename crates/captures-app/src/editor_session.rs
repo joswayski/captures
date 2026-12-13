@@ -3341,8 +3341,6 @@ impl EditorSession {
             self.persisted_render = None;
             self.has_draft = false;
             self.prune_unreferenced_assets();
-            // No render to write; release any estimate's PNG of this frame.
-            crate::editor_export::take_lossless_png(&self.frame.pixels);
             return Ok(());
         }
         self.save_draft(updated_at_ms)
@@ -3434,16 +3432,14 @@ impl EditorSession {
             && editor_draft::render_path(&self.drafts_root, &self.artifact_id).is_some();
         if !render_current {
             // The host's export estimate usually encoded this frame already.
-            let png = match crate::editor_export::take_lossless_png(&self.frame.pixels) {
+            // Keep the slot populated so a subsequent Save/Copy or format toggle
+            // on the same frame reuses it too.
+            let png = match crate::editor_export::cached_lossless_png(&self.frame.pixels) {
                 Some(png) => png,
                 None => {
                     let png = captures_history::encode_png(&self.frame.pixels)
                         .map_err(|error| error.to_string())?;
-                    crate::editor_export::store_lossless_png_bytes(
-                        &self.frame.pixels,
-                        png.len() as u64,
-                    );
-                    png
+                    crate::editor_export::store_lossless_png(&self.frame.pixels, png)
                 }
             };
             editor_draft::save_render(&self.drafts_root, &self.artifact_id, &png)

@@ -446,9 +446,14 @@ fn quantette_rgb_binary_alpha_from(
 fn prepare_quantette_rgb_image(
     image: &RgbaImage,
 ) -> Result<ImageBuf<quantette::deps::palette::Srgb<u8>>, String> {
-    let mut raw = Vec::with_capacity(image.as_raw().len() / 4 * 3);
-    for pixel in image.as_raw().chunks_exact(4) {
-        raw.extend_from_slice(&pixel[..3]);
+    let pixel_count = image.as_raw().len() / 4;
+    let mut raw = vec![0_u8; pixel_count * 3];
+    let (src_pixels, _) = image.as_raw().as_chunks::<4>();
+    let (dst_pixels, _) = raw.as_chunks_mut::<3>();
+    for (dst, src) in dst_pixels.iter_mut().zip(src_pixels) {
+        dst[0] = src[0];
+        dst[1] = src[1];
+        dst[2] = src[2];
     }
     let rgb = RgbImage::from_raw(image.width(), image.height(), raw)
         .ok_or("could not prepare image for PNG compression")?;
@@ -893,6 +898,8 @@ fn dither_rgba_indices(image: &RgbaImage, palette: &[[u8; 4]]) -> Vec<u8> {
     }
     let lookup = PaletteIndex::new(palette);
     let mut cache = NearestCache::new();
+    let mut last_query: Option<[u8; 4]> = None;
+    let mut last_index: u8 = 0;
     let (pixels, _) = image.as_raw().as_chunks::<4>();
     let mut current_error = vec![[0_i16; 4]; width];
     let mut next_error = vec![[0_i16; 4]; width];
@@ -910,7 +917,14 @@ fn dither_rgba_indices(image: &RgbaImage, palette: &[[u8; 4]]) -> Vec<u8> {
             let c2 = (i16::from(pixel[2]) + err[2]).clamp(0, 255);
             let c3 = (i16::from(pixel[3]) + err[3]).clamp(0, 255);
             let query = [c0 as u8, c1 as u8, c2 as u8, c3 as u8];
-            let best_index = cache.nearest(&lookup, query);
+            let best_index = if last_query == Some(query) {
+                last_index
+            } else {
+                let index = cache.nearest(&lookup, query);
+                last_query = Some(query);
+                last_index = index;
+                index
+            };
             row_indices[x] = best_index;
             let chosen = palette[usize::from(best_index)];
             let q0 = c0 - i16::from(chosen[0]);

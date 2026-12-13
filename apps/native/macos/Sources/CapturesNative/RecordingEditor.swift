@@ -1864,10 +1864,17 @@ final class RecordingEditorController: NSObject, NSWindowDelegate, NSTextFieldDe
     /// The full-size source frame Adjust crop decoded (33 MB at 4K) is kept
     /// so adjusting again opens at once, but not while nobody can see the
     /// window: miniaturized, hidden or fully covered. The next Adjust crop
-    /// decodes it again, showing “Loading frame…” as on first use.
+    /// decodes it again, showing “Loading frame…” as on first use. The
+    /// comparison After image is also dropped from the layer while covered and
+    /// restored from `comparison` when the window becomes visible again.
     func windowDidChangeOcclusionState(_ notification: Notification) {
-        if !window.occlusionState.contains(.visible), !cropAdjustmentActive, sourceFrameCancel == nil {
-            sourceFrameCache = nil
+        if !window.occlusionState.contains(.visible) {
+            if !cropAdjustmentActive, sourceFrameCancel == nil {
+                sourceFrameCache = nil
+            }
+            compareView.afterImage = nil
+        } else if compareView.afterImage == nil, comparison?.after != nil {
+            publishComparison()
         }
     }
     func controlTextDidChange(_ notification: Notification) {
@@ -2093,7 +2100,10 @@ final class RecordingEditorController: NSObject, NSWindowDelegate, NSTextFieldDe
         }
         trimTimeline.onTrimPreview = { [weak self] milliseconds in self?.previewTrim(to: milliseconds) }
         trimTimeline.onSeek = { [weak self] milliseconds in self?.seek(to: milliseconds) }
-        trimTimeline.onScrubEnd = { [weak self] in self?.updateControls() }
+        trimTimeline.onScrubEnd = { [weak self] in
+            self?.updateControls()
+            self?.updatePreviewDisplayImage()
+        }
         trimTimeline.onPlayheadChange = { [weak self] in self?.refreshCaption() }
         trimTimeline.onViewportChange = { [weak self] _ in
             guard let self else { return }
@@ -2884,6 +2894,7 @@ final class RecordingEditorController: NSObject, NSWindowDelegate, NSTextFieldDe
             previewDisplayPixels = .zero
         }
         guard let source = previewSource, previewZoom == nil, playbackState != .playing,
+              !trimTimeline.scrubbing, !trimTimeline.trimming,
               source.size.width > 0, source.size.height > 0,
               let image = source.cgImage(forProposedRect: nil, context: nil, hints: nil)
         else { return showSource() }

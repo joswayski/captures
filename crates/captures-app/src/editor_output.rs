@@ -49,7 +49,7 @@ pub enum SavedExport {
 struct Encoded {
     /// Separate export bytes when different from `history_png`; `None` reuses `history_png`.
     output: Option<Vec<u8>>,
-    history_png: Vec<u8>,
+    history_png: std::sync::Arc<[u8]>,
     preview_png: Vec<u8>,
 }
 
@@ -59,35 +59,47 @@ impl Encoded {
     }
 }
 
+fn encode_lossless_png_for_export(image: &RgbaImage) -> Result<Vec<u8>, Error> {
+    captures_history::encode_png(image).map_err(|error| {
+        Error::Image(match error {
+            captures_history::Error::Image(message) => message,
+            other => other.to_string(),
+        })
+    })
+}
+
 /// Encode the export plus History's lossless PNG and thumbnail.
 ///
 /// A PNG Preserve export is byte-for-byte History's PNG (the same fast, Sub
-/// filter encode), so the default Save encodes the frame once instead of
-/// twice. Other exports encode alongside the History pair.
+/// filter encode), so the default Save reuses any cached lossless PNG or
+/// encodes the frame once instead of twice. Other exports also reuse cached
+/// encodes from the live export estimate whenever the frame matches.
 fn encode_outputs(image: &RgbaImage, options: ExportOptions) -> Result<Encoded, Error> {
+    let cached_lossless = crate::editor_export::cached_lossless_png(image);
     if options.format == ExportFormat::Png && options.quality == ExportQuality::Preserve {
-        let (history_png, preview_png) = std::thread::scope(|scope| {
-            let thumbnail = scope.spawn(|| captures_history::encode_thumbnail_png(image));
-            // This PNG is the export too, so its failure is an export error,
-            // reported as `captures_image::encode_export` reports it.
-            let png = captures_history::encode_png(image).map_err(|error| {
-                Error::Image(match error {
-                    captures_history::Error::Image(message) => message,
-                    other => other.to_string(),
-                })
-            });
-            let thumbnail = thumbnail
-                .join()
-                .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
-            Ok::<_, Error>((png?, thumbnail?))
-        })?;
+        let (history_png, preview_png) = match cached_lossless {
+            Some(png) => (png, captures_history::encode_thumbnail_png(image)?),
+            None => std::thread::scope(|scope| {
+                let thumbnail = scope.spawn(|| captures_history::encode_thumbnail_png(image));
+                // This PNG is the export too, so its failure is an export error,
+                // reported as `captures_image::encode_export` reports it.
+                let png = encode_lossless_png_for_export(image);
+                let thumbnail = thumbnail
+                    .join()
+                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+                Ok::<_, Error>((std::sync::Arc::from(png?), thumbnail?))
+            })?,
+        };
         let fits = options
             .max_size_bytes
             .is_none_or(|maximum| u64::try_from(history_png.len()).unwrap_or(u64::MAX) <= maximum);
         let output = if fits {
             None
         } else {
-            Some(captures_image::encode_export(image, options).map_err(Error::Image)?)
+            Some(
+                captures_image::encode_export_with_lossless_png(image, options, &history_png)
+                    .map_err(Error::Image)?,
+            )
         };
         return Ok(Encoded {
             output,
@@ -97,7 +109,35 @@ fn encode_outputs(image: &RgbaImage, options: ExportOptions) -> Result<Encoded, 
     }
     // The export estimate of this frame usually encoded the export already.
     if let Some(output) = crate::editor_export::encoded_export(image, options) {
-        let (history_png, preview_png) = captures_history::encode_png_and_thumbnail(image)?;
+        let (history_png, preview_png) = match cached_lossless {
+            Some(png) => (png, captures_history::encode_thumbnail_png(image)?),
+            None => {
+                let (png, preview) = captures_history::encode_png_and_thumbnail(image)?;
+                (std::sync::Arc::from(png), preview)
+            }
+        };
+        return Ok(Encoded {
+            output: Some(output),
+            history_png,
+            preview_png,
+        });
+    }
+    // PNG Compress/Maximum compares against the lossless PNG; encode it once
+    // (or reuse the cached one) instead of encoding two lossless PNGs in parallel.
+    if options.format == ExportFormat::Png {
+        let history_png = match cached_lossless {
+            Some(png) => png,
+            None => std::sync::Arc::from(encode_lossless_png_for_export(image)?),
+        };
+        let (output, preview_png) = std::thread::scope(|scope| {
+            let thumbnail = scope.spawn(|| captures_history::encode_thumbnail_png(image));
+            let output =
+                captures_image::encode_export_with_lossless_png(image, options, &history_png);
+            let thumbnail = thumbnail
+                .join()
+                .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+            Ok::<_, Error>((output.map_err(Error::Image)?, thumbnail?))
+        })?;
         return Ok(Encoded {
             output: Some(output),
             history_png,
@@ -106,7 +146,11 @@ fn encode_outputs(image: &RgbaImage, options: ExportOptions) -> Result<Encoded, 
     }
     std::thread::scope(|scope| {
         let output = scope.spawn(|| captures_image::encode_export(image, options));
-        let history = captures_history::encode_png_and_thumbnail(image);
+        let history = match cached_lossless {
+            Some(png) => captures_history::encode_thumbnail_png(image).map(|thumb| (png, thumb)),
+            None => captures_history::encode_png_and_thumbnail(image)
+                .map(|(png, thumb)| (std::sync::Arc::from(png), thumb)),
+        };
         let output = output
             .join()
             .unwrap_or_else(|panic| std::panic::resume_unwind(panic))

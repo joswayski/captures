@@ -72,6 +72,9 @@ struct Resident {
     /// The saved capture shortcuts; `None` until first-run setup finishes,
     /// like shipping, or when registration failed.
     shortcuts: Option<CaptureShortcuts>,
+    /// Last `(preferences_open, shortcut_conflicts)` pushed to the tray and
+    /// Preferences, so `service()` skips cloning and pushing when unchanged.
+    last_conflicts: Option<(bool, Vec<captures_app::shortcuts::CaptureShortcut>)>,
     /// Released while a Preferences shortcut recorder is active so it can
     /// receive chords Captures owns.
     shortcuts_suspended: bool,
@@ -80,7 +83,8 @@ struct Resident {
     /// A timer will look at the settings file again (`SETTINGS_CHECK`).
     settings_recheck: bool,
     thread: u32,
-    /// A message-only window that owns the clipboard for auto-copy.
+    /// A message-only window that owns the clipboard for auto-copy (created
+    /// lazily on the first copy so the idle app spawns one fewer OS thread).
     clipboard: Option<HWND>,
     /// Windows closed after the renderer's device was lost, reopened once
     /// they are gone, and whether History was among them.
@@ -256,12 +260,13 @@ pub fn start(options: &Options, instance: Instance) {
             instance,
             tray,
             shortcuts: None,
+            last_conflicts: None,
             shortcuts_suspended: false,
             settings_modified: modified(options),
             settings_checked: Instant::now(),
             settings_recheck: false,
             thread,
-            clipboard: clipboard_window(),
+            clipboard: None,
             recovery: None,
         })
     });
@@ -968,7 +973,7 @@ impl UpdateInputs {
         let capture_active = crate::capture::active() || crate::recorder::active();
         Self {
             capture_active,
-            will_close: !crate::editor::handles().is_empty() || crate::recording::has_ids(),
+            will_close: crate::editor::exists() || crate::recording::has_ids(),
             notice: crate::update_notice::visible(),
         }
     }
@@ -1257,6 +1262,7 @@ fn recheck_shortcut_conflicts() {
 
 /// The shortcuts another app holds, in the tray and an open Preferences.
 fn show_shortcut_conflicts() {
+    let host_open = crate::host::exists();
     let conflicts = RESIDENT.with(|r| {
         let mut r = r.borrow_mut();
         let r = r.as_mut()?;
@@ -1265,10 +1271,21 @@ fn show_shortcut_conflicts() {
             .as_ref()
             .map(CaptureShortcuts::conflicts)
             .unwrap_or_default();
-        if let Some(tray) = r.tray.as_mut() {
+        if r.last_conflicts
+            .as_ref()
+            .is_some_and(|(was_open, prev)| *was_open == host_open && prev == &conflicts)
+        {
+            return None;
+        }
+        let tray_changed = r
+            .last_conflicts
+            .as_ref()
+            .is_none_or(|(_, prev)| prev != &conflicts);
+        r.last_conflicts = Some((host_open, conflicts.clone()));
+        if tray_changed && let Some(tray) = r.tray.as_mut() {
             tray.set_conflicts(conflicts.clone());
         }
-        Some(conflicts)
+        host_open.then_some(conflicts)
     });
     if let Some(conflicts) = conflicts {
         crate::host::set_shortcut_conflicts(&conflicts);
@@ -1498,13 +1515,21 @@ pub fn copy_png(path: &std::path::Path) -> std::result::Result<(), String> {
 }
 
 /// The resident app's clipboard window, which renders [`copy_png`]'s formats.
+/// Created lazily on the first copy so the idle tray app keeps one fewer thread.
 fn clipboard_owner() -> Option<HWND> {
-    RESIDENT.with(|r| r.try_borrow().ok()?.as_ref()?.clipboard)
+    RESIDENT.with(|r| {
+        let mut r = r.try_borrow_mut().ok()?;
+        let r = r.as_mut()?;
+        if r.clipboard.is_none() {
+            r.clipboard = clipboard_window();
+        }
+        r.clipboard
+    })
 }
 
 /// Whether [`copy_png_bytes`] can offer a copy (the resident app runs).
 pub fn can_defer_copy() -> bool {
-    clipboard_owner().is_some()
+    RESIDENT.with(|r| r.try_borrow().ok().is_some_and(|r| r.is_some()))
 }
 
 /// [`copy_png`] for an encoded PNG already in memory (an edited image).

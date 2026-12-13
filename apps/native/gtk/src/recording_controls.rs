@@ -47,6 +47,7 @@ pub struct Controls {
     pub flow: RefCell<CaptureFlow>,
     host: Weak<Host>,
     worker: RefCell<Worker>,
+    wake: crate::wake::Wake,
     display: RefCell<Option<DisplayDescriptor>>,
     settings: captures_settings::AppSettings,
     target: Option<RecordingTarget>,
@@ -241,7 +242,10 @@ impl Host {
 impl Controls {
     fn watch(self: &Rc<Self>) {
         let weak = Rc::downgrade(self);
-        glib::timeout_add_local(Duration::from_millis(50), move || {
+        // Worker events wake `drain()` immediately via `self.wake`; this timer
+        // only drives the 1-second elapsed display, 500 ms mic snapshots, and
+        // capture-flow cancellation checks (4 Hz instead of 20 Hz).
+        glib::timeout_add_local(Duration::from_millis(250), move || {
             let Some(controls) = weak.upgrade().filter(|c| !c.closing.get()) else {
                 return glib::ControlFlow::Break;
             };
@@ -391,12 +395,25 @@ impl Controls {
         tooltip_layer.put(&tooltip, 0., 0.);
         window.set_child(Some(&overlay));
         window.connect_realize(|w| crate::capture_bar::point_at_buttons(w.upcast_ref()));
+        let target_controls: Rc<RefCell<Option<Weak<Self>>>> = Rc::default();
+        let target_slot = target_controls.clone();
+        let wake = crate::wake::Wake::new(move || {
+            if let Some(controls) = target_slot
+                .borrow()
+                .as_ref()
+                .and_then(Weak::upgrade)
+                .filter(|c| !c.closing.get())
+            {
+                controls.drain();
+            }
+        });
+        let wake_worker = wake.clone();
         let worker = Worker::new(
             || {
                 let (ffmpeg, ffprobe) = crate::recording::media_tools();
                 captures_media::MediaToolchain::new(ffmpeg, ffprobe)
             },
-            || {},
+            move || wake_worker.notify(),
             capture_flow::is_current,
         );
         let controls = Rc::new(Self {
@@ -404,6 +421,7 @@ impl Controls {
             flow: RefCell::new(flow),
             host: Rc::downgrade(host),
             worker: RefCell::new(worker),
+            wake,
             display: RefCell::new(display),
             settings,
             target,
@@ -438,6 +456,7 @@ impl Controls {
             confirmation: RefCell::default(),
             guide: RefCell::default(),
         });
+        *target_controls.borrow_mut() = Some(Rc::downgrade(&controls));
         for (control, button, _) in &controls.buttons {
             let (control, weak) = (*control, Rc::downgrade(&controls));
             button.connect_clicked(move |_| {
@@ -1318,6 +1337,7 @@ impl Controls {
 
     fn end(&self) {
         self.closing.set(true);
+        self.wake.remove();
         crate::live::recording_hidden(false);
         self.flow.borrow().cancel();
         self.send(Command::Retire);
@@ -1346,6 +1366,7 @@ impl Controls {
     /// A failed take is retained for recovery, never interpreted as Discard.
     pub fn shutdown(&self) {
         self.closing.set(true);
+        self.wake.remove();
         self.flow.borrow().cancel();
         let generation = self.generation();
         let state = self.input().state;

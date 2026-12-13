@@ -59,34 +59,69 @@ impl CursorImage {
         });
         let left = i64::from(position.0) - (self.hot_spot_x * scale_x).round() as i64;
         let top = i64::from(position.1) - (self.hot_spot_y * scale_y).round() as i64;
-        for (x, y, foreground) in pixels.enumerate_pixels() {
-            let (Ok(target_x), Ok(target_y)) = (
-                u32::try_from(left + i64::from(x)),
-                u32::try_from(top + i64::from(y)),
-            ) else {
-                continue;
-            };
-            if target_x >= image.width() || target_y >= image.height() {
-                continue;
-            }
-            let mut background = image.get_pixel(target_x, target_y).to_rgba();
-            if let Some(mask) = &mask {
-                let and = mask.get_pixel(x, y)[0];
-                for channel in 0..3 {
-                    background[channel] = (background[channel] & and) ^ foreground[channel];
+        let dst_w = i64::from(image.width());
+        let dst_h = i64::from(image.height());
+        let src_x0 = (-left).max(0) as u32;
+        let src_y0 = (-top).max(0) as u32;
+        let src_x1 = (dst_w - left).clamp(0, i64::from(width)) as u32;
+        let src_y1 = (dst_h - top).clamp(0, i64::from(height)) as u32;
+        if src_x0 >= src_x1 || src_y0 >= src_y1 {
+            return;
+        }
+        let channels = usize::from(I::Pixel::CHANNEL_COUNT);
+        if let Some(mask) = &mask {
+            for y in src_y0..src_y1 {
+                let target_y = (top + i64::from(y)) as u32;
+                for x in src_x0..src_x1 {
+                    let target_x = (left + i64::from(x)) as u32;
+                    let foreground = pixels.get_pixel(x, y);
+                    let and = mask.get_pixel(x, y)[0];
+                    if and == 255 && foreground[0] == 0 && foreground[1] == 0 && foreground[2] == 0
+                    {
+                        continue;
+                    }
+                    let mut background = image.get_pixel(target_x, target_y).to_rgba();
+                    for channel in 0..3 {
+                        background[channel] = (background[channel] & and) ^ foreground[channel];
+                    }
+                    image.put_pixel(
+                        target_x,
+                        target_y,
+                        *I::Pixel::from_slice(&background.0[..channels]),
+                    );
                 }
-            } else {
-                let alpha = background[3];
-                background.blend(foreground);
-                // Source-over cannot reduce destination opacity. Float blending
-                // can otherwise round an opaque alpha of 255 down to 254.
-                background[3] = background[3].max(alpha);
             }
-            image.put_pixel(
-                target_x,
-                target_y,
-                *I::Pixel::from_slice(&background.0[..usize::from(I::Pixel::CHANNEL_COUNT)]),
-            );
+        } else {
+            for y in src_y0..src_y1 {
+                let target_y = (top + i64::from(y)) as u32;
+                for x in src_x0..src_x1 {
+                    let foreground = pixels.get_pixel(x, y);
+                    let fg_a = foreground[3];
+                    if fg_a == 0 {
+                        continue;
+                    }
+                    let target_x = (left + i64::from(x)) as u32;
+                    if fg_a == 255 {
+                        image.put_pixel(
+                            target_x,
+                            target_y,
+                            *I::Pixel::from_slice(&foreground.0[..channels]),
+                        );
+                        continue;
+                    }
+                    let mut background = image.get_pixel(target_x, target_y).to_rgba();
+                    let alpha = background[3];
+                    background.blend(foreground);
+                    // Source-over cannot reduce destination opacity. Float blending
+                    // can otherwise round an opaque alpha of 255 down to 254.
+                    background[3] = background[3].max(alpha);
+                    image.put_pixel(
+                        target_x,
+                        target_y,
+                        *I::Pixel::from_slice(&background.0[..channels]),
+                    );
+                }
+            }
         }
     }
 }
@@ -255,27 +290,25 @@ pub fn pointer_cursor() -> Option<PointerCursor> {
     use x11rb::protocol::{xfixes::ConnectionExt as XfixesExt, xproto::ConnectionExt as XprotoExt};
 
     with_x11_pointer(|connection, root, xfixes_ready| {
-        let pointer = connection.query_pointer(root).ok()?.reply().ok()?;
+        let pointer_cookie = connection.query_pointer(root).ok()?;
+        let image_cookie = xfixes_ready
+            .then(|| connection.xfixes_get_cursor_image().ok())
+            .flatten();
+        let pointer = pointer_cookie.reply().ok()?;
         if !pointer.same_screen {
             return Some(None);
         }
         let position = (i32::from(pointer.root_x), i32::from(pointer.root_y));
-        let image = if xfixes_ready {
-            connection
-                .xfixes_get_cursor_image()
-                .ok()
-                .and_then(|cookie| cookie.reply().ok())
-                .and_then(|reply| {
-                    cursor_from_premultiplied_argb(
-                        u32::from(reply.width),
-                        u32::from(reply.height),
-                        &reply.cursor_image,
-                        (reply.xhot, reply.yhot),
-                    )
-                })
-        } else {
-            None
-        };
+        let image = image_cookie
+            .and_then(|cookie| cookie.reply().ok())
+            .and_then(|reply| {
+                cursor_from_premultiplied_argb(
+                    u32::from(reply.width),
+                    u32::from(reply.height),
+                    &reply.cursor_image,
+                    (reply.xhot, reply.yhot),
+                )
+            });
         Some(Some(PointerCursor { position, image }))
     })
     .flatten()

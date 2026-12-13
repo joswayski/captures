@@ -651,6 +651,7 @@ pub fn release_idle() -> u32 {
         .unwrap_or_else(PoisonError::into_inner)
         .take();
     if let Some(g) = SHARED.with(|s| s.borrow_mut().take()) {
+        clear_scratch_caches();
         g.flush();
     }
     set_alive(None);
@@ -818,6 +819,7 @@ impl Gfx {
     /// driver's memory it pooled for them (`Trim`, after `flush`'s
     /// `ClearState`).
     pub fn release_unused(&self) {
+        clear_scratch_caches();
         self.flush();
         if let Ok(dxgi) = self.d3d.cast::<IDXGIDevice3>() {
             unsafe { dxgi.Trim() };
@@ -1387,8 +1389,131 @@ pub fn rect(l: f32, t: f32, r: f32, b: f32) -> D2D_RECT_F {
     }
 }
 
+type BrushCache = (
+    usize,
+    std::collections::HashMap<[u32; 4], ID2D1SolidColorBrush>,
+);
+type ScratchPool = (ID2D1Device, Vec<(ID2D1DeviceContext, ID2D1SolidColorBrush)>);
+type GeometryCache = (
+    ID2D1Factory1,
+    std::collections::HashMap<(String, bool), ID2D1PathGeometry1>,
+);
+
+thread_local! {
+    /// Immutable solid color brushes cached for the active `ID2D1DeviceContext`
+    /// pointer (each unique RGBA key keeps its own brush so `ID2D1CommandList`
+    /// playback is unaffected). Cleared whenever the DC changes or the device
+    /// releases/flushes so it never pins a D3D11/D2D device at idle.
+    static BRUSH_CACHE: RefCell<Option<BrushCache>> = const { RefCell::new(None) };
+    /// Pool of reusable scratch `(ID2D1DeviceContext, opaque_black_brush)` pairs
+    /// for offscreen `ID2D1CommandList` recording (`shadow_blur`, `blurred`),
+    /// keyed by their owning `ID2D1Device`. A pool (instead of a single slot)
+    /// stays safe when a blurred draw calls `shadow_blur` re-entrantly.
+    static SCRATCH_POOL: RefCell<Option<ScratchPool>> = const { RefCell::new(None) };
+}
+
+/// Drop device-bound thread-local D2D scratch caches so idle release and
+/// device-loss recovery never keep a COM reference to the D3D11/D2D device.
+pub fn clear_scratch_caches() {
+    BRUSH_CACHE.with(|c| c.borrow_mut().take());
+    SCRATCH_POOL.with(|c| c.borrow_mut().take());
+}
+
+/// Checked-out scratch `ID2D1DeviceContext` returned to `SCRATCH_POOL` on drop.
+pub struct ScratchContext {
+    device: ID2D1Device,
+    ctx: Option<(ID2D1DeviceContext, ID2D1SolidColorBrush)>,
+}
+
+impl ScratchContext {
+    pub fn dc(&self) -> &ID2D1DeviceContext {
+        &self.ctx.as_ref().expect("scratch context alive").0
+    }
+
+    fn opaque(&self) -> &ID2D1SolidColorBrush {
+        &self.ctx.as_ref().expect("scratch context alive").1
+    }
+}
+
+impl Drop for ScratchContext {
+    fn drop(&mut self) {
+        if let Some(entry) = self.ctx.take() {
+            SCRATCH_POOL.with_borrow_mut(|slot| {
+                if let Some((owner, pool)) = slot.as_mut()
+                    && owner == &self.device
+                    && pool.len() < 4
+                {
+                    pool.push(entry);
+                }
+            });
+        }
+    }
+}
+
+/// Check out a reusable scratch `ID2D1DeviceContext` on `dc`'s `ID2D1Device`
+/// for offscreen `ID2D1CommandList` recording, avoiding per-draw
+/// `CreateDeviceContext` allocations while remaining re-entrancy-safe.
+pub fn scratch_context(dc: &ID2D1DeviceContext) -> Result<ScratchContext> {
+    let device = unsafe { dc.GetDevice()? };
+    let entry = SCRATCH_POOL.with_borrow_mut(
+        |slot| -> Result<(ID2D1DeviceContext, ID2D1SolidColorBrush)> {
+            let pool = match slot {
+                Some((owner, pool)) if owner == &device => pool,
+                _ => {
+                    *slot = Some((device.clone(), Vec::new()));
+                    &mut slot.as_mut().unwrap().1
+                }
+            };
+            if let Some(existing) = pool.pop() {
+                return Ok(existing);
+            }
+            let ctx = unsafe { device.CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE)? };
+            let opaque = unsafe {
+                ctx.CreateSolidColorBrush(
+                    &D2D1_COLOR_F {
+                        r: 0.,
+                        g: 0.,
+                        b: 0.,
+                        a: 1.,
+                    },
+                    None,
+                )?
+            };
+            Ok((ctx, opaque))
+        },
+    )?;
+    Ok(ScratchContext {
+        device,
+        ctx: Some(entry),
+    })
+}
+
 pub fn brush(dc: &ID2D1DeviceContext, color: D2D1_COLOR_F) -> Result<ID2D1SolidColorBrush> {
-    unsafe { dc.CreateSolidColorBrush(&color, None) }
+    let dc_key = dc.as_raw() as usize;
+    let color_key = [
+        color.r.to_bits(),
+        color.g.to_bits(),
+        color.b.to_bits(),
+        color.a.to_bits(),
+    ];
+    BRUSH_CACHE.with_borrow_mut(|slot| {
+        let map = match slot {
+            Some((owner, map)) if *owner == dc_key => map,
+            _ => {
+                *slot = Some((dc_key, std::collections::HashMap::with_capacity(32)));
+                &mut slot.as_mut().unwrap().1
+            }
+        };
+        if let Some(existing) = map.get(&color_key) {
+            return Ok(existing.clone());
+        }
+        if map.len() >= 96 {
+            map.clear();
+        }
+        let created = unsafe { dc.CreateSolidColorBrush(&color, None)? };
+        map.insert(color_key, created.clone());
+        Ok(created)
+    })
 }
 
 /// Creates a 2×2 tiled checkerboard `ID2D1BitmapBrush` aligned to
@@ -1706,24 +1831,13 @@ fn shadow_blur(
         return Ok(());
     }
 
-    // Record each blurred caster on a scratch context of our own, since `dc`
-    // may have active clips or layers (`draw_surface`, `faded`, `outside`).
-    let ctx = unsafe {
-        let ctx = dc
-            .GetDevice()?
-            .CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE)?;
-        ctx.SetDpi(dpi_x, dpi_y);
-        ctx
-    };
-    let opaque = brush(
-        &ctx,
-        D2D1_COLOR_F {
-            r: 0.,
-            g: 0.,
-            b: 0.,
-            a: 1.,
-        },
-    )?;
+    // Record each blurred caster on a reusable scratch context of our own,
+    // since `dc` may have active clips or layers (`draw_surface`, `faded`,
+    // `outside`), avoiding per-shadow `CreateDeviceContext` allocations.
+    let scratch = scratch_context(dc)?;
+    let ctx = scratch.dc();
+    let opaque = scratch.opaque();
+    unsafe { ctx.SetDpi(dpi_x, dpi_y) };
 
     // Build all effect outputs before painting onto `dc`, so any failure falls
     // back cleanly without partial double-draws.
@@ -1754,7 +1868,7 @@ fn shadow_blur(
             ctx.SetTarget(&list);
             ctx.BeginDraw();
             ctx.SetTransform(&transform);
-            ctx.FillRoundedRectangle(&rounded(band, rr), &opaque);
+            ctx.FillRoundedRectangle(&rounded(band, rr), opaque);
             let ended = ctx.EndDraw(None, None);
             ctx.SetTarget(None);
             ended?;
@@ -2180,9 +2294,6 @@ pub fn trailing_icon(
     )
 }
 
-/// One path's flattened polylines, shared by every paint that draws it.
-type Polylines = Rc<Vec<Vec<[f32; 2]>>>;
-
 /// An SVG path `d` at `(x, y)` scaled by `scale`, stroked `width` DIPs wide
 /// with round caps and joins, or filled.
 pub fn path(
@@ -2194,58 +2305,82 @@ pub fn path(
     width: f32,
     color: D2D1_COLOR_F,
 ) -> Result<()> {
+    if scale.abs() <= 1e-6 {
+        return Ok(());
+    }
     thread_local! {
-        /// Flattened path data by `d`: icons repaint every animation frame,
-        /// and parsing the SVG again each time gives the same points.
-        static FLATTENED: RefCell<std::collections::HashMap<String, Polylines>> =
-            RefCell::default();
+        /// Unit-space `ID2D1PathGeometry1` by `(d, fill)` for the active factory:
+        /// icons repaint every animation frame, so caching the geometry avoids
+        /// per-frame `CreatePathGeometry`, `Vec<Vector2>`, and tessellation.
+        static GEOMETRIES: RefCell<Option<GeometryCache>> = const { RefCell::new(None) };
         /// The round stroke style, which depends only on its factory.
         static ROUND: RefCell<Option<(ID2D1Factory1, ID2D1StrokeStyle1)>> =
             const { RefCell::new(None) };
     }
-    let lines = FLATTENED.with_borrow_mut(|cache| {
-        if let Some(lines) = cache.get(d) {
-            return lines.clone();
+    let geometry = GEOMETRIES.with_borrow_mut(|slot| -> Result<ID2D1PathGeometry1> {
+        let map = match slot {
+            Some((owner, map)) if owner == factory => map,
+            _ => {
+                *slot = Some((
+                    factory.clone(),
+                    std::collections::HashMap::with_capacity(64),
+                ));
+                &mut slot.as_mut().unwrap().1
+            }
+        };
+        let key = (d.to_owned(), fill);
+        if let Some(existing) = map.get(&key) {
+            return Ok(existing.clone());
         }
         // Computed shapes (a notice caret) vary, so bound the cache.
-        if cache.len() >= 512 {
-            cache.clear();
+        if map.len() >= 512 {
+            map.clear();
         }
-        let lines = Rc::new(captures_app::icons::flatten(d));
-        cache.insert(d.to_owned(), lines.clone());
-        lines
-    });
+        let lines = captures_app::icons::flatten(d);
+        let geometry = unsafe {
+            let geometry = factory.CreatePathGeometry()?;
+            let sink = geometry.Open()?;
+            let mut points = Vec::new();
+            for line in &lines {
+                points.clear();
+                points.extend(line.iter().map(|p| Vector2 { X: p[0], Y: p[1] }));
+                let Some((first, rest)) = points.split_first() else {
+                    continue;
+                };
+                sink.BeginFigure(
+                    *first,
+                    if fill {
+                        D2D1_FIGURE_BEGIN_FILLED
+                    } else {
+                        D2D1_FIGURE_BEGIN_HOLLOW
+                    },
+                );
+                sink.AddLines(rest);
+                sink.EndFigure(if fill {
+                    D2D1_FIGURE_END_CLOSED
+                } else {
+                    D2D1_FIGURE_END_OPEN
+                });
+            }
+            sink.Close()?;
+            geometry
+        };
+        map.insert(key, geometry.clone());
+        Ok(geometry)
+    })?;
     let brush = brush(dc, color)?;
     unsafe {
-        let geometry = factory.CreatePathGeometry()?;
-        let sink = geometry.Open()?;
-        for line in lines.iter() {
-            let points: Vec<Vector2> = line
-                .iter()
-                .map(|p| Vector2 {
-                    X: x + p[0] * scale,
-                    Y: y + p[1] * scale,
-                })
-                .collect();
-            let Some((first, rest)) = points.split_first() else {
-                continue;
-            };
-            sink.BeginFigure(
-                *first,
-                if fill {
-                    D2D1_FIGURE_BEGIN_FILLED
-                } else {
-                    D2D1_FIGURE_BEGIN_HOLLOW
-                },
-            );
-            sink.AddLines(rest);
-            sink.EndFigure(if fill {
-                D2D1_FIGURE_END_CLOSED
-            } else {
-                D2D1_FIGURE_END_OPEN
-            });
-        }
-        sink.Close()?;
+        let mut prev = Matrix3x2::default();
+        dc.GetTransform(&mut prev);
+        let local = Matrix3x2 {
+            M11: scale,
+            M12: 0.,
+            M21: 0.,
+            M22: scale,
+            M31: x,
+            M32: y,
+        };
+        dc.SetTransform(&(local * prev));
         if fill {
             dc.FillGeometry(&geometry, &brush, None);
         } else {
@@ -2269,8 +2404,9 @@ pub fn path(
                 *round = Some((factory.clone(), style.clone()));
                 Ok(style)
             })?;
-            dc.DrawGeometry(&geometry, &brush, width, &style);
+            dc.DrawGeometry(&geometry, &brush, width / scale.abs(), &style);
         }
+        dc.SetTransform(&prev);
     }
     Ok(())
 }

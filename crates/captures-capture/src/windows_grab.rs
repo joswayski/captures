@@ -80,12 +80,11 @@ pub(crate) fn capture_display(x: i32, y: i32, width: u32, height: u32) -> Captur
                 let image = match copied {
                     Ok(()) if !bits.is_null() => {
                         // A top-down 32 bpp DIB: rows are `width * 4` bytes apart.
-                        let bgra = std::slice::from_raw_parts(
-                            bits.cast::<u8>().cast_const(),
-                            width as usize * height as usize * 4,
-                        );
-                        let mut rgba = vec![0u8; bgra.len()];
-                        bgra_to_opaque_rgba(bgra, &mut rgba);
+                        let len = width as usize * height as usize * 4;
+                        let bgra = std::slice::from_raw_parts(bits.cast::<u8>().cast_const(), len);
+                        let mut rgba = Vec::with_capacity(len);
+                        bgra_to_opaque_rgba(bgra, &mut rgba.spare_capacity_mut()[..len]);
+                        rgba.set_len(len);
                         RgbaImage::from_raw(width, height, rgba).ok_or_else(|| failed("image"))
                     }
                     Ok(()) => Err(failed("no pixels")),
@@ -101,9 +100,17 @@ pub(crate) fn capture_display(x: i32, y: i32, width: u32, height: u32) -> Captur
     }
 }
 
-fn bgra_to_opaque_rgba(bgra: &[u8], rgba: &mut [u8]) {
-    for (o, i) in rgba.chunks_exact_mut(4).zip(bgra.chunks_exact(4)) {
-        o.copy_from_slice(&[i[2], i[1], i[0], 255]);
+fn bgra_to_opaque_rgba(bgra: &[u8], rgba: &mut [std::mem::MaybeUninit<u8>]) {
+    let (src_pixels, _) = bgra.as_chunks::<4>();
+    let (dst_pixels, _) = rgba.as_chunks_mut::<4>();
+    for (o, i) in dst_pixels.iter_mut().zip(src_pixels) {
+        let px = u32::from_le_bytes(*i);
+        let swizzled = ((px & 0x00ff_00ff).rotate_left(16) | (px & 0xff00_ff00)) | 0xff00_0000;
+        let bytes = swizzled.to_le_bytes();
+        o[0].write(bytes[0]);
+        o[1].write(bytes[1]);
+        o[2].write(bytes[2]);
+        o[3].write(bytes[3]);
     }
 }
 
@@ -252,7 +259,8 @@ fn wgc_window(
             unsafe { device.CreateTexture2D(&staging_desc, None, Some(&mut staging))? };
             let staging = staging.ok_or_else(Error::empty)?;
             let row_bytes = width as usize * 4;
-            let mut rgba = vec![0u8; row_bytes * height as usize];
+            let len = row_bytes * height as usize;
+            let mut rgba = Vec::with_capacity(len);
             unsafe {
                 context.CopySubresourceRegion(
                     &staging,
@@ -274,15 +282,25 @@ fn wgc_window(
                 let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
                 context.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?;
                 let base = mapped.pData.cast::<u8>().cast_const();
-                for (y, out) in rgba.chunks_exact_mut(row_bytes).enumerate() {
+                let spare = &mut rgba.spare_capacity_mut()[..len];
+                for (y, out) in spare.chunks_exact_mut(row_bytes).enumerate() {
                     let row = std::slice::from_raw_parts(
                         base.add(y * mapped.RowPitch as usize),
                         row_bytes,
                     );
-                    for (o, i) in out.chunks_exact_mut(4).zip(row.chunks_exact(4)) {
-                        o.copy_from_slice(&[i[2], i[1], i[0], i[3]]);
+                    let (src_pixels, _) = row.as_chunks::<4>();
+                    let (dst_pixels, _) = out.as_chunks_mut::<4>();
+                    for (o, i) in dst_pixels.iter_mut().zip(src_pixels) {
+                        let px = u32::from_le_bytes(*i);
+                        let swizzled = (px & 0x00ff_00ff).rotate_left(16) | (px & 0xff00_ff00);
+                        let bytes = swizzled.to_le_bytes();
+                        o[0].write(bytes[0]);
+                        o[1].write(bytes[1]);
+                        o[2].write(bytes[2]);
+                        o[3].write(bytes[3]);
                     }
                 }
+                rgba.set_len(len);
                 context.Unmap(&staging, 0);
             }
             RgbaImage::from_raw(width, height, rgba).ok_or_else(Error::empty)

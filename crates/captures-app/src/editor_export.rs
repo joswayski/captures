@@ -321,37 +321,42 @@ pub(crate) fn store_lossless_png_bytes(image: &std::sync::Arc<RgbaImage>, bytes:
     cache.push((std::sync::Arc::downgrade(image), bytes));
 }
 
-/// The lossless PNG an estimate last encoded, kept for the draft autosave,
-/// which writes the same bytes as `render.png` (see [`take_lossless_png`]).
+/// The lossless PNG an estimate or draft autosave last encoded, shared by
+/// pointer identity across option changes, Save, and `render.png` autosaves.
 /// Like the length cache it holds only a `Weak`, so it never keeps a frame
 /// alive or stops the session reusing its buffer.
-type LosslessPng = (std::sync::Weak<RgbaImage>, Vec<u8>);
+type LosslessPng = (std::sync::Weak<RgbaImage>, std::sync::Arc<[u8]>);
 
 static LAST_LOSSLESS_PNG: std::sync::Mutex<Option<LosslessPng>> = std::sync::Mutex::new(None);
 
 /// Record `png`, `image`'s `captures_history::encode_png` bytes: its length
-/// for later estimates and the bytes for the next autosave of this frame.
-pub(crate) fn store_lossless_png(image: &std::sync::Arc<RgbaImage>, png: Vec<u8>) {
+/// for later estimates and the bytes for autosave, Save, and PNG re-encodes.
+pub(crate) fn store_lossless_png(
+    image: &std::sync::Arc<RgbaImage>,
+    png: Vec<u8>,
+) -> std::sync::Arc<[u8]> {
     store_lossless_png_bytes(image, png.len() as u64);
+    let png: std::sync::Arc<[u8]> = png.into();
     *LAST_LOSSLESS_PNG
         .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner) =
-        Some((std::sync::Arc::downgrade(image), png));
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((
+        std::sync::Arc::downgrade(image),
+        std::sync::Arc::clone(&png),
+    ));
+    png
 }
 
-/// Empty the slot [`store_lossless_png`] fills, returning its bytes when they
-/// are `image`'s. Autosaves write only the current frame, so bytes for any
-/// other frame are dropped rather than held.
-pub(crate) fn take_lossless_png(image: &std::sync::Arc<RgbaImage>) -> Option<Vec<u8>> {
-    LAST_LOSSLESS_PNG
+/// The cached `captures_history::encode_png` bytes for `image`, when still
+/// live in the single-frame slot. Non-destructive so autosave, Save, and
+/// format switches on the same frame all reuse one lossless PNG encode.
+pub(crate) fn cached_lossless_png(image: &RgbaImage) -> Option<std::sync::Arc<[u8]>> {
+    let slot = LAST_LOSSLESS_PNG
         .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .take()
-        .filter(|(weak, _)| {
-            weak.upgrade()
-                .is_some_and(|strong| std::sync::Arc::ptr_eq(&strong, image))
-        })
-        .map(|(_, png)| png)
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let (weak, png) = slot.as_ref()?;
+    weak.upgrade()
+        .is_some_and(|frame| std::ptr::eq(&*frame, image))
+        .then(|| std::sync::Arc::clone(png))
 }
 
 /// The export an estimate last encoded, which Save and Copy of the same frame
@@ -500,7 +505,19 @@ pub(crate) fn encode_with_baseline(
 ) -> Result<(Vec<u8>, u64), String> {
     validate_options(options, image.width(), image.height())?;
     if let Some(baseline) = cached_lossless_png_bytes(image) {
-        return Ok((export_bytes(image, options)?, baseline));
+        if let Some(bytes) = encoded_export(image, options) {
+            return Ok((bytes, baseline));
+        }
+        if options.format == ExportFormat::Png
+            && at_full_size(image, options)
+            && let Some(lossless) = cached_lossless_png(image)
+        {
+            return Ok((
+                captures_image::encode_export_with_lossless_png(image, options, &lossless)?,
+                baseline,
+            ));
+        }
+        return Ok((captures_image::encode_export(image, options)?, baseline));
     }
     if options.format == ExportFormat::Png && at_full_size(image, options) {
         let lossless = captures_history::encode_png(image).map_err(|error| error.to_string())?;

@@ -663,16 +663,18 @@ impl Host {
     fn start_motions(&mut self) -> Result<()> {
         let dcomp = self.g.dcomp.clone().ok_or_else(Error::empty)?;
         let s = self.scene.scale;
-        let mut any = false;
+        let now = std::time::Instant::now();
+        self.scene
+            .motions
+            .retain(|m| !m.applied || m.progress(now) < 1.);
         for motion in self.scene.motions.iter_mut().filter(|m| !m.applied) {
             motion.applied = true;
-            any = true;
             if motion.fresh {
                 // A new motion starts with the frame that first shows it, so
                 // a slow frame (a re-theme redraws every surface) does not
                 // eat into it. Motions re-issued after a layout keep going.
                 motion.fresh = false;
-                motion.start = std::time::Instant::now();
+                motion.start = now;
             }
             // Offsets are static pixel offsets (at the target) plus the delta.
             let (base, mul) = match motion.prop {
@@ -709,8 +711,8 @@ impl Host {
                 }
             }
         }
-        if any && !self.timer {
-            // Only to retire motions and follow a smooth scroll.
+        if self.scene.scrolling() && !self.timer {
+            // Only needed while following a smooth scroll (demos arm their own).
             unsafe { SetTimer(Some(self.hwnd), TIMER_MOTION, gfx::MOTION_TIMER_MS, None) };
             self.timer = true;
         }
@@ -833,6 +835,7 @@ impl Host {
 
     /// Windows' app mode or animation setting changed.
     fn refresh_appearance(&mut self) {
+        appearance::invalidate_cache();
         self.scene.reduced_motion = appearance::reduced_motion();
         let tokens = appearance::tokens(self.appearance.as_deref(), self.scene.settings());
         if tokens.appearance != self.scene.t.appearance {
@@ -929,13 +932,16 @@ impl Host {
             WM_APP_WAKE => {}
             WM_TIMER if wp.0 == TIMER_MOTION => {
                 self.scene.demo_visible = self.on_screen();
-                if !self.scene.tick() {
+                let (running, changed) = self.scene.tick();
+                if !running {
                     unsafe {
                         let _ = KillTimer(Some(self.hwnd), TIMER_MOTION);
                     }
                     self.timer = false;
                 }
-                self.need = true;
+                if changed {
+                    self.need = true;
+                }
             }
             WM_TIMER if wp.0 == TIMER_HIGHLIGHT => {
                 unsafe {

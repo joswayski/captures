@@ -136,7 +136,6 @@ const SEGMENTS: usize = 16;
 const WM_APP_OUTCOME: u32 = WM_APP + 21;
 pub(crate) const WM_APP_WAKE: u32 = WM_APP + 22;
 const WM_MOUSELEAVE: u32 = 0x02A3;
-const TIMER_MOTION: usize = 1;
 const TIMER_AUTOSAVE: usize = 2;
 const TIMER_PREVIEW: usize = 3;
 const TIMER_CLOSE: usize = 4;
@@ -935,7 +934,6 @@ pub struct Editor {
     visuals: Vec<Option<IDCompositionVisual3>>,
     surfaces: Vec<Option<(IDCompositionSurface, (u32, u32))>>,
     offsets: Vec<(f32, f32)>,
-    timer: bool,
     pub need: bool,
     relayout: bool,
     /// A `WM_APP_WAKE` was posted since the loop last checked `need`.
@@ -1691,7 +1689,6 @@ impl Editor {
             visuals: Vec::new(),
             surfaces: Vec::new(),
             offsets: Vec::new(),
-            timer: false,
             need: true,
             relayout: true,
             woken: false,
@@ -6084,13 +6081,13 @@ impl Editor {
     }
 
     fn start_motions(&mut self, dcomp: &IDCompositionDesktopDevice) -> Result<()> {
-        let mut any = false;
+        let now = Instant::now();
+        self.motions.retain(|m| !m.applied || m.progress(now) < 1.);
         for motion in self.motions.iter_mut().filter(|m| !m.applied) {
             motion.applied = true;
-            any = true;
             if motion.fresh {
                 motion.fresh = false;
-                motion.start = Instant::now();
+                motion.start = now;
             }
             let elapsed = motion.start.elapsed().as_secs_f32().min(motion.seconds);
             let remaining = (motion.seconds - elapsed).max(0.001);
@@ -6112,11 +6109,6 @@ impl Editor {
                 animation.End(f64::from(remaining), motion.value_at(1.))?;
                 visual.SetOpacity(&animation)?;
             }
-        }
-        if any && !self.timer {
-            // Only to retire finished motions.
-            unsafe { SetTimer(Some(self.hwnd), TIMER_MOTION, 16, None) };
-            self.timer = true;
         }
         Ok(())
     }
@@ -6366,17 +6358,8 @@ impl Editor {
                 }
             }
             WM_TIMER if wp.0 == tips::TIP_TIMER => self.tip_due(),
-            WM_TIMER if wp.0 == TIMER_MOTION => {
-                let now = Instant::now();
-                self.motions.retain(|m| m.progress(now) < 1.);
-                if self.motions.is_empty() {
-                    unsafe {
-                        let _ = KillTimer(Some(self.hwnd), TIMER_MOTION);
-                    }
-                    self.timer = false;
-                }
-            }
             WM_SETTINGCHANGE => {
+                appearance::invalidate_cache();
                 let reduced = appearance::reduced_motion();
                 if reduced != self.reduced_motion {
                     self.reduced_motion = reduced;

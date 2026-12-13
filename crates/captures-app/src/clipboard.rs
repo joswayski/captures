@@ -6,11 +6,7 @@
 //! clipboard. Linux has no system revision, so hosts periodically compare the
 //! clipboard image with the recorded fingerprint instead.
 
-use std::{
-    collections::hash_map::DefaultHasher,
-    hash::{Hash, Hasher},
-    time::{Duration, Instant},
-};
+use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ClipboardFingerprint {
@@ -20,15 +16,58 @@ pub struct ClipboardFingerprint {
 }
 
 impl ClipboardFingerprint {
+    /// Fast non-cryptographic 64-bit fingerprint over full RGBA pixel data.
+    /// Strictly in-process (never persisted or exposed to untrusted keys), so
+    /// 4-lane word mixing avoids SipHash-1-3 overhead across 33 MB 4K frames.
     pub fn of_rgba(width: u32, height: u32, rgba: &[u8]) -> Self {
-        let mut hasher = DefaultHasher::new();
-        width.hash(&mut hasher);
-        height.hash(&mut hasher);
-        rgba.hash(&mut hasher);
+        const P1: u64 = 0x9e37_79b1_85eb_ca87;
+        const P2: u64 = 0xc2b2_ae3d_27d4_eb4f;
+        const P3: u64 = 0x1656_67b1_9e37_79f9;
+        const P4: u64 = 0x85eb_ca77_c2b2_ae63;
+
+        let mut s0 = u64::from(width)
+            .wrapping_mul(P1)
+            .wrapping_add(u64::from(height).wrapping_mul(P2));
+        let mut s1 = (rgba.len() as u64).wrapping_mul(P3) ^ P4;
+        let mut s2 = s0.rotate_left(17) ^ P2;
+        let mut s3 = s1.rotate_left(29) ^ P1;
+
+        let (blocks, tail) = rgba.as_chunks::<32>();
+        for block in blocks {
+            let w0 = u64::from_le_bytes(block[0..8].try_into().unwrap());
+            let w1 = u64::from_le_bytes(block[8..16].try_into().unwrap());
+            let w2 = u64::from_le_bytes(block[16..24].try_into().unwrap());
+            let w3 = u64::from_le_bytes(block[24..32].try_into().unwrap());
+            s0 = (s0 ^ w0.wrapping_mul(P2)).rotate_left(31).wrapping_mul(P1);
+            s1 = (s1 ^ w1.wrapping_mul(P3)).rotate_left(31).wrapping_mul(P2);
+            s2 = (s2 ^ w2.wrapping_mul(P4)).rotate_left(31).wrapping_mul(P3);
+            s3 = (s3 ^ w3.wrapping_mul(P1)).rotate_left(31).wrapping_mul(P4);
+        }
+
+        let mut acc = s0
+            .rotate_left(1)
+            .wrapping_add(s1.rotate_left(7))
+            .wrapping_add(s2.rotate_left(12))
+            .wrapping_add(s3.rotate_left(18));
+
+        let (words, rem) = tail.as_chunks::<8>();
+        for word in words {
+            let w = u64::from_le_bytes(*word);
+            acc = (acc ^ w.wrapping_mul(P2)).rotate_left(27).wrapping_mul(P1);
+        }
+        for &byte in rem {
+            acc = (acc ^ u64::from(byte)).wrapping_mul(P3).rotate_left(11);
+        }
+        acc ^= acc >> 33;
+        acc = acc.wrapping_mul(P2);
+        acc ^= acc >> 29;
+        acc = acc.wrapping_mul(P3);
+        acc ^= acc >> 32;
+
         Self {
             width,
             height,
-            checksum: hasher.finish(),
+            checksum: acc,
         }
     }
 }

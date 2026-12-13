@@ -14,6 +14,9 @@ use windows::Win32::System::Com::*;
 use windows::Win32::System::Ole::*;
 use windows::Win32::System::Variant::*;
 use windows::Win32::UI::Accessibility::*;
+use windows::Win32::UI::WindowsAndMessaging::{
+    WM_ERASEBKGND, WM_MOUSEACTIVATE, WM_NCHITTEST, WM_PAINT, WM_SETCURSOR,
+};
 use windows::core::*;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -698,6 +701,18 @@ pub fn watch(window: Window) -> Option<Vec<Item>> {
         .as_bool()
         .then(|| snapshot(window).ok().map(|s| s.items))
         .flatten()
+}
+
+/// Like [`watch`], skipping pure cursor, hit-test, and paint messages that
+/// never change UIA structure, names, focus, or values.
+pub fn watch_msg(window: Window, msg: u32) -> Option<Vec<Item>> {
+    if matches!(
+        msg,
+        WM_SETCURSOR | WM_NCHITTEST | WM_PAINT | WM_ERASEBKGND | WM_MOUSEACTIVATE
+    ) {
+        return None;
+    }
+    watch(window)
 }
 
 /// Raise what changed since `before`; call outside the window's borrow.

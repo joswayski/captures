@@ -24,10 +24,12 @@ use std::fs::{self, File};
 use std::io::{BufWriter, Write};
 use std::mem::ManuallyDrop;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use captures_capture::CursorImage;
 use image::RgbaImage;
 use mp4::{
     AvcConfig, FourCC, MediaConfig, Mp4Config, Mp4Sample, Mp4Writer, TrackConfig, TrackType,
@@ -77,7 +79,7 @@ use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::System::Variant::VARIANT;
 use windows::core::{Error, Interface, Result};
 
-use crate::overlay::PointerOverlay;
+use crate::overlay::{PointerOverlay, PointerSample};
 use crate::pointer::PointerSource;
 use crate::segment::{
     WorkerOutcome, XcapRecordingError, XcapRecordingResult, skip_ended_ticks, wait_for_frame,
@@ -93,6 +95,9 @@ const RING: usize = 4;
 /// counted as skipped, like openh264's skipped frames.
 const INPUT_WAIT: Duration = Duration::from_millis(20);
 const DRAIN_WAIT: Duration = Duration::from_secs(3);
+/// Heartbeat interval while neither the captured display nor the pointer
+/// overlay changes (matches macOS `MediaWriter.swift`).
+const STATIC_HEARTBEAT_MS: u64 = 250;
 
 /// BT.601 limited range, the colour the software path converts to and labels.
 const YUV_601_LIMITED: D3D11_VIDEO_PROCESSOR_COLOR_SPACE = D3D11_VIDEO_PROCESSOR_COLOR_SPACE {
@@ -103,12 +108,37 @@ const YUV_601_LIMITED: D3D11_VIDEO_PROCESSOR_COLOR_SPACE = D3D11_VIDEO_PROCESSOR
 const RGB_FULL: D3D11_VIDEO_PROCESSOR_COLOR_SPACE =
     D3D11_VIDEO_PROCESSOR_COLOR_SPACE { _bitfield: 0 };
 
+struct StaticHwOverlay {
+    mapped_cursor: Option<(i32, i32)>,
+    cursor: Option<Arc<CursorImage>>,
+}
+
+impl StaticHwOverlay {
+    fn matches(
+        &self,
+        mapped_cursor: Option<(i32, i32)>,
+        cursor: Option<&Arc<CursorImage>>,
+    ) -> bool {
+        self.mapped_cursor == mapped_cursor
+            && match (self.cursor.as_ref(), cursor) {
+                (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                (None, None) => true,
+                _ => false,
+            }
+    }
+}
+
 /// The frame and pointer work of one recording; runs on its encoder thread.
 pub(crate) struct HardwareEncoder {
     gpu: Gpu,
     mft: Mft,
     mux: Mux,
     overlay: Option<OverlayCanvas>,
+    frame_gen: Arc<AtomicU64>,
+    last_frame_gen: Option<u64>,
+    last_overlay: Option<StaticHwOverlay>,
+    last_encoded_ms: Option<u64>,
+    last_slot: usize,
     frame_rate: u16,
     inputs: u64,
     outputs: u64,
@@ -186,6 +216,11 @@ impl HardwareEncoder {
             mft,
             mux: Mux::new(output_path, output, frame_rate),
             overlay: overlay.then(OverlayCanvas::new),
+            frame_gen: recorder.frame_generation(),
+            last_frame_gen: None,
+            last_overlay: None,
+            last_encoded_ms: None,
+            last_slot: 0,
             frame_rate,
             inputs: 0,
             outputs: 0,
@@ -198,13 +233,63 @@ impl HardwareEncoder {
         Some(encoder)
     }
 
-    /// Encodes the newest captured frame at `timestamp_ms`.
+    /// Encodes the newest captured frame at `timestamp_ms`, skipping GPU
+    /// blits, readbacks, and encodes while neither the display nor the pointer
+    /// overlay changed (emitting a lightweight 250 ms heartbeat from the last
+    /// converted NV12 surface).
     fn encode(
         &mut self,
         timestamp_ms: u64,
-        pointer: Option<(&mut PointerOverlay, &PointerSource)>,
+        mut pointer: Option<(&mut PointerOverlay, &PointerSource)>,
     ) -> Result<()> {
         self.pump()?;
+        let frame_gen = self.frame_gen.load(Ordering::Acquire);
+        let now = Instant::now();
+        let (sample, cursor, mapped_cursor, has_clicks) = match pointer.as_ref() {
+            Some((overlay, source)) => {
+                let sample = source.sample();
+                let cursor = overlay
+                    .shows_cursor()
+                    .then(|| source.cursor_image())
+                    .flatten();
+                let mapped = overlay
+                    .shows_cursor()
+                    .then(|| overlay.map_sample(sample))
+                    .flatten();
+                let clicks = overlay.has_active_clicks(sample, now);
+                (sample, cursor, mapped, clicks)
+            }
+            None => (None, None, None, false),
+        };
+
+        if let Some(last_ms) = self.last_encoded_ms
+            && self.last_frame_gen == Some(frame_gen)
+            && !has_clicks
+        {
+            let overlay_same = match pointer.as_ref() {
+                None => true,
+                Some(_) => self
+                    .last_overlay
+                    .as_ref()
+                    .is_some_and(|last| last.matches(mapped_cursor, cursor.as_ref())),
+            };
+            if overlay_same {
+                if let Some((overlay, _)) = pointer.as_mut() {
+                    overlay.sync_buttons(sample);
+                }
+                if timestamp_ms.saturating_sub(last_ms) < STATIC_HEARTBEAT_MS {
+                    return Ok(());
+                }
+                // Heartbeat: reuse the already-converted NV12 ring surface
+                // directly once the MFT has released it (zero GPU blits).
+                if self.in_flight() == 0 && self.mft.need_input > 0 {
+                    self.submit_ring_slot(self.last_slot, timestamp_ms)?;
+                    self.last_encoded_ms = Some(timestamp_ms);
+                }
+                return Ok(());
+            }
+        }
+
         let deadline = Instant::now() + INPUT_WAIT;
         while self.mft.need_input == 0 || self.in_flight() >= RING as u64 - 1 {
             if Instant::now() >= deadline {
@@ -215,19 +300,39 @@ impl HardwareEncoder {
             self.pump()?;
         }
         let slot = (self.inputs % RING as u64) as usize;
-        let texture = match (pointer, self.overlay.as_mut()) {
-            (Some((overlay, source)), Some(canvas)) => self
-                .gpu
-                .convert_with_overlay(slot, canvas, overlay, source)?,
+        match (pointer.as_mut(), self.overlay.as_mut()) {
+            (Some((overlay, _)), Some(canvas)) => {
+                self.gpu.convert_with_overlay(
+                    slot,
+                    canvas,
+                    overlay,
+                    sample,
+                    cursor.as_deref(),
+                    now,
+                )?;
+            }
             _ => self.gpu.convert(slot)?,
         };
+        self.submit_ring_slot(slot, timestamp_ms)?;
+        self.last_frame_gen = Some(frame_gen);
+        self.last_encoded_ms = Some(timestamp_ms);
+        self.last_slot = slot;
+        self.last_overlay = if pointer.is_some() && !has_clicks {
+            Some(StaticHwOverlay {
+                mapped_cursor,
+                cursor,
+            })
+        } else {
+            None
+        };
+        Ok(())
+    }
+
+    fn submit_ring_slot(&mut self, slot: usize, timestamp_ms: u64) -> Result<()> {
+        let buffer = &self.gpu.ring[slot].2;
         let sample = unsafe {
-            let buffer = MFCreateDXGISurfaceBuffer(&ID3D11Texture2D::IID, &texture, 0, false)?;
-            if let Ok(two_d) = buffer.cast::<IMF2DBuffer>() {
-                buffer.SetCurrentLength(two_d.GetContiguousLength()?)?;
-            }
             let sample = MFCreateSample()?;
-            sample.AddBuffer(&buffer)?;
+            sample.AddBuffer(buffer)?;
             sample.SetSampleTime(i64::try_from(timestamp_ms).unwrap_or(i64::MAX) * 10_000)?;
             sample.SetSampleDuration(10_000_000 / i64::from(self.frame_rate.max(1)))?;
             sample
@@ -352,7 +457,11 @@ struct Gpu {
     /// BGRA canvas → NV12, only when drawing a pointer.
     convert: Option<(ID3D11VideoProcessorEnumerator, ID3D11VideoProcessor)>,
     source_view: Option<ID3D11VideoProcessorInputView>,
-    ring: Vec<(ID3D11Texture2D, ID3D11VideoProcessorOutputView)>,
+    ring: Vec<(
+        ID3D11Texture2D,
+        ID3D11VideoProcessorOutputView,
+        IMFMediaBuffer,
+    )>,
     canvas: Option<Canvas>,
     staging: Option<(ID3D11Texture2D, u32, u32)>,
 }
@@ -433,7 +542,14 @@ impl Gpu {
         for _ in 0..RING {
             let texture = texture(device, output, DXGI_FORMAT_NV12)?;
             let view = output_view(&video_device, &texture, nv12_writer)?;
-            ring.push((texture, view));
+            let buffer = unsafe {
+                let buffer = MFCreateDXGISurfaceBuffer(&ID3D11Texture2D::IID, &texture, 0, false)?;
+                if let Ok(two_d) = buffer.cast::<IMF2DBuffer>() {
+                    buffer.SetCurrentLength(two_d.GetContiguousLength()?)?;
+                }
+                buffer
+            };
+            ring.push((texture, view, buffer));
         }
         let canvas = if overlay {
             let texture = texture(device, output, DXGI_FORMAT_B8G8R8A8_UNORM)?;
@@ -475,7 +591,7 @@ impl Gpu {
         MultithreadLock(self.multithread.clone())
     }
 
-    fn convert(&self, slot: usize) -> Result<ID3D11Texture2D> {
+    fn convert(&self, slot: usize) -> Result<()> {
         let _lock = self.lock();
         let source = self.source_view.as_ref().ok_or_else(Error::empty)?;
         blt(
@@ -483,8 +599,7 @@ impl Gpu {
             &self.scale.1,
             source,
             &self.ring[slot].1,
-        )?;
-        Ok(self.ring[slot].0.clone())
+        )
     }
 
     fn convert_with_overlay(
@@ -492,19 +607,13 @@ impl Gpu {
         slot: usize,
         canvas: &mut OverlayCanvas,
         overlay: &mut PointerOverlay,
-        pointer: &PointerSource,
-    ) -> Result<ID3D11Texture2D> {
-        // Sample cursor state and compute the dirty sub-rectangle before
-        // taking the D3D11 context lock so WGC and MF never wait on Win32/GDI.
-        let sample = pointer.sample();
-        let cursor = overlay
-            .shows_cursor()
-            .then(|| pointer.cursor_image())
-            .flatten();
-        let now = Instant::now();
-        let regions = overlay.prepare_regions(sample, cursor.as_deref(), now);
+        sample: Option<PointerSample>,
+        cursor: Option<&CursorImage>,
+        now: Instant,
+    ) -> Result<()> {
+        let regions = overlay.prepare_regions(sample, cursor, now);
 
-        let mut region_spans = Vec::with_capacity(regions.len());
+        canvas.region_spans.clear();
         let texture = {
             let _lock = self.lock();
             let source = self.source_view.as_ref().ok_or_else(Error::empty)?;
@@ -520,11 +629,11 @@ impl Gpu {
                 let mut total_rgb = 0usize;
                 for &bounds in &regions {
                     let len = (bounds.2 - bounds.0) as usize * (bounds.3 - bounds.1) as usize * 3;
-                    region_spans.push((bounds, total_rgb, len));
+                    canvas.region_spans.push((bounds, total_rgb, len));
                     total_rgb += len;
                 }
                 canvas.rgb.resize(total_rgb, 0);
-                for &(bounds, offset, len) in &region_spans {
+                for &(bounds, offset, len) in &canvas.region_spans {
                     self.read_region(&texture, bounds, &mut canvas.rgb[offset..offset + len])?;
                 }
             } else {
@@ -536,29 +645,31 @@ impl Gpu {
                     &target.input_view,
                     &self.ring[slot].1,
                 )?;
-                return Ok(self.ring[slot].0.clone());
+                return Ok(());
             }
             texture
         };
 
         canvas.upload.clear();
-        let mut upload_spans = Vec::with_capacity(region_spans.len());
+        canvas.upload_spans.clear();
         let total_bgra = (canvas.rgb.len() / 3) * 4;
         canvas.upload.reserve(total_bgra);
-        for &(bounds, offset, len) in &region_spans {
+        for &(bounds, offset, len) in &canvas.region_spans {
             let rgb = &mut canvas.rgb[offset..offset + len];
-            overlay.draw_region(rgb, bounds, sample, cursor.as_deref(), now);
+            overlay.draw_region(rgb, bounds, sample, cursor, now);
             let upload_start = canvas.upload.len();
             for pixel in rgb.chunks_exact(3) {
                 canvas
                     .upload
                     .extend_from_slice(&[pixel[2], pixel[1], pixel[0], 255]);
             }
-            upload_spans.push((bounds, upload_start, canvas.upload.len()));
+            canvas
+                .upload_spans
+                .push((bounds, upload_start, canvas.upload.len()));
         }
 
         let _lock = self.lock();
-        for (bounds, start, end) in upload_spans {
+        for &(bounds, start, end) in &canvas.upload_spans {
             self.upload_region(&texture, bounds, &canvas.upload[start..end]);
         }
         let (_, convert) = self.convert.as_ref().ok_or_else(Error::empty)?;
@@ -568,8 +679,7 @@ impl Gpu {
             convert,
             &target.input_view,
             &self.ring[slot].1,
-        )?;
-        Ok(self.ring[slot].0.clone())
+        )
     }
 
     /// Copies `bounds` of the BGRA canvas texture into a tight RGB sub-buffer.
@@ -672,6 +782,8 @@ impl Gpu {
 struct OverlayCanvas {
     rgb: Vec<u8>,
     upload: Vec<u8>,
+    region_spans: Vec<((u32, u32, u32, u32), usize, usize)>,
+    upload_spans: Vec<((u32, u32, u32, u32), usize, usize)>,
 }
 
 impl OverlayCanvas {
@@ -679,6 +791,8 @@ impl OverlayCanvas {
         Self {
             rgb: Vec::new(),
             upload: Vec::new(),
+            region_spans: Vec::new(),
+            upload_spans: Vec::new(),
         }
     }
 }

@@ -233,20 +233,58 @@ final class MiniPreviewDragDemoView: NSView {
     }
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
-    deinit { timer?.invalidate() }
+    deinit {
+        timer?.invalidate()
+        removeScrollObservers()
+    }
 
     private let park = OcclusionPark()
+    private var scrollBoundsObserver: NSObjectProtocol?
+    private var scrollFrameObserver: NSObjectProtocol?
+    private weak var observedClipView: NSClipView?
 
     /// The tile and its cards are decorative; the tile button takes clicks.
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
 
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
+        updateScrollObservers()
         updateTimer()
     }
 
+    override func viewDidUnhide() {
+        super.viewDidUnhide()
+        updateTimer()
+    }
+
+    private func removeScrollObservers() {
+        if let scrollBoundsObserver { NotificationCenter.default.removeObserver(scrollBoundsObserver) }
+        if let scrollFrameObserver { NotificationCenter.default.removeObserver(scrollFrameObserver) }
+        scrollBoundsObserver = nil
+        scrollFrameObserver = nil
+        observedClipView = nil
+    }
+
+    private func updateScrollObservers() {
+        let clipView = window != nil ? enclosingScrollView?.contentView : nil
+        guard clipView !== observedClipView else { return }
+        removeScrollObservers()
+        guard let clipView else { return }
+        observedClipView = clipView
+        clipView.postsBoundsChangedNotifications = true
+        clipView.postsFrameChangedNotifications = true
+        scrollBoundsObserver = NotificationCenter.default.addObserver(
+            forName: NSView.boundsDidChangeNotification, object: clipView, queue: .main
+        ) { [weak self] _ in self?.updateTimer() }
+        scrollFrameObserver = NotificationCenter.default.addObserver(
+            forName: NSView.frameDidChangeNotification, object: clipView, queue: .main
+        ) { [weak self] _ in self?.updateTimer() }
+    }
+
     private func updateTimer() {
+        let offscreenInScroll = observedClipView != nil && visibleRect.isEmpty
         let run = animates && window != nil && !NativeMotion.reduceMotion
+            && !isHiddenOrHasHiddenAncestor && !offscreenInScroll
         park.cancel()
         guard run != (timer != nil) else { return }
         timer?.invalidate(); timer = nil
@@ -254,15 +292,19 @@ final class MiniPreviewDragDemoView: NSView {
             let timer = Timer(timeInterval: 1.0 / 60, repeats: true) { [weak self] timer in
                 guard let self else { timer.invalidate(); return }
                 guard let window = self.window else { return }
-                // Park while the window is covered and skip tiles scrolled out
-                // of view; the shared epoch puts the next visible frame at the
-                // right pose.
+                // Park while the window is covered and stop while tiles are
+                // hidden or scrolled out of view; the shared epoch puts the
+                // next visible frame at the right pose.
                 guard window.occlusionState.contains(.visible) else {
                     timer.invalidate(); self.timer = nil
                     self.park.park(on: window) { [weak self] in self?.updateTimer() }
                     return
                 }
-                guard !self.isHiddenOrHasHiddenAncestor, !self.visibleRect.isEmpty else { return }
+                if self.isHiddenOrHasHiddenAncestor || (self.observedClipView != nil && self.visibleRect.isEmpty) {
+                    timer.invalidate(); self.timer = nil
+                    return
+                }
+                guard !self.visibleRect.isEmpty else { return }
                 self.render()
             }
             RunLoop.main.add(timer, forMode: .common)

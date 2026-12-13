@@ -53,6 +53,7 @@ struct Notice {
         IDCompositionTarget,
         IDCompositionVisual2,
         IDCompositionSurface,
+        (u32, u32),
     )>,
     hover: bool,
     tracking: bool,
@@ -274,7 +275,7 @@ impl Notice {
     /// Shipping's `startup-arrive` (`-from-below` when the caret points down
     /// at the taskbar icon), once as the notice shows.
     fn arrive(&self) -> Result<()> {
-        let (Some(dcomp), Some((_, visual, _))) = (&self.g.dcomp, &self.composition) else {
+        let (Some(dcomp), Some((_, visual, _, _))) = (&self.g.dcomp, &self.composition) else {
             return Ok(());
         };
         let motion = if self.placement.caret == Caret::Bottom {
@@ -307,19 +308,27 @@ impl Notice {
             (p.width * self.scale as f64).round().max(1.) as u32,
             (p.height * self.scale as f64).round().max(1.) as u32,
         );
-        let surface = self.g.surface(px.0, px.1)?;
-        unsafe {
-            if self.composition.is_none() {
-                let target = dcomp.CreateTargetForHwnd(self.hwnd, true)?;
-                let visual = dcomp.CreateVisual()?;
-                target.SetRoot(&visual)?;
-                self.composition = Some((target, visual, surface.clone()));
-            }
-            if let Some((_, visual, current)) = self.composition.as_mut() {
-                visual.SetContent(&surface)?;
+        let surface = match self.composition.as_mut() {
+            Some((_, _, current, size)) if *size == px => current.clone(),
+            Some((_, visual, current, size)) => {
+                let surface = self.g.surface(px.0, px.1)?;
+                unsafe { visual.SetContent(&surface)? };
                 *current = surface.clone();
+                *size = px;
+                surface
             }
-        }
+            None => {
+                let surface = self.g.surface(px.0, px.1)?;
+                unsafe {
+                    let target = dcomp.CreateTargetForHwnd(self.hwnd, true)?;
+                    let visual = dcomp.CreateVisual()?;
+                    visual.SetContent(&surface)?;
+                    target.SetRoot(&visual)?;
+                    self.composition = Some((target, visual, surface.clone(), px));
+                }
+                surface
+            }
+        };
         let mut close = self.close;
         gfx::draw_surface(&surface, px, (self.scale, self.scale), 0., |dc| {
             close = paint(dc, &self.g, &self.t, &p, &self.keys, self.hover)?;

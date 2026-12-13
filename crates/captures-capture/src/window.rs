@@ -593,6 +593,12 @@ pub fn mask_macos_window_corners(
     let samples = WINDOW_CORNER_MASK_SAMPLES_PER_AXIS;
     let sample_count = samples * samples;
 
+    let width = image.width();
+    let left_end = (radius - crop_offset_x).ceil().clamp(0.0, f64::from(width)) as u32;
+    let right_start = ((full_width - radius - 1.0 - crop_offset_x).floor() + 1.0)
+        .clamp(0.0, f64::from(width)) as u32;
+    let right_start = right_start.max(left_end);
+
     for y in 0..image.height() {
         let window_y = crop_offset_y + f64::from(y);
         let near_vertical_corner = window_y < radius || window_y + 1.0 > full_height - radius;
@@ -600,7 +606,7 @@ pub fn mask_macos_window_corners(
             continue;
         }
 
-        for x in 0..image.width() {
+        for x in (0..left_end).chain(right_start..width) {
             let window_x = crop_offset_x + f64::from(x);
             let near_horizontal_corner = window_x < radius || window_x + 1.0 > full_width - radius;
             if !near_horizontal_corner {

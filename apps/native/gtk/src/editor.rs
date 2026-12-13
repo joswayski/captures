@@ -3231,7 +3231,8 @@ impl State {
             };
             state.estimate.set(estimate_state);
             if let Some(after) = after {
-                *state.compare.texture.borrow_mut() = Some(texture_of(after));
+                let opaque = state.options.get().format == ExportFormat::Jpeg;
+                *state.compare.texture.borrow_mut() = Some(texture_with(Arc::new(after), opaque));
                 state.canvas.queue_draw();
             }
             state.update_export();
@@ -4890,7 +4891,15 @@ impl State {
                 canvas.queue_draw();
                 return glib::ControlFlow::Break;
             }
-            canvas.queue_draw();
+            let hidden = !canvas.is_mapped()
+                || canvas
+                    .native()
+                    .and_then(|n| n.surface())
+                    .and_then(|s| s.downcast::<gdk::Toplevel>().ok())
+                    .is_some_and(|top| top.state().contains(gdk::ToplevelState::MINIMIZED));
+            if !hidden {
+                canvas.queue_draw();
+            }
             glib::ControlFlow::Continue
         });
     }
@@ -5168,14 +5177,30 @@ impl State {
                 snapshot.append_color(&shade, &part);
             }
         }
-        let outline = graphene::Rect::new(x0 - 2., y0 - 2., x1 - x0 + 4., y1 - y0 + 4.);
-        let cr = snapshot.append_cairo(&outline);
-        cr.set_source_rgb(1., 1., 1.);
-        cr.set_line_width(2.);
-        cr.set_dash(&[8., 5.], 0.);
-        cr.rectangle(a.0, a.1, b.0 - a.0, b.1 - a.1);
-        let _ = cr.stroke();
-        drop(cr);
+        let pad = 3.;
+        for (from, to) in [
+            ((a.0, a.1), (b.0, a.1)),
+            ((b.0, a.1), (b.0, b.1)),
+            ((b.0, b.1), (a.0, b.1)),
+            ((a.0, b.1), (a.0, a.1)),
+        ] {
+            let min_x = from.0.min(to.0);
+            let min_y = from.1.min(to.1);
+            let max_x = from.0.max(to.0);
+            let max_y = from.1.max(to.1);
+            let cr = snapshot.append_cairo(&graphene::Rect::new(
+                (min_x - pad) as f32,
+                (min_y - pad) as f32,
+                (max_x - min_x + 2. * pad) as f32,
+                (max_y - min_y + 2. * pad) as f32,
+            ));
+            cr.set_source_rgb(1., 1., 1.);
+            cr.set_line_width(2.);
+            cr.set_dash(&[8., 5.], 0.);
+            cr.move_to(from.0, from.1);
+            cr.line_to(to.0, to.1);
+            let _ = cr.stroke();
+        }
         let layout = self
             .canvas
             .create_pango_layout(Some(&format!("{} × {}", crop.width, crop.height)));

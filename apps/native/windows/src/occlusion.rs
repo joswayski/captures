@@ -39,7 +39,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MOVESIZEEND,
     EVENT_SYSTEM_MOVESIZESTART, GW_HWNDPREV, GW_OWNER, GWL_EXSTYLE, GetClassNameW,
     GetForegroundWindow, GetLayeredWindowAttributes, GetMessageW, GetWindow, GetWindowLongPtrW,
-    GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, KillTimer,
+    GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, KillTimer,
     LAYERED_WINDOW_ATTRIBUTES_FLAGS, LWA_ALPHA, LWA_COLORKEY, MSG, OBJID_WINDOW, PM_NOREMOVE,
     PeekMessageW, PostMessageW, PostThreadMessageW, SetTimer, WINEVENT_OUTOFCONTEXT, WM_APP,
     WM_QUIT, WM_TIMER, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
@@ -350,7 +350,7 @@ fn seen(hwnd: HWND) -> Seen {
         add_rounded(&region, bounds, radius);
         let mut above = GetWindow(hwnd, GW_HWNDPREV).unwrap_or_default();
         while !above.is_invalid() {
-            if let Some(cover) = opaque_frame(above, own)
+            if let Some(cover) = opaque_frame(above, own, bounds)
                 && intersects(cover, bounds)
             {
                 for band in rounded_bands(cover, radius) {
@@ -368,19 +368,27 @@ fn seen(hwnd: HWND) -> Seen {
     Seen::Visible
 }
 
-/// `window`'s frame if nothing behind it can show through it.
-fn opaque_frame(window: HWND, own: u32) -> Option<RECT> {
+/// `window`'s frame if it overlaps `target` and nothing behind it can show through it.
+fn opaque_frame(window: HWND, own: u32, target: RECT) -> Option<RECT> {
     unsafe {
-        if !IsWindowVisible(window).as_bool()
-            || IsIconic(window).as_bool()
-            || crate::capture::cloaked(window)
-        {
+        if !IsWindowVisible(window).as_bool() || IsIconic(window).as_bool() {
             return None;
         }
         let ex = GetWindowLongPtrW(window, GWL_EXSTYLE) as u32;
         // Click-through overlays, the taskbar and other always-on-top
         // windows (often translucent), and floating tool windows.
         if ex & (WS_EX_TRANSPARENT.0 | WS_EX_TOPMOST.0 | WS_EX_TOOLWINDOW.0) != 0 {
+            return None;
+        }
+        // Reject non-overlapping windows via cheap GetWindowRect before paying
+        // for 3 cross-process DWM RPCs (cloaked, backdrop, extended frame) and
+        // GDI region allocations. Extended frame bounds are a subset of the
+        // window rect, so disjoint window rects can never cover `target`.
+        let mut rough = RECT::default();
+        if GetWindowRect(window, &mut rough).is_ok() && !intersects(rough, target) {
+            return None;
+        }
+        if crate::capture::cloaked(window) {
             return None;
         }
         if ex & WS_EX_LAYERED.0 != 0 {

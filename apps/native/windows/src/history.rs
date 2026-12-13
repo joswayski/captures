@@ -68,7 +68,6 @@ pub(crate) const WM_APP_WAKE: u32 = WM_APP + 13;
 /// Run the prepared file drag, outside the window's borrow (see `crate::drag`).
 const WM_APP_DRAG: u32 = WM_APP + 14;
 const WM_MOUSELEAVE: u32 = 0x02A3;
-const TIMER_MOTION: usize = 1;
 /// The nearest two-step delete deadline.
 const TIMER_CONFIRM: usize = 2;
 /// After `release_surfaces`: frees what the compositor still held then.
@@ -588,7 +587,6 @@ pub struct History {
     relayout: bool,
     /// A `WM_APP_WAKE` was posted since the loop last checked `need`.
     pub(crate) woken: bool,
-    timer: bool,
     /// Minimized or hidden: the node surfaces are released until the window
     /// shows again. Decoded thumbnails stay cached for the redraw.
     released: bool,
@@ -705,7 +703,6 @@ impl History {
             need: true,
             relayout: true,
             woken: false,
-            timer: false,
             released: false,
             events: Vec::new(),
             open_preferences: false,
@@ -3569,13 +3566,13 @@ impl History {
 
     fn start_motions(&mut self, dcomp: &IDCompositionDesktopDevice) -> Result<()> {
         let s = self.scale;
-        let mut any = false;
+        let now = Instant::now();
+        self.motions.retain(|m| !m.applied || m.progress(now) < 1.);
         for motion in self.motions.iter_mut().filter(|m| !m.applied) {
             motion.applied = true;
-            any = true;
             if motion.fresh {
                 motion.fresh = false;
-                motion.start = Instant::now();
+                motion.start = now;
             }
             let (base, mul) = match motion.prop {
                 Prop::Opacity => (0., 1.),
@@ -3605,11 +3602,6 @@ impl History {
                     Prop::OffsetY => visual.SetOffsetY(&animation)?,
                 }
             }
-        }
-        if any && !self.timer {
-            // Only to retire finished motions.
-            unsafe { SetTimer(Some(self.hwnd), TIMER_MOTION, 16, None) };
-            self.timer = true;
         }
         Ok(())
     }
@@ -3736,17 +3728,8 @@ impl History {
             WM_APP_THUMB => self.thumbs_ready(),
             WM_TIMER if wp.0 == TIMER_CONFIRM => self.expire(),
             WM_TIMER if wp.0 == tips::TIP_TIMER => self.tip_due(),
-            WM_TIMER if wp.0 == TIMER_MOTION => {
-                let now = Instant::now();
-                self.motions.retain(|m| m.progress(now) < 1.);
-                if self.motions.is_empty() {
-                    unsafe {
-                        let _ = KillTimer(Some(self.hwnd), TIMER_MOTION);
-                    }
-                    self.timer = false;
-                }
-            }
             WM_SETTINGCHANGE => {
+                appearance::invalidate_cache();
                 self.reduced_motion = appearance::reduced_motion();
                 let settings = captures_settings::load(&self.settings_file).unwrap_or_default();
                 let tokens = appearance::tokens(self.appearance.as_deref(), &settings);

@@ -16,7 +16,7 @@ use captures_app::editor_canvas::{
     TRIM_KEEP_GLOW_ALPHA, TRIM_KEEP_RADIUS, TRIM_KEEP_WIDTH, TRIM_REGION_ALPHA, TRIM_RGB,
 };
 use captures_app::editor_session::{ImageDropGuide, ImportPlacement};
-use captures_app::motion::{SNAP_PARTICLE_TRAVEL, SNAP_PARTICLES};
+use captures_app::motion::SNAP_PARTICLES;
 use gtk::prelude::*;
 use gtk::{cairo, gdk, graphene, gsk};
 
@@ -194,6 +194,60 @@ pub(super) fn selection(
     grips: bool,
     accent: gdk::RGBA,
 ) {
+    let axis_aligned =
+        (outline[0].1 - outline[1].1).abs() < 1e-3 && (outline[1].0 - outline[2].0).abs() < 1e-3;
+    let width = if curve { 1.25 } else { 2. };
+    let alpha = if curve { 0.55 } else { 0.9 };
+    if axis_aligned {
+        // Draw 4 thin edge strips instead of allocating one full-layer Cairo
+        // surface (up to 17 MB at 4K/2x) on every frame.
+        for index in 0..4 {
+            let from = outline[index];
+            let to = outline[(index + 1) % 4];
+            if let Some(cr) = cairo_for(snapshot, &[from, to], width + 1.) {
+                cr.move_to(from.0, from.1);
+                cr.line_to(to.0, to.1);
+                source(&cr, accent, alpha);
+                cr.set_line_width(width);
+                cr.set_dash(&[6., 4.], 0.);
+                let _ = cr.stroke();
+            }
+        }
+        if !grips {
+            return;
+        }
+        let mut points: Vec<(f64, f64)> = outline.to_vec();
+        if !curve {
+            for index in 0..4 {
+                points.push(midpoint(outline[index], outline[(index + 1) % 4]));
+            }
+        }
+        let fill = gdk::RGBA::new(
+            accent.red(),
+            accent.green(),
+            accent.blue(),
+            accent.alpha() * 0.88,
+        );
+        let rim = gdk::RGBA::new(1., 1., 1., 0.9 * 0.88);
+        let size = 5.5_f32;
+        for (px, py) in points {
+            let bounds =
+                graphene::Rect::new(px as f32 - size / 2., py as f32 - size / 2., size, size);
+            snapshot.append_color(&fill, &bounds);
+            let rim_bounds = graphene::Rect::new(
+                px as f32 - (size + 1.1) / 2.,
+                py as f32 - (size + 1.1) / 2.,
+                size + 1.1,
+                size + 1.1,
+            );
+            snapshot.append_border(
+                &gsk::RoundedRect::from_rect(rim_bounds, 0.),
+                &[1.1; 4],
+                &[rim; 4],
+            );
+        }
+        return;
+    }
     let Some(cr) = cairo_for(snapshot, outline, 8.) else {
         return;
     };
@@ -202,8 +256,8 @@ pub(super) fn selection(
         cr.line_to(point.0, point.1);
     }
     cr.close_path();
-    source(&cr, accent, if curve { 0.55 } else { 0.9 });
-    cr.set_line_width(if curve { 1.25 } else { 2. });
+    source(&cr, accent, alpha);
+    cr.set_line_width(width);
     cr.set_dash(&[6., 4.], 0.);
     let _ = cr.stroke();
     cr.set_dash(&[], 0.);
@@ -366,39 +420,47 @@ pub(super) fn expand(
     }
     snapshot.pop();
     if let Some(t) = hovered_ms {
-        let reach = SNAP_PARTICLE_TRAVEL * 1.4 + 8.;
-        if let Some(cr) = cairo_for(snapshot, &[(x, y), (x + w, y + h)], reach) {
-            for edge in &preview.edges {
-                for seed in SNAP_PARTICLES {
-                    let Some(pose) = seed.pose(t, false) else {
-                        continue;
-                    };
-                    let (cx, cy) = match edge {
-                        CanvasEdge::Top => (x + seed.along * w, y - pose.outward),
-                        CanvasEdge::Bottom => (x + seed.along * w, y + h + pose.outward),
-                        CanvasEdge::Left => (x - pose.outward, y + seed.along * h),
-                        CanvasEdge::Right => (x + w + pose.outward, y + seed.along * h),
-                    };
-                    let size = seed.size * pose.scale;
-                    let alpha = pose.opacity * editor_canvas::EXPAND_PARTICLE_ALPHA;
-                    for (radius, a) in [(size / 2. + 3., 0.25 * alpha), (size / 2., alpha)] {
-                        source(&cr, accent, a);
-                        cr.arc(cx, cy, radius, 0., TAU);
-                        let _ = cr.fill();
-                    }
+        // Pure GSK rounded-clip circles: avoids allocating and uploading a
+        // full-expanded-canvas CPU Cairo surface 60 times a second.
+        for edge in &preview.edges {
+            for seed in SNAP_PARTICLES {
+                let Some(pose) = seed.pose(t, false) else {
+                    continue;
+                };
+                let (cx, cy) = match edge {
+                    CanvasEdge::Top => (x + seed.along * w, y - pose.outward),
+                    CanvasEdge::Bottom => (x + seed.along * w, y + h + pose.outward),
+                    CanvasEdge::Left => (x - pose.outward, y + seed.along * h),
+                    CanvasEdge::Right => (x + w + pose.outward, y + seed.along * h),
+                };
+                let size = seed.size * pose.scale;
+                let alpha = pose.opacity * editor_canvas::EXPAND_PARTICLE_ALPHA;
+                for (radius, a) in [(size / 2. + 3., 0.25 * alpha), (size / 2., alpha)] {
+                    let r = radius as f32;
+                    let bounds = graphene::Rect::new(cx as f32 - r, cy as f32 - r, 2. * r, 2. * r);
+                    let circle = gsk::RoundedRect::from_rect(bounds, r);
+                    let color = gdk::RGBA::new(
+                        accent.red(),
+                        accent.green(),
+                        accent.blue(),
+                        accent.alpha() * a as f32,
+                    );
+                    snapshot.push_rounded_clip(&circle);
+                    snapshot.append_color(&color, &bounds);
+                    snapshot.pop();
                 }
             }
         }
     }
-    let Some(cr) = cairo_for(snapshot, &[(x, y), (x + w, y + h)], 4.) else {
-        return;
-    };
     for (edge, from, to) in [
         (CanvasEdge::Top, (x, y), (x + w, y)),
         (CanvasEdge::Right, (x + w, y), (x + w, y + h)),
         (CanvasEdge::Bottom, (x + w, y + h), (x, y + h)),
         (CanvasEdge::Left, (x, y + h), (x, y)),
     ] {
+        let Some(cr) = cairo_for(snapshot, &[from, to], 4.) else {
+            continue;
+        };
         let on = crossed(edge);
         source(&cr, accent, if on { 0.82 } else { 0.42 });
         cr.set_line_width(if on { 2. } else { 1.5 });

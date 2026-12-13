@@ -1098,7 +1098,18 @@ fn stroke_path(
 /// Whether every RGBA pixel in `row` is opaque, where premultiplied and
 /// straight bytes are identical.
 fn opaque_row(row: &[u8]) -> bool {
-    row.chunks_exact(4).all(|pixel| pixel[3] == 255)
+    const ALPHA_MASK: u64 = 0xff00_0000_ff00_0000;
+    let (blocks, tail) = row.as_chunks::<32>();
+    for block in blocks {
+        let w0 = u64::from_le_bytes(block[0..8].try_into().unwrap());
+        let w1 = u64::from_le_bytes(block[8..16].try_into().unwrap());
+        let w2 = u64::from_le_bytes(block[16..24].try_into().unwrap());
+        let w3 = u64::from_le_bytes(block[24..32].try_into().unwrap());
+        if (w0 & w1 & w2 & w3 & ALPHA_MASK) != ALPHA_MASK {
+            return false;
+        }
+    }
+    tail.chunks_exact(4).all(|pixel| pixel[3] == 255)
 }
 
 fn image_pixmap(pixels: &RgbaImage) -> Option<Pixmap> {

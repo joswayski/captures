@@ -511,15 +511,17 @@ fn blurred(
     unsafe { dc.GetTransform(&mut transform) };
     let image = || -> Result<ID2D1Image> {
         unsafe {
-            let ctx = dc
-                .GetDevice()?
-                .CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE)?;
+            let scratch = gfx::scratch_context(dc)?;
+            let ctx = scratch.dc();
+            let (mut dpi_x, mut dpi_y) = (96., 96.);
+            dc.GetDpi(&mut dpi_x, &mut dpi_y);
+            ctx.SetDpi(dpi_x, dpi_y);
             let list = ctx.CreateCommandList()?;
             ctx.SetTarget(&list);
             ctx.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
             ctx.BeginDraw();
             ctx.SetTransform(&transform);
-            let drawn = draw(&ctx);
+            let drawn = draw(ctx);
             let ended = ctx.EndDraw(None, None);
             ctx.SetTarget(None);
             drawn?;
@@ -5875,6 +5877,7 @@ thread_local! {
 /// under Wine) and posts one [`WM_APP_PREVIEW_FRAME`], which the OLE drag
 /// loop dispatches like any window message.
 struct FrameClock {
+    hwnd: isize,
     shared: Arc<(Mutex<Clock>, Condvar)>,
     posted: Arc<AtomicBool>,
 }
@@ -5883,6 +5886,7 @@ struct FrameClock {
 struct Clock {
     running: bool,
     quit: bool,
+    alive: bool,
     /// The `HMONITOR` whose refresh paces the frames.
     monitor: isize,
 }
@@ -5891,35 +5895,56 @@ struct Clock {
 const FRAME_MIN_GAP: Duration = Duration::from_millis(6);
 /// The pace without a vblank to wait for.
 const FRAME_FALLBACK: Duration = Duration::from_micros(16_667);
+/// How long an idle frame clock thread waits before exiting to save OS thread
+/// and DXGI output resources at rest.
+const FRAME_CLOCK_IDLE_EXIT: Duration = Duration::from_secs(5);
 
 impl FrameClock {
     fn new(hwnd: HWND) -> Self {
         let shared = Arc::new((Mutex::new(Clock::default()), Condvar::new()));
         let posted = Arc::new(AtomicBool::new(false));
         FRAME_POSTED.with(|slot| *slot.borrow_mut() = Some(posted.clone()));
-        let (thread, posted_thread, hwnd) = (shared.clone(), posted.clone(), hwnd.0 as isize);
-        let spawned = std::thread::Builder::new()
-            .name("previews-frame-clock".into())
-            .spawn(move || Self::run(&thread, &posted_thread, hwnd));
-        if let Err(error) = spawned {
-            eprintln!("mini preview frame clock: {error}");
+        Self {
+            hwnd: hwnd.0 as isize,
+            shared,
+            posted,
         }
-        Self { shared, posted }
     }
 
     fn start(&self, monitor: windows::Win32::Graphics::Gdi::HMONITOR) {
         let (state, wake) = &*self.shared;
         let mut state = state.lock().unwrap_or_else(|e| e.into_inner());
         state.monitor = monitor.0 as isize;
+        let need_spawn = !state.alive && !state.quit;
+        if need_spawn {
+            state.alive = true;
+        }
         if !state.running {
             state.running = true;
             wake.notify_one();
         }
+        drop(state);
+        if need_spawn {
+            let (thread, posted_thread, hwnd) =
+                (self.shared.clone(), self.posted.clone(), self.hwnd);
+            let spawned = std::thread::Builder::new()
+                .name("previews-frame-clock".into())
+                .spawn(move || Self::run(&thread, &posted_thread, hwnd));
+            if let Err(error) = spawned {
+                let mut state = self.shared.0.lock().unwrap_or_else(|e| e.into_inner());
+                state.alive = false;
+                eprintln!("mini preview frame clock: {error}");
+            }
+        }
     }
 
     fn stop(&self) {
-        let (state, _) = &*self.shared;
-        state.lock().unwrap_or_else(|e| e.into_inner()).running = false;
+        let (state, wake) = &*self.shared;
+        let mut state = state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.running {
+            state.running = false;
+            wake.notify_one();
+        }
     }
 
     fn run(shared: &(Mutex<Clock>, Condvar), posted: &AtomicBool, hwnd: isize) {
@@ -5929,10 +5954,25 @@ impl FrameClock {
         loop {
             let monitor = {
                 let mut state = state.lock().unwrap_or_else(|e| e.into_inner());
-                while !state.running && !state.quit {
-                    state = wake.wait(state).unwrap_or_else(|e| e.into_inner());
+                if !state.running && !state.quit {
+                    // Release the DXGI output handle immediately while idle.
+                    output = None;
+                    let idle_start = Instant::now();
+                    while !state.running && !state.quit {
+                        let Some(remaining) =
+                            FRAME_CLOCK_IDLE_EXIT.checked_sub(idle_start.elapsed())
+                        else {
+                            state.alive = false;
+                            return;
+                        };
+                        let (next, _) = wake
+                            .wait_timeout(state, remaining)
+                            .unwrap_or_else(|e| e.into_inner());
+                        state = next;
+                    }
                 }
                 if state.quit {
+                    state.alive = false;
                     return;
                 }
                 state.monitor
@@ -5954,8 +5994,9 @@ impl FrameClock {
             }
             last = Instant::now();
             {
-                let state = state.lock().unwrap_or_else(|e| e.into_inner());
+                let mut state = state.lock().unwrap_or_else(|e| e.into_inner());
                 if state.quit {
+                    state.alive = false;
                     return;
                 }
                 if !state.running {
@@ -6047,7 +6088,11 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
             }
         });
     }
-    let before = panel_uia::watch(panel_uia::Window::Previews);
+    let before = if msg == WM_APP_PREVIEW_FRAME {
+        None
+    } else {
+        panel_uia::watch_msg(panel_uia::Window::Previews, msg)
+    };
     // The OLE drag loop dispatches this window's messages, so it runs
     // without the borrow.
     if msg == WM_APP_PREVIEW_DRAG {

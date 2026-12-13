@@ -651,7 +651,7 @@ impl Motion {
         self.from + (self.to - self.from) * self.curve.ease(f64::from(progress)) as f32
     }
 
-    fn progress(&self, now: Instant) -> f32 {
+    pub(crate) fn progress(&self, now: Instant) -> f32 {
         (now.duration_since(self.start).as_secs_f32() / self.seconds).clamp(0., 1.)
     }
 
@@ -1731,14 +1731,16 @@ impl Scene {
     }
 
     /// The next demo frame is due: the tiles whose frame changed redraw.
-    fn advance_demos(&mut self) -> bool {
+    /// Returns `(animating, changed)`.
+    fn advance_demos(&mut self) -> (bool, bool) {
         let animating = self.demos_animating();
         if !animating {
             // A held tile may redraw meanwhile, so resuming redraws them all.
             self.demo_frames = [None; 3];
-            return false;
+            return (false, false);
         }
         let elapsed = self.demo_start.elapsed().as_secs_f64() * 1000.;
+        let mut changed = false;
         for (index, style) in [DragStyle::Frosted, DragStyle::Dock, DragStyle::Well]
             .into_iter()
             .enumerate()
@@ -1747,9 +1749,10 @@ impl Scene {
             if self.demo_frames[index] != frame {
                 self.demo_frames[index] = frame;
                 self.nodes[self.drag_tiles[index]].dirty = true;
+                changed = true;
             }
         }
-        true
+        (true, changed)
     }
 
     /// The selected Interface theme segment.
@@ -2845,13 +2848,31 @@ impl Scene {
         self.set_active(CARDS[card].0);
     }
 
-    /// Drop finished motions; true while any still runs.
-    pub fn tick(&mut self) -> bool {
+    /// Whether a smooth-scroll animation on the content column is running.
+    pub fn scrolling(&self) -> bool {
         let now = Instant::now();
-        self.follow();
+        self.motions
+            .iter()
+            .any(|m| m.node == self.content && m.prop == Prop::OffsetY && m.progress(now) < 1.)
+    }
+
+    /// Drop finished motions; returns `(keep_timer, needs_frame)`.
+    /// Compositor-only hover/toggle/chevron motions do not need `TIMER_MOTION`.
+    pub fn tick(&mut self) -> (bool, bool) {
+        let now = Instant::now();
+        let active_before = self.active;
+        let scrolling = self.scrolling();
+        if scrolling {
+            self.follow();
+        }
         self.motions.retain(|m| m.progress(now) < 1.);
-        let demos = self.advance_demos();
-        !self.motions.is_empty() || demos
+        let still_scrolling = self
+            .motions
+            .iter()
+            .any(|m| m.node == self.content && m.prop == Prop::OffsetY);
+        let (demos_running, demos_changed) = self.advance_demos();
+        let changed = demos_changed || self.active != active_before;
+        (still_scrolling || demos_running, changed)
     }
 
     fn curve(&self, name: &str) -> CubicBezier {
@@ -5838,23 +5859,19 @@ impl Scene {
 
     // ---- text selection ----
 
-    /// Where `node`'s `index`th page copy sits in client DIPs, while it is
-    /// shown and `(x, y)` is not clipped away from it.
-    fn spot_origin(&self, node: usize, index: usize, x: f32, y: f32) -> Option<(&Text, f32, f32)> {
+    fn node_visible_at(&self, node: usize, x: f32, y: f32) -> bool {
         let mut parent = Some(node);
         while let Some(p) = parent {
             let n = &self.nodes[p];
             if !n.visible || n.opacity <= 0. {
-                return None;
+                return false;
             }
             if p == self.viewport && !self.viewport_rect().contains(x, y) {
-                return None;
+                return false;
             }
             parent = n.parent;
         }
-        let spot = self.spots(node).into_iter().nth(index)?;
-        let r = self.absolute(node);
-        Some((spot.text, r.x + spot.x, r.y + spot.y))
+        true
     }
 
     /// The page copy under `(x, y)`: its node, index and text position.
@@ -5862,17 +5879,28 @@ impl Scene {
         if self.open.is_some() && self.list_contains(x, y) {
             return None;
         }
-        (0..self.nodes.len()).find_map(|node| {
-            (0..self.spots(node).len()).find_map(|index| {
-                let (text, left, top) = self.spot_origin(node, index, x, y)?;
-                let (lx, ly) = (x - left, y - top);
-                if ly < 0. || ly > text.height {
-                    return None;
+        for node in 0..self.nodes.len() {
+            if !self.node_visible_at(node, x, y) {
+                continue;
+            }
+            let r = self.absolute(node);
+            if x < r.x || x > r.x + r.w || y < r.y || y > r.y + r.h {
+                continue;
+            }
+            let spots = self.spots(node);
+            for (index, spot) in spots.into_iter().enumerate() {
+                let lx = x - (r.x + spot.x);
+                let ly = y - (r.y + spot.y);
+                if lx < 0. || lx > spot.text.width || ly < 0. || ly > spot.text.height {
+                    continue;
                 }
-                let (position, inside) = gfx::hit_text(text, lx, ly);
-                inside.then_some((node, index, position))
-            })
-        })
+                let (position, inside) = gfx::hit_text(spot.text, lx, ly);
+                if inside {
+                    return Some((node, index, position));
+                }
+            }
+        }
+        None
     }
 
     /// The text position nearest `(x, y)` in `node`'s `index`th page copy,

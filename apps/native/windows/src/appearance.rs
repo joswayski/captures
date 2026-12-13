@@ -53,8 +53,27 @@ fn system_dark() -> bool {
     status == ERROR_SUCCESS && value == 0
 }
 
+thread_local! {
+    static REDUCED_MOTION: std::cell::Cell<Option<(bool, std::time::Instant)>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Drop cached system preferences after `WM_SETTINGCHANGE`.
+pub fn invalidate_cache() {
+    REDUCED_MOTION.set(None);
+}
+
 /// Windows' "Animation effects" switch, as `prefers-reduced-motion`.
+/// Cached briefly so hot paint/timer paths do not issue `SystemParametersInfoW`
+/// 20-64 times a second; `WM_SETTINGCHANGE` also invalidates immediately.
 pub fn reduced_motion() -> bool {
+    const TTL: std::time::Duration = std::time::Duration::from_secs(1);
+    let now = std::time::Instant::now();
+    if let Some((cached, at)) = REDUCED_MOTION.get()
+        && now.saturating_duration_since(at) < TTL
+    {
+        return cached;
+    }
     let mut enabled = BOOL(1);
     let ok = unsafe {
         SystemParametersInfoW(
@@ -64,7 +83,9 @@ pub fn reduced_motion() -> bool {
             SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
         )
     };
-    ok.is_ok() && !enabled.as_bool()
+    let reduced = ok.is_ok() && !enabled.as_bool();
+    REDUCED_MOTION.set(Some((reduced, now)));
+    reduced
 }
 
 pub fn wheel_lines() -> f32 {

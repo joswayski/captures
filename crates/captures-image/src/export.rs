@@ -211,31 +211,36 @@ fn resize_opaque_lanczos3(image: &RgbaImage, dst_w: u32, dst_h: u32) -> RgbaImag
 
     let mut output = vec![0_u8; dst_w_u * dst_h_u * 4];
     let dst_stride = dst_w_u * 4;
+    const TILE: usize = 64;
     output
         .par_chunks_exact_mut(dst_stride)
         .enumerate()
-        .for_each_init(
-            || vec![[0.0_f32; 3]; dst_w_u],
-            |acc, (y, out_row)| {
-                let start = v_kernel.starts[y];
-                let ws = &v_kernel.weights[v_kernel.offsets[y]..v_kernel.offsets[y + 1]];
-                acc.fill([0.0; 3]);
+        .for_each(|(y, out_row)| {
+            let start = v_kernel.starts[y];
+            let ws = &v_kernel.weights[v_kernel.offsets[y]..v_kernel.offsets[y + 1]];
+            let mut acc = [[0.0_f32; 3]; TILE];
+            let mut x0 = 0;
+            while x0 < dst_w_u {
+                let len = (dst_w_u - x0).min(TILE);
+                acc[..len].fill([0.0; 3]);
                 for (i, &w) in ws.iter().enumerate() {
-                    let src_row = &horiz[(start + i) * dst_w_u..(start + i + 1) * dst_w_u];
-                    for (a, px) in acc.iter_mut().zip(src_row) {
+                    let row_slice = &horiz[(start + i) * dst_w_u + x0..][..len];
+                    for (a, px) in acc[..len].iter_mut().zip(row_slice) {
                         a[0] += px[0] * w;
                         a[1] += px[1] * w;
                         a[2] += px[2] * w;
                     }
                 }
-                for (out_px, a) in out_row.chunks_exact_mut(4).zip(acc.iter()) {
+                let out_tile = &mut out_row[x0 * 4..(x0 + len) * 4];
+                for (out_px, a) in out_tile.chunks_exact_mut(4).zip(&acc[..len]) {
                     out_px[0] = a[0].clamp(0.0, 255.0).round() as u8;
                     out_px[1] = a[1].clamp(0.0, 255.0).round() as u8;
                     out_px[2] = a[2].clamp(0.0, 255.0).round() as u8;
                     out_px[3] = 255;
                 }
-            },
-        );
+                x0 += len;
+            }
+        });
 
     RgbaImage::from_raw(dst_w, dst_h, output).expect("exact output dimensions")
 }
@@ -271,11 +276,11 @@ fn resize_premultiplied_lanczos3(image: &RgbaImage, dst_w: u32, dst_h: u32) -> R
                 let mut a = 0.0_f32;
                 for (i, &w) in ws.iter().enumerate() {
                     let idx = (start + i) * 4;
-                    let alpha = f32::from(src_row[idx + 3]) * inv_255;
-                    let wa = w * alpha;
-                    r += f32::from(src_row[idx]) * inv_255 * wa;
-                    g += f32::from(src_row[idx + 1]) * inv_255 * wa;
-                    b += f32::from(src_row[idx + 2]) * inv_255 * wa;
+                    let wa = w * (f32::from(src_row[idx + 3]) * inv_255);
+                    let wa_rgb = wa * inv_255;
+                    r += f32::from(src_row[idx]) * wa_rgb;
+                    g += f32::from(src_row[idx + 1]) * wa_rgb;
+                    b += f32::from(src_row[idx + 2]) * wa_rgb;
                     a += wa;
                 }
                 *out_px = [r, g, b, a];

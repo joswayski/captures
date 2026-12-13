@@ -196,12 +196,12 @@ pub fn media_tools() -> (PathBuf, PathBuf) {
     )
 }
 
-fn texture_of(pixels: &RgbaImage) -> gdk::Texture {
+fn texture_of(pixels: &RgbaImage, opaque: bool) -> gdk::Texture {
     let (width, height) = pixels.dimensions();
     gdk::MemoryTexture::new(
         width as i32,
         height as i32,
-        gdk::MemoryFormat::R8g8b8a8,
+        frame_format(opaque),
         &glib::Bytes::from(pixels.as_raw().as_slice()),
         width as usize * 4,
     )
@@ -2158,10 +2158,12 @@ impl State {
                     let current = self.presented.borrow().as_ref().map(|p| p.revision);
                     match result {
                         Ok((revision, before, after)) if Some(revision) == current => {
+                            let before_opaque = self.opaque_frames();
+                            let after_opaque = self.output.format() != VideoFormat::Gif;
                             *self.compare_before.borrow_mut() =
-                                Some(shared_texture_of(before, false));
+                                Some(shared_texture_of(before, before_opaque));
                             *self.compare.texture.borrow_mut() =
-                                Some(shared_texture_of(after, false));
+                                Some(shared_texture_of(after, after_opaque));
                             self.compare_revision.set(Some(revision));
                         }
                         Ok(_) => {}
@@ -2175,7 +2177,8 @@ impl State {
                 }
             }
             Outcome::Thumbnails(thumbnails) => {
-                *self.filmstrip.borrow_mut() = Some(texture_of(thumbnails.pixels()));
+                *self.filmstrip.borrow_mut() =
+                    Some(texture_of(thumbnails.pixels(), self.opaque_frames()));
                 self.w.track.queue_draw();
             }
             Outcome::ZoomThumbnails(generation, thumbnails) => {
@@ -2184,7 +2187,7 @@ impl State {
                     *self.zoom_filmstrip.borrow_mut() = Some((
                         thumbnails.start_ms,
                         thumbnails.span_ms,
-                        texture_of(thumbnails.pixels()),
+                        texture_of(thumbnails.pixels(), self.opaque_frames()),
                     ));
                     self.w.track.queue_draw();
                 }
