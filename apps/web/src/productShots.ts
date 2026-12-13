@@ -25,11 +25,11 @@ export const PRODUCT_SHOTS = [
   {
     id: "collapsed-mini-previews",
     file: "collapsed-mini-previews.jpg",
-    width: 340,
-    height: 360,
+    width: 465,
+    height: 422,
     title: "Keep captures handy",
     description: "Collapse recent captures into a compact corner stack until you need them.",
-    alt: "Captures mini preview cards collapsed into a compact corner stack, with the container ship capture on top",
+    alt: "Captures mini preview cards collapsed into a compact corner stack, with a close-up portrait on top marked Copied to clipboard",
   },
   {
     id: "video-editor",

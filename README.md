@@ -24,7 +24,7 @@ A cross-platform screen capture utility for macOS, Windows, and Linux.
   </tr>
   <tr>
     <td width="50%">
-      <img src="docs/images/collapsed-mini-previews.jpg" alt="Captures mini preview cards collapsed into a compact corner stack, with the container ship capture on top" width="100%">
+      <img src="docs/images/collapsed-mini-previews.jpg" alt="Captures mini preview cards collapsed into a compact corner stack, with a close-up portrait on top marked Copied to clipboard" width="100%">
       <br>
       <sub><strong>Keep captures handy</strong> · Collapse recent captures into a compact corner stack until you need them.</sub>
     </td>
