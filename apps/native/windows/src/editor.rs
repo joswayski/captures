@@ -362,6 +362,9 @@ enum Kind {
     Page,
     Image,
     Overlay,
+    /// The Expand canvas glow around the grown canvas, breathed and
+    /// sprinkled with particles on the compositor.
+    ExpandGlow,
     /// The inline text caret, blinking on the compositor.
     Caret,
     /// The quick format bar over a selected label.
@@ -907,6 +910,15 @@ pub struct Editor {
     /// Something other than the brush ring changed since the last overlay
     /// draw (a staged crop can change inside the same bounds).
     overlay_rest_dirty: bool,
+    /// The Expand canvas glow layer, what it last drew, and its pending
+    /// compositor work: restart its breathing, rebuild its particles.
+    glow_node: usize,
+    glow_key: Option<canvas_hint::GlowKey>,
+    glow_breathe: bool,
+    glow_particles_dirty: bool,
+    glow_particles: Vec<IDCompositionVisual3>,
+    /// The particles' shared dot surface and its pixel size.
+    glow_dot: Option<(IDCompositionSurface, u32)>,
     /// Whether the overlay last drew the Trim edges preview.
     trim_shown: bool,
     /// The Expand canvas preview and armed state the overlay last drew.
@@ -1660,6 +1672,12 @@ impl Editor {
             overlay_drawn: (None, None),
             overlay_fresh: true,
             overlay_rest_dirty: true,
+            glow_node: 0,
+            glow_key: None,
+            glow_breathe: false,
+            glow_particles_dirty: false,
+            glow_particles: Vec::new(),
+            glow_dot: None,
             trim_shown: false,
             tip_node: 0,
             tips: tips::Tips::default(),
@@ -1726,6 +1744,9 @@ impl Editor {
         self.nodes[self.well].clip = true;
         self.page = self.add(Some(self.well), Kind::Page, PAGE_BLEED);
         self.image_node = self.add(Some(self.well), Kind::Image, 0.);
+        // Under the overlay, so the selection and its grips stay on top.
+        self.glow_node = self.add(Some(self.well), Kind::ExpandGlow, 0.);
+        self.nodes[self.glow_node].visible = false;
         self.overlay = self.add(Some(self.well), Kind::Overlay, 0.);
         self.control(self.well, Target::Expand, 0.);
         self.compare_node = self.add(Some(self.well), Kind::Compare, 0.);
@@ -1738,6 +1759,11 @@ impl Editor {
         // Above the canvas layers and the comparison it floats over.
         self.quick_node = self.add(Some(self.well), Kind::QuickBar, quick_bar::BLEED);
         self.nodes[self.quick_node].visible = false;
+        self.control(
+            self.quick_node,
+            Target::Prop(Prop::Number(props::Num::QuickSize)),
+            0.,
+        );
         for part in quick_bar::PARTS {
             self.control(self.quick_node, Target::Prop(Prop::Quick(part)), 0.);
         }
@@ -3866,6 +3892,7 @@ impl Editor {
     fn place_canvas(&mut self) {
         let well = Rect::new(0., 0., self.l.well.w, self.l.well.h);
         self.set_rect(self.overlay, well);
+        self.set_rect(self.glow_node, well);
         self.place_thumb();
         self.place_compare();
         let Some(r) = self.image_rect() else {
@@ -4078,10 +4105,7 @@ impl Editor {
         // The quick format bar takes the points over it from the canvas and
         // the comparison under it.
         if self.quick_contains(x, y) {
-            return quick_bar::PARTS
-                .map(|part| Target::Prop(Prop::Quick(part)))
-                .into_iter()
-                .find(|&t| inside(t));
+            return quick_bar::tab_order().into_iter().find(|&t| inside(t));
         }
         // The comparison's controls sit over the canvas; its range yields to
         // a drawing tool (`is-draw-locked`).
@@ -4189,7 +4213,7 @@ impl Editor {
         // The canvas stage's Expand canvas action, then
         // `.compression-preview-frame`, follow the canvas in the viewport.
         list.push(Target::Expand);
-        list.extend(quick_bar::PARTS.map(|part| Target::Prop(Prop::Quick(part))));
+        list.extend(quick_bar::tab_order());
         list.extend(compare::PARTS.map(Target::Compare));
         list.push(Target::Divider);
         list.push(Target::AddLayer);
@@ -4531,6 +4555,7 @@ impl Editor {
             }
             Kind::Page => self.draw_page(dc, (w, h))?,
             Kind::Overlay => self.draw_overlay(dc)?,
+            Kind::ExpandGlow => self.draw_expand_glow(dc)?,
             Kind::Caret => gfx::fill(dc, all, self.caret_fill())?,
             Kind::FieldCaret => gfx::fill(dc, all, c("text"))?,
             Kind::DropLine => self.draw_drop_line(dc, w)?,
@@ -5801,7 +5826,10 @@ impl Editor {
                     }
                     // The caret's opacity belongs to its blink animation: a
                     // static value here would replace it after any relayout.
-                    if !matches!(node.kind, Kind::Caret | Kind::FieldCaret | Kind::Pulse) {
+                    if !matches!(
+                        node.kind,
+                        Kind::Caret | Kind::FieldCaret | Kind::Pulse | Kind::ExpandGlow
+                    ) {
                         visual.SetOpacity2(node.opacity)?;
                     }
                     visual.SetVisible(node.visible)?;
@@ -5872,6 +5900,7 @@ impl Editor {
             }
         }
         self.start_motions(&dcomp)?;
+        self.glow_motion(&dcomp)?;
         if std::mem::take(&mut self.pulse_fresh) {
             self.pulse_crop(&dcomp)?;
         }
@@ -6221,6 +6250,9 @@ impl Editor {
                 node.dirty = true;
             }
             self.page_key = (f32::NAN, 0., 0., 0.);
+            // The particles' dot carries the accent.
+            self.glow_dot = None;
+            self.glow_particles_dirty = true;
             self.relayout = true;
             self.need = true;
         }
@@ -6349,6 +6381,8 @@ impl Editor {
                 if reduced != self.reduced_motion {
                     self.reduced_motion = reduced;
                     self.pulse_fresh = true;
+                    self.glow_breathe = self.glow_key.is_some();
+                    self.glow_particles_dirty = true;
                     self.need = true;
                 }
                 self.retheme();
@@ -9496,8 +9530,9 @@ mod tests {
             "overlay_rest {rest:?} must cover rotate handle at ({hx}, {hy})"
         );
 
-        // 2. Drag the rectangle past the right canvas edge -> live_expand and
-        //    its full dashed ghost + edge bloom must be inside overlay_rest.
+        // 2. Drag the rectangle past the right canvas edge -> live_expand's
+        //    overflow tint must be inside overlay_rest; the grown canvas
+        //    glows on its own layer, without particles while dragging.
         e.gesture = Some(Gesture::Move {
             id: rect_id.clone(),
             start: Point { x: 500., y: 170. },
@@ -9508,6 +9543,12 @@ mod tests {
         assert!(
             contains(rest, expand),
             "overlay_rest {rest:?} must cover live expand hint {expand:?}"
+        );
+        let (glow, particles) = e.expand_glow().expect("live glow");
+        assert!(
+            glow.edges
+                .contains(&captures_app::editor_canvas::CanvasEdge::Right)
+                && !particles
         );
         e.gesture = None;
 

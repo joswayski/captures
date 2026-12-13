@@ -56,7 +56,7 @@ impl Editor {
 
     /// Whether a number field shows its steppers.
     pub fn num_steppers(&self, num: Num) -> bool {
-        !num.read_only() && !self.num_disabled(num)
+        !num.read_only() && !num.is_quick() && !self.num_disabled(num)
     }
 
     pub(super) fn geometry_value(&self, num: Num) -> f64 {

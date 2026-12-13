@@ -3581,8 +3581,14 @@ fn prepare_text_create(
         ));
     }
     let (renderer, families) = fonts.renderer_and_families()?;
-    let element = prepare_text_edit(&element, true, renderer, families)?;
-    document.elements.push(Element::Text(element));
+    let element = Element::Text(prepare_text_edit(&element, true, renderer, families)?);
+    // Shipping: fully off-canvas text still grows the document so the label
+    // is not lost, as new shapes, strokes and imports do.
+    let bounds = element.painted_bounds_with(&mut |text| fonts.bounds(text))?;
+    document.elements.push(element);
+    if fully_outside_canvas(bounds, document.width, document.height) {
+        document.expand_canvas_to_fit_with(&id, &mut |text| fonts.bounds(text))?;
+    }
     Ok(id)
 }
 

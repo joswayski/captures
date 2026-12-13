@@ -72,7 +72,7 @@ impl Editor {
 
     pub fn number_value(&self, num: Num) -> f64 {
         match num {
-            Num::TextSize => self.selected_text().map_or(0., |t| t.font_size),
+            Num::TextSize | Num::QuickSize => self.selected_text().map_or(0., |t| t.font_size),
             Num::NewTextSize => self.new_text_size(),
             Num::RotationSnap => self.rotation_snap,
             Num::ShadowX => self.values().map_or(0., |v| v.shadow_x.round()),
@@ -87,7 +87,7 @@ impl Editor {
 
     pub(super) fn set_number(&mut self, num: Num, value: f64) {
         match num {
-            Num::TextSize | Num::NewTextSize => {
+            Num::TextSize | Num::NewTextSize | Num::QuickSize => {
                 if value != self.number_value(num) {
                     self.apply_text(TextChange::Size(value));
                 }

@@ -75,10 +75,8 @@ pub enum Id {
     Note(Note),
     /// `.screenshot-draw-preview-brush` (`role="img" aria-label="Brush preview"`).
     BrushPreview,
-    /// The quick format bar over a selected label (`role="toolbar"`) and
-    /// its size readout.
+    /// The quick format bar over a selected label (`role="toolbar"`).
     QuickBar,
-    QuickSize,
     /// The open Text style menu (`role="menu"` of `menuitemradio`) or Font
     /// list (`listbox` of options), and its rows.
     Menu,
@@ -260,8 +258,9 @@ fn children(e: &Editor, id: Id) -> Vec<Id> {
                 let target = Target::Prop(Prop::Quick(part));
                 if e.exists(target) {
                     list.push(c(target));
-                    if part == Quick::Smaller {
-                        list.push(Id::QuickSize);
+                    let size = Target::Prop(Prop::Number(Num::QuickSize));
+                    if part == Quick::Smaller && e.exists(size) {
+                        list.push(c(size));
                     }
                 }
             }
@@ -284,7 +283,7 @@ fn prop_parent(prop: Prop) -> Id {
         Prop::Mode(_) => Id::ModeGroup,
         Prop::Swatch(field, _) => Id::ColorField(field),
         Prop::Step(num, _) => Id::Control(Target::Prop(Prop::Number(num))),
-        Prop::Quick(_) => Id::QuickBar,
+        Prop::Quick(_) | Prop::Number(Num::QuickSize) => Id::QuickBar,
         _ if Editor::in_bar(prop) => Id::Root,
         _ if Editor::in_layer_card(prop) => Id::LayerCard,
         _ => Id::Properties,
@@ -307,7 +306,6 @@ fn parent(e: &Editor, id: Id) -> Option<Id> {
         Id::ShapePicker | Id::ColorField(_) | Id::ModeGroup => Id::Properties,
         Id::Note(_) | Id::BrushPreview => Id::Properties,
         Id::InlineText | Id::Control(Target::Expand) | Id::QuickBar => Id::Canvas,
-        Id::QuickSize => Id::QuickBar,
         Id::Rename => Id::Row(e.renaming()?),
         Id::MenuItem(_) => Id::Menu,
         Id::Control(Target::Prop(prop)) => prop_parent(prop),
@@ -357,7 +355,6 @@ fn rect(e: &Editor, id: Id) -> Rect {
         Id::LayerCard => e.card_geom().map(|g| g.rect).unwrap_or_default(),
         Id::Compare => e.compare_rect(),
         Id::QuickBar => e.quick_client_rect().unwrap_or_default(),
-        Id::QuickSize => e.quick_size_rect(),
         Id::BgMenu => e.bg_menu_rect(),
         Id::Menu => e.menu_rect().unwrap_or_default(),
         Id::MenuItem(i) => e.menu_item_rect(i),
@@ -397,7 +394,6 @@ fn name(e: &Editor, id: Id) -> String {
         Id::BgMenu => editor_chrome::colors::CANVAS_BACKGROUND.into(),
         Id::Compare => captures_app::compression_compare::GROUP_LABEL.into(),
         Id::QuickBar => e.quick_label().into(),
-        Id::QuickSize => e.quick_size_name(),
         Id::Menu => match e.open_menu_state() {
             Some((MenuKind::Style, _)) => e.style_label().into(),
             Some((MenuKind::Font | MenuKind::QuickFont, _)) => "Font".into(),
@@ -475,13 +471,9 @@ fn control_type(e: &Editor, id: Id) -> UIA_CONTROLTYPE_ID {
         Id::Control(Target::Prop(Prop::Range(_))) => UIA_SliderControlTypeId,
         Id::Control(Target::Compare(ComparePart::Range)) => UIA_SliderControlTypeId,
         Id::Control(_) => UIA_ButtonControlTypeId,
-        Id::BannerText
-        | Id::LayersTitle
-        | Id::Location
-        | Id::Notice
-        | Id::Hint
-        | Id::Note(_)
-        | Id::QuickSize => UIA_TextControlTypeId,
+        Id::BannerText | Id::LayersTitle | Id::Location | Id::Notice | Id::Hint | Id::Note(_) => {
+            UIA_TextControlTypeId
+        }
         Id::BrushPreview => UIA_ImageControlTypeId,
     }
 }
@@ -570,7 +562,6 @@ fn runtime_id(id: Id) -> [i32; 4] {
         Id::Note(note) => (27, note as i32),
         Id::BrushPreview => (28, 0),
         Id::QuickBar => (29, 0),
-        Id::QuickSize => (30, 0),
     };
     // A distinct second part keeps these apart from Preferences' and
     // History's ids; the host provider's prefix keeps windows apart.

@@ -5,23 +5,26 @@
 //! dashed ghost of the grown canvas and its edge blooms. The shared
 //! `trim_preview` and `canvas_expand_preview` own the geometry and the
 //! `TRIM_*` / `SNAP_*` constants the look, as for GTK and AppKit, which also
-//! tint the overflow rather than repainting the layer's off-canvas pixels;
-//! the breathing and particle animations are omitted, as GTK omits them.
+//! tint the overflow rather than repainting the layer's off-canvas pixels.
+//! The grown canvas's glow is its own composition layer, breathed and
+//! sprinkled with particles by the compositor (`glow_motion`).
 use captures_app::editor::{LayerEdit, Point, Rect as DocRect};
 use captures_app::editor_canvas::{
     self as editor_canvas, CanvasEdge, CanvasExpandPreview, CanvasTrimPreview, EXPAND_CANVAS,
-    EXPAND_GLOW_BAR, EXPAND_GLOW_DEPTH, SNAP_BLOOM_STOPS, TRIM_BLOOM, TRIM_BLOOM_STOPS,
-    TRIM_EDGE_BAR, TRIM_KEEP_ALPHA, TRIM_KEEP_GLOW_ALPHA, TRIM_KEEP_RADIUS, TRIM_KEEP_WIDTH,
-    TRIM_REGION_ALPHA, TRIM_RGB,
+    EXPAND_GLOW_ALPHA, EXPAND_GLOW_BAR, EXPAND_GLOW_DEPTH, EXPAND_GLOW_HALO, EXPAND_PARTICLE_ALPHA,
+    SNAP_BLOOM_STOPS, TRIM_BLOOM, TRIM_BLOOM_STOPS, TRIM_EDGE_BAR, TRIM_KEEP_ALPHA,
+    TRIM_KEEP_GLOW_ALPHA, TRIM_KEEP_RADIUS, TRIM_KEEP_WIDTH, TRIM_REGION_ALPHA, TRIM_RGB,
 };
 use captures_app::editor_session::Request;
+use captures_app::motion::{SNAP_BLOOM_REST_OPACITY, SNAP_PARTICLES, SnapParticlePose};
 use windows::Win32::Graphics::Direct2D::Common::*;
 use windows::Win32::Graphics::Direct2D::*;
+use windows::Win32::Graphics::DirectComposition::*;
 use windows::Win32::Graphics::DirectWrite::*;
 use windows::core::*;
 
 use super::import::hint_bloom;
-use super::{Editor, Gesture, Layer, Target};
+use super::{Editor, Gesture, Layer, SEGMENTS, Target};
 use crate::gfx::{self, Style, rect};
 use crate::scene::Rect;
 
@@ -64,14 +67,14 @@ fn inset_glow(
 /// An edge light's look: shipping's `-expand-edge` (accent) and
 /// `-trim-edge` (red) share its shape.
 #[derive(Clone, Copy)]
-pub(super) struct Light {
+pub(super) struct Light<'a> {
     pub color: D2D1_COLOR_F,
     /// The pill's thickness and the bloom's depth.
     pub bar: f32,
     pub depth: f32,
     pub stops: [(f64, f64); 4],
     /// The pill's `box-shadow` glows: blur and alpha.
-    pub halo: &'static [(f32, f32)],
+    pub halo: &'a [(f32, f32)],
 }
 
 /// The pill straddling `edge` of `b` (1 px past each end) with its glows,
@@ -80,7 +83,7 @@ pub(super) fn edge_light(
     dc: &ID2D1DeviceContext,
     b: D2D_RECT_F,
     edge: CanvasEdge,
-    light: &Light,
+    light: &Light<'_>,
 ) -> Result<()> {
     let Light {
         color,
@@ -221,20 +224,17 @@ impl Editor {
     }
 }
 
-/// `.screenshot-drop-snap-guide::after` / `.screenshot-canvas-expand-edge::after`
-/// glows.
-/// The Expand canvas side's soft glows: blur and alpha.
-const EXPAND_HALO: &[(f32, f32)] = &[(3., 0.3), (8., 0.14), (16., 0.06)];
-
 impl Editor {
     /// The layer the Expand canvas action is for: the selected, visible
-    /// layer while it hangs past the canvas, with a transform tool and no
-    /// drag or open label.
+    /// layer while it hangs past the canvas, with no drag or open label.
+    /// Like shipping's overflow hover, every tool but Crop and the Eraser
+    /// offers it, so a label or stroke placed past the edge gets it too.
     pub(super) fn expand_target(&self) -> Option<(&String, &CanvasExpandPreview)> {
         if self.gesture.is_some()
             || self.held_outline.is_some()
             || self.inline.is_some()
-            || !self.transform_tool()
+            || self.tool == "c"
+            || self.tool == "b"
         {
             return None;
         }
@@ -360,43 +360,6 @@ impl Editor {
                 );
             }
         }
-        if (live.is_some() || self.expand_armed())
-            && let Some(ghost) = self.doc_rect(preview.rect)
-        {
-            // Outward bloom (EXPAND_GLOW_DEPTH), halo (16 px) + 2 px bar offset
-            // on crossed sides, and 20 px on non-crossed sides for halo caps.
-            let crossed_pad = (EXPAND_GLOW_DEPTH as f32).max(20.) + 4.;
-            let side_pad = 20.;
-            let left = if preview.edges.contains(&CanvasEdge::Left) {
-                crossed_pad
-            } else {
-                side_pad
-            };
-            let top = if preview.edges.contains(&CanvasEdge::Top) {
-                crossed_pad
-            } else {
-                side_pad
-            };
-            let right = if preview.edges.contains(&CanvasEdge::Right) {
-                crossed_pad
-            } else {
-                side_pad
-            };
-            let bottom = if preview.edges.contains(&CanvasEdge::Bottom) {
-                crossed_pad
-            } else {
-                side_pad
-            };
-            include(
-                &mut bounds,
-                Rect::new(
-                    ghost.x - left,
-                    ghost.y - top,
-                    ghost.w + left + right,
-                    ghost.h + top + bottom,
-                ),
-            );
-        }
         bounds
     }
 
@@ -434,6 +397,7 @@ impl Editor {
             self.expand_shown = shown;
             self.overlay_changed();
         }
+        self.sync_glow();
     }
 
     /// Shipping `expandCanvasToFitElement`: one layer edit, one undo step.
@@ -448,9 +412,8 @@ impl Editor {
         self.submit(request);
     }
 
-    /// The overflow tint over each off-canvas gap and, when armed, the
-    /// dashed ghost of the grown canvas with a bloom outside every crossed
-    /// edge.
+    /// The overflow tint over each off-canvas gap; the glow layer draws the
+    /// rest (`draw_expand_glow`).
     pub(super) fn draw_expand_hint(&self, dc: &ID2D1DeviceContext) -> Result<()> {
         let live = self.live_expand();
         let Some(preview) = live
@@ -471,18 +434,49 @@ impl Editor {
             gfx::fill(dc, r, tint(0.16))?;
             gfx::border(dc, r, 0., 1., tint(0.5))?;
         }
-        if live.is_none() && !self.expand_armed() {
-            return Ok(());
+        Ok(())
+    }
+
+    /// What the glow layer shows: the grown canvas while a layer is dragged
+    /// past the edge or the action is hovered, with particles only for the
+    /// hovered action (shipping's armed hint).
+    pub(super) fn expand_glow(&self) -> Option<(CanvasExpandPreview, bool)> {
+        if let Some(live) = self.live_expand() {
+            return Some((live, false));
         }
-        let Some(ghost) = self.well_rect(preview.rect) else {
+        self.expand_armed()
+            .then(|| self.expand_target().map(|(_, p)| (p.clone(), true)))
+            .flatten()
+    }
+
+    /// The glow's ghost in well DIPs.
+    pub(super) fn expand_ghost(&self, preview: &CanvasExpandPreview) -> Option<D2D_RECT_F> {
+        self.well_rect(preview.rect)
+    }
+
+    /// The glow layer: an accent bloom and bar outside every crossed edge
+    /// of the grown canvas and its dashed outline. The compositor breathes
+    /// the whole layer and moves the particles, so none of it redraws
+    /// while it animates.
+    pub(super) fn draw_expand_glow(&self, dc: &ID2D1DeviceContext) -> Result<()> {
+        let Some((preview, _)) = self.expand_glow() else {
             return Ok(());
         };
+        let Some(ghost) = self.expand_ghost(&preview) else {
+            return Ok(());
+        };
+        let accent = self.t.color("theme-accent");
+        let tint = |a: f32| D2D1_COLOR_F {
+            a: accent.a * a,
+            ..accent
+        };
+        let halo = EXPAND_GLOW_HALO.map(|(blur, alpha)| (blur as f32, alpha as f32));
         let light = Light {
             color: accent,
             bar: EXPAND_GLOW_BAR as f32,
             depth: EXPAND_GLOW_DEPTH as f32,
-            stops: SNAP_BLOOM_STOPS.map(|(at, alpha)| (at, alpha * 0.55)),
-            halo: EXPAND_HALO,
+            stops: SNAP_BLOOM_STOPS.map(|(at, alpha)| (at, alpha * EXPAND_GLOW_ALPHA)),
+            halo: &halo,
         };
         for edge in &preview.edges {
             edge_light(dc, ghost, *edge, &light)?;
@@ -528,7 +522,6 @@ impl Editor {
         }
         Ok(())
     }
-
     /// `.screenshot-canvas-expand-action`: accent with `shadow-md`, the label
     /// in `theme-accent-ink`; hover and keyboard focus brighten it 8 %.
     pub(super) fn draw_expand_action(
@@ -571,5 +564,186 @@ impl Editor {
                 )
             }
         }
+    }
+}
+
+/// What the glow layer last drew: its edges, its ghost in quarter pixels
+/// and whether it sheds particles.
+#[derive(Clone, PartialEq)]
+pub(super) struct GlowKey {
+    edges: Vec<CanvasEdge>,
+    ghost: [i32; 4],
+    particles: bool,
+}
+
+/// The particle dot's size in DIPs: a 4 DIP core in a soft 8 DIP halo,
+/// scaled to each seed's diameter.
+const DOT: f32 = 8.;
+const DOT_CORE: f32 = 4.;
+
+/// A repeating compositor animation through `values` sampled evenly over
+/// `period` seconds after holding `values[0]` for `delay`, as straight
+/// segments.
+fn looped(
+    dcomp: &IDCompositionDesktopDevice,
+    delay: f32,
+    period: f32,
+    values: &[f32],
+) -> Result<IDCompositionAnimation> {
+    let step = period / (values.len() - 1) as f32;
+    unsafe {
+        let animation = dcomp.CreateAnimation()?;
+        if delay > 0. {
+            animation.AddCubic(0., values[0], 0., 0., 0.)?;
+        }
+        for (k, pair) in values.windows(2).enumerate() {
+            let at = delay + step * k as f32;
+            animation.AddCubic(f64::from(at), pair[0], (pair[1] - pair[0]) / step, 0., 0.)?;
+        }
+        animation.AddRepeat(f64::from(delay + period), f64::from(period))?;
+        Ok(animation)
+    }
+}
+
+impl Editor {
+    /// Show, hide and redraw the glow layer when what it shows changed;
+    /// runs before every frame with `place_expand`.
+    fn sync_glow(&mut self) {
+        let key = self.expand_glow().and_then(|(preview, particles)| {
+            let g = self.expand_ghost(&preview)?;
+            let q = |v: f32| (v * self.scale * 4.).round() as i32;
+            Some(GlowKey {
+                edges: preview.edges,
+                ghost: [q(g.left), q(g.top), q(g.right), q(g.bottom)],
+                particles,
+            })
+        });
+        if key == self.glow_key {
+            return;
+        }
+        let shown = key.is_some();
+        if shown != self.glow_key.is_some() {
+            // A newly shown glow starts breathing from its dim end.
+            self.glow_breathe = shown;
+        }
+        let particles = |k: &Option<GlowKey>| k.as_ref().is_some_and(|k| k.particles);
+        if particles(&key) || particles(&self.glow_key) {
+            self.glow_particles_dirty = true;
+        }
+        self.glow_key = key;
+        let node = self.glow_node;
+        self.set_visible(node, shown);
+        self.nodes[node].dirty = shown;
+        self.need = true;
+    }
+
+    /// Start the glow's breathing and (re)build its particles on the
+    /// compositor: no redraw, no timer.
+    pub(super) fn glow_motion(&mut self, dcomp: &IDCompositionDesktopDevice) -> Result<()> {
+        let Some(visual) = self.visuals[self.glow_node].clone() else {
+            return Ok(());
+        };
+        if std::mem::take(&mut self.glow_breathe) {
+            unsafe {
+                if self.reduced_motion {
+                    visual.SetOpacity2(SNAP_BLOOM_REST_OPACITY as f32)?;
+                } else {
+                    // `drop-snap-bloom-breathe`: 0.82 ↔ 1 over 1.6 s, eased.
+                    let half = 0.8;
+                    let (q, c) = (3. / (half * half), -2. / (half * half * half));
+                    let d = 1. - 0.82;
+                    let animation = dcomp.CreateAnimation()?;
+                    animation.AddCubic(0., 0.82, 0., d * q, d * c)?;
+                    animation.AddCubic(f64::from(half), 1., 0., -d * q, -d * c)?;
+                    animation.AddRepeat(f64::from(2. * half), f64::from(2. * half))?;
+                    visual.SetOpacity(&animation)?;
+                }
+            }
+        }
+        if !std::mem::take(&mut self.glow_particles_dirty) {
+            return Ok(());
+        }
+        for particle in self.glow_particles.drain(..) {
+            unsafe { visual.RemoveVisual(&particle)? };
+        }
+        let Some(key) = self.glow_key.clone().filter(|k| k.particles) else {
+            return Ok(());
+        };
+        if self.reduced_motion {
+            return Ok(());
+        }
+        let s = self.scale;
+        let px = (DOT * s).ceil().max(1.) as u32;
+        if self.glow_dot.as_ref().is_none_or(|(_, size)| *size != px) {
+            let surface = self.g.surface(px, px)?;
+            let accent = self.t.color("theme-accent");
+            let at = |a: f32| D2D1_COLOR_F {
+                a: accent.a * a,
+                ..accent
+            };
+            gfx::draw_surface(&surface, (px, px), (s, s), 0., |dc| {
+                let ring = |d: f32, a: f32| {
+                    let o = (DOT - d) / 2.;
+                    gfx::fill_round(dc, rect(o, o, o + d, o + d), d / 2., at(a))
+                };
+                ring(DOT, 0.12)?;
+                ring(DOT * 0.75, 0.25)?;
+                ring(DOT_CORE, 1.)
+            })?;
+            self.glow_dot = Some((surface, px));
+        }
+        let dot = self.glow_dot.as_ref().expect("dot").0.clone();
+        let [l, t, r, b] = key.ghost.map(|v| v as f32 / 4.);
+        let half = px as f32 / 2.;
+        const SAMPLES: usize = SEGMENTS;
+        for edge in &key.edges {
+            for seed in SNAP_PARTICLES {
+                let (base, dir) = match edge {
+                    CanvasEdge::Top => ((l + (r - l) * seed.along as f32, t), (0., -1.)),
+                    CanvasEdge::Bottom => ((l + (r - l) * seed.along as f32, b), (0., 1.)),
+                    CanvasEdge::Left => ((l, t + (b - t) * seed.along as f32), (-1., 0.)),
+                    CanvasEdge::Right => ((r, t + (b - t) * seed.along as f32), (1., 0.)),
+                };
+                let poses: Vec<_> = (0..=SAMPLES)
+                    .map(|k| {
+                        let p = (k as f64 / SAMPLES as f64).min(0.9999);
+                        seed.pose(seed.delay_ms + p * seed.duration_ms, false)
+                    })
+                    .collect();
+                let track = |f: &dyn Fn(Option<&SnapParticlePose>) -> f32| -> Vec<f32> {
+                    poses.iter().map(|p| f(p.as_ref())).collect()
+                };
+                let outward = |p: Option<&SnapParticlePose>| p.map_or(0., |p| p.outward as f32) * s;
+                let xs = track(&|p| base.0 - half + dir.0 * outward(p));
+                let ys = track(&|p| base.1 - half + dir.1 * outward(p));
+                let scales =
+                    track(&|p| p.map_or(0.2, |p| p.scale as f32) * seed.size as f32 / DOT_CORE);
+                let alphas =
+                    track(&|p| p.map_or(0., |p| p.opacity as f32) * EXPAND_PARTICLE_ALPHA as f32);
+                let (delay, period) = (
+                    (seed.delay_ms / 1000.) as f32,
+                    (seed.duration_ms / 1000.) as f32,
+                );
+                unsafe {
+                    let particle: IDCompositionVisual3 = dcomp.CreateVisual()?.cast()?;
+                    particle.SetContent(&dot)?;
+                    particle.SetOffsetX(&looped(dcomp, delay, period, &xs)?)?;
+                    particle.SetOffsetY(&looped(dcomp, delay, period, &ys)?)?;
+                    particle.SetOpacity(&looped(dcomp, delay, period, &alphas)?)?;
+                    let scale = dcomp.CreateScaleTransform()?;
+                    scale.SetCenterX2(half)?;
+                    scale.SetCenterY2(half)?;
+                    let grow = looped(dcomp, delay, period, &scales)?;
+                    scale.SetScaleX(&grow)?;
+                    scale.SetScaleY(&grow)?;
+                    // IDCompositionVisual's 2D overload, not Visual3's 4×4 one.
+                    let flat: &IDCompositionVisual = &particle;
+                    flat.SetTransform(&scale)?;
+                    visual.AddVisual(&particle, true, None::<&IDCompositionVisual>)?;
+                    self.glow_particles.push(particle);
+                }
+            }
+        }
+        Ok(())
     }
 }

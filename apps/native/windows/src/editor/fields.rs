@@ -229,6 +229,10 @@ impl Editor {
                     r.h - 2.,
                 )
             }
+            Prop::Number(num) if num.is_quick() => {
+                let s1 = self.t.n("s-1");
+                Rect::new(1. + s1, 1., (r.w - 2. - 2. * s1).max(1.), r.h - 2.)
+            }
             // `.has-steppers input { padding-right: var(--s-2) }`.
             Prop::Number(num) if self.num_steppers(num) => Rect::new(
                 1. + s4,
@@ -349,7 +353,9 @@ impl Editor {
     /// its box while it fits.
     fn field_shift(&self, prop: Prop, width: f32) -> f32 {
         match prop {
-            Prop::Number(num) if num.is_canvas() => ((self.field_box(prop).w - width) / 2.).max(0.),
+            Prop::Number(num) if num.is_canvas() || num.is_quick() => {
+                ((self.field_box(prop).w - width) / 2.).max(0.)
+            }
             _ => 0.,
         }
     }
@@ -417,6 +423,8 @@ impl Editor {
         match prop {
             // `.is-compact input { font-size: var(--text-xs) }`.
             Prop::Number(num) if num.is_canvas() => Style::MonoSmall,
+            // The size readout it replaced.
+            Prop::Number(num) if num.is_quick() => Style::Button,
             Prop::Number(num) if !num.read_only() && !num.in_bar() => Style::Mono,
             // `.recording-filename-input input`.
             Prop::Filename => Style::Button,
@@ -761,21 +769,34 @@ impl Editor {
         if num.is_canvas() {
             return self.draw_canvas_number(dc, num, lit, (w, h));
         }
+        if num.is_quick() {
+            // Reads as the bar's size until hovered (a control's hover
+            // fill) or focused (a field).
+            let r = t.n("r-sm");
+            if lit {
+                gfx::fill_round(dc, all, r, c("control-hover"))?;
+                return self.draw_field_text(dc, prop, (w, h));
+            }
+            if focused {
+                gfx::fill_round(dc, all, r, c("surface-field"))?;
+                gfx::border(dc, all, r, 1., c("theme-accent"))?;
+            }
+            return self.draw_field_text(dc, prop, (w, h));
+        }
+        // Hover only strengthens the border: the hover layer fades in over
+        // the field, so a fill here would hide its value.
+        if lit {
+            return gfx::border(dc, all, radius, 1., c("border-strong"));
+        }
         gfx::fill_round(dc, all, radius, c("surface-field"))?;
         let border = if focused {
             c("theme-accent")
-        } else if lit {
-            c("border-strong")
         } else {
             c("control-border")
         };
         gfx::border(dc, all, radius, 1., border)?;
         if !self.num_steppers(num) {
-            return if lit {
-                Ok(())
-            } else {
-                self.draw_field_text(dc, prop, (w, h))
-            };
+            return self.draw_field_text(dc, prop, (w, h));
         }
         // `.number-input-steppers`.
         let sx = w - 1. - num.steppers_w();
@@ -783,9 +804,6 @@ impl Editor {
         gfx::fill(dc, rect(sx, 1., sx + 1., h - 1.), c("border-subtle"))?;
         let mid = (h / 2.).round();
         gfx::fill(dc, rect(sx + 1., mid, w - 1., mid + 1.), c("border-subtle"))?;
-        if lit {
-            return Ok(());
-        }
         self.draw_field_text(dc, prop, (w, h))
     }
 

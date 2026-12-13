@@ -1626,7 +1626,9 @@ extension EditorSelectionOverlay {
         }
         guard let context = NSGraphicsContext.current?.cgContext else { return }
         for edge in edges {
-            NativeEdgeEffects.drawSoftEdge(context, target: ghost, edge: edge, accent: strokeColor, intensity: breathe)
+            NativeEdgeEffects.drawSoftEdge(context, target: ghost, edge: edge, accent: strokeColor, intensity: breathe,
+                                           armed: armed, elapsed: expandElapsed, tokens: motionTokens,
+                                           reduced: reducedMotion())
         }
     }
 }

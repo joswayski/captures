@@ -102,6 +102,9 @@ pub enum Num {
     OutputWidth,
     OutputHeight,
     MaxSize,
+    /// The quick bar's text size between Smaller and Larger: the selected
+    /// label's Size, typed in place.
+    QuickSize,
 }
 
 impl Num {
@@ -122,7 +125,7 @@ impl Num {
     /// `(min, max)` of the shipping `NumberInput`; X and Y have none.
     pub fn bounds(self) -> (f64, f64) {
         match self {
-            Num::TextSize | Num::NewTextSize => (8., 512.),
+            Num::TextSize | Num::NewTextSize | Num::QuickSize => (8., 512.),
             Num::LayerWidth | Num::LayerHeight => (1., geometry::MAX_SIZE),
             Num::LayerX | Num::LayerY => (f64::NEG_INFINITY, f64::INFINITY),
             Num::CropWidth | Num::CropHeight => (0., f64::INFINITY),
@@ -139,6 +142,7 @@ impl Num {
     pub fn caption(self) -> &'static str {
         match self {
             Num::TextSize => "Size",
+            Num::QuickSize => captures_app::editor_chrome::text_quick_bar::SIZE,
             Num::NewTextSize => "New text size",
             Num::LayerWidth | Num::CropWidth => geometry::WIDTH,
             Num::LayerHeight | Num::CropHeight => geometry::HEIGHT,
@@ -158,7 +162,7 @@ impl Num {
     /// The input's `aria-label`, when it has one.
     pub fn aria(self) -> Option<&'static str> {
         Some(match self {
-            Num::TextSize | Num::NewTextSize => return None,
+            Num::TextSize | Num::NewTextSize | Num::QuickSize => return None,
             Num::LayerWidth => geometry::WIDTH_LABEL,
             Num::LayerHeight => geometry::HEIGHT_LABEL,
             Num::LayerX => geometry::X_LABEL,
@@ -202,6 +206,12 @@ impl Num {
     /// (`onCommit`), outside Tool properties.
     pub fn is_canvas(self) -> bool {
         matches!(self, Num::CanvasWidth | Num::CanvasHeight)
+    }
+
+    /// The quick bar's size field: borderless until hovered or focused,
+    /// centred, without steppers.
+    pub fn is_quick(self) -> bool {
+        self == Num::QuickSize
     }
 
     /// Fields with `onCommit`: typing only holds a draft, and Enter, blur or
@@ -995,6 +1005,9 @@ impl Editor {
         }
         if let Prop::Quick(part) = prop {
             return self.quick_part_rect(part);
+        }
+        if prop == Prop::Number(Num::QuickSize) {
+            return self.quick_size_slot();
         }
         match prop {
             // In the zoom group, group-relative.

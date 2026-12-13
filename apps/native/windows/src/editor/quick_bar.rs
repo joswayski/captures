@@ -22,7 +22,7 @@ use windows::Win32::Graphics::Direct2D::*;
 use windows::core::*;
 
 use super::menu::MenuKind;
-use super::props::{FORMATS, Prop, TextChange};
+use super::props::{FORMATS, Num, Prop, TextChange};
 use super::{Editor, Event, Layer, Target};
 use crate::gfx::{self, Style, rect};
 use crate::scene::Rect;
@@ -150,15 +150,6 @@ fn bar_size(kind: Kind) -> (f32, f32) {
     let right = slots(kind).last().map_or(0., |(_, x, w)| x + w);
     let pad = bar::PADDING as f32;
     (right + pad, bar::CONTROL as f32 + 2. * pad)
-}
-
-/// The size as the bar shows it: whole sizes without decimals.
-fn size_label(size: f64) -> String {
-    if size.fract() == 0. {
-        format!("{size:.0}")
-    } else {
-        format!("{size:.1}")
-    }
 }
 
 impl Editor {
@@ -344,25 +335,16 @@ impl Editor {
         ))
     }
 
-    /// The size readout in client DIPs (UI Automation).
-    pub fn quick_size_rect(&self) -> Rect {
-        let Some(card) = self.quick_client_rect() else {
-            return Rect::default();
-        };
-        slots(Kind::Text)
+    /// The size field's rect, bar-relative, while the text bar shows.
+    pub(super) fn quick_size_slot(&self) -> Option<Rect> {
+        if self.quick_kind()? != Kind::Text {
+            return None;
+        }
+        let (_, x, w) = slots(Kind::Text)
             .into_iter()
-            .find(|(slot, ..)| *slot == Slot::Size)
-            .map_or_else(Rect::default, |(_, x, w)| {
-                let pad = bar::PADDING as f32;
-                Rect::new(card.x + x, card.y + pad, w, bar::CONTROL as f32)
-            })
-    }
-
-    /// The readout's accessible text, e.g. "Text size 32".
-    pub fn quick_size_name(&self) -> String {
-        self.selected_text()
-            .map(|t| format!("{} {}", bar::SIZE, size_label(t.font_size)))
-            .unwrap_or_default()
+            .find(|(slot, ..)| *slot == Slot::Size)?;
+        let pad = bar::PADDING as f32;
+        Some(Rect::new(x, pad, w, bar::CONTROL as f32))
     }
 
     /// Whether a client point is on the card, which takes it from the canvas.
@@ -456,7 +438,10 @@ impl Editor {
         let shown = card.is_some();
         if self.nodes[node].visible != shown {
             self.events.push(Event::Structure);
-            if !shown && let Some(Target::Prop(Prop::Quick(_))) = self.focus {
+            if !shown
+                && let Some(Target::Prop(Prop::Quick(_) | Prop::Number(Num::QuickSize))) =
+                    self.focus
+            {
                 self.set_focus(None, false);
             }
         }
@@ -479,7 +464,18 @@ impl Editor {
             }
             self.quick_drawn = drawn;
             self.nodes[node].dirty = true;
+            self.prop_dirty(Prop::Number(Num::QuickSize));
         }
+        // The size field sits in the text bar's size slot.
+        let size = self.layered(Target::Prop(Prop::Number(Num::QuickSize)));
+        let r = self.quick_size_slot();
+        if let Some(r) = r {
+            self.set_rect(size.base, r);
+            let inner = Rect::new(0., 0., r.w, r.h);
+            self.set_rect(size.lit, inner);
+            self.set_rect(size.ring, inner);
+        }
+        self.set_visible(size.base, r.is_some());
         for part in PARTS {
             let layered = self.layered(Target::Prop(Prop::Quick(part)));
             let r = self.quick_part_rect(part);
@@ -519,19 +515,8 @@ impl Editor {
                     rect(x, inset, x + 1., h - inset),
                     t.color("border-subtle"),
                 )?,
-                Slot::Size => {
-                    let Some(size) = self.selected_text().map(|t| t.font_size) else {
-                        continue;
-                    };
-                    let text = self.g.text(t, Style::Button, &size_label(size), 1e4)?;
-                    gfx::text(
-                        dc,
-                        &text,
-                        x + ((width - text.width) / 2.).round(),
-                        ((h - text.height) / 2.).round(),
-                        t.color("text"),
-                    )?;
-                }
+                // The size field draws itself.
+                Slot::Size => {}
                 Slot::Readout => {
                     let label = format!("{}%", self.quick_opacity());
                     let text = self.g.text(t, Style::Button, &label, 1e4)?;
@@ -636,4 +621,17 @@ impl Editor {
             }
         }
     }
+}
+
+/// The bars' controls in DOM order: the size field between Smaller and
+/// Larger.
+pub fn tab_order() -> Vec<Target> {
+    let mut list = Vec::with_capacity(PARTS.len() + 1);
+    for part in PARTS {
+        list.push(Target::Prop(Prop::Quick(part)));
+        if part == Quick::Smaller {
+            list.push(Target::Prop(Prop::Number(Num::QuickSize)));
+        }
+    }
+    list
 }

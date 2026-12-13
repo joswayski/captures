@@ -4511,6 +4511,27 @@ window.captures.recording-controls-window {
   font-size: var(--text-sm);
   font-weight: var(--weight-semibold);
 }
+/* The text bar's size is a field that reads as the label until hovered or
+ * focused. */
+.captures .editor-text-quick-bar spinbutton.quick-bar-size {
+  min-height: 0;
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: var(--r-sm);
+  background: transparent;
+  box-shadow: none;
+}
+.captures .editor-text-quick-bar spinbutton.quick-bar-size:hover {
+  background: var(--control-hover);
+}
+.captures .editor-text-quick-bar spinbutton.quick-bar-size:focus-within {
+  background: var(--surface-field);
+  border-color: var(--theme-accent);
+}
+.captures .editor-text-quick-bar spinbutton.quick-bar-size text {
+  min-height: 0;
+  padding: 0;
+}
 .captures .editor-text-quick-bar separator.quick-bar-separator {
   min-width: 1px;
   background: var(--border-subtle);

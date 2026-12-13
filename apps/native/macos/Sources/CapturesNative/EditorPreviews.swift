@@ -540,15 +540,22 @@ enum NativeEdgeEffects {
 }
 
 extension NativeEdgeEffects {
-    /// The Expand canvas side: a short outward bloom and a thin glowing bar,
-    /// without the image-drop snap's deep bloom or particles.
+    /// The Expand canvas side (`editor_canvas::EXPAND_GLOW_*`): a soft bloom
+    /// fading 72 pt outward from a thin glowing bar, gentler than the drop
+    /// snap's. Armed, the bloom breathes and sheds faint particles.
     static func drawSoftEdge(_ context: CGContext, target: CGRect, edge: NativeCanvasExpand.Edge,
-                             accent: NSColor, intensity: CGFloat) {
+                             accent: NSColor, intensity: CGFloat, armed: Bool, elapsed: Double,
+                             tokens: Tokens?, reduced: Bool) {
         let color: (CGFloat) -> NSColor = { accent.withAlphaComponent(max(0, min(1, $0))) }
-        drawBloom(context, rect: target, edge: edge, depth: 28, overhang: 0,
-                  stops: NativeEditorPreviewPaint.snapBloomStops, strength: 0.55 * intensity, scale: 1, color: color)
-        drawBar(strip(target, edge: edge, thickness: 3), halos: [(8, 0.06), (4, 0.14), (1.5, 0.3)],
+        let breathe = armed ? bloomPose(at: elapsed, tokens: tokens, reduced: reduced).opacity : 1
+        drawBloom(context, rect: target, edge: edge, depth: 72, overhang: 0,
+                  stops: NativeEditorPreviewPaint.snapBloomStops, strength: 0.8 * intensity * breathe, scale: 1,
+                  color: color)
+        drawBar(strip(target, edge: edge, thickness: 4), halos: [(30, 0.2), (16, 0.4), (6, 0.7)],
                 opacity: intensity, color: color)
+        if armed {
+            drawParticles(target, edge: edge, elapsed: elapsed, reduced: reduced, color: { color(0.6 * $0) })
+        }
     }
 }
 

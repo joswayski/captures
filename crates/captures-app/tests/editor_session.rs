@@ -6009,6 +6009,49 @@ fn autosave_writes_only_new_images_and_drops_a_draft_back_at_the_capture() {
 }
 
 #[test]
+fn new_text_fully_off_canvas_grows_the_canvas_like_shipping() {
+    let (data, id, _) = setup();
+    let mut editor = EditorSession::open_with_font_fallback(
+        OpenRequest {
+            history_root: data.path().join("history"),
+            drafts_root: data.path().join("drafts"),
+            artifact_id: id,
+            source_artifact_id: None,
+        },
+        Some(captures_app::editor_fonts::bundled()),
+        PlatformFonts::None,
+    )
+    .unwrap();
+    let text = |x: f64, y: f64| -> Request {
+        serde_json::from_value(json!({
+            "operation": "create_text",
+            "point": {"x": x, "y": y}, "text": "Off", "fontSize": 24,
+            "fontFamily": "sans", "color": "#ffffff"
+        }))
+        .unwrap()
+    };
+    // Hanging over an edge keeps the 7 × 3 canvas: Expand canvas offers it.
+    editor.execute(text(2., 1.)).unwrap();
+    let document = editor.snapshot().document;
+    assert_eq!((document.width, document.height), (7., 3.));
+    // Entirely above and left of it, the canvas grows around the label and
+    // shifts the screenshot so the label lands at the new origin.
+    editor.execute(text(-400., -300.)).unwrap();
+    let document = editor.snapshot().document;
+    let Element::Text(label) = document.elements.last().unwrap() else {
+        panic!("the new label is on top")
+    };
+    let screenshot = document.elements[0].base();
+    assert!(label.base.x >= 0. && label.base.y >= 0.);
+    assert!(screenshot.x >= 300. && screenshot.y >= 200.);
+    assert!(document.width >= screenshot.x + 7. && document.height >= screenshot.y + 3.);
+    // One undo step removes the label and the growth together.
+    editor.execute(Request::Undo).unwrap();
+    let document = editor.snapshot().document;
+    assert_eq!((document.width, document.height), (7., 3.));
+}
+
+#[test]
 fn new_text_takes_the_drawing_defaults_shadow_like_shipping() {
     use captures_app::editor_session::{TextCreate, new_text_element};
     let create = |extra: serde_json::Value| -> TextCreate {

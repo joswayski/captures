@@ -22,7 +22,8 @@ type Send = Rc<RefCell<Option<Box<dyn Fn(Edit)>>>>;
 pub(super) struct QuickBar {
     pub(super) root: gtk::Box,
     font: Rc<Choice>,
-    size: gtk::Label,
+    /// The size, typed in place like the inspector's Size.
+    size: gtk::SpinButton,
     smaller: gtk::Button,
     larger: gtk::Button,
     bold: gtk::Button,
@@ -125,10 +126,43 @@ impl QuickBar {
                 }
             });
         }
-        let size = gtk::Label::new(None);
+        let size = gtk::SpinButton::with_range(8., 512., 1.);
+        size.set_digits(0);
+        size.set_numeric(true);
+        size.set_alignment(0.5);
+        size.set_width_chars(3);
         size.add_css_class("quick-bar-size");
         size.set_size_request(bar::SIZE_WIDTH as i32, bar::CONTROL as i32);
         size.set_tooltip_text(Some(bar::SIZE));
+        size.update_property(&[gtk::accessible::Property::Label(bar::SIZE)]);
+        // The stock +/− buttons: the bar's own Smaller and Larger step.
+        let mut child = size.first_child();
+        while let Some(widget) = child {
+            if widget.is::<gtk::Button>() {
+                widget.set_visible(false);
+            }
+            child = widget.next_sibling();
+        }
+        {
+            let (send, current) = (send.clone(), current.clone());
+            size.connect_value_changed(move |spin| {
+                let typed = spin.value().round();
+                // `sync` showing the label's own size is not an edit.
+                if current
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|label| label.font_size.round() != typed)
+                {
+                    emit(
+                        &send,
+                        TextPatch {
+                            font_size: Some(typed),
+                            ..Default::default()
+                        },
+                    );
+                }
+            });
+        }
         root.append(&smaller);
         root.append(&size);
         root.append(&larger);
@@ -197,13 +231,9 @@ impl QuickBar {
         self.font
             .set_options(editor_text::font_family_options(fonts));
         self.font.set(&label.font_family);
-        let size = format!("{}", label.font_size.round());
-        self.size.set_label(&size);
-        self.size
-            .update_property(&[gtk::accessible::Property::Label(&format!(
-                "{}: {size}",
-                bar::SIZE
-            ))]);
+        if self.size.value() != label.font_size.round() {
+            self.size.set_value(label.font_size.round());
+        }
         self.smaller
             .set_sensitive(bar::step(label.font_size, false) != label.font_size);
         self.larger

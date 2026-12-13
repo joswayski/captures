@@ -16,6 +16,7 @@ use captures_app::editor_canvas::{
     TRIM_KEEP_GLOW_ALPHA, TRIM_KEEP_RADIUS, TRIM_KEEP_WIDTH, TRIM_REGION_ALPHA, TRIM_RGB,
 };
 use captures_app::editor_session::{ImageDropGuide, ImportPlacement};
+use captures_app::motion::{SNAP_PARTICLE_TRAVEL, SNAP_PARTICLES};
 use gtk::prelude::*;
 use gtk::{cairo, gdk, graphene, gsk};
 
@@ -309,12 +310,15 @@ pub(super) fn curve(
 /// The Expand canvas overflow, in screen pixels: an accent tint over each
 /// off-canvas gap and, when `armed` (the action is hovered, or a layer is
 /// being dragged past the edge), the dashed ghost of the grown canvas with a
-/// short soft glow outside every crossed edge.
+/// soft glow outside every crossed edge. `hovered_ms`, how long the action
+/// has been hovered with animations on, breathes the glow and sheds faint
+/// particles from it.
 pub(super) fn expand(
     snapshot: &gtk::Snapshot,
     preview: &CanvasExpandPreview,
     to_screen: &dyn Fn(Point) -> Option<(f64, f64)>,
     armed: bool,
+    hovered_ms: Option<f64>,
     accent: gdk::RGBA,
 ) {
     let rect = |r: captures_app::editor::Rect| {
@@ -347,14 +351,44 @@ pub(super) fn expand(
     let crossed = |edge| preview.edges.contains(&edge);
     let glow = Glow {
         color: accent,
-        stops: SNAP_BLOOM_STOPS.map(|(offset, alpha)| (offset, alpha * 0.55)),
+        stops: SNAP_BLOOM_STOPS
+            .map(|(offset, alpha)| (offset, alpha * editor_canvas::EXPAND_GLOW_ALPHA)),
         depth: editor_canvas::EXPAND_GLOW_DEPTH,
         overhang: 0.,
         bar: editor_canvas::EXPAND_GLOW_BAR,
         halo: EXPAND_HALO,
     };
+    // `drop-snap-bloom-breathe`: 0.82 ↔ 1 over 1.6 s.
+    let breathe = hovered_ms.map_or(1., |t| 0.82 + 0.18 * (0.5 - 0.5 * (TAU * t / 1_600.).cos()));
+    snapshot.push_opacity(breathe);
     for edge in &preview.edges {
         bloom(snapshot, (x, y, w, h), *edge, &glow);
+    }
+    snapshot.pop();
+    if let Some(t) = hovered_ms {
+        let reach = SNAP_PARTICLE_TRAVEL * 1.4 + 8.;
+        if let Some(cr) = cairo_for(snapshot, &[(x, y), (x + w, y + h)], reach) {
+            for edge in &preview.edges {
+                for seed in SNAP_PARTICLES {
+                    let Some(pose) = seed.pose(t, false) else {
+                        continue;
+                    };
+                    let (cx, cy) = match edge {
+                        CanvasEdge::Top => (x + seed.along * w, y - pose.outward),
+                        CanvasEdge::Bottom => (x + seed.along * w, y + h + pose.outward),
+                        CanvasEdge::Left => (x - pose.outward, y + seed.along * h),
+                        CanvasEdge::Right => (x + w + pose.outward, y + seed.along * h),
+                    };
+                    let size = seed.size * pose.scale;
+                    let alpha = pose.opacity * editor_canvas::EXPAND_PARTICLE_ALPHA;
+                    for (radius, a) in [(size / 2. + 3., 0.25 * alpha), (size / 2., alpha)] {
+                        source(&cr, accent, a);
+                        cr.arc(cx, cy, radius, 0., TAU);
+                        let _ = cr.fill();
+                    }
+                }
+            }
+        }
     }
     let Some(cr) = cairo_for(snapshot, &[(x, y), (x + w, y + h)], 4.) else {
         return;
@@ -390,8 +424,15 @@ struct Glow {
     halo: &'static [(f32, f32)],
 }
 
-/// The Expand canvas side's softer glows.
-const EXPAND_HALO: &[(f32, f32)] = &[(3., 0.3), (8., 0.14), (16., 0.06)];
+/// The Expand canvas side's softer glows (`EXPAND_GLOW_HALO`).
+const EXPAND_HALO: &[(f32, f32)] = &{
+    let h = editor_canvas::EXPAND_GLOW_HALO;
+    [
+        (h[0].0 as f32, h[0].1 as f32),
+        (h[1].0 as f32, h[1].1 as f32),
+        (h[2].0 as f32, h[2].1 as f32),
+    ]
+};
 
 /// `.screenshot-drop-snap-guide::after` / `.screenshot-canvas-expand-edge::after`
 /// glows.

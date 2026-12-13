@@ -443,6 +443,9 @@ struct State {
     expand_action: gtk::Button,
     expand_for: RefCell<Option<String>>,
     expand_armed: Cell<bool>,
+    /// When the pointer reached the action, while its glow animates (never
+    /// under reduced motion); a canvas tick redraws it until then.
+    expand_since: Cell<Option<std::time::Instant>>,
     /// The live drop guide while image files are dragged over the window,
     /// and the toast that names it.
     drop_guide: RefCell<Option<ImageDropGuide>>,
@@ -1233,6 +1236,7 @@ pub fn build(
         expand_action,
         expand_for: RefCell::default(),
         expand_armed: Cell::default(),
+        expand_since: Cell::default(),
         drop_guide: RefCell::default(),
         drop_toast,
         drop_label,
@@ -3793,6 +3797,7 @@ impl State {
         hover.connect_enter(move |_, _, _| {
             if let Some(state) = weak.upgrade() {
                 state.expand_armed.set(true);
+                state.animate_expand();
                 state.canvas.queue_draw();
             }
         });
@@ -4847,11 +4852,15 @@ impl State {
     }
 
     /// The layer the Expand canvas action is for: the selected layer while
-    /// it hangs past the canvas and nothing is being dragged.
+    /// it hangs past the canvas and nothing is being dragged. Like
+    /// shipping's overflow hover, every tool but Crop and the Eraser offers
+    /// it, so a label or stroke placed past the edge gets it too.
     fn expand_target(&self) -> Option<CanvasExpandPreview> {
+        let tool = self.tool.borrow().clone();
         if self.gesture.borrow().is_some()
             || self.gesture_frame.borrow().is_some()
-            || !self.transform_tool()
+            || tool == "c"
+            || tool == "b"
         {
             return None;
         }
@@ -4862,6 +4871,28 @@ impl State {
             .canvas_expand
             .get(&id)
             .cloned()
+    }
+
+    /// Breathe the hovered action's glow and shed its particles: redraw the
+    /// canvas every frame until the pointer leaves the action.
+    fn animate_expand(self: &Rc<Self>) {
+        if self.expand_since.get().is_some() || !self.canvas.settings().is_gtk_enable_animations() {
+            return;
+        }
+        self.expand_since.set(Some(std::time::Instant::now()));
+        let weak = Rc::downgrade(self);
+        self.canvas.add_tick_callback(move |canvas, _| {
+            let Some(state) = weak.upgrade() else {
+                return glib::ControlFlow::Break;
+            };
+            if !state.expand_armed.get() || !state.expand_action.is_visible() {
+                state.expand_since.set(None);
+                canvas.queue_draw();
+                return glib::ControlFlow::Break;
+            }
+            canvas.queue_draw();
+            glib::ControlFlow::Continue
+        });
     }
 
     /// Show, hide and place the Expand canvas action (outside a snapshot).
@@ -5013,6 +5044,10 @@ impl State {
         // the ghost of the grown canvas.
         let live = self.live_expand(gesture.as_ref());
         let armed = live.is_some() || self.expand_armed.get();
+        let hovered_ms = (live.is_none() && self.expand_armed.get())
+            .then(|| self.expand_since.get())
+            .flatten()
+            .map(|since| since.elapsed().as_secs_f64() * 1_000.);
         let idle_expand = self.expand_target();
         let expand = live.or_else(|| idle_expand.clone());
         snapshot.push_clip(&graphene::Rect::new(0., 0., width, height));
@@ -5022,6 +5057,7 @@ impl State {
                 preview,
                 &|point| self.to_screen(point),
                 armed,
+                hovered_ms,
                 accent,
             );
         }

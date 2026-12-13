@@ -19,11 +19,19 @@ pub const EXPAND_ACTION_INSET: f64 = 22.;
 /// Screen pixels between an overflowing layer's far side and the Expand
 /// canvas action, so the action never covers the layer or its grips.
 pub const EXPAND_ACTION_GAP: f64 = 12.;
-/// The native Expand canvas glow on each crossed side: a short bloom and a
-/// thin bar, in screen pixels, without the image-drop snap's deep bloom or
-/// particles.
-pub const EXPAND_GLOW_DEPTH: f64 = 28.;
-pub const EXPAND_GLOW_BAR: f64 = 3.;
+/// The native Expand canvas glow on each crossed side, in screen pixels: a
+/// soft bloom fading outward from a thin glowing bar, gentler than the
+/// image-drop snap's. It breathes with [`crate::motion::Motion::SnapBloomBreathe`]
+/// and, while the action is hovered, sheds sparse
+/// [`crate::motion::SNAP_PARTICLES`] at [`EXPAND_PARTICLE_ALPHA`].
+pub const EXPAND_GLOW_DEPTH: f64 = 72.;
+pub const EXPAND_GLOW_BAR: f64 = 4.;
+/// Strength of the bloom against [`SNAP_BLOOM_STOPS`].
+pub const EXPAND_GLOW_ALPHA: f64 = 0.8;
+/// The bar's glows: blur in screen pixels and alpha.
+pub const EXPAND_GLOW_HALO: [(f64, f64); 3] = [(6., 0.7), (16., 0.4), (30., 0.2)];
+/// Expand canvas particles are fainter than the drop snap's.
+pub const EXPAND_PARTICLE_ALPHA: f64 = 0.6;
 
 /// Shipping Curve inspector copy.
 pub const CURVE_LABEL: &str = "Curve";
