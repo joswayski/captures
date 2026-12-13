@@ -877,6 +877,7 @@ fn update_notice(
     });
     notice.window.add_controller(keys);
     crate::preferences::copy_selection(&notice.card);
+    crate::preferences::select_across_copy(&notice.card);
     notice.render();
     notice
 }

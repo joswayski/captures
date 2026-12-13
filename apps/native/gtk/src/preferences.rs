@@ -349,6 +349,340 @@ pub(crate) fn copy_selection(area: &impl IsA<gtk::Widget>) {
     area.add_controller(press);
 }
 
+/// GTK's labels each select only their own text, and a label's selection
+/// clears when another label takes the primary selection, so a drag leaving
+/// one label stops at its edge. In `area` (focusable), a drag from
+/// `selectable_copy` that leaves its label carries the selection through the
+/// copy after (or before) it, as on macOS and Windows: it draws in the
+/// labels' selection colours, and Ctrl+C copies it, a line per label.
+pub(crate) fn select_across_copy(area: &impl IsA<gtk::Widget>) {
+    // The pressed label, the press's position in it, and whether the drag
+    // has left it (from then on this selects, not the label).
+    let drag: Rc<RefCell<Option<(gtk::Label, i32, bool)>>> = Rc::default();
+    let span: Rc<RefCell<Span>> = Rc::default();
+    let events = gtk::EventControllerLegacy::new();
+    // Capture: ahead of the pressed label's own drag, which holds the
+    // pointer and would otherwise clamp the selection to its last line.
+    events.set_propagation_phase(gtk::PropagationPhase::Capture);
+    let held = span.clone();
+    events.connect_event(move |events, event| {
+        let Some(area) = events.widget() else {
+            return glib::Propagation::Proceed;
+        };
+        let point = event.position().and_then(|(x, y)| {
+            let native = area.native()?;
+            let (sx, sy) = native.surface_transform();
+            let at = graphene::Point::new((x - sx) as f32, (y - sy) as f32);
+            native.compute_point(&area, &at)
+        });
+        match event.event_type() {
+            gdk::EventType::ButtonPress => {
+                held.borrow_mut().clear();
+                let labels = copy_labels(&area);
+                let primary = event
+                    .downcast_ref::<gdk::ButtonEvent>()
+                    .is_some_and(|b| b.button() == gdk::BUTTON_PRIMARY);
+                let pressed = point
+                    .and_then(|p| area.pick(p.x().into(), p.y().into(), gtk::PickFlags::DEFAULT))
+                    .and_then(|w| w.ancestor(gtk::Label::static_type()))
+                    .and_downcast::<gtk::Label>()
+                    .filter(|label| labels.contains(label));
+                // A new press drops the selection in other copy.
+                for label in labels.iter().filter(|l| pressed.as_ref() != Some(*l)) {
+                    if label.selection_bounds().is_some() {
+                        label.select_region(0, 0);
+                    }
+                }
+                *drag.borrow_mut() = pressed.zip(point).filter(|_| primary).map(|(label, p)| {
+                    let anchor = char_at(&label, &area, &p);
+                    (label, anchor, false)
+                });
+            }
+            gdk::EventType::MotionNotify
+                if event
+                    .modifier_state()
+                    .contains(gdk::ModifierType::BUTTON1_MASK) =>
+            {
+                let mut drag = drag.borrow_mut();
+                let (Some((label, anchor, left)), Some(p)) = (drag.as_mut(), point) else {
+                    return glib::Propagation::Proceed;
+                };
+                let labels = copy_labels(&area);
+                if !*left {
+                    let inside = shown_bounds(label, &area).is_some_and(|b| b.contains_point(&p));
+                    if inside {
+                        return glib::Propagation::Proceed;
+                    }
+                    *left = true;
+                    // From here the span draws the selection, the label's own
+                    // drag included.
+                    label.select_region(0, 0);
+                }
+                let (Some(start), Some(caret)) = (
+                    labels.iter().position(|l| l == label),
+                    copy_near(&labels, &area, &p),
+                ) else {
+                    return glib::Propagation::Proceed;
+                };
+                held.borrow_mut().paint(&labels, (start, *anchor), caret);
+                return glib::Propagation::Stop;
+            }
+            gdk::EventType::ButtonRelease => {
+                let Some((_, _, true)) = drag.borrow_mut().take() else {
+                    return glib::Propagation::Proceed;
+                };
+                let Some(text) = held.borrow().text() else {
+                    return glib::Propagation::Proceed;
+                };
+                // Take focus (activating the window) so Ctrl+C reaches the
+                // span, and offer it as the primary selection, as a label's.
+                if let Some(window) = area.root().and_downcast::<gtk::Window>()
+                    && !window.is_active()
+                {
+                    window.present();
+                }
+                area.grab_focus();
+                area.primary_clipboard().set_text(&text);
+            }
+            _ => {}
+        }
+        glib::Propagation::Proceed
+    });
+    area.add_controller(events);
+    let keys = gtk::EventControllerKey::new();
+    keys.set_propagation_phase(gtk::PropagationPhase::Capture);
+    keys.connect_key_pressed(move |keys, key, _, state| {
+        let copy = state.contains(gdk::ModifierType::CONTROL_MASK)
+            && matches!(key, gdk::Key::c | gdk::Key::C | gdk::Key::Insert);
+        let text = span.borrow().text().filter(|_| copy);
+        let (Some(area), Some(text)) = (keys.widget(), text) else {
+            return glib::Propagation::Proceed;
+        };
+        area.clipboard().set_text(&text);
+        glib::Propagation::Stop
+    });
+    area.add_controller(keys);
+}
+
+/// A selection drawn across labels: each label it covers, its index in
+/// reading order, the character range covered, and the attributes the label had before.
+#[derive(Default)]
+struct Span(Vec<Covered>);
+
+struct Covered {
+    label: gtk::Label,
+    index: usize,
+    range: (i32, i32),
+    original: Option<gtk::pango::AttrList>,
+}
+
+impl Span {
+    /// Draw from `anchor` to `caret`, each a label's index in `labels` and a
+    /// character in it, in place of what was drawn before.
+    fn paint(
+        &mut self,
+        labels: &[gtk::Label],
+        (start, anchor): (usize, i32),
+        (end, caret): (usize, i32),
+    ) {
+        let (fill, ink) = labels.first().map_or_else(Default::default, |label| {
+            let style = label.style_context();
+            (
+                style.lookup_color("copy_selection_bg"),
+                style.lookup_color("copy_selection_fg"),
+            )
+        });
+        for (index, label) in labels.iter().enumerate() {
+            let len = label.text().chars().count() as i32;
+            let forward = start <= end;
+            let (a, b) = if index < start.min(end) || index > start.max(end) {
+                (0, 0)
+            } else if start == end {
+                (anchor, caret)
+            } else if index == start {
+                (anchor, if forward { len } else { 0 })
+            } else if index == end {
+                (if forward { 0 } else { len }, caret)
+            } else {
+                (0, len)
+            };
+            let range = (a.min(b).clamp(0, len), a.max(b).clamp(0, len));
+            let at = self.0.iter().position(|c| &c.label == label);
+            if at.is_some_and(|at| self.0[at].range == range) {
+                continue;
+            }
+            let original = match at {
+                Some(at) => self.0.remove(at).original,
+                None => label.attributes(),
+            };
+            if range.0 == range.1 {
+                label.set_attributes(original.as_ref());
+                continue;
+            }
+            let attrs = original.as_ref().and_then(|a| a.copy()).unwrap_or_default();
+            let text = label.text();
+            let byte = |c: i32| {
+                text.char_indices()
+                    .nth(c as usize)
+                    .map_or(text.len(), |(i, _)| i) as u32
+            };
+            let channel = |v: f32| (v.clamp(0., 1.) * 65535.) as u16;
+            let mut colors = Vec::new();
+            if let Some(c) = fill {
+                colors.push(gtk::pango::AttrColor::new_background(
+                    channel(c.red()),
+                    channel(c.green()),
+                    channel(c.blue()),
+                ));
+            }
+            if let Some(c) = ink {
+                colors.push(gtk::pango::AttrColor::new_foreground(
+                    channel(c.red()),
+                    channel(c.green()),
+                    channel(c.blue()),
+                ));
+            }
+            for mut color in colors {
+                color.set_start_index(byte(range.0));
+                color.set_end_index(byte(range.1));
+                attrs.insert(color);
+            }
+            label.set_attributes(Some(&attrs));
+            self.0.push(Covered {
+                label: label.clone(),
+                index,
+                range,
+                original,
+            });
+        }
+    }
+
+    /// The selected copy, a line per label in reading order.
+    fn text(&self) -> Option<String> {
+        let mut parts: Vec<_> = self.0.iter().collect();
+        parts.sort_by_key(|c| c.index);
+        let text = parts
+            .iter()
+            .map(
+                |Covered {
+                     label,
+                     range: (a, b),
+                     ..
+                 }| {
+                    label
+                        .text()
+                        .chars()
+                        .skip(*a as usize)
+                        .take((b - a) as usize)
+                        .collect::<String>()
+                },
+            )
+            .collect::<Vec<_>>()
+            .join("\n");
+        (!text.trim().is_empty()).then_some(text)
+    }
+
+    /// Put back each label as it was.
+    fn clear(&mut self) {
+        for covered in self.0.drain(..) {
+            covered.label.set_attributes(covered.original.as_ref());
+        }
+    }
+}
+
+/// The `selectable_copy` labels drawn in `area`, in reading order.
+fn copy_labels(area: &gtk::Widget) -> Vec<gtk::Label> {
+    fn walk(widget: &gtk::Widget, labels: &mut Vec<gtk::Label>) {
+        let mut child = widget.first_child();
+        while let Some(widget) = child {
+            match widget.downcast_ref::<gtk::Label>() {
+                Some(label) if label.is_selectable() && label.is_drawable() => {
+                    labels.push(label.clone());
+                }
+                Some(_) => {}
+                None => walk(&widget, labels),
+            }
+            child = widget.next_sibling();
+        }
+    }
+    let mut labels = Vec::new();
+    walk(area, &mut labels);
+    labels
+}
+
+/// `label`'s bounds in `area`, cut to the scrollers that clip it.
+fn shown_bounds(label: &gtk::Label, area: &gtk::Widget) -> Option<graphene::Rect> {
+    let mut bounds = label.compute_bounds(area)?;
+    let mut parent = label.parent();
+    while let Some(widget) = parent.filter(|w| w != area) {
+        if widget.is::<gtk::ScrolledWindow>() {
+            bounds = bounds.intersection(&widget.compute_bounds(area)?)?;
+        }
+        parent = widget.parent();
+    }
+    Some(bounds)
+}
+
+/// The character in `label` nearest `point` (in `area`).
+fn char_at(label: &gtk::Label, area: &gtk::Widget, point: &graphene::Point) -> i32 {
+    let Some(p) = area.compute_point(label, point) else {
+        return 0;
+    };
+    let (lx, ly) = label.layout_offsets();
+    let layout = label.layout();
+    let scale = gtk::pango::SCALE as f32;
+    let (_, index, trailing) = layout.xy_to_index(
+        ((p.x() - lx as f32) * scale) as i32,
+        ((p.y() - ly as f32) * scale) as i32,
+    );
+    let text = layout.text();
+    let before = text
+        .get(..index.max(0) as usize)
+        .map_or(0, |s| s.chars().count());
+    (before as i32 + trailing).min(label.text().chars().count() as i32)
+}
+
+/// Where a drag at `point` reaches in `labels`: on a label's lines, its
+/// character there (the nearest label when beside several); below copy, in
+/// a gap or past a scroller's edge, the end of the label above; above all
+/// copy, the first label's start.
+fn copy_near(
+    labels: &[gtk::Label],
+    area: &gtk::Widget,
+    point: &graphene::Point,
+) -> Option<(usize, i32)> {
+    let (mut on, mut above, mut first) = (
+        None::<(f32, usize)>,
+        None::<(f32, usize)>,
+        None::<(f32, usize)>,
+    );
+    let (x, y) = (point.x(), point.y());
+    for (index, label) in labels.iter().enumerate() {
+        let Some(b) = shown_bounds(label, area) else {
+            continue;
+        };
+        let (top, bottom) = (b.y(), b.y() + b.height());
+        if (top..bottom).contains(&y) {
+            let dx = (b.x() - x).max(x - b.x() - b.width()).max(0.);
+            if on.is_none_or(|(d, _)| dx < d) {
+                on = Some((dx, index));
+            }
+        } else if bottom <= y && above.is_none_or(|(b, _)| bottom >= b) {
+            above = Some((bottom, index));
+        }
+        if first.is_none_or(|(t, _)| top < t) {
+            first = Some((top, index));
+        }
+    }
+    if let Some((_, index)) = on {
+        Some((index, char_at(&labels[index], area, point)))
+    } else if let Some((_, index)) = above {
+        Some((index, labels[index].text().chars().count() as i32))
+    } else {
+        first.map(|(_, index)| (index, 0))
+    }
+}
+
 /// Whether a press at `x`, `y` in `row` selected copy or landed on one of
 /// its controls, which a whole-row click must leave alone.
 fn row_press_taken(row: &gtk::Widget, x: f64, y: f64) -> bool {

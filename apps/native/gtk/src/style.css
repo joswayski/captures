@@ -8,6 +8,10 @@
  * `line-height` by the font's own line height, not its size, so CSS's
  * `line-height: 1.35` at 13 px is written as a length (`--lh-snug-md`).
  */
+/* `label > selection` below, for a selection drawn across several labels
+ * (`preferences::select_across_copy`), which GTK cannot select. */
+@define-color copy_selection_bg var(--theme-accent);
+@define-color copy_selection_fg var(--theme-accent-ink);
 window.captures {
   background: var(--surface-canvas);
   color: var(--text);

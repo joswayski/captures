@@ -590,12 +590,32 @@ struct Notice {
     moving: bool,
     /// The copy the last paint drew, for selecting it.
     copy: Vec<Selectable>,
-    /// Selected copy: its index in `copy` and the selection in its text.
-    selection: Option<(usize, Editor)>,
+    /// Selected copy, which a drag can carry from one copy into the next
+    /// (a note's title into its text).
+    selection: Option<Span>,
     /// A press on copy that may become a drag selecting it.
     press: Option<Press>,
     /// The last double-click on copy, for a third click.
     double_click: Option<(Instant, f32, f32)>,
+}
+
+/// A selection from where it began to where it ends, each an index in
+/// `Notice::copy` and a UTF-16 position in that copy's text.
+#[derive(Clone, Copy, PartialEq)]
+struct Span {
+    anchor: (usize, usize),
+    caret: (usize, usize),
+}
+
+impl Span {
+    /// Its start and end, in paint order.
+    fn ordered(self) -> ((usize, usize), (usize, usize)) {
+        if self.anchor <= self.caret {
+            (self.anchor, self.caret)
+        } else {
+            (self.caret, self.anchor)
+        }
+    }
 }
 
 /// A press on copy: its index, text position and point, and whether it has
@@ -1110,10 +1130,7 @@ impl Notice {
             time: elapsed,
             restart: restart.clamp(0., 1.),
             link,
-            selection: self.selection.as_ref().map(|(index, editor)| {
-                let (a, b) = editor.selection();
-                (*index, a, b)
-            }),
+            selection: self.selection.map(Span::ordered),
         };
         if let Some(dust) = self.dust.as_mut().filter(|dust| !dust.finished) {
             // The card, then its chips, `DUST_LAYER_PAD` inside the window.
@@ -1156,9 +1173,13 @@ impl Notice {
         // A new presentation can move or change the selected copy: drop the
         // selection and paint without it.
         let moved = |painted: &Painted| {
-            self.selection.as_ref().is_some_and(|(index, editor)| {
-                painted.copy.get(*index).map(|c| &c.text.units[..]) != Some(editor.units())
-            })
+            self.selection.is_some()
+                && (painted.copy.len() != self.copy.len()
+                    || painted
+                        .copy
+                        .iter()
+                        .zip(&self.copy)
+                        .any(|(a, b)| a.text.units != b.text.units))
         };
         if painted.as_ref().is_some_and(moved) {
             self.selection = None;
@@ -1287,26 +1308,43 @@ impl Notice {
         })
     }
 
-    /// Change the selection in the `index`th copy, dropping any in other copy.
-    fn select(&mut self, index: usize, edit: impl FnOnce(&mut Editor) -> textfield::Change) {
-        let Some(copy) = self.copy.get(index) else {
-            return;
-        };
-        if self.selection.as_ref().is_none_or(|(at, _)| *at != index) {
-            let mut editor = Editor::default();
-            editor.multiline = true;
-            editor.set_text(&String::from_utf16_lossy(&copy.text.units));
-            self.selection = Some((index, editor));
+    /// Where a drag at `(x, y)` reaches in the copy: on a copy's lines, its
+    /// text position (the nearest copy when beside several); below copy,
+    /// in a gap or past the notes' edge, the end of the copy above; above
+    /// all copy, the first one's start. Only copy still shown counts.
+    fn copy_near(&self, x: f32, y: f32) -> Option<(usize, usize)> {
+        let (mut on, mut above, mut first) = (None::<(f32, usize)>, None, None::<(f32, usize)>);
+        for (index, copy) in self.copy.iter().enumerate() {
+            let top = copy.y.max(copy.clip.top);
+            let bottom = (copy.y + copy.text.height).min(copy.clip.bottom);
+            if top >= bottom {
+                continue;
+            }
+            if (top..bottom).contains(&y) {
+                let dx = (copy.x - x).max(x - copy.x - copy.text.width).max(0.);
+                if on.is_none_or(|(d, _)| dx < d) {
+                    on = Some((dx, index));
+                }
+            } else if bottom <= y && above.is_none_or(|(b, _)| bottom >= b) {
+                above = Some((bottom, index));
+            }
+            if first.is_none_or(|(t, _)| top < t) {
+                first = Some((top, index));
+            }
         }
-        if let Some((_, editor)) = &mut self.selection
-            && edit(editor).any()
-        {
-            self.render_logged();
+        if let Some((_, index)) = on {
+            let copy = &self.copy[index];
+            Some((index, gfx::hit_text(&copy.text, x - copy.x, y - copy.y).0))
+        } else if let Some((_, index)) = above {
+            Some((index, self.copy[index].text.units.len()))
+        } else {
+            first.map(|(_, index)| (index, 0))
         }
     }
 
-    fn clear_selection(&mut self) {
-        if self.selection.take().is_some() {
+    fn set_selection(&mut self, selection: Option<Span>) {
+        if self.selection != selection {
+            self.selection = selection;
             self.render_logged();
         }
     }
@@ -1318,37 +1356,42 @@ impl Notice {
     fn copy_press(&mut self, double: bool, x: f32, y: f32) -> bool {
         self.press = None;
         let Some((index, position)) = self.copy_at(x, y) else {
-            self.clear_selection();
+            self.set_selection(None);
             return false;
         };
         let time = std::time::Duration::from_millis(u64::from(unsafe { GetDoubleClickTime() }));
         let third = self.double_click.take().is_some_and(|(at, px, py)| {
             at.elapsed() < time && (px - x).abs() < 4. && (py - y).abs() < 4.
         });
-        if double {
-            self.select(index, |editor| {
-                let (start, end) = editor.word_at(position);
-                editor.select(start, end)
-            });
+        let units = &self.copy[index].text.units;
+        let (start, end) = if double {
+            let mut editor = Editor::default();
+            editor.multiline = true;
+            editor.set_text(&String::from_utf16_lossy(units));
             self.double_click = Some((Instant::now(), x, y));
-            true
+            editor.word_at(position)
         } else if third {
-            self.select(index, Editor::select_all);
-            true
+            (0, units.len())
         } else {
-            self.clear_selection();
+            self.set_selection(None);
             self.press = Some(Press {
                 index,
                 anchor: position,
                 from: (x, y),
                 dragging: false,
             });
-            false
-        }
+            return false;
+        };
+        self.set_selection(Some(Span {
+            anchor: (index, start),
+            caret: (index, end),
+        }));
+        true
     }
 
     /// The pointer moved with a press on copy: past 3 DIPs it selects from
-    /// the press to the pointer. Returns true when the drag starts.
+    /// the press to the pointer, across copy. Returns true when the drag
+    /// starts.
     fn copy_drag(&mut self, x: f32, y: f32) -> bool {
         let Some(press) = &mut self.press else {
             return false;
@@ -1357,26 +1400,35 @@ impl Notice {
             !press.dragging && ((x - press.from.0).abs() > 3. || (y - press.from.1).abs() > 3.);
         press.dragging |= started;
         if press.dragging {
-            let (index, anchor) = (press.index, press.anchor);
-            let Some(copy) = self.copy.get(index) else {
-                return false;
-            };
-            let caret = gfx::hit_text(&copy.text, x - copy.x, y - copy.y).0;
-            self.select(index, |editor| editor.select(anchor, caret));
+            let anchor = (press.index, press.anchor);
+            if let Some(caret) = self.copy_near(x, y) {
+                self.set_selection(Some(Span { anchor, caret }));
+            }
         }
         started
     }
 
-    /// The selected copy for Ctrl+C, without the ↗ that holds the place of
-    /// a link icon.
+    /// The selected copy for Ctrl+C, a line per copy, without the ↗ that
+    /// holds the place of a link icon.
     fn selected_text(&self) -> Option<String> {
-        let (_, editor) = self.selection.as_ref()?;
-        let text: String = editor
-            .selected_text()
+        let ((first, start), (last, end)) = self.selection?.ordered();
+        let text = (first..=last)
+            .filter_map(|index| {
+                let units = &self.copy.get(index)?.text.units;
+                let end = if index == last {
+                    end.min(units.len())
+                } else {
+                    units.len()
+                };
+                let start = if index == first { start.min(end) } else { 0 };
+                Some(String::from_utf16_lossy(&units[start..end]))
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
             .chars()
             .filter(|c| *c != '\u{2197}')
-            .collect();
-        (!text.is_empty()).then_some(text)
+            .collect::<String>();
+        (!text.trim().is_empty()).then_some(text)
     }
 }
 
@@ -1503,8 +1555,9 @@ pub struct Ui {
     pub restart: f32,
     /// The version link's hover, eased: 0 at rest, 1 hovered.
     pub link: f32,
-    /// Selected copy: its index in [`Painted::copy`] and UTF-16 range.
-    pub selection: Option<(usize, usize, usize)>,
+    /// Selected copy, from its start to its end: each an index in
+    /// [`Painted::copy`] and a UTF-16 position in that copy.
+    pub selection: Option<((usize, usize), (usize, usize))>,
 }
 
 /// Copy the pointer can select, as drawn: its text, where, and the area it
@@ -1938,8 +1991,14 @@ pub fn paint(
     // its part of the selection drawn over it (`::selection`).
     let mut drawn: Vec<Selectable> = Vec::new();
     let mut selectable = |text: &Text, (x, y): (f32, f32), clip: D2D_RECT_F| -> Result<()> {
-        if let Some((_, a, b)) = ui.selection.filter(|s| s.0 == drawn.len()) {
-            for r in gfx::range_boxes(text, a, b) {
+        let index = drawn.len();
+        if let Some(((first, start), (last, end))) = ui
+            .selection
+            .filter(|((first, _), (last, _))| (*first..=*last).contains(&index))
+        {
+            let a = if index == first { start } else { 0 };
+            let b = if index == last { end } else { text.units.len() };
+            for r in gfx::range_boxes(text, a, b).into_iter().filter(|_| a < b) {
                 let (fill, ink) = (c("theme-accent"), c("theme-accent-ink"));
                 gfx::selected(dc, text, offset(r, x, y), (x, y), fill, ink)?;
             }
