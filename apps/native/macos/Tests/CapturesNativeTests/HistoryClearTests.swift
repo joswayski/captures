@@ -98,7 +98,7 @@ final class HistoryClearTests: XCTestCase {
         XCTAssertEqual(cards.count, 3)
         XCTAssertEqual(cards[0]?.details, "640 × 480 · 2 KB · 1:05")
         XCTAssertEqual(cards[0]?.warning, "2 frames dropped while recording")
-        XCTAssertEqual(cards[0]?.actions, [.edit, .saveFile])
+        XCTAssertEqual(cards[0]?.actions, [.edit, .copyFile, .saveFile])
         XCTAssertEqual(cards[1]?.missing, true)
         XCTAssertEqual(cards[1]?.actions, [])
         XCTAssertEqual(cards[1]?.deleteRequiresConfirmation, false)
@@ -170,7 +170,7 @@ final class HistoryClearTests: XCTestCase {
             let first = try XCTUnwrap(grid.card(at: 0))
             XCTAssertFalse(first.dateLabel.stringValue.isEmpty)
             XCTAssertTrue(first.detailsLabel.stringValue.hasPrefix("\(image.width) × \(image.height) · 2 KB"))
-            XCTAssertEqual(actions(0), ["Edit", "Save file"])
+            XCTAssertEqual(actions(0), ["Edit", "", "Save file"], "recordings add an icon-only Copy")
             XCTAssertEqual(first.deleteButton.accessibilityLabel(), "Delete from History")
             try waitUntil { grid.visibleCards.allSatisfy { $0.thumbnail.image != nil } }
 
@@ -196,14 +196,15 @@ final class HistoryClearTests: XCTestCase {
             try button("Video 2").performClick(nil)
             try waitUntil { grid.numberOfRows == 2 }
             XCTAssertEqual(grid.selectedRow, -1, "a hidden selection is cleared, not replaced")
-            XCTAssertEqual(actions(1), ["Edit", "Save file"])
+            XCTAssertEqual(actions(1), ["Edit", "", "Save file"])
             try button("GIF 1").performClick(nil)
             try waitUntil { grid.numberOfRows == 1 }
             XCTAssertEqual(try button("GIF 1").state, .on)
             let gif = try XCTUnwrap(grid.card(at: 0))
-            XCTAssertEqual(actions(0), ["Edit", "Save file"])
-            gif.actionButtons[1].performClick(nil)
-            try waitUntil { transport.saveCount == 1 && actions(0) == ["Edit", "Show in Folder"] }
+            XCTAssertEqual(actions(0), ["Edit", "", "Save file"])
+            XCTAssertEqual(gif.actionButtons[1].accessibilityLabel(), "Copy")
+            gif.actionButtons[2].performClick(nil)
+            try waitUntil { transport.saveCount == 1 && actions(0) == ["Edit", "", "Show in Folder"] }
             XCTAssertFalse(labels().contains { $0.contains("Saved recording to") },
                            "shipping History has no status line")
             XCTAssertEqual(transport.savedDirectory, settings["output_directory"] as? String)
@@ -480,8 +481,8 @@ final class HistoryClearTests: XCTestCase {
         XCTAssertEqual(grid.card(at: 0)?.actionButtons[2].title, "", "Restore renders as a compact icon button")
         XCTAssertEqual(restoreLabel(), "Restore")
         XCTAssertEqual(grid.card(at: 0)?.actionButtons[2].toolTip, "Bring this screenshot back as a floating preview")
-        XCTAssertEqual(grid.card(at: 1)?.actionButtons.filter { !$0.isHidden }.map(\.title) ?? [], ["Edit", "Save file"],
-                       "recordings never offer Copy or Restore")
+        XCTAssertEqual(grid.card(at: 1)?.actionButtons.filter { !$0.isHidden }.map(\.title) ?? [], ["Edit", "", "Save file"],
+                       "recordings copy their file and never offer Restore")
         XCTAssertTrue(previews.presentedArtifactIDs.isEmpty)
 
         try clickRestore()
@@ -571,10 +572,10 @@ final class HistoryClearTests: XCTestCase {
         XCTAssertEqual(NSPasteboard.general.data(forType: .png), png)
         try waitUntil { copyButton.title == "Copy" && copyButton.glyph == .copy }
 
-        // Cmd+C / Edit -> Copy validates only for screenshot cards and copies the selected one.
+        // Cmd+C / Edit -> Copy copies the selected card: a screenshot's image or a recording's file.
         let copyMenuItem = NSMenuItem(title: "Copy", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
         grid.selectRowIndexes([1], byExtendingSelection: false)
-        XCTAssertFalse(grid.validateMenuItem(copyMenuItem), "recordings are not copyable with Cmd+C")
+        XCTAssertTrue(grid.validateMenuItem(copyMenuItem), "recordings copy their file with Cmd+C")
         grid.selectRowIndexes([0], byExtendingSelection: false)
         XCTAssertTrue(grid.validateMenuItem(copyMenuItem))
         NSPasteboard.general.clearContents()
