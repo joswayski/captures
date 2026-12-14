@@ -217,24 +217,28 @@ pub enum CardAction {
     SaveImage,
     SaveFile,
     ShowInFolder,
+    /// A recording's Copy: puts the video or GIF file itself on the
+    /// clipboard, as copying a file in Finder or Explorer does.
+    CopyFile,
 }
 
 impl CardAction {
     /// Every action, in ABI order.
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::Edit,
         Self::Restore,
         Self::Copy,
         Self::SaveImage,
         Self::SaveFile,
         Self::ShowInFolder,
+        Self::CopyFile,
     ];
 
     pub const fn label(self) -> &'static str {
         match self {
             Self::Edit => "Edit",
             Self::Restore => "Restore",
-            Self::Copy => "Copy",
+            Self::Copy | Self::CopyFile => "Copy",
             Self::SaveImage => "Save image",
             Self::SaveFile => "Save file",
             Self::ShowInFolder => "Show in Folder",
@@ -246,7 +250,7 @@ impl CardAction {
         match self {
             Self::Edit => "Opening…",
             Self::Restore => "Restoring…",
-            Self::Copy => "Copying…",
+            Self::Copy | Self::CopyFile => "Copying…",
             Self::SaveImage | Self::SaveFile => "Saving…",
             Self::ShowInFolder => "Showing…",
         }
@@ -257,7 +261,7 @@ impl CardAction {
     pub const fn done_label(self) -> Option<&'static str> {
         match self {
             Self::Restore => Some("Restored"),
-            Self::Copy => Some("Copied"),
+            Self::Copy | Self::CopyFile => Some("Copied"),
             _ => None,
         }
     }
@@ -267,6 +271,7 @@ impl CardAction {
         match self {
             Self::Restore => Some("Bring this screenshot back as a floating preview"),
             Self::Copy => Some("Copy image to clipboard"),
+            Self::CopyFile => Some("Copy file to clipboard"),
             Self::SaveFile => Some("Save a permanent copy to your Captures folder"),
             _ => None,
         }
@@ -277,7 +282,7 @@ impl CardAction {
         match self {
             Self::Edit => Some("edit"),
             Self::Restore => Some("restore"),
-            Self::Copy => Some("copy"),
+            Self::Copy | Self::CopyFile => Some("copy"),
             Self::SaveImage | Self::SaveFile => Some("save"),
             Self::ShowInFolder => None,
         }
@@ -286,7 +291,7 @@ impl CardAction {
     /// Whether the card button renders as a compact square icon button (while
     /// keeping its label for tooltips, context menus, and accessibility).
     pub const fn icon_only(self) -> bool {
-        matches!(self, Self::Restore)
+        matches!(self, Self::Restore | Self::CopyFile)
     }
 }
 
@@ -381,6 +386,8 @@ where
                 menu,
             )
         }
+        // Recording cards add a compact icon-only Copy (of the file itself)
+        // so the export action keeps room for "Show in Folder".
         (true, false) => {
             let export = if saved {
                 CardAction::ShowInFolder
@@ -388,8 +395,8 @@ where
                 CardAction::SaveFile
             };
             (
-                vec![CardAction::Edit, export],
-                vec![CardAction::Edit, export],
+                vec![CardAction::Edit, CardAction::CopyFile, export],
+                vec![CardAction::Edit, CardAction::CopyFile, export],
             )
         }
     };
@@ -789,12 +796,22 @@ mod tests {
             card.warning.as_deref(),
             Some("1,234 frames dropped while recording")
         );
-        assert_eq!(card.actions, [CardAction::Edit, CardAction::SaveFile]);
+        assert_eq!(
+            card.actions,
+            [CardAction::Edit, CardAction::CopyFile, CardAction::SaveFile]
+        );
         assert_eq!(card.open_label, Some("Open video in editor"));
         video.saved_path = Some("/tmp/out.mp4".into());
         video.dropped_frames = 1;
         let saved = card_in(&video, false, &utc);
-        assert_eq!(saved.actions, [CardAction::Edit, CardAction::ShowInFolder]);
+        assert_eq!(
+            saved.actions,
+            [
+                CardAction::Edit,
+                CardAction::CopyFile,
+                CardAction::ShowInFolder
+            ]
+        );
         assert_eq!(
             saved.warning.as_deref(),
             Some("1 frame dropped while recording")
@@ -843,25 +860,39 @@ mod tests {
                     "{icon} is not a shipping icon"
                 );
             }
-            if !matches!(action, CardAction::Restore | CardAction::Copy) {
+            if !matches!(
+                action,
+                CardAction::Restore | CardAction::Copy | CardAction::CopyFile
+            ) {
                 assert_eq!(action.done_label(), None);
             }
             if !matches!(
                 action,
-                CardAction::Restore | CardAction::Copy | CardAction::SaveFile
+                CardAction::Restore
+                    | CardAction::Copy
+                    | CardAction::CopyFile
+                    | CardAction::SaveFile
             ) {
                 assert_eq!(action.tooltip(), None);
             }
-            if action != CardAction::Restore {
+            if !matches!(action, CardAction::Restore | CardAction::CopyFile) {
                 assert!(!action.icon_only());
             }
         }
-        // Recordings never offer Copy or Restore.
+        // Recordings copy the file, never the image, and never offer Restore;
+        // screenshots never offer the file copy.
+        let copy_file = CardAction::CopyFile;
+        assert_eq!(copy_file.label(), "Copy");
+        assert_eq!(copy_file.done_label(), Some("Copied"));
+        assert_eq!(copy_file.tooltip(), Some("Copy file to clipboard"));
         for kind in [ArtifactKind::Video, ArtifactKind::Gif] {
             let card = card(&entry(kind), false);
+            assert!(card.actions.contains(&copy_file) && card.menu.contains(&copy_file));
             assert!(!card.actions.contains(&copy) && !card.menu.contains(&copy));
             assert!(!card.actions.contains(&restore) && !card.menu.contains(&restore));
         }
+        let screenshot = card(&entry(ArtifactKind::Screenshot), false);
+        assert!(!screenshot.actions.contains(&copy_file) && !screenshot.menu.contains(&copy_file));
         // Action row widths: icon-only Restore stays square, labeled buttons split the rest.
         assert_eq!(
             action_widths(
@@ -875,6 +906,21 @@ mod tests {
         assert_eq!(
             action_widths(&[CardAction::Edit, CardAction::SaveFile], 228.0, 6.0, 32.0),
             vec![111.0, 111.0]
+        );
+        // A recording's icon-only Copy leaves Show in Folder the width of a
+        // screenshot card's labeled buttons.
+        assert_eq!(
+            action_widths(
+                &[
+                    CardAction::Edit,
+                    CardAction::CopyFile,
+                    CardAction::ShowInFolder
+                ],
+                228.0,
+                6.0,
+                32.0
+            ),
+            vec![92.0, 32.0, 92.0]
         );
         assert_eq!(action_widths(&[], 228.0, 6.0, 32.0), Vec::<f64>::new());
     }

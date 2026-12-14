@@ -1579,6 +1579,8 @@ final class RecordingEditorController: NSObject, NSWindowDelegate, NSTextFieldDe
     private var cachedCompareBadgesKey: (UInt64?, UInt64?, Bool)?
     private var previewTrackingArea: NSTrackingArea?
     private var showInFolderButton: CaptureButton!
+    /// Copies the saved file itself, beside Show in Folder.
+    private var copyFileButton: CaptureButton!
     /// The last new copy this editor saved, for shipping's Show in Folder.
     private var lastSavedPath: String?
 
@@ -2355,6 +2357,9 @@ final class RecordingEditorController: NSObject, NSWindowDelegate, NSTextFieldDe
             self?.revealSavedCopy()
         }
         showInFolderButton.icon = .shipping("folder")
+        copyFileButton = button("Copy", parent: footer) { [weak self] in self?.copySavedFile() }
+        copyFileButton.icon = .shipping("copy")
+        copyFileButton.setAccessibilityLabel("Copy saved file")
         saveButton = button("Save", parent: footer) { [weak self] in self?.saveOrReplace() }
         saveButton.solid = true
         saveButton.icon = .shipping("save")
@@ -2763,7 +2768,8 @@ final class RecordingEditorController: NSObject, NSWindowDelegate, NSTextFieldDe
         let fieldHeight = tokens.number("h-md")
         // Right to left, as shipping: Save, then the native actions and Cancel.
         let actions: [(NSView, CGFloat)] = [(saveButton, 104),
-                                            (showInFolderButton, 146), (cancelButton, 156),
+                                            (showInFolderButton, 146), (copyFileButton, 96),
+                                            (cancelButton, 156),
                                             (saveAsNewRow, 156)]
         let visible = actions.filter { !$0.0.isHidden }
         let actionsWidth = visible.reduce(CGFloat(0)) { $0 + $1.1 }
@@ -4259,7 +4265,7 @@ final class RecordingEditorController: NSObject, NSWindowDelegate, NSTextFieldDe
     }
 
     private var footerActions: [CaptureButton] {
-        [cancelButton, saveButton, showInFolderButton].compactMap { $0 }
+        [cancelButton, saveButton, showInFolderButton, copyFileButton].compactMap { $0 }
     }
 
     /// Save, Cancel and Show in Folder trade places while a save runs. AppKit
@@ -4338,6 +4344,18 @@ final class RecordingEditorController: NSObject, NSWindowDelegate, NSTextFieldDe
     private func revealSavedCopy() {
         guard let lastSavedPath else { return }
         revealFiles([URL(fileURLWithPath: lastSavedPath)])
+    }
+
+    /// The saved file itself on the pasteboard, as Finder's Copy puts it.
+    private func copySavedFile() {
+        guard let lastSavedPath else { return }
+        let pasteboard = NSPasteboard.general; pasteboard.clearContents()
+        if pasteboard.writeObjects([URL(fileURLWithPath: lastSavedPath) as NSURL]) {
+            status.textColor = tokens.color("positive-text")
+            status.stringValue = "Copied the file"
+        } else {
+            showError("Couldn’t copy the saved file.")
+        }
     }
 
     private func setDestinationDirectory(_ path: String) {
@@ -4956,6 +4974,8 @@ final class RecordingEditorController: NSObject, NSWindowDelegate, NSTextFieldDe
         cancelButton?.isEnabled = activeCancel != nil && activeCancel?.isCancelled != true
         showInFolderButton?.isHidden = lastSavedPath == nil || activeCancel != nil
         showInFolderButton?.toolTip = lastSavedPath
+        copyFileButton?.isHidden = showInFolderButton?.isHidden ?? true
+        copyFileButton?.toolTip = "Copy file to clipboard"
         // Shipping's footer Cancel, named for the operation it stops.
         let cancelTitle: String
         if activeCancel == nil {

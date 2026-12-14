@@ -887,6 +887,12 @@ mod tests {
         );
         assert_eq!(copy["actions"]["restore"]["icon"], "restore");
         assert_eq!(copy["actions"]["restore"]["icon_only"], true);
+        assert_eq!(copy["actions"]["copy_file"]["label"], "Copy");
+        assert_eq!(
+            copy["actions"]["copy_file"]["tooltip"],
+            "Copy file to clipboard"
+        );
+        assert_eq!(copy["actions"]["copy_file"]["icon_only"], true);
         assert_eq!(copy["feedback_ms"], 2_500);
 
         let entry = |kind: &str, id: &str| {
@@ -910,7 +916,10 @@ mod tests {
         assert_eq!(cards[1]["delete_label"], "Remove missing entry");
         assert_eq!(cards[2]["details"], "640 × 480 · 2 KB · 1:05");
         assert_eq!(cards[2]["warning"], "2 frames dropped while recording");
-        assert_eq!(cards[2]["actions"], json!(["edit", "save_file"]));
+        assert_eq!(
+            cards[2]["actions"],
+            json!(["edit", "copy_file", "save_file"])
+        );
 
         let grid = settings_request(json!({"operation":"history_grid","width":952.0}));
         assert_eq!(grid["ok"], true);

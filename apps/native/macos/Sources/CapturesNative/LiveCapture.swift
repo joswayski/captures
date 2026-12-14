@@ -1560,6 +1560,10 @@ final class LiveCaptureController: NSObject {
             guard !artifact.isRecording else { return }
             cardBusy = (artifact.id, action); setCardDone(nil); updateActions()
             copyImage(at: artifact.imagePath, artifactID: artifact.id, fromHistory: true)
+        case .copyFile:
+            guard artifact.isRecording, cards[artifact.id]?.missing != true else { return }
+            cardBusy = (artifact.id, action); setCardDone(nil); updateActions()
+            copyRecordingFile(artifact.id)
         case .saveImage, .saveFile:
             cardBusy = (artifact.id, action); updateActions()
             save(artifact)
@@ -3816,6 +3820,34 @@ final class LiveCaptureController: NSObject {
                 }
             }
             if fromHistory { self.updateActions() }
+        }
+    }
+    /// A recording's Copy puts the file itself on the pasteboard, as Finder's
+    /// Copy does: the saved export, or a durable History copy named
+    /// `Captures_<id>`, so pasting into Finder, Mail or chat apps attaches it.
+    private func copyRecordingFile(_ artifactID: String) {
+        let root = historyRoot
+        run({ [transport] () throws -> String in
+            let response = try transport.request(["operation": "prepare_preview_drag", "root": root, "id": artifactID])
+            guard response["id"] as? String == artifactID, let path = response["path"] as? String, !path.isEmpty
+            else { throw AppBridgeError.invalidResponse }
+            return path
+        }) { [weak self] result in
+            guard let self else { return }
+            if self.cardBusy?.id == artifactID, self.cardBusy?.action == .copyFile { self.cardBusy = nil }
+            switch result {
+            case .success(let path):
+                let pasteboard = NSPasteboard.general; pasteboard.clearContents()
+                if pasteboard.writeObjects([URL(fileURLWithPath: path) as NSURL]) {
+                    self.status.stringValue = "Copied the selected recording."
+                    self.setCardDone((artifactID, .copyFile))
+                } else {
+                    self.cardErrors[artifactID] = "Couldn’t copy the recording."
+                }
+            case .failure(let error):
+                self.cardErrors[artifactID] = "Couldn’t copy the recording: \(error.localizedDescription)"
+            }
+            self.updateActions()
         }
     }
     func openPreview(_ artifact: CaptureArtifact) {

@@ -187,6 +187,7 @@ impl Item {
                 CardAction::Edit
                 | CardAction::Restore
                 | CardAction::Copy
+                | CardAction::CopyFile
                 | CardAction::SaveImage => !self.card.missing,
             }
     }
@@ -318,6 +319,8 @@ enum Done {
     /// Copy image read the capture's PNG, and built `CF_DIB` when no
     /// resident app renders it on paste.
     Copied(u32, std::result::Result<(Vec<u8>, Option<Vec<u8>>), String>),
+    /// A recording's Copy resolved the file to put on the clipboard.
+    FileReady(u32, std::result::Result<PathBuf, String>),
     /// A thumbnail drag's file and image are ready.
     DragReady(u32, std::result::Result<crate::drag::Payload, String>),
 }
@@ -1322,6 +1325,13 @@ impl History {
                 // The full-size capture, like the mini preview's Copy; the UI
                 // thread puts it on the clipboard.
                 CardAction::Copy => Done::Copied(serial, clipboard_image(&root, &id, dib)),
+                // The saved export, or a History copy that outlives the
+                // entry; the UI thread puts the file on the clipboard.
+                CardAction::CopyFile => Done::FileReady(
+                    serial,
+                    captures_app::preview_drag::prepare(&root, &id)
+                        .map_err(|error| format!("Couldn’t copy the recording: {error}")),
+                ),
                 _ => Done::Shown(
                     serial,
                     match saved {
@@ -1377,6 +1387,42 @@ impl History {
     }
 
     /// A context-menu command was chosen.
+    /// A Copy (image) or recording Copy (file) finished: "✓ Copied" on its
+    /// button, or the card's error.
+    fn copy_done(
+        &mut self,
+        serial: u32,
+        action: CardAction,
+        copied: std::result::Result<(), String>,
+    ) {
+        let error = copied.err();
+        let failed = error.is_some();
+        let copy_slot = if let Some(item) = self.item_mut(serial) {
+            item.busy = None;
+            item.error = error;
+            if !failed {
+                item.done = Some((
+                    action,
+                    Instant::now() + Duration::from_millis(history_view::ACTION_FEEDBACK_MS),
+                ));
+            }
+            item.card.actions.iter().position(|&a| a == action)
+        } else {
+            None
+        };
+        if let Some(i) = copy_slot {
+            self.events.push(Event::Name(Target::Action(serial, i)));
+        }
+        if failed {
+            self.relayout = true;
+            self.events.push(Event::Structure);
+            self.events.push(Event::Alert(Some(serial)));
+        } else {
+            self.arm_timer();
+        }
+        self.restyle(serial);
+    }
+
     pub(crate) fn menu_action(&mut self, serial: u32, action: CardAction) {
         let enabled = self.dragging != Some(serial)
             && self.item(serial).is_some_and(|item| {
@@ -1498,36 +1544,14 @@ impl History {
                     crate::editor::copy(self.hwnd, png, dib)
                         .map_err(|e| format!("Couldn’t copy the image: {e}"))
                 });
-                let error = copied.err();
-                let failed = error.is_some();
-                let copy_slot = if let Some(item) = self.item_mut(serial) {
-                    item.busy = None;
-                    item.error = error;
-                    if !failed {
-                        item.done = Some((
-                            CardAction::Copy,
-                            Instant::now()
-                                + Duration::from_millis(history_view::ACTION_FEEDBACK_MS),
-                        ));
-                    }
-                    item.card
-                        .actions
-                        .iter()
-                        .position(|&a| a == CardAction::Copy)
-                } else {
-                    None
-                };
-                if let Some(i) = copy_slot {
-                    self.events.push(Event::Name(Target::Action(serial, i)));
-                }
-                if failed {
-                    self.relayout = true;
-                    self.events.push(Event::Structure);
-                    self.events.push(Event::Alert(Some(serial)));
-                } else {
-                    self.arm_timer();
-                }
-                self.restyle(serial);
+                self.copy_done(serial, CardAction::Copy, copied);
+            }
+            Done::FileReady(serial, result) => {
+                let copied = result.and_then(|path| {
+                    crate::drag::copy_to_clipboard(&path)
+                        .map_err(|e| format!("Couldn’t copy the recording: {}", e.message()))
+                });
+                self.copy_done(serial, CardAction::CopyFile, copied);
             }
             Done::DragReady(serial, result) => {
                 // Shipping drops a drag released before its file was ready.
@@ -3844,7 +3868,12 @@ impl History {
                     VK_ESCAPE if self.cancel_confirmations() => {}
                     VK_C if ctrl && !alt => {
                         if let Some(serial) = self.focus.and_then(Target::serial) {
-                            self.menu_action(serial, CardAction::Copy);
+                            // A screenshot copies its image, a recording its file.
+                            let copy = self
+                                .item(serial)
+                                .filter(|item| item.entry.kind.is_recording())
+                                .map_or(CardAction::Copy, |_| CardAction::CopyFile);
+                            self.menu_action(serial, copy);
                         } else {
                             return None;
                         }

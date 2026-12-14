@@ -119,6 +119,8 @@ pub enum Target {
     Change,
     Copy,
     Cancel,
+    /// After a save, copies the saved file itself, in Cancel's place.
+    CopyFile,
     Reveal,
     Save,
     Play,
@@ -159,7 +161,7 @@ pub enum Target {
     CompareShow,
 }
 
-pub const TARGETS: [Target; 50] = [
+pub const TARGETS: [Target; 51] = [
     Target::PlaybackSpeed,
     Target::Loop,
     Target::Fit,
@@ -208,6 +210,7 @@ pub const TARGETS: [Target; 50] = [
     Target::Format,
     Target::Copy,
     Target::Cancel,
+    Target::CopyFile,
     Target::Reveal,
     Target::Save,
 ];
@@ -220,6 +223,7 @@ impl Target {
             Self::Change => "Change save location",
             Self::Copy => "Save as new file",
             Self::Cancel => "Cancel",
+            Self::CopyFile => "Copy",
             Self::Reveal => "Show in Folder",
             Self::Save => "Save",
             Self::Play => "Play preview",
@@ -575,7 +579,7 @@ impl Recording {
             Target::CompareShow => self.compresses() && self.compare.dismissed,
             Target::CropHandle(_) => self.crop_shown(),
             Target::Cancel => self.saving,
-            Target::Reveal => self.saved.is_some() && !self.saving,
+            Target::Reveal | Target::CopyFile => self.saved.is_some() && !self.saving,
             Target::Play | Target::Loop => self
                 .presented
                 .as_ref()
@@ -815,6 +819,8 @@ impl Recording {
             field_y
         };
         self.rects[slot(Target::Cancel)] = Rect::new(action_x, action_y, 76., n("h-md"));
+        // Cancel shows only while saving, Copy only after a save.
+        self.rects[slot(Target::CopyFile)] = self.rects[slot(Target::Cancel)];
         self.rects[slot(Target::Reveal)] =
             Rect::new(action_x + 76. + n("s-4"), action_y, 140., n("h-md"));
         self.rects[slot(Target::Save)] = Rect::new(action_x + 240., action_y, 100., n("h-md"));
@@ -987,6 +993,17 @@ impl Recording {
             Target::Cancel => {
                 if let Some(cancel) = &self.worker.cancel {
                     cancel.cancel();
+                }
+            }
+            Target::CopyFile => {
+                if let Some(path) = &self.saved {
+                    match crate::drag::copy_to_clipboard(path) {
+                        Ok(()) => self.notify("Copied the file", false),
+                        Err(error) => self.notify(
+                            &format!("Couldn’t copy the file: {}", error.message()),
+                            true,
+                        ),
+                    }
                 }
             }
             Target::Reveal => {
@@ -1561,6 +1578,7 @@ impl Recording {
                     let icon = match target {
                         Target::Save => Some("save"),
                         Target::Reveal => Some("folder"),
+                        Target::CopyFile => Some("copy"),
                         _ => None,
                     };
                     let total = measured.width + if icon.is_some() { 21. } else { 0. };

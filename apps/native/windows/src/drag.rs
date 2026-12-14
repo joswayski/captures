@@ -284,6 +284,18 @@ fn ensure_ole() -> Result<()> {
     Ok(())
 }
 
+/// Put the file itself on the clipboard as Explorer's Copy does: the shell's
+/// data object for it (`CF_HDROP` and the shell's own formats), flushed so
+/// it stays pasteable after Captures quits. Call on the UI (STA) thread.
+pub fn copy_to_clipboard(path: &Path) -> Result<()> {
+    ensure_ole()?;
+    let data = data_object(path)?;
+    unsafe {
+        OleSetClipboard(&data)?;
+        OleFlushClipboard()
+    }
+}
+
 /// The shell's data object for the file, as Explorer offers it.
 fn data_object(path: &Path) -> Result<IDataObject> {
     // `PreparePreviewDrag` returns `fs::canonicalize`'s verbatim `\\?\` form,

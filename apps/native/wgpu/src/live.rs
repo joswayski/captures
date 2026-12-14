@@ -9974,6 +9974,22 @@ impl Live {
         self.card_errors.remove(id);
         match action {
             CardAction::Copy => self.copy(id),
+            // A recording's file itself, as the native hosts copy it.
+            CardAction::CopyFile => {
+                let copied = captures_app::preview_drag::prepare(&self.root, id)
+                    .map_err(|error| error.to_string())
+                    .and_then(|path| {
+                        arboard::Clipboard::new()
+                            .and_then(|mut clipboard| clipboard.set().file_list(&[path]))
+                            .map_err(|error| error.to_string())
+                    });
+                if let Err(error) = copied {
+                    self.card_errors.insert(
+                        id.to_owned(),
+                        format!("Couldn’t copy the recording: {error}"),
+                    );
+                }
+            }
             CardAction::ShowInFolder => {
                 if let Some(path) = entry.saved_path.as_deref()
                     && let Err(error) = reveal(Path::new(path))

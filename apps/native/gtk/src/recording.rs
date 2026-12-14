@@ -572,6 +572,8 @@ struct Widgets {
     save: gtk::Button,
     cancel: gtk::Button,
     show_in_folder: gtk::Button,
+    /// Copies the saved file itself, beside Show in Folder.
+    copy_file: gtk::Button,
     progress: gtk::ProgressBar,
     status: gtk::Label,
 }
@@ -1072,6 +1074,10 @@ pub fn build(app: &gtk::Application, tokens: Rc<Tokens>, options: Options) -> Re
     );
     show_in_folder.set_size_request(140, -1);
     actions.append(&show_in_folder);
+    let (copy_file, _, _) = icon_button("copy", "Copy", &["ui-btn", "recording-copy-file"]);
+    copy_file.set_tooltip_text(Some("Copy file to clipboard"));
+    copy_file.set_size_request(88, -1);
+    actions.append(&copy_file);
     let (save, _, _) = icon_button("save", "Save", &["ui-btn", "primary", "editor-save"]);
     save.set_tooltip_text(Some("Save (Ctrl+S)"));
     save.update_property(&[gtk::accessible::Property::KeyShortcuts("Control+S")]);
@@ -1244,6 +1250,7 @@ pub fn build(app: &gtk::Application, tokens: Rc<Tokens>, options: Options) -> Re
             save,
             cancel,
             show_in_folder,
+            copy_file,
             progress,
             status,
         },
@@ -1431,6 +1438,17 @@ impl State {
                 && let Some((path, _)) = state.saved.borrow().as_ref()
             {
                 crate::history::reveal(path);
+            }
+        });
+        let weak = Rc::downgrade(self);
+        w.copy_file.connect_clicked(move |_| {
+            if let Some(state) = weak.upgrade()
+                && let Some((path, _)) = state.saved.borrow().as_ref()
+            {
+                match crate::history::copy_file(path) {
+                    Ok(()) => state.toast("Copied the file"),
+                    Err(error) => state.notify(&format!("Couldn’t copy the file: {error}"), true),
+                }
             }
         });
         let weak = Rc::downgrade(self);
@@ -3190,6 +3208,7 @@ impl State {
         for (button, shown) in [
             (&w.cancel, saving),
             (&w.show_in_folder, saved.is_some() && !saving),
+            (&w.copy_file, saved.is_some() && !saving),
         ] {
             button.set_child_visible(shown);
             button.set_sensitive(shown);

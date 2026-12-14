@@ -9,6 +9,8 @@ enum HistoryCardAction: String, CaseIterable {
     case saveImage = "save_image"
     case saveFile = "save_file"
     case showInFolder = "show_in_folder"
+    /// A recording's Copy: the video or GIF file itself, as Finder copies it.
+    case copyFile = "copy_file"
 }
 
 /// Capture History copy from `captures_app::history_view` (shared with the
@@ -733,7 +735,7 @@ final class HistoryCardView: NSView {
             button.style = action == .edit ? .primary : .secondary
             switch action {
             case .edit: button.glyph = HistoryButton.Glyph.edit
-            case .copy: button.glyph = done == nil ? HistoryButton.Glyph.copy : HistoryButton.Glyph.check
+            case .copy, .copyFile: button.glyph = done == nil ? HistoryButton.Glyph.copy : HistoryButton.Glyph.check
             case .restore: button.glyph = done == nil ? HistoryButton.Glyph.restore : HistoryButton.Glyph.check
             case .saveImage, .saveFile: button.glyph = HistoryButton.Glyph.save
             case .showInFolder: button.glyph = nil
@@ -1207,14 +1209,19 @@ final class HistoryGridView: NSView {
         return items.indices.contains(selectedRow) ? selectedRow : nil
     }
 
-    private var canCopySelected: Bool {
-        guard enabled, let row = copyTargetRow else { return false }
-        return items[row].card?.menu.contains(.copy) == true && items[row].busy == nil
+    /// Cmd+C copies a screenshot's image or a recording's file.
+    private var copyAction: (row: Int, action: HistoryCardAction)? {
+        guard enabled, let row = copyTargetRow, items[row].busy == nil,
+              let menu = items[row].card?.menu,
+              let action = [HistoryCardAction.copy, .copyFile].first(where: menu.contains) else { return nil }
+        return (row, action)
     }
 
+    private var canCopySelected: Bool { copyAction != nil }
+
     @objc func copy(_ sender: Any?) {
-        guard canCopySelected, let row = copyTargetRow else { NSSound.beep(); return }
-        onAction(row, .copy)
+        guard let (row, action) = copyAction else { NSSound.beep(); return }
+        onAction(row, action)
     }
 
     override func keyDown(with event: NSEvent) {

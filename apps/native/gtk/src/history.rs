@@ -634,20 +634,25 @@ impl State {
         let Some(id) = id else {
             return false;
         };
+        // A screenshot copies its image, a recording its file.
         let target = self
             .items
             .borrow()
             .iter()
             .find(|item| item.entry.id == id)
-            .filter(|item| item.card.menu.contains(&CardAction::Copy))
-            .map(|item| item.entry.clone());
-        let Some(entry) = target else {
+            .and_then(|item| {
+                [CardAction::Copy, CardAction::CopyFile]
+                    .into_iter()
+                    .find(|action| item.card.menu.contains(action))
+                    .map(|action| (item.entry.clone(), action))
+            });
+        let Some((entry, action)) = target else {
             return false;
         };
         if self.card_busy.borrow().contains_key(&entry.id) {
             return true;
         }
-        run_action(self, &entry, CardAction::Copy);
+        run_action(self, &entry, action);
         true
     }
 
@@ -1865,6 +1870,38 @@ fn run_action(state: &Rc<State>, entry: &HistoryEntry, action: CardAction) {
                 }
             });
         }
+        CardAction::CopyFile => {
+            let (root, id) = (state.root.clone(), entry.id.clone());
+            state.clear_card_done(&id);
+            state.card_busy.borrow_mut().insert(id.clone(), action);
+            state.restyle_cards();
+            let weak_state = Rc::downgrade(state);
+            glib::spawn_future_local(async move {
+                // The saved export, or a History copy that outlives the entry.
+                let prepared = gio::spawn_blocking({
+                    let id = id.clone();
+                    move || {
+                        captures_app::preview_drag::prepare(&root, &id).map_err(|e| e.to_string())
+                    }
+                })
+                .await
+                .unwrap_or_else(|_| Err("the copy worker stopped".into()));
+                let Some(state) = weak_state.upgrade() else {
+                    return;
+                };
+                state.card_busy.borrow_mut().remove(&id);
+                match prepared.and_then(|path| copy_file(&path)) {
+                    Ok(()) => state.set_card_done(&id, CardAction::CopyFile),
+                    Err(error) => {
+                        state
+                            .card_errors
+                            .borrow_mut()
+                            .insert(id, format!("Couldn’t copy the recording: {error}"));
+                        state.restyle_cards();
+                    }
+                }
+            });
+        }
         // Shipping `save_recording_artifact`, and for a screenshot the
         // shared save macOS, Windows and the previews' Save file use:
         // publish into the Captures folder (screenshots in the format
@@ -1920,6 +1957,28 @@ fn run_action(state: &Rc<State>, entry: &HistoryEntry, action: CardAction) {
             reveal(&path);
         }
     }
+}
+
+/// Put a file itself on the clipboard, as a file manager's Copy does:
+/// `text/uri-list` for most apps and KDE, and GNOME Files'
+/// `x-special/gnome-copied-files`, which GTK does not offer on its own.
+pub fn copy_file(path: &Path) -> Result<(), String> {
+    let display = gdk::Display::default().ok_or("no display")?;
+    let uri = gio::File::for_path(path).uri();
+    let provider = gdk::ContentProvider::new_union(&[
+        gdk::ContentProvider::for_bytes(
+            "text/uri-list",
+            &glib::Bytes::from_owned(format!("{uri}\r\n").into_bytes()),
+        ),
+        gdk::ContentProvider::for_bytes(
+            "x-special/gnome-copied-files",
+            &glib::Bytes::from_owned(format!("copy\n{uri}").into_bytes()),
+        ),
+    ]);
+    display
+        .clipboard()
+        .set_content(Some(&provider))
+        .map_err(|e| e.to_string())
 }
 
 /// Select the file in the desktop's file manager
