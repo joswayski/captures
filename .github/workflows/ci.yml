@@ -1,7 +1,7 @@
 name: CI
 
 # Every push to main runs the fast gate (frontend, account API, Rust on all three
-# OSes and native wgpu lint/unit checks, about 10 minutes). The unsigned installer
+# OSes, Native GTK4 checks, and Native Windows checks, about 10 minutes). The unsigned installer
 # builds (10-20 minutes each) run nightly and on "Run workflow", which also tests
 # a branch. Pull requests get no CI.
 on:
@@ -67,46 +67,8 @@ jobs:
           TEST_DATABASE_URL: postgres://postgres:postgres@127.0.0.1:5432/postgres
       - run: docker build -f apps/api/Dockerfile -t captures-api:test .
 
-  # The fast part of the nightly Native wgpu workbench: rustfmt, unit tests and
-  # clippy for apps/native/wgpu (its ruff, Python and token tests run in
-  # `npm run check` above). Its GUI smokes and packages stay nightly.
-  native:
-    name: Native wgpu checks
-    runs-on: ubuntu-24.04
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 24
-      - uses: actions-rust-lang/setup-rust-toolchain@v1
-        with:
-          toolchain: 1.95.0
-          components: rustfmt, clippy
-          cache-workspaces: apps/native/wgpu
-          cache-save-if: ${{ github.ref == 'refs/heads/main' }}
-      # The Azure apt mirror sometimes trickles: downloads run separately so
-      # each retry resumes partial files, later attempts switch to
-      # archive.ubuntu.com, and the .debs are cached between runs.
-      - name: Restore cached apt packages
-        uses: actions/cache@v4
-        with:
-          path: ~/apt-archives
-          key: native-wgpu-apt-ubuntu-24.04-v2
-      - name: Install Linux compile-time dependencies for wgpu checks
-        timeout-minutes: 15
-        run: >-
-          bash scripts/ci-apt-install.sh
-          libwayland-dev libxkbcommon-dev libx11-dev libxi-dev libxrandr-dev
-          libdbus-1-dev libxcb1-dev libpipewire-0.3-dev libasound2-dev
-          libegl-dev libgbm-dev libclang-dev
-      - run: node apps/native/prepare.mjs --output apps/native/wgpu/resources
-      - run: cargo +1.95.0 fmt --manifest-path apps/native/wgpu/Cargo.toml --all -- --check
-      - run: cargo +1.95.0 test --manifest-path apps/native/wgpu/Cargo.toml --locked
-      - run: cargo +1.95.0 clippy --manifest-path apps/native/wgpu/Cargo.toml --locked --all-targets -- -D warnings
-
-  # The Linux GTK4 host that replaces the egui/wgpu UI on Linux (see
-  # docs/native-rewrite.md): rustfmt, clippy, and a headless Preferences render.
+  # The Linux GTK4 host (see docs/native-rewrite.md): rustfmt, clippy, unit tests,
+  # headless renders, and AT-SPI smoke checks.
   native-gtk:
     name: Native GTK4 checks
     runs-on: ubuntu-24.04
@@ -218,8 +180,8 @@ jobs:
               --output "$RUNNER_TEMP/gtk-instance$form" $form
           done
 
-  # The Windows host that replaces the egui/wgpu UI on Windows (see
-  # docs/native-rewrite.md): rustfmt, clippy, and an offscreen Preferences render.
+  # The Windows Win32 host (see docs/native-rewrite.md): rustfmt, clippy,
+  # unit tests, and offscreen renders.
   native-windows:
     name: Native Windows checks
     runs-on: windows-2025

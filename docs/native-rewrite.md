@@ -10,7 +10,7 @@ Since November 2026, Captures ships three platform-native desktop hosts backed b
 | Windows 11 (x64) | `apps/native/windows` | Rust Win32 + DirectComposition / Direct2D / DirectWrite / UI Automation | `apps/native/windows/Cargo.toml` (Rust 1.95) |
 | Linux (x64) | `apps/native/gtk` | Rust GTK 4 + Cairo/GSK + X11 / Wayland | `apps/native/gtk/Cargo.toml` (Rust 1.95) |
 
-The maintenance-only `apps/native/wgpu` (egui/wgpu) workbench never ships in public releases; it remains only for legacy probe binaries and nightly regression coverage until those probes are extracted.
+The earlier `apps/native/wgpu` (egui/wgpu) prototype has been retired; all desktop development targets the three shipping native hosts above.
 
 ## Shared core and design tokens
 
@@ -27,5 +27,5 @@ The maintenance-only `apps/native/wgpu` (egui/wgpu) workbench never ships in pub
   - Wayland GlobalShortcuts portal status/configuration UI is not yet wired into GTK Preferences.
   - Window targeting, cursor capture, click highlights, and HUD exclusion remain unavailable on Wayland.
 - **Tauri CLI bundler removal:** `@tauri-apps/cli` is still used solely to build `.dmg`, NSIS, and `.deb` installers (the `.deb` bundler currently drags WebKitGTK / GTK 3 package dependencies into the native GTK 4 `.deb`).
-- **Retire `apps/native/wgpu` & unify Cargo workspaces:** Extract the 6 probe binaries out of `apps/native/wgpu/src/bin/`, remove `apps/native/wgpu`, and consolidate `apps/native/{windows,gtk}` into the root Rust workspace on a single toolchain version.
+- **Unify Cargo workspaces:** Consolidate `apps/native/{windows,gtk}` into the root Rust workspace on a single toolchain version.
 - **Windows/Linux recording throughput:** X11 MIT-SHM capture, Wayland PipeWire DMA-BUF zero-readback encoding, and GPU-blended cursor/click overlays on Windows remain open performance improvements.

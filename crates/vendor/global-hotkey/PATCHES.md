@@ -1,7 +1,7 @@
 # Captures patch to global-hotkey 0.8.0
 
 This is the crates.io 0.8.0 source, manifests, examples, README and licenses.
-The root Tauri workspace and the isolated native wgpu and GTK workspaces use it.
+The root workspace and the isolated native GTK workspace use it.
 No dependency version or public API changes are included.
 
 Changes 1 and 2 are in `src/platform_impl/x11/mod.rs`; change 3 is in

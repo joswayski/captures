@@ -9,7 +9,7 @@
 
 ## Repository map
 
-- `apps/native` contains the native desktop hosts (`macos`, `windows`, `gtk`, and the maintenance-only `wgpu` workbench); `apps/native/bundle` holds the installer inputs (icons, plists, notices, bundler config), packaged by `scripts/native-preview-build.mjs`, which uses the Tauri CLI only as an installer bundler.
+- `apps/native` contains the native desktop hosts (`macos`, `windows`, and `gtk`); `apps/native/bundle` holds the installer inputs (icons, plists, notices, bundler config), packaged by `scripts/native-preview-build.mjs`, which uses the Tauri CLI only as an installer bundler.
 - `apps/web` contains the TanStack website and a Node server for its same-origin `/api/*` routes. AWS k3s runs that process; Cloudflare proxies `captur.es` and caches hashed static assets.
 - `crates` contains the shared Rust capture and platform-integration crates.
 - `DEVELOPMENT.md` contains local setup, validation, and packaging instructions.
@@ -23,7 +23,7 @@
 - Assume other agents may be working in this repository concurrently. Do new work in a dedicated Git worktree, and never stash, switch, or overwrite another agent's checkout.
 - Reuse established patterns in the repository before introducing a new abstraction or dependency.
 - Treat macOS, Windows, and Linux parity as the default. Prefer shared UI and logic that works on every supported platform; when a fix or feature must be platform-specific, implement or stub the equivalent path on the others (or explicitly gate with `cfg` / runtime checks), and document any unavoidable limitation in the commit message and README if user-facing. Do not assume “works on my Mac” is enough—call out what was and was not verified on other platforms.
-- Native hosts are AppKit (macOS), Win32 + DirectComposition/Direct2D/DirectWrite/UI Automation (Windows, Rust `windows` crate, `apps/native/windows`) and GTK4 (Linux, `apps/native/gtk`), each with Captures' token-drawn controls rather than stock widgets. The egui/wgpu workbench gets only fixes that keep CI green; no new UI polish.
+- Native hosts are AppKit (macOS), Win32 + DirectComposition/Direct2D/DirectWrite/UI Automation (Windows, Rust `windows` crate, `apps/native/windows`) and GTK4 (Linux, `apps/native/gtk`), each with Captures' token-drawn controls rather than stock widgets.
 - Deliver the native rewrite in cross-platform feature slices, not a complete macOS app followed by ports. Follow `docs/native-rewrite.md`; record macOS, Windows, X11, and Wayland implementation/verification status in each slice's commit messages. Stubs and unverified hosts do not complete a parity gate.
 - Keep this file concise and update it when a recurring repository convention or correction should persist across future work.
 - Use the AWS CLI for AWS work, never the AWS MCP server: it doesn't work in Amp. Orbs have no AWS credentials, so run the CLI from an Amp thread on one of the owner's runners, which have it configured: the Mac (`Joses-MacBook-Pro-2.local`) or the Windows PC (`desktop`). Start that thread with `create_thread` and `executor: runner`.
@@ -93,14 +93,14 @@ Push and deploy:
   deploy for that SHA.
 - Every push to `main` runs:
   - `CI`: about 10 minutes, covering frontend, account API, Rust on
-    macOS/Windows/Linux, Native GTK4 checks, Native Windows checks, and fast
-    native wgpu checks. The newest waiting push replaces older waiting ones.
+    macOS/Windows/Linux, Native GTK4 checks, and Native Windows checks.
+    The newest waiting push replaces older waiting ones.
   - `AWS image` (web) and `AWS API image`: about 2 minutes each, no path
     filters.
   - `Native Windows shortcut ownership`, when `shortcuts.rs` changes.
 
   `Native macOS workbench` and CI's unsigned installer builds run nightly and on
-  demand; `Native wgpu workbench` runs on demand (`workflow_dispatch`). Dispatch
+  demand. Dispatch
   them (`gh workflow run <file> --repo joswayski/captures --ref main`) only when
   a native GUI or platform change needs that check before the nightly run.
 - Each image run then dispatches `Ship` in `joswayski/infrastructure`. Ship
@@ -122,8 +122,8 @@ Push and deploy:
   releases after its quality, signing and complete-package gates. It pins the triggering
   commit; the newest pending request replaces older pending requests. Manual
   dispatch remains for rebuilds and channel refreshes. Successful releases advance
-  public downloads and updater metadata automatically. The egui/wgpu workbench and
-  unsigned packages never ship; prove updater changes on the native staging feed
+  public downloads and updater metadata automatically. Unsigned packages never
+  ship; prove updater changes on the native staging feed
   first (see `docs/releases.md`).
 - Watch it land. `SHA` is your pushed commit:
   - its runs: `gh run list --repo joswayski/captures --commit "$SHA"`, then

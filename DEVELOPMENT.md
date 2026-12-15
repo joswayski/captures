@@ -28,7 +28,7 @@ node scripts/native-preview-build.mjs build x86_64-unknown-linux-gnu 2026.10.110
 ```
 
 Use `aarch64-apple-darwin` or `x86_64-pc-windows-msvc` on those hosts. Windows
-packages the Win32 host and Linux the GTK4 host (not the wgpu workbench); both
+packages the Win32 host and Linux the GTK4 host; both
 require Rust 1.95 in addition to the workspace's 1.94, and Linux also needs
 `libgtk-4-dev` (see `apps/native/gtk/README.md`). macOS requires the macOS 26
 SDK and Swift. This command deliberately produces an installed-channel executable
@@ -175,7 +175,7 @@ env -u WAYLAND_DISPLAY CAPTURES_TEST_PRIVATE_X11=1 xvfb-run -a \
   cargo test -p captures-app --test escape_hotkey -- --ignored
 ```
 
-The root, native wgpu and native GTK workspaces use the existing `global-hotkey`
+The root and native GTK workspaces use the existing `global-hotkey`
 0.8.0 dependency from `crates/vendor/global-hotkey`, with an X11 ungrab-flush fix
 and an X11 event thread that blocks instead of polling every 50 ms, until upstream
 releases them. See its `PATCHES.md` for provenance and removal criteria.
@@ -269,83 +269,15 @@ without installing it. Pass `--settings-file PATH` for disposable tests, and
 architecture and remaining parity items, and
 [`apps/native/README.md`](apps/native/README.md) for scene/smoke tooling.
 
-The maintenance-only [wgpu workbench](apps/native/wgpu/README.md) is an isolated
-Rust 1.95 workspace (like `apps/native/windows` and `apps/native/gtk`), while
-the root crate workspace currently pins Rust 1.94. From the root, generate
-resources with `node apps/native/prepare.mjs --output apps/native/wgpu/resources`,
-then run `cargo +1.95.0 build --manifest-path apps/native/wgpu/Cargo.toml --locked --release`.
-Its README covers native build prerequisites, viewport smoke tests, hardware
-handoff and resource collection. Root `cargo test --workspace` does not include
-this experiment; run its manifest-specific checks too. It connects capture and
-recording engines for development but does not select a production renderer.
-
-The [Wayland video diagnostic](apps/native/wgpu/README.md#wayland-video-acquisition-diagnostic)
-checks ScreenCast consent responses, a granted PipeWire remote and changing
-CPU-mapped pixels without X11. Its private software-rendered fixture uses a pinned
-backend with a SHM-only format-guard backport and a stream-teardown lifetime fix,
-not an installed portal replacement. CI also uses a private PipeWire 1.0.5 daemon
-with a node/link sync-completion guard: parameter enumeration cannot complete a
-pending allocation. `apps/native/pipewire_sync_smoke.sh` runs deterministic
-unpatched/patched component comparisons and typed-error controls. Only that daemon
-uses private libraries; capture clients retain installed libraries and strict
-buffer validation. See the diagnostic README for stock-daemon comparison commands.
-Set `CAPTURES_PIPEWIRE_DEBUG=2,pw.link:5,mod.client-node:5`
-to collect server allocation traces on failure without filling the probes' stderr pipes.
-The recording diagnostic also exercises real MP4/GIF session finalization,
-pause/resume, restart, discard/cancel and recovery after transport loss. The
-[native Wayland recording host smoke](apps/native/wgpu/README.md#native-wayland-recording-controls)
-exercises the real History/countdown/HUD path in both appearances, cancellation
-and source-loss recovery with the same disposable backend. It also checks nonzero
-screenshot countdowns beside running/paused takes, cancellation before consent,
-exact still pixels and pending-child Quit. The native screenshot-host smoke checks
-idle countdown cancellation/retry and Quit during the countdown in both appearances.
-Window recording uses
-ScreenCast v3+ window grants, with fresh consent per segment and no display fallback.
-Scripted window grants test protocol admission/cleanup; the live wlr fixture tests
-its unsupported-window UI, not successful GNOME/KDE window capture. Physical consent,
-audio/cursor and GNOME/KDE acceptance remain open.
-
-The opt-in [stock GNOME window diagnostic](apps/native/gnome-window-verification.md)
-uses disposable buses/profiles and software Mutter with the real window chooser.
-It records window-only pixels, MP4/History metadata and cancellation/source-loss
-controls. The decoder now honors authentic VideoCrop metadata, and the selected
-window's bounded source/MP4 output passes. The full diagnostic still fails:
-pending Request.Close crashes the stock GNOME 43 portal, and missing real session
-state prevents successful resident native screenshot/History verification.
-Do not substitute a display or treat this diagnostic as a completed parity gate.
-
-The [native Wayland desktop-shortcut checks](apps/native/wgpu/README.md#native-wayland-desktop-shortcuts)
-exercise private-bus adversarial grants and real native Preferences/routing on
-private Sway. Build all native binaries plus `apps/native/wayland_drag_probe`, then
-run `/usr/bin/python3 apps/native/wayland_shortcuts_smoke.py --binary
-apps/native/wgpu/target/debug/wayland_shortcuts_probe` and
-`/usr/bin/python3 apps/native/wayland_shortcuts_host_smoke.py --binary
-apps/native/wgpu/target/debug/captures-wgpu-workbench --injector
-apps/native/wayland_drag_probe/target/debug/captures-wayland-drag-probe --output
-/tmp/native-shortcuts-new`. Use a new output directory. Grants are scripted,
-not physical compositor key delivery. No installed keys/settings are modified.
-Same-role remapping requires the compositor's fresh initial-configure fix;
-Sway 1.7 is unsupported. On Debian 12, `.agents/setup` prepares a pinned,
-headless-only Sway 1.9 fixture in the cache. Select it only for a smoke command:
-`PATH="$(apps/native/build_wayland_compositor_fixture.sh):$PATH" python3
-apps/native/wayland_visibility_smoke.py`. The helper's returned launch directory
-also works for the native capture, recording, shortcuts and lifecycle smokes;
-it never replaces the system compositor. The video source smoke also selects
-this fixture's wlroots 0.17.4 Pixman renderer: with 0.17.1, the independent `grim`
-reference is black on reflected outputs before Captures runs. Pixel expectations
-and production capture code remain unchanged. Keep review output outside `/tmp` for
-smokes that isolate `/tmp` in a private mount namespace.
-
 ### Native exploratory test archives
 
-The nightly (or manually dispatched) **Native macOS workbench** and **Native
-wgpu workbench** runs publish `native-development-macos-ARM64`,
-`native-development-windows-X64` and `native-development-linux-X64` artifacts
-after their build/unit-test dependencies pass. Download the matching artifact
-from that Actions run, then extract both GitHub's artifact ZIP and the
-package archive inside it. Read the included [TESTING.md](apps/native/TESTING.md)
-before launching; use a new output folder and quit shipping Captures first.
-Check the full run's results: an archive alone does not prove all GUI smokes passed.
+The nightly (or manually dispatched) **Native macOS workbench** run publishes
+`native-development-macos-ARM64` after its build/unit-test dependencies pass.
+Download the matching artifact from that Actions run, then extract both GitHub's
+artifact ZIP and the package archive inside it. Read the included
+[TESTING.md](apps/native/TESTING.md) before launching; use a new output folder
+and quit shipping Captures first. Check the full run's results: an archive alone
+does not prove all GUI smokes passed.
 
 These are isolated development packages, not public installers or updates.
 They include pinned FFmpeg/FFprobe, corresponding source/licenses, and

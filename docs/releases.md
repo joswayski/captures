@@ -7,7 +7,7 @@ maintainer approved the switch after staging over-the-air updates passed on his
 Mac and Windows PC, both native to native (1501 → 1502) and Tauri to native
 (Tauri 1505 → native 1506). Main pushes with unpublished native/shared desktop
 changes build and promote a release after all platform, signing, notarization and
-complete-package checks pass. The egui/wgpu workbench never ships.
+complete-package checks pass.
 
 `release.yml` builds each target with `native-preview-build.mjs build`, signs the
 version- and target-bound updater artifacts with `collect`, and writes

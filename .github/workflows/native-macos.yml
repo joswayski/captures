@@ -1,8 +1,7 @@
 name: Native macOS workbench
 
 # Nightly and manual only, so pushes to main never wait on this 20-45 minute
-# macOS build, GUI check and package run.
-# CI runs the fast native wgpu checks on every push. Use "Run workflow" to
+# macOS build, GUI check and package run. Use "Run workflow" to
 # check a change sooner or to test a branch.
 on:
   schedule:
