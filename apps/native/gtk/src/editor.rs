@@ -58,6 +58,8 @@ const LAYER_CLIPBOARD_TYPE: &str = "application/x-captures-editor-layer";
 
 /// Shipping Fit: `(clientWidth - 56) / width`, so 28 px a side.
 const FIT_INSET: f64 = 28.;
+/// How long Copied and a saved notice stay, as shipping's 4 s success timer.
+const CONFIRM: std::time::Duration = std::time::Duration::from_secs(4);
 
 pub struct Options {
     pub history_root: PathBuf,
@@ -462,6 +464,10 @@ struct State {
     /// The pending background draft save and its wake-up.
     autosave: RefCell<DraftAutosave>,
     autosave_timer: RefCell<Option<glib::SourceId>>,
+    /// Ends Copy image's "Copied" confirmation.
+    copied_timer: RefCell<Option<glib::SourceId>>,
+    /// Clears a saved notice.
+    notice_timer: RefCell<Option<glib::SourceId>>,
     widgets: Widgets,
 }
 
@@ -490,6 +496,9 @@ struct Widgets {
     save: gtk::Button,
     save_as_new: TokenSwitch,
     copy: gtk::Button,
+    copy_icon: Icon,
+    /// Copy image and Copied share one slot so the row never reflows.
+    copy_label: gtk::Stack,
     add_images: gtk::Button,
     add_layer: gtk::Button,
 }
@@ -1077,7 +1086,15 @@ pub fn build(
     file.set_size_request(240, -1);
     let file_column = MaxWidth::new(&file, 390);
     bar.append(&file_column);
-    let (copy, _, _) = icon_button("copy", "Copy image", &["ui-btn"]);
+    let (copy, copy_icon, idle) = icon_button("copy", "Copy image", &["ui-btn"]);
+    let copy_label = gtk::Stack::new();
+    copy_label.set_hhomogeneous(true);
+    if let Some(content) = idle.parent().and_downcast::<gtk::Box>() {
+        content.remove(&idle);
+        copy_label.add_named(&idle, Some("idle"));
+        copy_label.add_named(&gtk::Label::new(Some("Copied")), Some("done"));
+        content.append(&copy_label);
+    }
     shortcut(
         &copy,
         "Copy the edited image to the clipboard. Does not save a file.",
@@ -1247,6 +1264,8 @@ pub fn build(
         pan_ready: Cell::default(),
         autosave: RefCell::default(),
         autosave_timer: RefCell::default(),
+        copied_timer: RefCell::default(),
+        notice_timer: RefCell::default(),
         properties,
         pointer: Cell::default(),
         preview_busy: Cell::default(),
@@ -1302,6 +1321,8 @@ pub fn build(
             save,
             save_as_new,
             copy,
+            copy_icon,
+            copy_label,
             add_images,
             add_layer,
         },
@@ -2507,6 +2528,7 @@ impl State {
                         }
                         *self.notice.borrow_mut() = Some((text, false));
                         self.sync_filename();
+                        self.clear_notice_later();
                     }
                     Err(error) => *self.notice.borrow_mut() = Some((error, true)),
                 }
@@ -3332,9 +3354,53 @@ impl State {
     fn copy(&self) {
         if let Some(texture) = self.texture.borrow().as_ref() {
             self.canvas.clipboard().set_texture(texture);
-            *self.notice.borrow_mut() = Some(("Copied image".into(), false));
-            self.update_export();
+            self.show_copied(true);
+            // An earlier error or result no longer applies.
+            if !self.saving.get() && self.notice.borrow_mut().take().is_some() {
+                self.update_export();
+            }
+            if let Some(timer) = self.copied_timer.take() {
+                timer.remove();
+            }
+            let weak = self.me.clone();
+            let timer = glib::timeout_add_local_once(CONFIRM, move || {
+                let Some(state) = weak.upgrade() else { return };
+                state.copied_timer.take();
+                state.show_copied(false);
+            });
+            *self.copied_timer.borrow_mut() = Some(timer);
         }
+    }
+
+    /// Shipping confirms a copy on the button itself, not the footer:
+    /// `.screenshot-export-copy.success` with a check and Copied.
+    fn show_copied(&self, copied: bool) {
+        let w = &self.widgets;
+        w.copy_icon.set_name(if copied { "check" } else { "copy" });
+        w.copy_label
+            .set_visible_child_name(if copied { "done" } else { "idle" });
+        set_class(&w.copy, "success", copied);
+        let label = if copied { "Copied" } else { "Copy image" };
+        w.copy
+            .update_property(&[gtk::accessible::Property::Label(label)]);
+    }
+
+    /// Clear a saved notice after `CONFIRM`; errors and Saving… stay.
+    fn clear_notice_later(&self) {
+        if let Some(timer) = self.notice_timer.take() {
+            timer.remove();
+        }
+        let weak = self.me.clone();
+        let timer = glib::timeout_add_local_once(CONFIRM, move || {
+            let Some(state) = weak.upgrade() else { return };
+            state.notice_timer.take();
+            let success = matches!(state.notice.borrow().as_ref(), Some((_, false)));
+            if success && !state.saving.get() {
+                *state.notice.borrow_mut() = None;
+                state.update_export();
+            }
+        });
+        *self.notice_timer.borrow_mut() = Some(timer);
     }
 
     fn save(&self) {

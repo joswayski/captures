@@ -1617,6 +1617,15 @@ popover.captures-menu .choice-description {
 .captures .editor-export-bar button.ui-btn {
   min-height: 34px;
 }
+/* `.screenshot-export-secondary > button.success`: Copied. */
+.captures .editor-export-bar button.ui-btn.success,
+.captures .editor-export-bar button.ui-btn.success:hover:not(:disabled) {
+  border-color: transparent;
+  color: var(--positive-text);
+  background-color: var(--positive-surface);
+  background-image: none;
+  box-shadow: none;
+}
 .captures .editor-notice {
   font-size: var(--text-xs);
   font-weight: var(--weight-medium);

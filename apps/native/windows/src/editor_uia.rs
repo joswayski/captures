@@ -1432,7 +1432,7 @@ pub fn raise(hwnd: HWND, events: &[(Event, String)]) {
                         &VARIANT::from(BSTR::from(detail.as_str())),
                     );
                 }
-                Event::Notice => {
+                Event::Notice | Event::Announce(_) => {
                     if detail.is_empty() {
                         continue;
                     }
@@ -1463,6 +1463,7 @@ pub fn describe(e: &Editor, events: Vec<Event>) -> Vec<(Event, String)> {
                 }
                 Event::Value(target) => value(e, Id::Control(target)).unwrap_or_default(),
                 Event::Notice => e.notice_text().map(|(text, _)| text).unwrap_or_default(),
+                Event::Announce(text) => text.into(),
                 Event::InlineText => e.text_value(),
                 Event::RenameText => e.rename_text(),
                 Event::Scrolled => scroll_percent(e).to_string(),

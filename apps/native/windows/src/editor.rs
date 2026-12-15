@@ -143,6 +143,12 @@ const TIMER_PREVIEW: usize = 3;
 const TIMER_CLOSE: usize = 4;
 /// After `release_surfaces`: frees what the compositor still held then.
 const TIMER_RELEASE: usize = 6;
+/// Ends Copy image's "Copied" confirmation.
+const TIMER_COPIED: usize = 7;
+/// Clears a saved notice.
+const TIMER_NOTICE: usize = 8;
+/// How long Copied and the saved notice stay, as shipping's 4 s success timer.
+const CONFIRM_MS: u32 = 4000;
 /// The compositor lets go of released surfaces only after its next frames,
 /// so the device frees them only on a flush after that.
 pub(crate) const RELEASE_SETTLE_MS: u32 = 1000;
@@ -326,6 +332,8 @@ pub enum Event {
     Structure,
     /// The export notice changed (`role="status"`).
     Notice,
+    /// A confirmation for screen readers only (shipping's live region).
+    Announce(&'static str),
     /// The inline text field took focus.
     InlineFocus,
     /// The inline text field's value changed.
@@ -753,6 +761,8 @@ pub struct Editor {
     /// A Save is with the worker (shipping `busy === "saving"`): only the
     /// export bar's save inputs are disabled, and another Save is refused.
     saving: bool,
+    /// Copy image shows Copied with a check until `TIMER_COPIED`.
+    copied: bool,
     pub banner: bool,
     /// Shipping `preferredSidebarWidth`: window-local, never in the document.
     sidebar_pref: Option<f32>,
@@ -1567,6 +1577,7 @@ impl Editor {
             notice: None,
             busy: true,
             saving: false,
+            copied: false,
             banner: false,
             sidebar_pref: None,
             divider_drag: None,
@@ -2102,6 +2113,7 @@ impl Editor {
                 .layer(i)
                 .map(|l| l.lock_label.clone())
                 .unwrap_or_default(),
+            Target::Copy if self.copied => "Copied".into(),
             Target::Copy => "Copy image".into(),
             Target::SaveAsNew => "Save as new file".into(),
             Target::Save => "Save".into(),
@@ -2606,6 +2618,10 @@ impl Editor {
                 }
             }
             Target::Copy => {
+                // Like Save, copy the newest queued live edit too.
+                if let Some(next) = self.pending.take() {
+                    self.submit(next);
+                }
                 let _ = self.jobs.send(Job::Copy {
                     dib: !crate::live::can_defer_copy(),
                 });
@@ -2932,14 +2948,27 @@ impl Editor {
                         }
                         crate::previews::refresh_drag(&self.artifact_id);
                         self.set_notice(Some((text, false)));
+                        self.arm(TIMER_NOTICE);
                     }
                     Err(error) => self.set_notice(Some((error, true))),
                 }
             }
             Outcome::Copied(result) => {
                 match result.and_then(|(png, dib)| copy(self.hwnd, png, dib)) {
-                    Ok(()) => self.set_notice(Some(("Copied image".into(), false))),
-                    Err(error) => self.set_notice(Some((format!("Couldn’t copy: {error}"), true))),
+                    // Shipping confirms on the button itself, not the footer.
+                    Ok(()) => {
+                        self.copied = true;
+                        self.arm(TIMER_COPIED);
+                        self.events.push(Event::Announce("Copied to clipboard"));
+                        // An earlier error or result no longer applies.
+                        if !self.saving && self.notice.is_some() {
+                            self.set_notice(None);
+                        }
+                    }
+                    Err(error) => {
+                        self.copied = false;
+                        self.set_notice(Some((format!("Couldn’t copy: {error}"), true)));
+                    }
                 }
             }
             Outcome::DraftSaved => {
@@ -2982,6 +3011,13 @@ impl Editor {
             self.uploads = vec![pixels];
         }
         self.image_size = Some(size);
+    }
+
+    /// Start (or restart) a `CONFIRM_MS` confirmation timer.
+    fn arm(&self, timer: usize) {
+        if !self.hwnd.is_invalid() {
+            unsafe { SetTimer(Some(self.hwnd), timer, CONFIRM_MS, None) };
+        }
     }
 
     fn arm_autosave(&mut self) {
@@ -4010,6 +4046,8 @@ impl Editor {
             let active_skip_hover = match target {
                 Target::Tool(i) => self.tool_active(i),
                 Target::Shape(i) => i == self.last_shape,
+                // Copied keeps its look under the pointer that clicked it.
+                Target::Copy => self.copied,
                 _ => false,
             };
             let lit = enabled
@@ -5509,27 +5547,35 @@ impl Editor {
                 icon(name, 15., 1.8, ink)?;
             }
             Target::Copy => {
-                let (bg, edge) = if lit {
-                    ("control-hover", "border-strong")
+                // `.screenshot-export-secondary > button.success`: Copied
+                // drops the border for the positive surface and ink.
+                let (icon_name, label, ink) = if self.copied {
+                    gfx::fill_round(dc, all, r_md, c("positive-surface"))?;
+                    ("check", "Copied", c("positive-text"))
                 } else {
-                    gfx::shadow(dc, all, r_md, t.shadow("shadow-btn"))?;
-                    ("control", "control-border")
+                    let (bg, edge) = if lit {
+                        ("control-hover", "border-strong")
+                    } else {
+                        gfx::shadow(dc, all, r_md, t.shadow("shadow-btn"))?;
+                        ("control", "control-border")
+                    };
+                    gfx::fill_round(dc, all, r_md, c(bg))?;
+                    gfx::tactile_finish(dc, &g.factory, (all, r_md), t, false, lit, 1.)?;
+                    gfx::border(dc, all, r_md, 1., c(edge))?;
+                    ("copy", "Copy image", c("text"))
                 };
-                gfx::fill_round(dc, all, r_md, c(bg))?;
-                gfx::tactile_finish(dc, &g.factory, (all, r_md), t, false, lit, 1.)?;
-                gfx::border(dc, all, r_md, 1., c(edge))?;
-                let text = g.text(t, Style::Button, "Copy image", 1e4)?;
+                let text = g.text(t, Style::Button, label, 1e4)?;
                 let x = (w - 15. - s3 - text.width) / 2.;
                 gfx::icon(
                     dc,
                     &g.factory,
-                    "copy",
+                    icon_name,
                     &[],
                     (x, (h - 15.) / 2., 15.),
                     1.7,
-                    c("text"),
+                    ink,
                 )?;
-                gfx::text(dc, &text, x + 15. + s3, (h - text.height) / 2., c("text"))?;
+                gfx::text(dc, &text, x + 15. + s3, (h - text.height) / 2., ink)?;
             }
             Target::SaveAsNew => {
                 let on = self.pressed(target).unwrap_or(false);
@@ -6382,6 +6428,22 @@ impl Editor {
                 }
                 if self.released {
                     self.g.release_unused();
+                }
+            }
+            WM_TIMER if wp.0 == TIMER_COPIED => {
+                unsafe {
+                    let _ = KillTimer(Some(self.hwnd), TIMER_COPIED);
+                }
+                self.copied = false;
+                self.export_changed();
+            }
+            WM_TIMER if wp.0 == TIMER_NOTICE => {
+                unsafe {
+                    let _ = KillTimer(Some(self.hwnd), TIMER_NOTICE);
+                }
+                // Errors and Saving… stay until something replaces them.
+                if !self.saving && self.notice.as_ref().is_some_and(|(_, error)| !error) {
+                    self.set_notice(None);
                 }
             }
             WM_TIMER if wp.0 == TIMER_CLOSE => {
