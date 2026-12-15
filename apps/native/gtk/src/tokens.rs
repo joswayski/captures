@@ -91,21 +91,43 @@ impl Tokens {
     }
 
     pub fn number(&self, name: &str) -> f32 {
-        self.numbers[name]
+        debug_assert!(
+            self.numbers.contains_key(name),
+            "missing number token {name}"
+        );
+        self.numbers.get(name).copied().unwrap_or(0.0)
     }
 
     pub fn rgba(&self, name: &str) -> gdk::RGBA {
-        let [r, g, b, a] = self.colors[name];
+        debug_assert!(self.colors.contains_key(name), "missing color token {name}");
+        let [r, g, b, a] = self
+            .colors
+            .get(name)
+            .copied()
+            .unwrap_or([0.0, 0.0, 0.0, 1.0]);
         gdk::RGBA::new(r, g, b, a)
     }
 
     pub fn easing(&self, name: &str) -> [f64; 4] {
-        self.easings[name]
+        debug_assert!(
+            self.easings.contains_key(name),
+            "missing easing token {name}"
+        );
+        self.easings
+            .get(name)
+            .copied()
+            .unwrap_or([0.0, 0.0, 1.0, 1.0])
     }
 
     /// A color as GTK CSS.
     pub fn css(&self, name: &str) -> String {
-        css_rgba(self.colors[name])
+        debug_assert!(self.colors.contains_key(name), "missing color token {name}");
+        css_rgba(
+            self.colors
+                .get(name)
+                .copied()
+                .unwrap_or([0.0, 0.0, 0.0, 1.0]),
+        )
     }
 
     pub fn color_css(&self, name: &str) -> Option<String> {
@@ -119,7 +141,14 @@ impl Tokens {
 
     /// A `box-shadow` token as GTK CSS, first layer on top.
     pub fn shadow_css(&self, name: &str) -> String {
-        self.shadows[name]
+        debug_assert!(
+            self.shadows.contains_key(name),
+            "missing shadow token {name}"
+        );
+        self.shadows
+            .get(name)
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
             .iter()
             .map(|s| {
                 format!(

@@ -201,10 +201,14 @@ export async function prepare(destination, testDestination) {
   const variants = {};
   for (const appearance of ["light", "dark"]) {
     for (const theme of themes) {
-      const raw = resolveTokens({
+      const allTokens = resolveTokens({
         ...declarations(design, appearance, theme),
         ...declarations(palette, appearance, theme),
       });
+      // Strip website-only tokens from native bundles.
+      const raw = Object.fromEntries(
+        Object.entries(allTokens).filter(([key]) => !key.startsWith("theme-web-")),
+      );
       variants[`${appearance}-${theme}`] = {
         colors: Object.fromEntries(
           Object.entries(raw).flatMap(([key, value]) =>

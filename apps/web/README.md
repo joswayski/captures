@@ -121,7 +121,7 @@ From the monorepo root, a local image is:
 
 ```sh
 docker build -t captures-web .
-docker run --rm -p 8080:3000 -e DISCORD_WEBHOOK_URL="$DISCORD_WEBHOOK_URL" captures-web
+docker run --rm -p 8080:3000 captures-web
 ```
 
 ## Cloudflare in front
@@ -154,15 +154,13 @@ a purge. Purge `/` only if a stale homepage HTML response is stuck at the edge.
 `/account` is an unavailable notice, not a requirement for downloading or using
 Captures. Sign-in, account creation, uploads, and sharing are not implemented.
 The web app has no authentication provider, session middleware, login callback,
-or account-related environment variables. Its `/api/account/me` endpoint always
-returns 503 with `Cache-Control: no-store`, even if a request supplies credentials.
-Removed `/api/auth/*` routes return 404.
+or account-related environment variables. `/api/account/me`, `/api/feedback`,
+and `/api/updates/preview` are served by the separate Rust API service in
+[`../api`](../api/README.md) (`api.captur.es/api/*`); `captur.es` serves
+`captures-web` (`@captures/web`).
 
-The Node process receives neither `DATABASE_URL` nor `MIGRATION_DATABASE_URL`.
-The Rust service in [`../api`](../api/README.md) retains the general users table
-and startup migrations for future development; the website does not call it.
-`captur.es` serves `captures-web`, while `api.captur.es/api/*` routes to the
-separate Rust service. The npm package remains `@captures/web`.
+The Node process receives neither `DATABASE_URL` nor `MIGRATION_DATABASE_URL`,
+and the website does not call the Rust API.
 
 Account HTML and API responses remain `no-store`. The feedback and updater
 routes are unchanged. `npm run test:accounts --workspace @captures/web` verifies

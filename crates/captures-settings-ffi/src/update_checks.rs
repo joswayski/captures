@@ -1,7 +1,7 @@
 //! Native update checks and explicit verified acquisition/installation intent.
 //! Replacement belongs to the external supervisor or installed Preview helper.
 use std::{
-    ffi::{CStr, CString, c_char},
+    ffi::{CStr, c_char},
     panic::{AssertUnwindSafe, catch_unwind},
     path::PathBuf,
     sync::Arc,
@@ -143,9 +143,7 @@ pub unsafe extern "C" fn captures_update_shutdown_intent_v1(
         }
     }))
     .unwrap_or_else(|_| json!({"ok":false,"error":"Shutdown intent bridge failed."}));
-    CString::new(value.to_string())
-        .expect("JSON contains no NUL")
-        .into_raw()
+    crate::region::response(value)
 }
 
 /// Construct an idle checker from explicit configuration, without HTTP.
@@ -299,9 +297,7 @@ pub unsafe extern "C" fn captures_update_checks_request_v1(
         }
     }))
     .unwrap_or_else(|_| json!({"ok":false, "error":"Update-check bridge failed."}));
-    CString::new(value.to_string())
-        .expect("JSON contains no NUL")
-        .into_raw()
+    crate::region::response(value)
 }
 
 /// Cancel/join bounded HTTP off the UI thread before host termination.
@@ -311,16 +307,19 @@ pub unsafe extern "C" fn captures_update_checks_request_v1(
 /// may overlap freeing or use it afterwards. A blocked request can take 60 s.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn captures_update_checks_free_v1(handle: *mut CapturesUpdateChecks) {
-    if !handle.is_null() {
-        // SAFETY: Caller transfers exclusive ownership exactly once.
-        drop(unsafe { Box::from_raw(handle) });
-    }
+    crate::ffi_catch((), || {
+        if !handle.is_null() {
+            // SAFETY: Caller transfers exclusive ownership exactly once.
+            drop(unsafe { Box::from_raw(handle) });
+        }
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::Value;
+    use std::ffi::CString;
     use std::net::TcpListener;
 
     fn call(handle: *mut CapturesUpdateChecks, request: &str) -> Value {

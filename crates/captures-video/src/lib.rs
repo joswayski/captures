@@ -502,6 +502,69 @@ fn i420_rows(rgb: &[u8], width: usize, y: &mut [u8], u: &mut [u8], v: &mut [u8])
     }
 }
 
+/// BT.601 limited-range NV12 from packed RGB with even dimensions, producing
+/// the exact same luma and chroma bytes as [`rgb_to_i420`] with interleaved UV
+/// chroma so VA-API FFmpeg can `hwupload` directly without a CPU `format=nv12`
+/// pass.
+pub(crate) fn rgb_to_nv12(rgb: &[u8], width: usize, y: &mut [u8], uv: &mut [u8]) {
+    let pairs = y.len() / width.max(1) / 2;
+    nv12_bands(rgb, width, worker_threads().min(pairs / 32).max(1), y, uv);
+}
+
+fn nv12_bands(rgb: &[u8], width: usize, bands: usize, y: &mut [u8], uv: &mut [u8]) {
+    use rayon::prelude::*;
+
+    if bands <= 1 {
+        nv12_rows(rgb, width, y, uv);
+        return;
+    }
+    let pairs = y.len() / width.max(1) / 2;
+    let per_band = pairs.div_ceil(bands).max(1);
+    if bands > 1
+        && let Some(pool) = i420_pool()
+    {
+        pool.install(|| {
+            rgb.par_chunks(per_band * width * 6)
+                .zip(y.par_chunks_mut(per_band * width * 2))
+                .zip(uv.par_chunks_mut(per_band * width))
+                .for_each(|((rgb, y), uv)| nv12_rows(rgb, width, y, uv));
+        });
+    } else {
+        nv12_rows(rgb, width, y, uv);
+    }
+}
+
+#[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+fn nv12_rows(rgb: &[u8], width: usize, y: &mut [u8], uv: &mut [u8]) {
+    let row_bytes = width * 3;
+    for ((pair, y_pair), uv_row) in rgb
+        .chunks_exact(row_bytes * 2)
+        .zip(y.chunks_exact_mut(width * 2))
+        .zip(uv.chunks_exact_mut(width))
+    {
+        let (top, bottom) = pair.split_at(row_bytes);
+        let (y_top, y_bottom) = y_pair.split_at_mut(width);
+        i420_luma(top, y_top);
+        i420_luma(bottom, y_bottom);
+        let (top, _) = top.as_chunks::<6>();
+        let (bottom, _) = bottom.as_chunks::<6>();
+        let (uv_pairs, _) = uv_row.as_chunks_mut::<2>();
+        for ((top, bottom), uv_pair) in top.iter().zip(bottom).zip(uv_pairs.iter_mut()) {
+            let average = |channel: usize| {
+                ((u16::from(top[channel])
+                    + u16::from(top[channel + 3])
+                    + u16::from(bottom[channel])
+                    + u16::from(bottom[channel + 3])
+                    + 2)
+                    >> 2) as i16
+            };
+            let (r, g, b) = (average(0), average(1), average(2));
+            uv_pair[0] = (((-38 * r + 112 * b - 74 * g) >> 8) + 128) as u8;
+            uv_pair[1] = (((112 * r - 18 * b - 94 * g) >> 8) + 128) as u8;
+        }
+    }
+}
+
 #[allow(clippy::cast_possible_truncation)]
 fn i420_luma(row: &[u8], y: &mut [u8]) {
     let (pixels, _) = row.as_chunks::<3>();
@@ -550,6 +613,34 @@ mod tests {
     use tempfile::tempdir;
 
     use super::{H264Mp4Writer, strip_annex_b_start_code};
+
+    #[test]
+    fn nv12_matches_i420_luma_and_chroma_for_every_band_split() {
+        let (width, height) = (38, 26);
+        let rgb: Vec<u8> = (0..width * height * 3)
+            .map(|i| ((i * 73 + 19) % 256) as u8)
+            .collect();
+        let pixels = width * height;
+        let (mut y_i420, mut u, mut v) =
+            (vec![0; pixels], vec![0; pixels / 4], vec![0; pixels / 4]);
+        super::rgb_to_i420(&rgb, width, &mut y_i420, &mut u, &mut v);
+
+        for bands in [1, 2, 4] {
+            let (mut y_nv12, mut uv) = (vec![0; pixels], vec![0; pixels / 2]);
+            super::nv12_bands(&rgb, width, bands, &mut y_nv12, &mut uv);
+            assert_eq!(y_nv12, y_i420, "luma mismatch at {bands} bands");
+            for (index, pair) in uv.chunks_exact(2).enumerate() {
+                assert_eq!(
+                    pair[0], u[index],
+                    "U mismatch at pixel {index} ({bands} bands)"
+                );
+                assert_eq!(
+                    pair[1], v[index],
+                    "V mismatch at pixel {index} ({bands} bands)"
+                );
+            }
+        }
+    }
 
     #[test]
     fn i420_matches_openh264_for_every_band_split() {

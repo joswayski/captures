@@ -126,17 +126,17 @@ pub unsafe extern "C" fn captures_recording_prepare_v1(
         // SAFETY: caller retains readable input throughout this call.
         let request = serde_json::from_str::<PrepareRequest>(unsafe { text(request_json) }?)
             .map_err(|error| error.to_string())?;
-        RecordingSession::prepare(request.recovery_root, request.options, request.display)
+        let session =
+            RecordingSession::prepare(request.recovery_root, request.options, request.display)?;
+        let snapshot = session.snapshot();
+        Ok::<_, String>((session, snapshot))
     }))
     .unwrap_or_else(|_| Err("internal panic".into()));
     let (handle, value) = match result {
-        Ok(session) => {
-            let snapshot = session.snapshot();
-            (
-                Box::into_raw(Box::new(session)),
-                json!({"ok":true,"result":{"snapshot":snapshot}}),
-            )
-        }
+        Ok((session, snapshot)) => (
+            Box::into_raw(Box::new(session)),
+            json!({"ok":true,"result":{"snapshot":snapshot}}),
+        ),
         Err(error) => (ptr::null_mut(), json!({"ok":false,"error":error})),
     };
     // SAFETY: caller supplies aligned writable pointer storage.
@@ -236,12 +236,14 @@ pub unsafe extern "C" fn captures_recording_request_v1(
 /// A non-null handle came from prepare, has not been freed, and is not in use.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn captures_recording_free_v1(handle: *mut RecordingSession) {
-    if !handle.is_null() {
-        // SAFETY: caller returns unique ownership after all calls complete.
-        unsafe {
-            drop(Box::from_raw(handle));
+    crate::ffi_catch((), || {
+        if !handle.is_null() {
+            // SAFETY: caller returns unique ownership after all calls complete.
+            unsafe {
+                drop(Box::from_raw(handle));
+            }
         }
-    }
+    })
 }
 
 #[cfg(test)]

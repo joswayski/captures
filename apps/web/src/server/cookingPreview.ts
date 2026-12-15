@@ -9,6 +9,8 @@ import { isPublicPreview } from "../../../../shared/preview-runtime.ts";
 const REPO_API = "https://api.github.com/repos/joswayski/captures";
 const PREVIEW_TAG = /^v(\d{4})\.(\d{2})\.(\d{2})\.([1-9]\d?)$/u;
 const GITHUB_TIMEOUT_MS = 5_000;
+/** Cap how long cold homepage SSR waits on GitHub before returning [] while warming the cache. */
+const COLD_SSR_WAIT_MS = 1_000;
 /** How long to serve the fallback before retrying GitHub after a failed lookup. */
 const FAILURE_RETRY_MS = 60_000;
 /** Minimum backoff when GitHub rate-limits the server without an explicit reset header. */
@@ -94,11 +96,13 @@ function comparePreviewVersions(left: number[], right: number[]) {
 }
 
 async function githubJson<T>(path: string): Promise<T> {
+  const token = process.env.GITHUB_TOKEN?.trim();
   const response = await fetch(`${REPO_API}${path}`, {
     headers: {
       Accept: "application/vnd.github+json",
       "User-Agent": "captures-web",
       "X-GitHub-Api-Version": "2022-11-28",
+      ...(token ? { Authorization: `Bearer ${token}` } : {}),
     },
     // Homepage SSR awaits these lookups; a hung GitHub connection must not
     // stall page responses indefinitely.
@@ -219,5 +223,13 @@ export async function resolveCookingPreviewShas(
     return [...cached.value];
   }
 
-  return inflight;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<string[]>((resolve) => {
+    timer = setTimeout(() => resolve([]), COLD_SSR_WAIT_MS);
+  });
+  try {
+    return await Promise.race([inflight, timeout]);
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
 }

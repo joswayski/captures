@@ -2204,7 +2204,9 @@ fn shortcut_row(prefs: &Rc<Prefs>, title: &'static str, path: String) -> gtk::Bo
             saved.clone(),
         );
         move || {
-            recording.set(false);
+            if recording.replace(false) {
+                crate::live::suspend_shortcuts(false);
+            }
             recorder.remove_css_class("shortcut-recording");
             pressed(&recorder, false);
             error.set_visible(false);
@@ -2214,7 +2216,9 @@ fn shortcut_row(prefs: &Rc<Prefs>, title: &'static str, path: String) -> gtk::Bo
     {
         let (recording, error, show) = (recording.clone(), error.clone(), show.clone());
         recorder.connect_clicked(move |recorder| {
-            recording.set(true);
+            if !recording.replace(true) {
+                crate::live::suspend_shortcuts(true);
+            }
             recorder.add_css_class("shortcut-recording");
             pressed(recorder, true);
             error.set_visible(false);
@@ -2284,6 +2288,14 @@ fn shortcut_row(prefs: &Rc<Prefs>, title: &'static str, path: String) -> gtk::Bo
         });
     }
     recorder.add_controller(focus);
+    {
+        let recording = recording.clone();
+        recorder.connect_unrealize(move |_| {
+            if recording.replace(false) {
+                crate::live::suspend_shortcuts(false);
+            }
+        });
+    }
     row
 }
 

@@ -38,25 +38,27 @@ pub unsafe extern "C" fn captures_recording_crop_after_drag_v1(
     lock_aspect: bool,
     output: *mut CropRect,
 ) -> bool {
-    if output.is_null() {
-        return false;
-    }
-    let Ok(handle) = CropDragHandle::try_from(handle) else {
-        return false;
-    };
-    let Some(crop) = initial.after_drag(
-        source.width,
-        source.height,
-        handle,
-        delta_x,
-        delta_y,
-        lock_aspect,
-    ) else {
-        return false;
-    };
-    // SAFETY: caller supplies writable output; all values are copied.
-    unsafe { output.write(crop) };
-    true
+    crate::ffi_catch(false, || {
+        if output.is_null() {
+            return false;
+        }
+        let Ok(handle) = CropDragHandle::try_from(handle) else {
+            return false;
+        };
+        let Some(crop) = initial.after_drag(
+            source.width,
+            source.height,
+            handle,
+            delta_x,
+            delta_y,
+            lock_aspect,
+        ) else {
+            return false;
+        };
+        // SAFETY: caller supplies writable output; all values are copied.
+        unsafe { output.write(crop) };
+        true
+    })
 }
 
 /// Resize one crop dimension while preserving its current aspect ratio.
@@ -75,16 +77,18 @@ pub unsafe extern "C" fn captures_recording_crop_resize_locked_v1(
     value: u32,
     output: *mut CropRect,
 ) -> bool {
-    if output.is_null() || !valid_crop(crop, source) {
-        return false;
-    }
-    let Ok(axis) = CropResizeAxis::try_from(axis) else {
-        return false;
-    };
-    let resized = crop.resize_aspect_locked(source.width, source.height, axis, value);
-    // SAFETY: caller supplies writable output; all values are copied.
-    unsafe { output.write(resized) };
-    true
+    crate::ffi_catch(false, || {
+        if output.is_null() || !valid_crop(crop, source) {
+            return false;
+        }
+        let Ok(axis) = CropResizeAxis::try_from(axis) else {
+            return false;
+        };
+        let resized = crop.resize_aspect_locked(source.width, source.height, axis, value);
+        // SAFETY: caller supplies writable output; all values are copied.
+        unsafe { output.write(resized) };
+        true
+    })
 }
 
 /// Apply an existing recording max-resolution preset to pixel dimensions.
@@ -102,19 +106,21 @@ pub unsafe extern "C" fn captures_recording_max_resolution_constrain_v1(
     input: RecordingDimensions,
     output: *mut RecordingDimensions,
 ) -> bool {
-    if output.is_null() || input.width == 0 || input.height == 0 {
-        return false;
-    }
-    let preset = match preset {
-        0 => MaxResolution::Original,
-        1 => MaxResolution::P1080,
-        2 => MaxResolution::P720,
-        _ => return false,
-    };
-    let (width, height) = preset.constrain(input.width, input.height);
-    // SAFETY: caller supplies writable output; all values are copied.
-    unsafe { output.write(RecordingDimensions { width, height }) };
-    true
+    crate::ffi_catch(false, || {
+        if output.is_null() || input.width == 0 || input.height == 0 {
+            return false;
+        }
+        let preset = match preset {
+            0 => MaxResolution::Original,
+            1 => MaxResolution::P1080,
+            2 => MaxResolution::P720,
+            _ => return false,
+        };
+        let (width, height) = preset.constrain(input.width, input.height);
+        // SAFETY: caller supplies writable output; all values are copied.
+        unsafe { output.write(RecordingDimensions { width, height }) };
+        true
+    })
 }
 
 #[cfg(test)]

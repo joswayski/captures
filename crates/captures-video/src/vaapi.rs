@@ -17,7 +17,23 @@ use std::{
     time::{Duration, Instant},
 };
 
-use crate::{H264Mp4Error, H264Mp4Info, MAX_FRAME_RATE, rgb_to_i420};
+use crate::{H264Mp4Error, H264Mp4Info, MAX_FRAME_RATE, rgb_to_i420, rgb_to_nv12};
+
+/// Raw pixel layout written to FFmpeg's stdin pipe.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum InputPixelFormat {
+    I420,
+    Nv12,
+}
+
+impl InputPixelFormat {
+    fn ffmpeg_name(self) -> &'static str {
+        match self {
+            Self::I420 => "yuv420p",
+            Self::Nv12 => "nv12",
+        }
+    }
+}
 
 const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -52,7 +68,8 @@ pub struct FfmpegH264Writer {
     output_path: PathBuf,
     width: usize,
     frame_rate: u16,
-    /// Bytes in one contiguous I420 frame.
+    pixel_format: InputPixelFormat,
+    /// Bytes in one contiguous YUV 4:2:0 frame (I420 or NV12).
     frame_len: usize,
     frames: u64,
     completed: bool,
@@ -73,7 +90,8 @@ impl FfmpegH264Writer {
             Path::new("ffmpeg"),
             &vaapi_env(),
             &vaapi_device_args(&device),
-            &vaapi_encoder_args(bitrate_bps, frame_rate),
+            &vaapi_encoder_args(bitrate_bps, frame_rate, false),
+            InputPixelFormat::Nv12,
             output_path,
             width,
             height,
@@ -100,6 +118,7 @@ impl FfmpegH264Writer {
             &[],
             &[],
             &nvenc_encoder_args(bitrate_bps, frame_rate),
+            InputPixelFormat::I420,
             output_path,
             width,
             height,
@@ -138,6 +157,7 @@ impl FfmpegH264Writer {
         env: &[(&str, &str)],
         device_args: &[String],
         encoder_args: &[String],
+        pixel_format: InputPixelFormat,
         output_path: &Path,
         width: u32,
         height: u32,
@@ -156,7 +176,7 @@ impl FfmpegH264Writer {
             .envs(env.iter().copied())
             .args(["-hide_banner", "-nostdin", "-loglevel", "error"])
             .args(device_args)
-            .args(["-f", "rawvideo", "-pix_fmt", "yuv420p"])
+            .args(["-f", "rawvideo", "-pix_fmt", pixel_format.ffmpeg_name()])
             .args(["-color_range", "tv", "-colorspace", "smpte170m"])
             .arg("-video_size")
             .arg(format!("{width}x{height}"))
@@ -223,6 +243,7 @@ impl FfmpegH264Writer {
             output_path: output_path.to_path_buf(),
             width: width as usize,
             frame_rate,
+            pixel_format,
             frame_len: pixels + pixels / 2,
             frames: 0,
             completed: false,
@@ -243,8 +264,15 @@ impl FfmpegH264Writer {
             .try_recv()
             .unwrap_or_else(|_| vec![0; self.frame_len]);
         let (y, chroma) = frame.split_at_mut(pixels);
-        let (u, v) = chroma.split_at_mut(pixels / 4);
-        rgb_to_i420(rgb, self.width, y, u, v);
+        match self.pixel_format {
+            InputPixelFormat::I420 => {
+                let (u, v) = chroma.split_at_mut(pixels / 4);
+                rgb_to_i420(rgb, self.width, y, u, v);
+            }
+            InputPixelFormat::Nv12 => {
+                rgb_to_nv12(rgb, self.width, y, chroma);
+            }
+        }
         self.send(PipeWrite::Frame(frame, slot + 1 - self.frames))?;
         self.frames = slot + 1;
         Ok(true)
@@ -367,11 +395,16 @@ fn vaapi_device_args(device: &Path) -> Vec<String> {
     vec!["-vaapi_device".into(), device.display().to_string()]
 }
 
-fn vaapi_encoder_args(bitrate_bps: u32, frame_rate: u16) -> Vec<String> {
+fn vaapi_encoder_args(bitrate_bps: u32, frame_rate: u16, convert_to_nv12: bool) -> Vec<String> {
     let bitrate = bitrate_bps.max(250_000).to_string();
+    let filter = if convert_to_nv12 {
+        "format=nv12,hwupload"
+    } else {
+        "hwupload"
+    };
     vec![
         "-vf".into(),
-        "format=nv12,hwupload".into(),
+        filter.into(),
         "-c:v".into(),
         "h264_vaapi".into(),
         "-b:v".into(),
@@ -463,7 +496,7 @@ fn vaapi_device(width: u32, height: u32, frame_rate: u16) -> Option<PathBuf> {
         encodes_test_clip(
             &vaapi_env(),
             &vaapi_device_args(node),
-            &vaapi_encoder_args(1_000_000, frame_rate),
+            &vaapi_encoder_args(1_000_000, frame_rate, true),
             key,
         )
     });
@@ -548,6 +581,7 @@ mod tests {
             &[],
             &[],
             &encoder,
+            super::InputPixelFormat::I420,
             &path,
             64,
             48,

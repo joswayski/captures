@@ -1,7 +1,7 @@
 //! Opaque native worker bridge. Only commands/events cross the ABI, never the
 //! bearer, OTP challenge, vault contents, or temporary snapshot path.
 use std::{
-    ffi::{CStr, CString, c_char},
+    ffi::{CStr, c_char},
     panic::{AssertUnwindSafe, catch_unwind},
     path::PathBuf,
     sync::Arc,
@@ -192,9 +192,7 @@ pub unsafe extern "C" fn captures_sharing_request_v1(
         }
     }))
     .unwrap_or_else(|_| json!({"ok":false, "error":"Sharing bridge failed."}));
-    CString::new(value.to_string())
-        .expect("JSON contains no NUL")
-        .into_raw()
+    crate::region::response(value)
 }
 
 /// Cancel/join the retained worker before releasing the native profile lock.
@@ -206,10 +204,12 @@ pub unsafe extern "C" fn captures_sharing_request_v1(
 /// No requests may overlap this call or use the handle afterwards.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn captures_sharing_free_v1(handle: *mut CapturesSharing) {
-    if !handle.is_null() {
-        // SAFETY: Caller transfers exclusive ownership exactly once.
-        drop(unsafe { Box::from_raw(handle) });
-    }
+    crate::ffi_catch((), || {
+        if !handle.is_null() {
+            // SAFETY: Caller transfers exclusive ownership exactly once.
+            drop(unsafe { Box::from_raw(handle) });
+        }
+    })
 }
 
 #[cfg(test)]
@@ -219,6 +219,7 @@ mod tests {
         AccountClient, Vault, VaultError,
         sharing::{AssetInfo, Patch, ShareInfo},
     };
+    use std::ffi::CString;
     use std::{sync::mpsc, time::Duration};
 
     struct SignedOut;

@@ -63,30 +63,6 @@ export const DEFAULT_CUSTOM_THEME: CustomThemeColors = {
   accent: "#32d3ff",
   signal: "#ff4fc3",
 };
-export const COLOR_THEME_STORAGE_KEY = "captures-color-theme";
-export const CUSTOM_THEME_STORAGE_KEY = "captures-custom-theme";
-
-const CUSTOM_THEME_PROPERTIES = [
-  "--theme-accent",
-  "--theme-accent-hover",
-  "--theme-accent-strong",
-  "--theme-accent-ink",
-  "--theme-accent-readable",
-  "--theme-accent-rgb",
-  "--theme-accent-text",
-  "--theme-accent-text-strong",
-  "--theme-accent-surface",
-  "--theme-accent-surface-strong",
-  "--theme-signal",
-  "--theme-signal-hover",
-  "--theme-signal-strong",
-  "--theme-signal-deep",
-  "--theme-signal-ink",
-  "--theme-signal-rgb",
-  "--theme-signal-text",
-  "--theme-signal-text-strong",
-  "--theme-signal-surface",
-] as const;
 
 const DARK_INK = "#17181b";
 const LIGHT_INK = "#ffffff";
@@ -116,25 +92,6 @@ export function normalizeCustomThemeColors(value: unknown): CustomThemeColors {
     accent: normalizeHexColor(candidate.accent) ?? DEFAULT_CUSTOM_THEME.accent,
     signal: normalizeHexColor(candidate.signal) ?? DEFAULT_CUSTOM_THEME.signal,
   };
-}
-
-export function readStoredColorTheme(): ColorTheme {
-  try {
-    const stored = window.localStorage.getItem(COLOR_THEME_STORAGE_KEY);
-    if (stored === "saffron") return "violet";
-    return isColorTheme(stored) ? stored : DEFAULT_COLOR_THEME;
-  } catch {
-    return DEFAULT_COLOR_THEME;
-  }
-}
-
-export function readStoredCustomTheme(): CustomThemeColors {
-  try {
-    const stored = window.localStorage.getItem(CUSTOM_THEME_STORAGE_KEY);
-    return normalizeCustomThemeColors(stored ? JSON.parse(stored) : null);
-  } catch {
-    return { ...DEFAULT_CUSTOM_THEME };
-  }
 }
 
 export function buildCustomThemeVariables(colors: CustomThemeColors): Record<string, string> {
@@ -173,31 +130,6 @@ export function buildCustomThemeVariables(colors: CustomThemeColors): Record<str
     "--theme-signal-text-strong": mix(custom.signal, LIGHT_INK, 0.64),
     "--theme-signal-surface": mix(DARK_SURFACE, custom.signal, 0.14),
   };
-}
-
-export function applyColorTheme(
-  theme: ColorTheme,
-  customTheme: CustomThemeColors = readStoredCustomTheme(),
-): void {
-  const root = document.documentElement;
-  const custom = normalizeCustomThemeColors(customTheme);
-  root.dataset.captureTheme = theme;
-
-  for (const property of CUSTOM_THEME_PROPERTIES) {
-    root.style.removeProperty(property);
-  }
-  if (theme === "custom") {
-    for (const [property, value] of Object.entries(buildCustomThemeVariables(custom))) {
-      root.style.setProperty(property, value);
-    }
-  }
-
-  try {
-    window.localStorage.setItem(COLOR_THEME_STORAGE_KEY, theme);
-    window.localStorage.setItem(CUSTOM_THEME_STORAGE_KEY, JSON.stringify(custom));
-  } catch {
-    // Persisted app settings remain the source of truth when storage is unavailable.
-  }
 }
 
 function interactiveShade(color: string, ink: string): string {

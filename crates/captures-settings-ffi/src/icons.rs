@@ -12,15 +12,17 @@ use crate::region::{err_response, ok_response, text};
 /// `name` is null or a readable NUL-terminated UTF-8 string during the call.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn captures_icon_polylines_v1(name: *const c_char) -> *mut c_char {
-    // SAFETY: The caller guarantees a readable C string or null.
-    let name = match unsafe { text(name) } {
-        Ok(name) => name,
-        Err(error) => return err_response(&error),
-    };
-    match captures_app::icons::polylines_cached(name) {
-        Some(lines) => ok_response(&lines.as_ref()),
-        None => err_response(&format!("unknown icon {name}")),
-    }
+    crate::ffi_catch(std::ptr::null_mut(), || {
+        // SAFETY: The caller guarantees a readable C string or null.
+        let name = match unsafe { text(name) } {
+            Ok(name) => name,
+            Err(error) => return err_response(&error),
+        };
+        match captures_app::icons::polylines_cached(name) {
+            Some(lines) => ok_response(&lines.as_ref()),
+            None => err_response(&format!("unknown icon {name}")),
+        }
+    })
 }
 
 #[cfg(test)]

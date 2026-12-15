@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { isWithinCookingWindow } from "../cookingPreview";
-import type { PreviewDownloadId } from "../detectPreviewDownload";
+import { detectPreviewDownloadId, type PreviewDownloadId } from "../detectPreviewDownload";
 import ProductGallery from "../ProductGallery";
 
 const REPO_URL = "https://github.com/joswayski/captures";
@@ -73,7 +73,27 @@ export default function Home({
   previewDownloadId,
   cookingShas,
 }: HomeProps) {
-  const detectedDownload = previewDownloadById(previewDownloadId);
+  const [resolvedDownloadId, setResolvedDownloadId] = useState<PreviewDownloadId | null>(
+    previewDownloadId,
+  );
+
+  useEffect(() => {
+    // SSR cannot observe navigator.maxTouchPoints, so iPadOS Safari initially
+    // matches desktop macOS; refine after hydration.
+    if (typeof navigator === "undefined") return;
+    const nav = navigator as Navigator & { userAgentData?: { platform?: string } };
+    const clientDetected = detectPreviewDownloadId({
+      userAgent: nav.userAgent ?? "",
+      platform: nav.platform ?? "",
+      userAgentDataPlatform: nav.userAgentData?.platform ?? "",
+      maxTouchPoints: nav.maxTouchPoints ?? 0,
+    });
+    if (clientDetected !== previewDownloadId) {
+      setResolvedDownloadId(clientDetected);
+    }
+  }, [previewDownloadId]);
+
+  const detectedDownload = previewDownloadById(resolvedDownloadId);
 
   return (
     <div className="@container flex min-h-dvh flex-col overflow-x-clip">
@@ -249,7 +269,15 @@ function LinuxDownloadPicker() {
   }, [open]);
 
   return (
-    <div ref={rootRef} className="relative">
+    <div
+      ref={rootRef}
+      className="relative"
+      onBlur={(event) => {
+        if (open && !rootRef.current?.contains(event.relatedTarget as Node | null)) {
+          setOpen(false);
+        }
+      }}
+    >
       <button
         ref={buttonRef}
         type="button"

@@ -18,10 +18,16 @@ pub struct RegionPixels {
     pub(super) bytes_per_row: usize,
 }
 
-pub(super) fn response(value: Value) -> *mut c_char {
-    CString::new(value.to_string())
-        .expect("JSON contains no NUL bytes")
+const SERIALIZATION_ERROR_JSON: &str = r#"{"ok":false,"error":"internal serialization error"}"#;
+
+fn json_cstring(bytes: Vec<u8>) -> *mut c_char {
+    CString::new(bytes)
+        .unwrap_or_else(|_| CString::new(SERIALIZATION_ERROR_JSON).expect("static ASCII JSON"))
         .into_raw()
+}
+
+pub(super) fn response(value: Value) -> *mut c_char {
+    json_cstring(value.to_string().into_bytes())
 }
 
 pub(super) fn ok_response<T: serde::Serialize>(result: &T) -> *mut c_char {
@@ -30,11 +36,12 @@ pub(super) fn ok_response<T: serde::Serialize>(result: &T) -> *mut c_char {
         ok: bool,
         result: &'a T,
     }
-    let bytes = serde_json::to_vec(&Envelope { ok: true, result })
-        .expect("typed FFI response serialization should not fail");
-    CString::new(bytes)
-        .expect("JSON contains no NUL bytes")
-        .into_raw()
+    match serde_json::to_vec(&Envelope { ok: true, result }) {
+        Ok(bytes) => json_cstring(bytes),
+        Err(_) => CString::new(SERIALIZATION_ERROR_JSON)
+            .expect("static ASCII JSON")
+            .into_raw(),
+    }
 }
 
 pub(super) fn err_response(error: &str) -> *mut c_char {
@@ -43,11 +50,12 @@ pub(super) fn err_response(error: &str) -> *mut c_char {
         ok: bool,
         error: &'a str,
     }
-    let bytes = serde_json::to_vec(&Envelope { ok: false, error })
-        .expect("typed FFI error serialization should not fail");
-    CString::new(bytes)
-        .expect("JSON contains no NUL bytes")
-        .into_raw()
+    match serde_json::to_vec(&Envelope { ok: false, error }) {
+        Ok(bytes) => json_cstring(bytes),
+        Err(_) => CString::new(SERIALIZATION_ERROR_JSON)
+            .expect("static ASCII JSON")
+            .into_raw(),
+    }
 }
 
 // Callers establish C-string validity before entering this helper.
@@ -117,25 +125,27 @@ pub unsafe extern "C" fn captures_region_pixels_v1(
     session: *const RegionSession,
     output: *mut RegionPixels,
 ) -> bool {
-    if session.is_null() || output.is_null() {
-        return false;
-    }
-    // SAFETY: caller retains the immutable handle for the duration of this read.
-    let Some(image) = (unsafe { &*session }).frozen_preview() else {
-        return false;
-    };
-    let pixels = RegionPixels {
-        data: image.as_ptr(),
-        length: image.len(),
-        width: image.width(),
-        height: image.height(),
-        bytes_per_row: image.width() as usize * 4,
-    };
-    // SAFETY: caller supplies aligned, writable output storage.
-    unsafe {
-        output.write(pixels);
-    }
-    true
+    crate::ffi_catch(false, || {
+        if session.is_null() || output.is_null() {
+            return false;
+        }
+        // SAFETY: caller retains the immutable handle for the duration of this read.
+        let Some(image) = (unsafe { &*session }).frozen_preview() else {
+            return false;
+        };
+        let pixels = RegionPixels {
+            data: image.as_ptr(),
+            length: image.len(),
+            width: image.width(),
+            height: image.height(),
+            bytes_per_row: image.width() as usize * 4,
+        };
+        // SAFETY: caller supplies aligned, writable output storage.
+        unsafe {
+            output.write(pixels);
+        }
+        true
+    })
 }
 
 /// Capture/crop/save off the UI thread, after hiding selection/countdown windows.
@@ -179,12 +189,14 @@ pub unsafe extern "C" fn captures_region_capture_v1(
 /// borrows and capture calls must finish before freeing; never race this call.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn captures_region_free_v1(session: *mut RegionSession) {
-    if !session.is_null() {
-        // SAFETY: the caller transfers back this unique Box after all borrows end.
-        unsafe {
-            drop(Box::from_raw(session));
+    crate::ffi_catch((), || {
+        if !session.is_null() {
+            // SAFETY: the caller transfers back this unique Box after all borrows end.
+            unsafe {
+                drop(Box::from_raw(session));
+            }
         }
-    }
+    })
 }
 
 #[cfg(test)]

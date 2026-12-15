@@ -157,7 +157,15 @@ test("theme action colors preserve readable text contrast", async () => {
       contrast(value("theme-accent-readable"), value("theme-web-canvas")) >= 4.5,
       `${id} readable accent contrast`,
     );
+    assert.ok(
+      contrast(value("theme-accent-text"), "#141417") >= 4.5,
+      `${id} dark-surface accent-text contrast`,
+    );
     assert.ok(contrast(value("theme-signal"), signalInk) >= 4.5, `${id} signal contrast`);
+    assert.ok(
+      contrast(value("theme-signal-text"), "#141417") >= 4.5,
+      `${id} dark-surface signal-text contrast`,
+    );
   }
 });
 

@@ -256,23 +256,23 @@ startup acknowledgement before payload cleanup. It never installs Captures or
 modifies an existing profile; elevated installed-upgrade acceptance is separate.
 The Windows CI Rust job runs this check automatically.
 
-## Native frontend migration
+## Native desktop hosts
 
-The browser-free macOS workbench is separate from the shipping Tauri app. On a
-Mac with the macOS 26 SDK (Xcode 26+), run `bash apps/native/macos/build.sh`; this generates shared token resources,
-builds the Rust settings static library, runs Swift tests and builds the AppKit
-executable without installing it. Native Preferences uses a separate Captures Native
-development settings file; pass `--settings-file PATH` for disposable tests.
-`--exercise` isolates its settings from normal development data. See
-[`apps/native/README.md`](apps/native/README.md) for representative scenes,
-cold/warm effects, resource collection and known gaps. The
-[`docs/native-rewrite.md`](docs/native-rewrite.md) checklist defines the staged
-cutover and Windows/Linux prototype gates. Do not remove the existing frontend
-or change release packaging before those gates pass.
+Captures ships native desktop hosts for macOS (`apps/native/macos`, AppKit),
+Windows (`apps/native/windows`, Win32/Direct2D), and Linux (`apps/native/gtk`,
+GTK 4). On a Mac with the macOS 26 SDK (Xcode 26+), run
+`bash apps/native/macos/build.sh`; this generates shared token resources, builds
+the Rust FFI static library, runs Swift tests, and builds the AppKit executable
+without installing it. Pass `--settings-file PATH` for disposable tests, and
+`--exercise` to isolate settings from normal development data. See
+[`docs/native-rewrite.md`](docs/native-rewrite.md) for the current host
+architecture and remaining parity items, and
+[`apps/native/README.md`](apps/native/README.md) for scene/smoke tooling.
 
-The [Windows/Linux wgpu candidate](apps/native/wgpu/README.md) is an isolated
-Rust 1.95 workspace; the shipping app remains on Rust 1.94. From the root, generate
-its resources with `node apps/native/prepare.mjs --output apps/native/wgpu/resources`,
+The maintenance-only [wgpu workbench](apps/native/wgpu/README.md) is an isolated
+Rust 1.95 workspace (like `apps/native/windows` and `apps/native/gtk`), while
+the root crate workspace currently pins Rust 1.94. From the root, generate
+resources with `node apps/native/prepare.mjs --output apps/native/wgpu/resources`,
 then run `cargo +1.95.0 build --manifest-path apps/native/wgpu/Cargo.toml --locked --release`.
 Its README covers native build prerequisites, viewport smoke tests, hardware
 handoff and resource collection. Root `cargo test --workspace` does not include

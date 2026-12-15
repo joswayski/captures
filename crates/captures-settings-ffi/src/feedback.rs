@@ -1,5 +1,5 @@
 use std::{
-    ffi::{CStr, CString, c_char},
+    ffi::{CStr, c_char},
     panic::{AssertUnwindSafe, catch_unwind},
 };
 
@@ -60,14 +60,13 @@ pub unsafe extern "C" fn captures_feedback_request_v1(request_json: *const c_cha
         }
     }))
     .unwrap_or_else(|_| json!({"ok":false, "error":"internal panic"}));
-    CString::new(value.to_string())
-        .expect("JSON contains no NUL bytes")
-        .into_raw()
+    crate::region::response(value)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::ffi::CString;
 
     #[test]
     fn context_and_invalid_requests_never_send_feedback() {

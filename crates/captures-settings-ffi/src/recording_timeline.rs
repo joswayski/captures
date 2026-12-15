@@ -13,15 +13,17 @@ pub unsafe extern "C" fn captures_recording_timeline_ratio_v1(
     duration_ms: f64,
     output: *mut f64,
 ) -> bool {
-    if output.is_null() {
-        return false;
-    }
-    let Some(ratio) = timeline_ratio(time_ms, duration_ms) else {
-        return false;
-    };
-    // SAFETY: caller supplies writable output; all inputs and results are copied.
-    unsafe { output.write(ratio) };
-    true
+    crate::ffi_catch(false, || {
+        if output.is_null() {
+            return false;
+        }
+        let Some(ratio) = timeline_ratio(time_ms, duration_ms) else {
+            return false;
+        };
+        // SAFETY: caller supplies writable output; all inputs and results are copied.
+        unsafe { output.write(ratio) };
+        true
+    })
 }
 
 /// # Safety
@@ -34,16 +36,19 @@ pub unsafe extern "C" fn captures_recording_timeline_time_at_x_v1(
     duration_ms: f64,
     output: *mut f64,
 ) -> bool {
-    if output.is_null() {
-        return false;
-    }
-    let Some(time_ms) = timeline_time_at_client_x(client_x, track_left, track_width, duration_ms)
-    else {
-        return false;
-    };
-    // SAFETY: caller supplies writable output; all inputs and results are copied.
-    unsafe { output.write(time_ms) };
-    true
+    crate::ffi_catch(false, || {
+        if output.is_null() {
+            return false;
+        }
+        let Some(time_ms) =
+            timeline_time_at_client_x(client_x, track_left, track_width, duration_ms)
+        else {
+            return false;
+        };
+        // SAFETY: caller supplies writable output; all inputs and results are copied.
+        unsafe { output.write(time_ms) };
+        true
+    })
 }
 
 /// Start one trim-handle gesture. Edge 0 is start and edge 1 is end.
@@ -59,20 +64,22 @@ pub unsafe extern "C" fn captures_recording_timeline_trim_begin_v1(
     duration_ms: f64,
     output: *mut TimelineTrimDrag,
 ) -> bool {
-    if output.is_null() {
-        return false;
-    }
-    let Ok(edge) = TimelineTrimEdge::try_from(edge) else {
-        return false;
-    };
-    let Some(drag) =
-        TimelineTrimDrag::begin(edge, pointer_x, trim_start_ms, trim_end_ms, duration_ms)
-    else {
-        return false;
-    };
-    // SAFETY: caller supplies writable output; drag has no borrowed state.
-    unsafe { output.write(drag) };
-    true
+    crate::ffi_catch(false, || {
+        if output.is_null() {
+            return false;
+        }
+        let Ok(edge) = TimelineTrimEdge::try_from(edge) else {
+            return false;
+        };
+        let Some(drag) =
+            TimelineTrimDrag::begin(edge, pointer_x, trim_start_ms, trim_end_ms, duration_ms)
+        else {
+            return false;
+        };
+        // SAFETY: caller supplies writable output; drag has no borrowed state.
+        unsafe { output.write(drag) };
+        true
+    })
 }
 
 /// Apply one pointer sample and return the next drag state plus staged time.
@@ -87,15 +94,17 @@ pub unsafe extern "C" fn captures_recording_timeline_trim_update_v1(
     track_width: f64,
     output: *mut TimelineTrimUpdate,
 ) -> bool {
-    if output.is_null() {
-        return false;
-    }
-    let Some(update) = drag.update(client_x, track_left, track_width) else {
-        return false;
-    };
-    // SAFETY: caller supplies writable output; update has no borrowed state.
-    unsafe { output.write(update) };
-    true
+    crate::ffi_catch(false, || {
+        if output.is_null() {
+            return false;
+        }
+        let Some(update) = drag.update(client_x, track_left, track_width) else {
+            return false;
+        };
+        // SAFETY: caller supplies writable output; update has no borrowed state.
+        unsafe { output.write(update) };
+        true
+    })
 }
 
 /// Apply one trim-handle pointer sample within a zoomed viewport span.
@@ -111,15 +120,17 @@ pub unsafe extern "C" fn captures_recording_timeline_trim_update_in_span_v1(
     span_ms: f64,
     output: *mut TimelineTrimUpdate,
 ) -> bool {
-    if output.is_null() {
-        return false;
-    }
-    let Some(update) = drag.update_in_span(client_x, track_left, track_width, span_ms) else {
-        return false;
-    };
-    // SAFETY: caller supplies writable output; update has no borrowed state.
-    unsafe { output.write(update) };
-    true
+    crate::ffi_catch(false, || {
+        if output.is_null() {
+            return false;
+        }
+        let Some(update) = drag.update_in_span(client_x, track_left, track_width, span_ms) else {
+            return false;
+        };
+        // SAFETY: caller supplies writable output; update has no borrowed state.
+        unsafe { output.write(update) };
+        true
+    })
 }
 
 /// Zoom a timeline viewport around normalized `anchor_ratio` (`0..=1`).
@@ -133,12 +144,14 @@ pub unsafe extern "C" fn captures_recording_timeline_viewport_zoom_at_v1(
     anchor_ratio: f64,
     output: *mut TimelineViewport,
 ) -> bool {
-    if output.is_null() || !factor.is_finite() || factor <= 0. {
-        return false;
-    }
-    // SAFETY: caller supplies writable output; viewport is plain data.
-    unsafe { output.write(viewport.zoom_at(factor, anchor_ratio)) };
-    true
+    crate::ffi_catch(false, || {
+        if output.is_null() || !factor.is_finite() || factor <= 0. {
+            return false;
+        }
+        // SAFETY: caller supplies writable output; viewport is plain data.
+        unsafe { output.write(viewport.zoom_at(factor, anchor_ratio)) };
+        true
+    })
 }
 
 /// Zoom a timeline viewport keeping `time_ms` fixed when visible, or centering on it.
@@ -152,12 +165,14 @@ pub unsafe extern "C" fn captures_recording_timeline_viewport_zoom_around_time_v
     time_ms: f64,
     output: *mut TimelineViewport,
 ) -> bool {
-    if output.is_null() || !factor.is_finite() || factor <= 0. {
-        return false;
-    }
-    // SAFETY: caller supplies writable output; viewport is plain data.
-    unsafe { output.write(viewport.zoom_around_time(factor, time_ms)) };
-    true
+    crate::ffi_catch(false, || {
+        if output.is_null() || !factor.is_finite() || factor <= 0. {
+            return false;
+        }
+        // SAFETY: caller supplies writable output; viewport is plain data.
+        unsafe { output.write(viewport.zoom_around_time(factor, time_ms)) };
+        true
+    })
 }
 
 /// Pan a timeline viewport by `delta_ms` milliseconds, clamped to the duration.
@@ -170,12 +185,14 @@ pub unsafe extern "C" fn captures_recording_timeline_viewport_pan_v1(
     delta_ms: f64,
     output: *mut TimelineViewport,
 ) -> bool {
-    if output.is_null() || !delta_ms.is_finite() {
-        return false;
-    }
-    // SAFETY: caller supplies writable output; viewport is plain data.
-    unsafe { output.write(viewport.pan_by_ms(delta_ms)) };
-    true
+    crate::ffi_catch(false, || {
+        if output.is_null() || !delta_ms.is_finite() {
+            return false;
+        }
+        // SAFETY: caller supplies writable output; viewport is plain data.
+        unsafe { output.write(viewport.pan_by_ms(delta_ms)) };
+        true
+    })
 }
 
 /// Reveal `time_ms` when it lies outside the zoomed viewport.
@@ -188,12 +205,14 @@ pub unsafe extern "C" fn captures_recording_timeline_viewport_ensure_visible_v1(
     time_ms: f64,
     output: *mut TimelineViewport,
 ) -> bool {
-    if output.is_null() || !time_ms.is_finite() {
-        return false;
-    }
-    // SAFETY: caller supplies writable output; viewport is plain data.
-    unsafe { output.write(viewport.ensure_visible(time_ms)) };
-    true
+    crate::ffi_catch(false, || {
+        if output.is_null() || !time_ms.is_finite() {
+            return false;
+        }
+        // SAFETY: caller supplies writable output; viewport is plain data.
+        unsafe { output.write(viewport.ensure_visible(time_ms)) };
+        true
+    })
 }
 
 /// Page the zoomed viewport smoothly during playback to keep `time_ms` in view.
@@ -206,12 +225,14 @@ pub unsafe extern "C" fn captures_recording_timeline_viewport_follow_playhead_v1
     time_ms: f64,
     output: *mut TimelineViewport,
 ) -> bool {
-    if output.is_null() || !time_ms.is_finite() {
-        return false;
-    }
-    // SAFETY: caller supplies writable output; viewport is plain data.
-    unsafe { output.write(viewport.follow_playhead(time_ms)) };
-    true
+    crate::ffi_catch(false, || {
+        if output.is_null() || !time_ms.is_finite() {
+            return false;
+        }
+        // SAFETY: caller supplies writable output; viewport is plain data.
+        unsafe { output.write(viewport.follow_playhead(time_ms)) };
+        true
+    })
 }
 
 /// Unclamped viewport ratio (`0` = left edge, `1` = right edge) for `time_ms`.
@@ -224,15 +245,17 @@ pub unsafe extern "C" fn captures_recording_timeline_viewport_ratio_v1(
     time_ms: f64,
     output: *mut f64,
 ) -> bool {
-    if output.is_null() {
-        return false;
-    }
-    let Some(ratio) = viewport.ratio_of(time_ms) else {
-        return false;
-    };
-    // SAFETY: caller supplies writable output.
-    unsafe { output.write(ratio) };
-    true
+    crate::ffi_catch(false, || {
+        if output.is_null() {
+            return false;
+        }
+        let Some(ratio) = viewport.ratio_of(time_ms) else {
+            return false;
+        };
+        // SAFETY: caller supplies writable output.
+        unsafe { output.write(ratio) };
+        true
+    })
 }
 
 /// Map `client_x` within `[track_left, track_left + track_width]` to a visible time.
@@ -247,21 +270,23 @@ pub unsafe extern "C" fn captures_recording_timeline_viewport_time_at_x_v1(
     track_width: f64,
     output: *mut f64,
 ) -> bool {
-    if output.is_null() {
-        return false;
-    }
-    let Some(time_ms) = viewport.time_at_x(client_x, track_left, track_width) else {
-        return false;
-    };
-    // SAFETY: caller supplies writable output.
-    unsafe { output.write(time_ms) };
-    true
+    crate::ffi_catch(false, || {
+        if output.is_null() {
+            return false;
+        }
+        let Some(time_ms) = viewport.time_at_x(client_x, track_left, track_width) else {
+            return false;
+        };
+        // SAFETY: caller supplies writable output.
+        unsafe { output.write(time_ms) };
+        true
+    })
 }
 
 /// One source-frame step in milliseconds (`source_fps == 0` means unknown -> 33 ms).
 #[unsafe(no_mangle)]
 pub extern "C" fn captures_recording_timeline_frame_step_ms_v1(source_fps: u16) -> u64 {
-    frame_step_ms((source_fps > 0).then_some(source_fps))
+    crate::ffi_catch(0, || frame_step_ms((source_fps > 0).then_some(source_fps)))
 }
 
 #[cfg(test)]

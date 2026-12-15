@@ -94,8 +94,14 @@ pub struct SelectorInputScope {
 }
 
 pub fn selector_input_scope() -> Option<SelectorInputScope> {
-    let dispatcher = DISPATCHER.lock().unwrap().clone()?;
-    let routes = dispatcher.routes.lock().unwrap();
+    let dispatcher = DISPATCHER
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone()?;
+    let routes = dispatcher
+        .routes
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     routes.input_scope()
 }
 
@@ -326,7 +332,10 @@ struct Dispatcher {
 impl Dispatcher {
     fn event(&self, event: GlobalHotKeyEvent) {
         let wake = {
-            let mut routes = self.routes.lock().unwrap();
+            let mut routes = self
+                .routes
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             let blocked = !routes.restore_only
                 && !crate::capture_flow::shortcuts_allowed(routes.selector_generation);
             routes.event(event.id, event.state, blocked)
@@ -419,7 +428,10 @@ fn dispatch(event: GlobalHotKeyEvent) {
     if event.id == HotKey::new(None, Code::Escape).id() && event.state == HotKeyState::Pressed {
         crate::capture_flow::escape();
     }
-    let dispatcher = DISPATCHER.lock().unwrap().clone();
+    let dispatcher = DISPATCHER
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
     if let Some(dispatcher) = dispatcher {
         dispatcher.event(event);
     }
@@ -589,7 +601,9 @@ fn suspend_routes(
     suspended: bool,
 ) -> Result<(), String> {
     let desired = {
-        let mut routes = routes.lock().unwrap();
+        let mut routes = routes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let settled = if suspended {
             registered.is_empty()
         } else {
@@ -607,7 +621,9 @@ fn suspend_routes(
     };
     // Never hold a callback's mutex while waiting on an OS hotkey worker.
     let result = sync_bindings(manager, registered, &desired, suspended);
-    let mut routes = routes.lock().unwrap();
+    let mut routes = routes
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     routes.restoring = false;
     match result {
         Ok(occupied) => {
@@ -641,7 +657,9 @@ fn recheck_routes(
     reprobe: bool,
 ) -> Result<bool, String> {
     let (desired, before, enabled) = {
-        let mut routes = routes.lock().unwrap();
+        let mut routes = routes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if routes.suspended || (routes.occupied.is_empty() && !reprobe) {
             return Ok(false);
         }
@@ -657,7 +675,9 @@ fn recheck_routes(
     } else {
         sync_bindings(manager, registered, &desired, false)
     };
-    let mut routes = routes.lock().unwrap();
+    let mut routes = routes
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     routes.enabled = enabled;
     let occupied = result?;
     let changed = occupied != before;
@@ -711,7 +731,9 @@ impl CaptureShortcuts {
             }),
             wake: Box::new(wake),
         });
-        let mut owner = DISPATCHER.lock().unwrap();
+        let mut owner = DISPATCHER
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if owner.is_some() {
             return Err("Capture shortcuts already have a live owner".into());
         }
@@ -816,7 +838,11 @@ impl CaptureShortcuts {
         };
         let next = bindings(settings)?;
         let (enabled, suspended) = {
-            let mut routes = self.dispatcher.routes.lock().unwrap();
+            let mut routes = self
+                .dispatcher
+                .routes
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             if routes.bindings == next {
                 return Ok(());
             }
@@ -829,7 +855,11 @@ impl CaptureShortcuts {
         self.takeover = crate::system_shortcuts::take_over_current_os(settings);
         let result = sync_bindings(manager.as_ref(), &mut self.registered, &next, suspended);
         sync_win_shift_s_takeover(&self.registered);
-        let mut routes = self.dispatcher.routes.lock().unwrap();
+        let mut routes = self
+            .dispatcher
+            .routes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         routes.enabled = enabled;
         let occupied = result?;
         routes.bindings = next;
@@ -843,7 +873,11 @@ impl CaptureShortcuts {
     /// The capture shortcuts another app holds, which never reach Captures.
     /// While Preferences suspends registration, the ones found before it.
     pub fn conflicts(&self) -> Vec<CaptureShortcut> {
-        let routes = self.dispatcher.routes.lock().unwrap();
+        let routes = self
+            .dispatcher
+            .routes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut conflicts: Vec<_> = routes
             .occupied
             .iter()
@@ -886,7 +920,11 @@ impl CaptureShortcuts {
             Backend::Portal(_) => {
                 // The portal has no temporary ungrab API. Its Preferences rows
                 // use the desktop chooser, not Captures' local chord recorder.
-                let mut routes = self.dispatcher.routes.lock().unwrap();
+                let mut routes = self
+                    .dispatcher
+                    .routes
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
                 if routes.suspended != suspended {
                     routes.clear();
                     routes.suspended = suspended;
@@ -903,7 +941,11 @@ impl CaptureShortcuts {
         sync_win_shift_s_takeover(&self.registered);
         result?;
         let pending = {
-            let routes = self.dispatcher.routes.lock().unwrap();
+            let routes = self
+                .dispatcher
+                .routes
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             !routes.suspended && !routes.pending.is_empty()
         };
         if pending {
@@ -929,7 +971,11 @@ impl CaptureShortcuts {
     /// Disable while editing shortcuts or while the host is preparing capture.
     /// An old release/wake cannot launch after suppression or reconfiguration.
     pub fn set_enabled(&self, enabled: bool) {
-        let mut routes = self.dispatcher.routes.lock().unwrap();
+        let mut routes = self
+            .dispatcher
+            .routes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         routes.enabled = enabled;
         if !enabled {
             routes.clear();
@@ -940,7 +986,11 @@ impl CaptureShortcuts {
     /// Capture chord as a restoration route. Other capture bindings remain
     /// suppressed exactly as they are for every other busy recording phase.
     pub fn set_restore_only(&self, restore_only: bool) {
-        let mut routes = self.dispatcher.routes.lock().unwrap();
+        let mut routes = self
+            .dispatcher
+            .routes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if routes.restore_only != restore_only {
             routes.clear();
             routes.restore_only = restore_only;
@@ -953,7 +1003,11 @@ impl CaptureShortcuts {
     /// keeps held and queued chords: a New Capture restore must survive it,
     /// and every chord is routed again when it is taken.
     pub fn set_capture_busy(&self, busy: bool) {
-        self.dispatcher.routes.lock().unwrap().capture_busy = busy;
+        self.dispatcher
+            .routes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .capture_busy = busy;
     }
 
     /// Route every shortcut to an already-open New Capture menu, which the
@@ -977,7 +1031,11 @@ impl CaptureShortcuts {
     }
 
     pub fn applied_selector_input_scope(&self) -> Option<SelectorInputScope> {
-        let routes = self.dispatcher.routes.lock().unwrap();
+        let routes = self
+            .dispatcher
+            .routes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         routes
             .selector_generation
             .map(|generation| SelectorInputScope {
@@ -988,7 +1046,11 @@ impl CaptureShortcuts {
 
     pub fn next_action(&self) -> Option<CaptureShortcut> {
         let (action, remaining) = {
-            let mut routes = self.dispatcher.routes.lock().unwrap();
+            let mut routes = self
+                .dispatcher
+                .routes
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             let pending = routes.pending.front().map(|(action, _)| *action);
             let busy = pending.is_some() && routes.routes_busy();
             let allowed = routes.enabled
@@ -1018,7 +1080,9 @@ impl CaptureShortcuts {
 impl Drop for CaptureShortcuts {
     fn drop(&mut self) {
         self.set_enabled(false);
-        *DISPATCHER.lock().unwrap() = None;
+        *DISPATCHER
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
         // Hand Win+Shift+S back to Snipping Tool once nothing routes it.
         sync_win_shift_s_takeover(&Bindings::new());
         // Explicitly unregister before manager teardown; X11 manager Drop only

@@ -80,19 +80,41 @@ export async function rewriteUpdaterManifestUrls(releaseId, latestPath, tag) {
   );
 }
 
+const TRANSFER_CONCURRENCY = 4;
+
+async function runBounded(items, concurrency, task) {
+  let cursor = 0;
+  const workers = Array.from({ length: Math.min(concurrency, items.length) }, async () => {
+    while (cursor < items.length) {
+      const index = cursor;
+      cursor += 1;
+      await task(items[index], index);
+    }
+  });
+  await Promise.all(workers);
+}
+
 export async function uploadReleaseAssets(releaseId, paths) {
   if (paths.length === 0) throw new Error("at least one release asset is required");
   const currentRelease = await release(releaseId);
   const uploadUrl = currentRelease.upload_url?.replace(/\{\?.*$/u, "");
   if (!uploadUrl) throw new Error(`release ${releaseId} is missing its upload URL`);
 
+  const existingByName = new Map();
+  for (const asset of await releaseAssets(releaseId)) {
+    const list = existingByName.get(asset.name) ?? [];
+    list.push(asset);
+    existingByName.set(asset.name, list);
+  }
+
   for (const path of paths) {
     const name = basename(path);
     const metadata = await stat(path);
     if (!metadata.isFile()) throw new Error(`release asset is not a file: ${path}`);
 
-    const existing = (await releaseAssets(releaseId)).filter((asset) => asset.name === name);
+    const existing = existingByName.get(name) ?? [];
     for (const asset of existing) await deleteAsset(asset.id);
+    existingByName.delete(name);
 
     const body = createReadStream(path);
     await githubRequest(`${uploadUrl}?name=${encodeURIComponent(name)}`, {
@@ -121,6 +143,8 @@ export async function downloadReleaseAssets(releaseId, directory) {
     if (!asset.name || basename(asset.name) !== asset.name || /[/\\]/u.test(asset.name)) {
       throw new Error(`release ${releaseId} has an unsafe asset name`);
     }
+  }
+  await runBounded(assets, TRANSFER_CONCURRENCY, async (asset) => {
     const response = await githubRequest(apiUrl(`releases/assets/${asset.id}`), {
       headers: { Accept: "application/octet-stream" },
     });
@@ -130,7 +154,7 @@ export async function downloadReleaseAssets(releaseId, directory) {
       createWriteStream(join(destination, asset.name)),
     );
     process.stdout.write(`Downloaded ${asset.name} from release ${releaseId}.\n`);
-  }
+  });
 }
 
 export async function syncReleaseAssets(releaseId, directory) {

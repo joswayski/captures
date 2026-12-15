@@ -1,38 +1,29 @@
-# Captures Native Development: exploratory testing
+# Captures native testing guide
 
-This is an experimental native build, **not the shipping Captures app**.
-Do not replace the installed app or point this build at its settings or History.
-Signed updates, installed-data migration/rollback and full platform acceptance
-are not ready. Wayland supports desktop-portal screenshots returning to History
-and display MP4 recording with native countdown and controls. Region/window
-selection and floating previews remain unavailable. While recording or paused,
-the HUD can request a separate desktop-portal screenshot with screenshot countdown off.
+Use this checklist for exploratory verification of local or CI native builds
+(macOS AppKit, Windows Win32, Linux GTK4) without modifying your daily
+installed profile.
 
 ## Start safely
 
-1. Quit the shipping Captures app to avoid competing global shortcuts.
-2. Extract the entire package to a new directory. Keep its resources, `binaries`
-   and `media-licenses` in their packaged locations. CI archives include FFmpeg;
-   locally staged packages include it only when built with `--media-target`.
-3. macOS: open **Captures Native Development.app**. CI packages are ad-hoc signed, not
-   notarized; Gatekeeper may require an explicit approval in Privacy & Security.
-   Do not disable Gatekeeper. This CI package is Apple Silicon, built on macOS 26;
-   other macOS versions and Intel Macs are not verified by this artifact.
-4. Windows: run `.\CapturesNative.exe --live` from PowerShell in this directory.
-   It is unsigned and may show an OS security warning.
-5. Linux: run `./captures-native --live`. X11 supports the capture workflows below;
-   Wayland additionally needs working Screenshot and ScreenCast desktop portals
-   and PipeWire for recording. CI builds on Ubuntu 24.04 x86_64; other distributions
-   may need a local build and runtime libraries.
+1. Quit your installed Captures app to avoid competing global shortcuts.
+2. Extract the entire package to a new directory, keeping its resources,
+   `binaries`, and `media-licenses` in their packaged locations. CI archives
+   include FFmpeg; locally staged packages include it only when built with
+   `--media-target`.
+3. macOS: open **Captures.app**. Unsigned CI artifacts are ad-hoc signed, not
+   notarized; Gatekeeper may require explicit approval in Privacy & Security.
+   Do not disable Gatekeeper.
+4. Windows: run the packaged `captures.exe` (or `captures-windows.exe`) with a
+   disposable `--settings-file` and `--history-root`.
+5. Linux: run `captures-gtk` (or the AppImage). X11 supports the full capture
+   workflow; Wayland additionally needs working Screenshot and ScreenCast
+   desktop portals and PipeWire for recording.
 
-Portable Windows/Linux archives omit Open With registration files because their
-paths must be generated on your own computer. Do not register a locally staged
-package during the initial test.
-
-Complete native setup and allow screen access when requested. Preferences and
-History use a separate native development profile. Choose a **new output folder**
-in Preferences; exported files are ordinary files and are not isolated by the
-profile. Leave Start Captures on login off during this first test.
+Complete setup and allow screen access when requested. Choose a **disposable
+output folder** in Preferences; exported files are ordinary files and are not
+isolated by `--settings-file`. Leave Start Captures on login off during
+exploratory testing.
 
 ## Useful first pass
 

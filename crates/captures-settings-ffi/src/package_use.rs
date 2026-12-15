@@ -31,10 +31,12 @@ pub extern "C" fn captures_package_use_current_v1() -> *mut CapturesPackageUse {
 /// `handle` is null or exclusively owned from current, and freed exactly once.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn captures_package_use_free_v1(handle: *mut CapturesPackageUse) {
-    if !handle.is_null() {
-        // SAFETY: Caller transfers the owned handle exactly once.
-        drop(unsafe { Box::from_raw(handle) });
-    }
+    crate::ffi_catch((), || {
+        if !handle.is_null() {
+            // SAFETY: Caller transfers the owned handle exactly once.
+            drop(unsafe { Box::from_raw(handle) });
+        }
+    })
 }
 
 #[cfg(test)]

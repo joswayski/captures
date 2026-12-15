@@ -61,73 +61,75 @@ pub unsafe extern "C" fn captures_preview_geometry_v1(
     placement: u32,
     output: *mut CapturesPreviewGeometry,
 ) -> bool {
-    if output.is_null()
-        || !monitor.scale_factor.is_finite()
-        || monitor.scale_factor <= 0.
-        || monitor.work_width == 0
-        || monitor.work_height == 0
-        || monitor.full_width == 0
-        || monitor.full_height == 0
-    {
-        return false;
-    }
-    let placement = match placement {
-        0 => MiniPreviewPlacement::BottomLeft,
-        1 => MiniPreviewPlacement::BottomRight,
-        2 => MiniPreviewPlacement::TopLeft,
-        3 => MiniPreviewPlacement::TopRight,
-        _ => return false,
-    };
-    // SAFETY: The caller guarantees a readable aligned origin or null.
-    let origin = match unsafe { origin.as_ref() } {
-        None => None,
-        Some(origin) => {
-            if !origin.x.is_finite() || !origin.edge.is_finite() {
-                return false;
-            }
-            let anchor = match origin.anchor {
-                0 => ThumbnailStackAnchor::Bottom,
-                1 => ThumbnailStackAnchor::Top,
-                _ => return false,
-            };
-            Some(ThumbnailStackOrigin {
-                x: origin.x,
-                edge: origin.edge,
-                anchor,
-            })
+    crate::ffi_catch(false, || {
+        if output.is_null()
+            || !monitor.scale_factor.is_finite()
+            || monitor.scale_factor <= 0.
+            || monitor.work_width == 0
+            || monitor.work_height == 0
+            || monitor.full_width == 0
+            || monitor.full_height == 0
+        {
+            return false;
         }
-    };
-    let geometry = preview::thumbnail_geometry(
-        ThumbnailMonitorBounds {
-            work_x: monitor.work_x,
-            work_y: monitor.work_y,
-            work_width: monitor.work_width,
-            work_height: monitor.work_height,
-            full_x: monitor.full_x,
-            full_y: monitor.full_y,
-            full_width: monitor.full_width,
-            full_height: monitor.full_height,
-            scale_factor: monitor.scale_factor,
-        },
-        count,
-        collapsed,
-        origin,
-        placement,
-    );
-    // SAFETY: Validated non-null output is writable for one value.
-    unsafe {
-        output.write(CapturesPreviewGeometry {
-            x: geometry.x,
-            y: geometry.y,
-            width: preview::THUMBNAIL_WIDTH,
-            height: geometry.height,
-            card_height: preview::THUMBNAIL_CARD_HEIGHT,
-            padding: preview::THUMBNAIL_PADDING,
-            control_gutter: preview::THUMBNAIL_CONTROL_GUTTER,
-            anchor: u32::from(geometry.anchor.is_top()),
-        });
-    }
-    true
+        let placement = match placement {
+            0 => MiniPreviewPlacement::BottomLeft,
+            1 => MiniPreviewPlacement::BottomRight,
+            2 => MiniPreviewPlacement::TopLeft,
+            3 => MiniPreviewPlacement::TopRight,
+            _ => return false,
+        };
+        // SAFETY: The caller guarantees a readable aligned origin or null.
+        let origin = match unsafe { origin.as_ref() } {
+            None => None,
+            Some(origin) => {
+                if !origin.x.is_finite() || !origin.edge.is_finite() {
+                    return false;
+                }
+                let anchor = match origin.anchor {
+                    0 => ThumbnailStackAnchor::Bottom,
+                    1 => ThumbnailStackAnchor::Top,
+                    _ => return false,
+                };
+                Some(ThumbnailStackOrigin {
+                    x: origin.x,
+                    edge: origin.edge,
+                    anchor,
+                })
+            }
+        };
+        let geometry = preview::thumbnail_geometry(
+            ThumbnailMonitorBounds {
+                work_x: monitor.work_x,
+                work_y: monitor.work_y,
+                work_width: monitor.work_width,
+                work_height: monitor.work_height,
+                full_x: monitor.full_x,
+                full_y: monitor.full_y,
+                full_width: monitor.full_width,
+                full_height: monitor.full_height,
+                scale_factor: monitor.scale_factor,
+            },
+            count,
+            collapsed,
+            origin,
+            placement,
+        );
+        // SAFETY: Validated non-null output is writable for one value.
+        unsafe {
+            output.write(CapturesPreviewGeometry {
+                x: geometry.x,
+                y: geometry.y,
+                width: preview::THUMBNAIL_WIDTH,
+                height: geometry.height,
+                card_height: preview::THUMBNAIL_CARD_HEIGHT,
+                padding: preview::THUMBNAIL_PADDING,
+                control_gutter: preview::THUMBNAIL_CONTROL_GUTTER,
+                anchor: u32::from(geometry.anchor.is_top()),
+            });
+        }
+        true
+    })
 }
 
 #[repr(C)]
@@ -153,45 +155,47 @@ pub unsafe extern "C" fn captures_preview_gravity_v1(
     origin: *const CapturesPreviewOrigin,
     placement: u32,
 ) -> f64 {
-    let mut geometry = CapturesPreviewGeometry::default();
-    // SAFETY: Same origin contract; the output is a local.
-    if !unsafe {
-        captures_preview_geometry_v1(monitor, count, true, origin, placement, &mut geometry)
-    } {
-        return f64::NAN;
-    }
-    let placement = match placement {
-        0 => MiniPreviewPlacement::BottomLeft,
-        1 => MiniPreviewPlacement::BottomRight,
-        2 => MiniPreviewPlacement::TopLeft,
-        _ => MiniPreviewPlacement::TopRight,
-    };
-    // SAFETY: Validated above by the geometry call.
-    let origin = unsafe { origin.as_ref() }.map(|origin| ThumbnailStackOrigin {
-        x: origin.x,
-        edge: origin.edge,
-        anchor: if origin.anchor == 1 {
-            ThumbnailStackAnchor::Top
-        } else {
-            ThumbnailStackAnchor::Bottom
-        },
-    });
-    preview::collapsed_stack_gravity(
-        ThumbnailMonitorBounds {
-            work_x: monitor.work_x,
-            work_y: monitor.work_y,
-            work_width: monitor.work_width,
-            work_height: monitor.work_height,
-            full_x: monitor.full_x,
-            full_y: monitor.full_y,
-            full_width: monitor.full_width,
-            full_height: monitor.full_height,
-            scale_factor: monitor.scale_factor,
-        },
-        count,
-        origin,
-        placement,
-    )
+    crate::ffi_catch(0.0, || {
+        let mut geometry = CapturesPreviewGeometry::default();
+        // SAFETY: Same origin contract; the output is a local.
+        if !unsafe {
+            captures_preview_geometry_v1(monitor, count, true, origin, placement, &mut geometry)
+        } {
+            return f64::NAN;
+        }
+        let placement = match placement {
+            0 => MiniPreviewPlacement::BottomLeft,
+            1 => MiniPreviewPlacement::BottomRight,
+            2 => MiniPreviewPlacement::TopLeft,
+            _ => MiniPreviewPlacement::TopRight,
+        };
+        // SAFETY: Validated above by the geometry call.
+        let origin = unsafe { origin.as_ref() }.map(|origin| ThumbnailStackOrigin {
+            x: origin.x,
+            edge: origin.edge,
+            anchor: if origin.anchor == 1 {
+                ThumbnailStackAnchor::Top
+            } else {
+                ThumbnailStackAnchor::Bottom
+            },
+        });
+        preview::collapsed_stack_gravity(
+            ThumbnailMonitorBounds {
+                work_x: monitor.work_x,
+                work_y: monitor.work_y,
+                work_width: monitor.work_width,
+                work_height: monitor.work_height,
+                full_x: monitor.full_x,
+                full_y: monitor.full_y,
+                full_width: monitor.full_width,
+                full_height: monitor.full_height,
+                scale_factor: monitor.scale_factor,
+            },
+            count,
+            origin,
+            placement,
+        )
+    })
 }
 
 /// Move a compact native frame and choose its session-only expansion corner.
@@ -209,51 +213,53 @@ pub unsafe extern "C" fn captures_preview_move_v1(
     origin: *mut CapturesPreviewOrigin,
     next_placement: *mut u32,
 ) -> bool {
-    let mut geometry = CapturesPreviewGeometry::default();
-    if origin.is_null() || next_placement.is_null() || !x.is_finite() || !y.is_finite()
+    crate::ffi_catch(false, || {
+        let mut geometry = CapturesPreviewGeometry::default();
+        if origin.is_null() || next_placement.is_null() || !x.is_finite() || !y.is_finite()
         // SAFETY: Local output; null origin is allowed. Validate monitor/code.
         || !unsafe { captures_preview_geometry_v1(monitor, count, true, std::ptr::null(), placement, &mut geometry) }
-    {
-        return false;
-    }
-    let placement = match placement {
-        0 => MiniPreviewPlacement::BottomLeft,
-        1 => MiniPreviewPlacement::BottomRight,
-        2 => MiniPreviewPlacement::TopLeft,
-        _ => MiniPreviewPlacement::TopRight,
-    };
-    let (moved, next) = preview::move_collapsed_stack(
-        ThumbnailMonitorBounds {
-            work_x: monitor.work_x,
-            work_y: monitor.work_y,
-            work_width: monitor.work_width,
-            work_height: monitor.work_height,
-            full_x: monitor.full_x,
-            full_y: monitor.full_y,
-            full_width: monitor.full_width,
-            full_height: monitor.full_height,
-            scale_factor: monitor.scale_factor,
-        },
-        count,
-        x,
-        y,
-        placement,
-    );
-    // SAFETY: Validated non-null outputs are writable for one value each.
-    unsafe {
-        origin.write(CapturesPreviewOrigin {
-            x: moved.x,
-            edge: moved.edge,
-            anchor: u32::from(moved.anchor.is_top()),
-        });
-        next_placement.write(match next {
-            MiniPreviewPlacement::BottomLeft => 0,
-            MiniPreviewPlacement::BottomRight => 1,
-            MiniPreviewPlacement::TopLeft => 2,
-            MiniPreviewPlacement::TopRight => 3,
-        });
-    }
-    true
+        {
+            return false;
+        }
+        let placement = match placement {
+            0 => MiniPreviewPlacement::BottomLeft,
+            1 => MiniPreviewPlacement::BottomRight,
+            2 => MiniPreviewPlacement::TopLeft,
+            _ => MiniPreviewPlacement::TopRight,
+        };
+        let (moved, next) = preview::move_collapsed_stack(
+            ThumbnailMonitorBounds {
+                work_x: monitor.work_x,
+                work_y: monitor.work_y,
+                work_width: monitor.work_width,
+                work_height: monitor.work_height,
+                full_x: monitor.full_x,
+                full_y: monitor.full_y,
+                full_width: monitor.full_width,
+                full_height: monitor.full_height,
+                scale_factor: monitor.scale_factor,
+            },
+            count,
+            x,
+            y,
+            placement,
+        );
+        // SAFETY: Validated non-null outputs are writable for one value each.
+        unsafe {
+            origin.write(CapturesPreviewOrigin {
+                x: moved.x,
+                edge: moved.edge,
+                anchor: u32::from(moved.anchor.is_top()),
+            });
+            next_placement.write(match next {
+                MiniPreviewPlacement::BottomLeft => 0,
+                MiniPreviewPlacement::BottomRight => 1,
+                MiniPreviewPlacement::TopLeft => 2,
+                MiniPreviewPlacement::TopRight => 3,
+            });
+        }
+        true
+    })
 }
 
 /// Shipping rear-card pile pose (spin, recession, jitter, tilt) in 2D.
@@ -270,26 +276,28 @@ pub unsafe extern "C" fn captures_preview_pile_pose_v1(
     top_anchor: bool,
     output: *mut CapturesPreviewPilePose,
 ) -> bool {
-    if id.is_null() || output.is_null() {
-        return false;
-    }
-    // SAFETY: Caller guarantees a readable terminated string.
-    let Ok(id) = unsafe { CStr::from_ptr(id) }.to_str() else {
-        return false;
-    };
-    let pose = preview::collapsed_card_pose(id, depth, hovered, gravity, top_anchor);
-    // SAFETY: Validated writable output.
-    unsafe {
-        output.write(CapturesPreviewPilePose {
-            dx: pose.dx,
-            dy: pose.dy,
-            slot_dy: pose.slot_dy,
-            rotation_deg: pose.rotation_deg,
-            scale_x: pose.scale_x,
-            scale_y: pose.scale_y,
-        });
-    }
-    true
+    crate::ffi_catch(false, || {
+        if id.is_null() || output.is_null() {
+            return false;
+        }
+        // SAFETY: Caller guarantees a readable terminated string.
+        let Ok(id) = unsafe { CStr::from_ptr(id) }.to_str() else {
+            return false;
+        };
+        let pose = preview::collapsed_card_pose(id, depth, hovered, gravity, top_anchor);
+        // SAFETY: Validated writable output.
+        unsafe {
+            output.write(CapturesPreviewPilePose {
+                dx: pose.dx,
+                dy: pose.dy,
+                slot_dy: pose.slot_dy,
+                rotation_deg: pose.rotation_deg,
+                scale_x: pose.scale_x,
+                scale_y: pose.scale_y,
+            });
+        }
+        true
+    })
 }
 
 /// The rear card's full shipping 3D pose as a row-major 3×3 projective map
@@ -310,17 +318,19 @@ pub unsafe extern "C" fn captures_preview_pile_projection_v1(
     top_anchor: bool,
     output: *mut [f64; 9],
 ) -> bool {
-    if id.is_null() || output.is_null() {
-        return false;
-    }
-    // SAFETY: Caller guarantees a readable terminated string.
-    let Ok(id) = unsafe { CStr::from_ptr(id) }.to_str() else {
-        return false;
-    };
-    let pose = preview::collapsed_card_pose(id, depth, hovered, gravity, top_anchor);
-    // SAFETY: Validated writable output.
-    unsafe { output.write(pose.projection) };
-    true
+    crate::ffi_catch(false, || {
+        if id.is_null() || output.is_null() {
+            return false;
+        }
+        // SAFETY: Caller guarantees a readable terminated string.
+        let Ok(id) = unsafe { CStr::from_ptr(id) }.to_str() else {
+            return false;
+        };
+        let pose = preview::collapsed_card_pose(id, depth, hovered, gravity, top_anchor);
+        // SAFETY: Validated writable output.
+        unsafe { output.write(pose.projection) };
+        true
+    })
 }
 
 /// A carried pile's rear-card pose with shipping's drag lean
@@ -344,28 +354,30 @@ pub unsafe extern "C" fn captures_preview_pile_sway_pose_v1(
     pose: *mut CapturesPreviewPilePose,
     projection: *mut [f64; 9],
 ) -> bool {
-    if id.is_null() || pose.is_null() || projection.is_null() {
-        return false;
-    }
-    // SAFETY: Caller guarantees a readable terminated string.
-    let Ok(id) = unsafe { CStr::from_ptr(id) }.to_str() else {
-        return false;
-    };
-    let swayed =
-        preview::collapsed_card_sway_pose(id, depth, gravity, top_anchor, (sway_x, sway_y));
-    // SAFETY: Validated writable outputs.
-    unsafe {
-        pose.write(CapturesPreviewPilePose {
-            dx: swayed.dx,
-            dy: swayed.dy,
-            slot_dy: swayed.slot_dy,
-            rotation_deg: swayed.rotation_deg,
-            scale_x: swayed.scale_x,
-            scale_y: swayed.scale_y,
-        });
-        projection.write(swayed.projection);
-    }
-    true
+    crate::ffi_catch(false, || {
+        if id.is_null() || pose.is_null() || projection.is_null() {
+            return false;
+        }
+        // SAFETY: Caller guarantees a readable terminated string.
+        let Ok(id) = unsafe { CStr::from_ptr(id) }.to_str() else {
+            return false;
+        };
+        let swayed =
+            preview::collapsed_card_sway_pose(id, depth, gravity, top_anchor, (sway_x, sway_y));
+        // SAFETY: Validated writable outputs.
+        unsafe {
+            pose.write(CapturesPreviewPilePose {
+                dx: swayed.dx,
+                dy: swayed.dy,
+                slot_dy: swayed.slot_dy,
+                rotation_deg: swayed.rotation_deg,
+                scale_x: swayed.scale_x,
+                scale_y: swayed.scale_y,
+            });
+            projection.write(swayed.projection);
+        }
+        true
+    })
 }
 
 /// Shipping's carried-pile lean state: position (the lean in points),
@@ -394,43 +406,45 @@ pub unsafe extern "C" fn captures_preview_drag_sway_tick_v1(
     dt_ms: f64,
     reduced_motion: bool,
 ) -> bool {
-    // SAFETY: Caller guarantees null or exclusive aligned storage.
-    let Some(sway) = (unsafe { sway.as_mut() }) else {
-        return true;
-    };
-    let mut state = preview_motion::DragSway::from_state([
-        sway.position_x,
-        sway.position_y,
-        sway.velocity_x,
-        sway.velocity_y,
-        sway.drive_x,
-        sway.drive_y,
-    ]);
-    state.tick(dx, dy, dt_ms, reduced_motion);
-    let [
-        position_x,
-        position_y,
-        velocity_x,
-        velocity_y,
-        drive_x,
-        drive_y,
-    ] = state.state();
-    *sway = CapturesDragSway {
-        position_x,
-        position_y,
-        velocity_x,
-        velocity_y,
-        drive_x,
-        drive_y,
-    };
-    state.settled()
+    crate::ffi_catch(false, || {
+        // SAFETY: Caller guarantees null or exclusive aligned storage.
+        let Some(sway) = (unsafe { sway.as_mut() }) else {
+            return true;
+        };
+        let mut state = preview_motion::DragSway::from_state([
+            sway.position_x,
+            sway.position_y,
+            sway.velocity_x,
+            sway.velocity_y,
+            sway.drive_x,
+            sway.drive_y,
+        ]);
+        state.tick(dx, dy, dt_ms, reduced_motion);
+        let [
+            position_x,
+            position_y,
+            velocity_x,
+            velocity_y,
+            drive_x,
+            drive_y,
+        ] = state.state();
+        *sway = CapturesDragSway {
+            position_x,
+            position_y,
+            velocity_x,
+            velocity_y,
+            drive_x,
+            drive_y,
+        };
+        state.settled()
+    })
 }
 
 /// Shipping rear-card media blur radius in points (`pose * 1.15px`, or
 /// `* 0.75px` while the pile fans on hover). Zero for the front card.
 #[unsafe(no_mangle)]
 pub extern "C" fn captures_preview_pile_media_blur_v1(depth: usize, hovered: bool) -> f64 {
-    preview::collapsed_media_blur(depth, hovered)
+    crate::ffi_catch(0.0, || preview::collapsed_media_blur(depth, hovered))
 }
 
 #[repr(C)]
@@ -458,11 +472,13 @@ pub extern "C" fn captures_preview_pile_hit_extents_v1(
 /// slot depth for its media blur (`media`).
 #[unsafe(no_mangle)]
 pub extern "C" fn captures_preview_fan_delay_ms_v1(depth: usize, media: bool) -> f64 {
-    if media {
-        captures_app::preview_motion::fan_media_delay_ms(depth)
-    } else {
-        captures_app::preview_motion::fan_delay_ms(depth)
-    }
+    crate::ffi_catch(0.0, || {
+        if media {
+            captures_app::preview_motion::fan_media_delay_ms(depth)
+        } else {
+            captures_app::preview_motion::fan_delay_ms(depth)
+        }
+    })
 }
 
 /// Opaque, single-owner policy. Calls on one handle must never overlap.
@@ -470,9 +486,11 @@ pub struct CapturesPreviewVisibility(ThumbnailVisibility);
 
 #[unsafe(no_mangle)]
 pub extern "C" fn captures_preview_visibility_new_v1() -> *mut CapturesPreviewVisibility {
-    Box::into_raw(Box::new(CapturesPreviewVisibility(
-        ThumbnailVisibility::default(),
-    )))
+    crate::ffi_catch(std::ptr::null_mut(), || {
+        Box::into_raw(Box::new(CapturesPreviewVisibility(
+            ThumbnailVisibility::default(),
+        )))
+    })
 }
 
 /// # Safety
@@ -481,10 +499,12 @@ pub extern "C" fn captures_preview_visibility_new_v1() -> *mut CapturesPreviewVi
 pub unsafe extern "C" fn captures_preview_visibility_free_v1(
     handle: *mut CapturesPreviewVisibility,
 ) {
-    if !handle.is_null() {
-        // SAFETY: The caller transfers the Box allocated by new, once.
-        drop(unsafe { Box::from_raw(handle) });
-    }
+    crate::ffi_catch((), || {
+        if !handle.is_null() {
+            // SAFETY: The caller transfers the Box allocated by new, once.
+            drop(unsafe { Box::from_raw(handle) });
+        }
+    })
 }
 
 /// Begin suppression. Refuses a second capture until the first waits for pixels.
@@ -496,21 +516,23 @@ pub unsafe extern "C" fn captures_preview_begin_v1(
     handle: *mut CapturesPreviewVisibility,
     output: *mut u64,
 ) -> bool {
-    if output.is_null() {
-        return false;
-    }
-    // SAFETY: A non-null handle is live and exclusively borrowed for this call.
-    let Some(handle) = (unsafe { handle.as_mut() }) else {
-        return false;
-    };
-    let Some(generation) = handle.0.begin_capture() else {
-        return false;
-    };
-    // SAFETY: Validated non-null writable output.
-    unsafe {
-        output.write(generation);
-    }
-    true
+    crate::ffi_catch(false, || {
+        if output.is_null() {
+            return false;
+        }
+        // SAFETY: A non-null handle is live and exclusively borrowed for this call.
+        let Some(handle) = (unsafe { handle.as_mut() }) else {
+            return false;
+        };
+        let Some(generation) = handle.0.begin_capture() else {
+            return false;
+        };
+        // SAFETY: Validated non-null writable output.
+        unsafe {
+            output.write(generation);
+        }
+        true
+    })
 }
 
 /// Wait for the named artifact's decoded pixels; stale generations do nothing.
@@ -523,17 +545,19 @@ pub unsafe extern "C" fn captures_preview_wait_v1(
     generation: u64,
     artifact: *const c_char,
 ) -> bool {
-    if artifact.is_null() {
-        return false;
-    }
-    // SAFETY: Non-null arguments obey the documented handle/string contracts.
-    let Some(handle) = (unsafe { handle.as_mut() }) else {
-        return false;
-    };
-    let Ok(artifact) = (unsafe { CStr::from_ptr(artifact) }).to_str() else {
-        return false;
-    };
-    handle.0.wait_for_artifact(generation, artifact.to_owned())
+    crate::ffi_catch(false, || {
+        if artifact.is_null() {
+            return false;
+        }
+        // SAFETY: Non-null arguments obey the documented handle/string contracts.
+        let Some(handle) = (unsafe { handle.as_mut() }) else {
+            return false;
+        };
+        let Ok(artifact) = (unsafe { CStr::from_ptr(artifact) }).to_str() else {
+            return false;
+        };
+        handle.0.wait_for_artifact(generation, artifact.to_owned())
+    })
 }
 
 /// Release capture suppression only for the pending artifact.
@@ -544,17 +568,19 @@ pub unsafe extern "C" fn captures_preview_ready_v1(
     handle: *mut CapturesPreviewVisibility,
     artifact: *const c_char,
 ) -> bool {
-    if artifact.is_null() {
-        return false;
-    }
-    // SAFETY: Non-null arguments obey the documented handle/string contracts.
-    let Some(handle) = (unsafe { handle.as_mut() }) else {
-        return false;
-    };
-    let Ok(artifact) = (unsafe { CStr::from_ptr(artifact) }).to_str() else {
-        return false;
-    };
-    handle.0.mark_artifact_ready(artifact)
+    crate::ffi_catch(false, || {
+        if artifact.is_null() {
+            return false;
+        }
+        // SAFETY: Non-null arguments obey the documented handle/string contracts.
+        let Some(handle) = (unsafe { handle.as_mut() }) else {
+            return false;
+        };
+        let Ok(artifact) = (unsafe { CStr::from_ptr(artifact) }).to_str() else {
+            return false;
+        };
+        handle.0.mark_artifact_ready(artifact)
+    })
 }
 
 /// Restore after cancellation/error; stale generations cannot restore newer work.
@@ -565,8 +591,10 @@ pub unsafe extern "C" fn captures_preview_restore_v1(
     handle: *mut CapturesPreviewVisibility,
     generation: u64,
 ) -> bool {
-    // SAFETY: Non-null handle is live and exclusively borrowed.
-    unsafe { handle.as_mut() }.is_some_and(|handle| handle.0.restore_capture(generation))
+    crate::ffi_catch(false, || {
+        // SAFETY: Non-null handle is live and exclusively borrowed.
+        unsafe { handle.as_mut() }.is_some_and(|handle| handle.0.restore_capture(generation))
+    })
 }
 
 /// Clear a pending artifact wait after decode failure/dismissal, not an active capture.
@@ -576,8 +604,10 @@ pub unsafe extern "C" fn captures_preview_restore_v1(
 pub unsafe extern "C" fn captures_preview_stop_waiting_v1(
     handle: *mut CapturesPreviewVisibility,
 ) -> bool {
-    // SAFETY: Non-null handle is live and exclusively borrowed.
-    unsafe { handle.as_mut() }.is_some_and(|handle| handle.0.stop_waiting_for_artifact())
+    crate::ffi_catch(false, || {
+        // SAFETY: Non-null handle is live and exclusively borrowed.
+        unsafe { handle.as_mut() }.is_some_and(|handle| handle.0.stop_waiting_for_artifact())
+    })
 }
 
 /// Independently suppress while capture UI is present; false for a null handle.
@@ -588,16 +618,18 @@ pub unsafe extern "C" fn captures_preview_capture_ui_v1(
     handle: *mut CapturesPreviewVisibility,
     suppressed: bool,
 ) -> bool {
-    // SAFETY: Non-null handle is live and exclusively borrowed.
-    let Some(handle) = (unsafe { handle.as_mut() }) else {
-        return false;
-    };
-    if suppressed {
-        handle.0.suppress_for_capture_ui();
-    } else {
-        handle.0.restore_capture_ui();
-    }
-    true
+    crate::ffi_catch(false, || {
+        // SAFETY: Non-null handle is live and exclusively borrowed.
+        let Some(handle) = (unsafe { handle.as_mut() }) else {
+            return false;
+        };
+        if suppressed {
+            handle.0.suppress_for_capture_ui();
+        } else {
+            handle.0.restore_capture_ui();
+        }
+        true
+    })
 }
 
 /// Query shared visibility policy. A null handle is never visible.
@@ -610,14 +642,16 @@ pub unsafe extern "C" fn captures_preview_visible_v1(
     enabled: bool,
     include_in_captures: bool,
 ) -> bool {
-    // SAFETY: Non-null handle is live and immutable for this call.
-    unsafe { handle.as_ref() }.is_some_and(|handle| {
-        preview::stack_should_be_visible(
-            count,
-            handle.0.is_suppressed(),
-            enabled,
-            include_in_captures,
-        )
+    crate::ffi_catch(false, || {
+        // SAFETY: Non-null handle is live and immutable for this call.
+        unsafe { handle.as_ref() }.is_some_and(|handle| {
+            preview::stack_should_be_visible(
+                count,
+                handle.0.is_suppressed(),
+                enabled,
+                include_in_captures,
+            )
+        })
     })
 }
 
@@ -640,19 +674,23 @@ pub struct CapturesPreviewID {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn captures_preview_stack_new_v1() -> *mut CapturesPreviewStack {
-    Box::into_raw(Box::new(CapturesPreviewStack(
-        preview::PreviewStack::default(),
-    )))
+    crate::ffi_catch(std::ptr::null_mut(), || {
+        Box::into_raw(Box::new(CapturesPreviewStack(
+            preview::PreviewStack::default(),
+        )))
+    })
 }
 
 /// # Safety
 /// Handle is null or a live, uniquely owned handle freed exactly once.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn captures_preview_stack_free_v1(handle: *mut CapturesPreviewStack) {
-    if !handle.is_null() {
-        // SAFETY: Caller transfers exclusive ownership of this live allocation.
-        drop(unsafe { Box::from_raw(handle) });
-    }
+    crate::ffi_catch((), || {
+        if !handle.is_null() {
+            // SAFETY: Caller transfers exclusive ownership of this live allocation.
+            drop(unsafe { Box::from_raw(handle) });
+        }
+    })
 }
 
 /// Append a nonempty ID; duplicates do not reorder or expand the pile.
@@ -663,17 +701,19 @@ pub unsafe extern "C" fn captures_preview_stack_insert_v1(
     handle: *mut CapturesPreviewStack,
     id: *const c_char,
 ) -> bool {
-    if id.is_null() {
-        return false;
-    }
-    // SAFETY: Non-null pointers satisfy the documented handle/string contract.
-    let Some(handle) = (unsafe { handle.as_mut() }) else {
-        return false;
-    };
-    let Ok(id) = (unsafe { CStr::from_ptr(id) }).to_str() else {
-        return false;
-    };
-    handle.0.insert(id.to_owned())
+    crate::ffi_catch(false, || {
+        if id.is_null() {
+            return false;
+        }
+        // SAFETY: Non-null pointers satisfy the documented handle/string contract.
+        let Some(handle) = (unsafe { handle.as_mut() }) else {
+            return false;
+        };
+        let Ok(id) = (unsafe { CStr::from_ptr(id) }).to_str() else {
+            return false;
+        };
+        handle.0.insert(id.to_owned())
+    })
 }
 
 /// Put a removed ID back at `index` (clamped), as a failed exit action does.
@@ -686,17 +726,19 @@ pub unsafe extern "C" fn captures_preview_stack_restore_v1(
     id: *const c_char,
     index: usize,
 ) -> bool {
-    if id.is_null() {
-        return false;
-    }
-    // SAFETY: Non-null pointers satisfy the documented handle/string contract.
-    let Some(handle) = (unsafe { handle.as_mut() }) else {
-        return false;
-    };
-    let Ok(id) = (unsafe { CStr::from_ptr(id) }).to_str() else {
-        return false;
-    };
-    handle.0.restore(id.to_owned(), index)
+    crate::ffi_catch(false, || {
+        if id.is_null() {
+            return false;
+        }
+        // SAFETY: Non-null pointers satisfy the documented handle/string contract.
+        let Some(handle) = (unsafe { handle.as_mut() }) else {
+            return false;
+        };
+        let Ok(id) = (unsafe { CStr::from_ptr(id) }).to_str() else {
+            return false;
+        };
+        handle.0.restore(id.to_owned(), index)
+    })
 }
 
 /// Remove membership only, never files/history. False for an absent/invalid ID.
@@ -707,17 +749,19 @@ pub unsafe extern "C" fn captures_preview_stack_remove_v1(
     handle: *mut CapturesPreviewStack,
     id: *const c_char,
 ) -> bool {
-    if id.is_null() {
-        return false;
-    }
-    // SAFETY: Non-null pointers satisfy the documented handle/string contract.
-    let Some(handle) = (unsafe { handle.as_mut() }) else {
-        return false;
-    };
-    let Ok(id) = (unsafe { CStr::from_ptr(id) }).to_str() else {
-        return false;
-    };
-    handle.0.remove(id)
+    crate::ffi_catch(false, || {
+        if id.is_null() {
+            return false;
+        }
+        // SAFETY: Non-null pointers satisfy the documented handle/string contract.
+        let Some(handle) = (unsafe { handle.as_mut() }) else {
+            return false;
+        };
+        let Ok(id) = (unsafe { CStr::from_ptr(id) }).to_str() else {
+            return false;
+        };
+        handle.0.remove(id)
+    })
 }
 
 /// Move a card to chronological `index` (clamped), as a drag within the
@@ -730,17 +774,19 @@ pub unsafe extern "C" fn captures_preview_stack_move_v1(
     id: *const c_char,
     index: usize,
 ) -> bool {
-    if id.is_null() {
-        return false;
-    }
-    // SAFETY: Non-null pointers satisfy the documented handle/string contract.
-    let Some(handle) = (unsafe { handle.as_mut() }) else {
-        return false;
-    };
-    let Ok(id) = (unsafe { CStr::from_ptr(id) }).to_str() else {
-        return false;
-    };
-    handle.0.move_card(id, index)
+    crate::ffi_catch(false, || {
+        if id.is_null() {
+            return false;
+        }
+        // SAFETY: Non-null pointers satisfy the documented handle/string contract.
+        let Some(handle) = (unsafe { handle.as_mut() }) else {
+            return false;
+        };
+        let Ok(id) = (unsafe { CStr::from_ptr(id) }).to_str() else {
+            return false;
+        };
+        handle.0.move_card(id, index)
+    })
 }
 
 /// # Safety
@@ -749,8 +795,10 @@ pub unsafe extern "C" fn captures_preview_stack_move_v1(
 pub unsafe extern "C" fn captures_preview_stack_count_v1(
     handle: *const CapturesPreviewStack,
 ) -> usize {
-    // SAFETY: Caller guarantees shared access to a live handle or null.
-    unsafe { handle.as_ref() }.map_or(0, |handle| handle.0.ids().len())
+    crate::ffi_catch(0, || {
+        // SAFETY: Caller guarantees shared access to a live handle or null.
+        unsafe { handle.as_ref() }.map_or(0, |handle| handle.0.ids().len())
+    })
 }
 
 /// Unclamped logical content height, including the control gutter; zero if empty.
@@ -760,8 +808,10 @@ pub unsafe extern "C" fn captures_preview_stack_count_v1(
 pub unsafe extern "C" fn captures_preview_stack_height_v1(
     handle: *const CapturesPreviewStack,
 ) -> f64 {
-    // SAFETY: Caller guarantees shared access to a live handle or null.
-    unsafe { handle.as_ref() }.map_or(0., |handle| handle.0.content_height())
+    crate::ffi_catch(0.0, || {
+        // SAFETY: Caller guarantees shared access to a live handle or null.
+        unsafe { handle.as_ref() }.map_or(0., |handle| handle.0.content_height())
+    })
 }
 
 /// Borrow an ID until the next mutation/free. Output is unchanged on failure.
@@ -774,21 +824,24 @@ pub unsafe extern "C" fn captures_preview_stack_id_v1(
     index: usize,
     output: *mut CapturesPreviewID,
 ) -> bool {
-    if output.is_null() {
-        return false;
-    }
-    // SAFETY: Caller guarantees shared access to live handle or null.
-    let Some(id) = (unsafe { handle.as_ref() }).and_then(|handle| handle.0.ids().get(index)) else {
-        return false;
-    };
-    // SAFETY: Validated writable output; bytes stay owned by the live handle.
-    unsafe {
-        output.write(CapturesPreviewID {
-            data: id.as_ptr(),
-            length: id.len(),
-        });
-    }
-    true
+    crate::ffi_catch(false, || {
+        if output.is_null() {
+            return false;
+        }
+        // SAFETY: Caller guarantees shared access to live handle or null.
+        let Some(id) = (unsafe { handle.as_ref() }).and_then(|handle| handle.0.ids().get(index))
+        else {
+            return false;
+        };
+        // SAFETY: Validated writable output; bytes stay owned by the live handle.
+        unsafe {
+            output.write(CapturesPreviewID {
+                data: id.as_ptr(),
+                length: id.len(),
+            });
+        }
+        true
+    })
 }
 
 /// # Safety
@@ -798,12 +851,14 @@ pub unsafe extern "C" fn captures_preview_stack_set_collapsed_v1(
     handle: *mut CapturesPreviewStack,
     collapsed: bool,
 ) -> bool {
-    // SAFETY: Caller guarantees exclusive access to live handle or null.
-    let Some(handle) = (unsafe { handle.as_mut() }) else {
-        return false;
-    };
-    handle.0.set_collapsed(collapsed);
-    true
+    crate::ffi_catch(false, || {
+        // SAFETY: Caller guarantees exclusive access to live handle or null.
+        let Some(handle) = (unsafe { handle.as_mut() }) else {
+            return false;
+        };
+        handle.0.set_collapsed(collapsed);
+        true
+    })
 }
 
 /// # Safety
@@ -812,14 +867,16 @@ pub unsafe extern "C" fn captures_preview_stack_set_collapsed_v1(
 pub unsafe extern "C" fn captures_preview_stack_collapsed_v1(
     handle: *const CapturesPreviewStack,
 ) -> bool {
-    // SAFETY: Caller guarantees shared access to live handle or null.
-    unsafe { handle.as_ref() }.is_some_and(|handle| handle.0.is_collapsed())
+    crate::ffi_catch(false, || {
+        // SAFETY: Caller guarantees shared access to live handle or null.
+        unsafe { handle.as_ref() }.is_some_and(|handle| handle.0.is_collapsed())
+    })
 }
 
 /// Pure compact-card shade policy. Depth zero is the undimmed front image.
 #[unsafe(no_mangle)]
 pub extern "C" fn captures_preview_dim_opacity_v1(depth: usize) -> f64 {
-    preview::collapsed_dim_opacity(depth)
+    crate::ffi_catch(0.0, || preview::collapsed_dim_opacity(depth))
 }
 
 /// Allocation-free card pose for a chronological index, in unscrolled content.
@@ -833,8 +890,10 @@ pub unsafe extern "C" fn captures_preview_stack_card_v1(
     top_anchor: bool,
     output: *mut CapturesPreviewCardLayout,
 ) -> bool {
-    // SAFETY: v2 has identical ownership/output requirements; v1 is the rest pose.
-    unsafe { captures_preview_stack_card_v2(handle, index, top_anchor, false, output) }
+    crate::ffi_catch(false, || {
+        // SAFETY: v2 has identical ownership/output requirements; v1 is the rest pose.
+        unsafe { captures_preview_stack_card_v2(handle, index, top_anchor, false, output) }
+    })
 }
 
 /// Hover-aware card pose. This extends, rather than changes, the v1 ABI.
@@ -848,31 +907,36 @@ pub unsafe extern "C" fn captures_preview_stack_card_v2(
     hovered: bool,
     output: *mut CapturesPreviewCardLayout,
 ) -> bool {
-    if output.is_null() {
-        return false;
-    }
-    // SAFETY: Caller guarantees shared access to live handle or null.
-    let Some(card) = (unsafe { handle.as_ref() })
-        .and_then(|handle| handle.0.card_layout_hovered(index, top_anchor, hovered))
-    else {
-        return false;
-    };
-    // SAFETY: Validated writable output.
-    unsafe {
-        output.write(CapturesPreviewCardLayout {
-            y: card.y,
-            depth: card.depth,
-            interactive: card.interactive,
-        });
-    }
-    true
+    crate::ffi_catch(false, || {
+        if output.is_null() {
+            return false;
+        }
+        // SAFETY: Caller guarantees shared access to live handle or null.
+        let Some(card) = (unsafe { handle.as_ref() })
+            .and_then(|handle| handle.0.card_layout_hovered(index, top_anchor, hovered))
+        else {
+            return false;
+        };
+        // SAFETY: Validated writable output.
+        unsafe {
+            output.write(CapturesPreviewCardLayout {
+                y: card.y,
+                depth: card.depth,
+                interactive: card.interactive,
+            });
+        }
+        true
+    })
 }
 
 /// Idle mini-preview metadata (the file size). Returns owned UTF-8; free
 /// with captures_settings_free_v1.
 #[unsafe(no_mangle)]
 pub extern "C" fn captures_preview_card_metadata_v1(size_bytes: u64) -> *mut c_char {
-    CString::new(preview::card_metadata(size_bytes)).map_or(std::ptr::null_mut(), CString::into_raw)
+    crate::ffi_catch(std::ptr::null_mut(), || {
+        CString::new(preview::card_metadata(size_bytes))
+            .map_or(std::ptr::null_mut(), CString::into_raw)
+    })
 }
 
 /// Overflow-cue edges for an expanded stack: bit 0 = cards hidden above the
@@ -886,9 +950,11 @@ pub extern "C" fn captures_preview_overflow_v1(
     content_height: f64,
     viewport_height: f64,
 ) -> u32 {
-    let overflow = preview::stack_overflow(scroll_top, content_height, viewport_height);
-    u32::from(overflow.above) * CAPTURES_PREVIEW_OVERFLOW_ABOVE
-        + u32::from(overflow.below) * CAPTURES_PREVIEW_OVERFLOW_BELOW
+    crate::ffi_catch(0, || {
+        let overflow = preview::stack_overflow(scroll_top, content_height, viewport_height);
+        u32::from(overflow.above) * CAPTURES_PREVIEW_OVERFLOW_ABOVE
+            + u32::from(overflow.below) * CAPTURES_PREVIEW_OVERFLOW_BELOW
+    })
 }
 
 /// Scroll offset after an overflow cue moves `slots` whole cards (negative is
@@ -900,7 +966,9 @@ pub extern "C" fn captures_preview_scroll_target_v1(
     viewport_height: f64,
     slots: i32,
 ) -> f64 {
-    preview::stack_scroll_target(scroll_top, content_height, viewport_height, slots)
+    crate::ffi_catch(0.0, || {
+        preview::stack_scroll_target(scroll_top, content_height, viewport_height, slots)
+    })
 }
 
 /// Shipping overflow-cue name ("Show older captures"/"Show newer captures").
@@ -910,10 +978,12 @@ pub extern "C" fn captures_preview_overflow_label_v1(
     above: bool,
     top_anchor: bool,
 ) -> *const c_char {
-    match preview::overflow_cue_label(above, top_anchor) {
-        "Show older captures" => c"Show older captures".as_ptr(),
-        _ => c"Show newer captures".as_ptr(),
-    }
+    crate::ffi_catch(std::ptr::null(), || {
+        match preview::overflow_cue_label(above, top_anchor) {
+            "Show older captures" => c"Show older captures".as_ptr(),
+            _ => c"Show newer captures".as_ptr(),
+        }
+    })
 }
 
 /// Editor presence phases (`captures_app::preview_chrome::EditorPhase`).
@@ -962,18 +1032,21 @@ pub unsafe extern "C" fn captures_preview_editor_presence_update_v1(
     now_ms: f64,
     reduced_motion: bool,
 ) -> bool {
-    // SAFETY: The caller guarantees a valid, exclusive pointer when non-null.
-    let Some(raw) = (unsafe { presence.as_mut() }) else {
-        return false;
-    };
-    let mut state = EditorPresence::from_parts(raw.active, editor_phase(raw.phase), raw.since_ms);
-    let changed = state.set_active(active, now_ms, reduced_motion);
-    *raw = CapturesEditorPresence {
-        active: state.active(),
-        phase: raw_editor_phase(state.phase()),
-        since_ms: state.since_ms(),
-    };
-    changed
+    crate::ffi_catch(false, || {
+        // SAFETY: The caller guarantees a valid, exclusive pointer when non-null.
+        let Some(raw) = (unsafe { presence.as_mut() }) else {
+            return false;
+        };
+        let mut state =
+            EditorPresence::from_parts(raw.active, editor_phase(raw.phase), raw.since_ms);
+        let changed = state.set_active(active, now_ms, reduced_motion);
+        *raw = CapturesEditorPresence {
+            active: state.active(),
+            phase: raw_editor_phase(state.phase()),
+            since_ms: state.since_ms(),
+        };
+        changed
+    })
 }
 
 /// Milliseconds until the presence phase next changes, or -1 when nothing is
@@ -984,13 +1057,15 @@ pub extern "C" fn captures_preview_editor_presence_next_v1(
     now_ms: f64,
     reduced_motion: bool,
 ) -> f64 {
-    EditorPresence::from_parts(
-        presence.active,
-        editor_phase(presence.phase),
-        presence.since_ms,
-    )
-    .next_change_in_ms(now_ms, reduced_motion)
-    .unwrap_or(-1.)
+    crate::ffi_catch(0.0, || {
+        EditorPresence::from_parts(
+            presence.active,
+            editor_phase(presence.phase),
+            presence.since_ms,
+        )
+        .next_change_in_ms(now_ms, reduced_motion)
+        .unwrap_or(-1.)
+    })
 }
 
 /// Editor control copy. A present control returns its pill label ("In editor",
@@ -1002,16 +1077,18 @@ pub extern "C" fn captures_preview_editor_label_v1(
     hovered_or_focused: bool,
     just_opened: bool,
 ) -> *const c_char {
-    let label = if editor_phase(phase).present() {
-        preview_chrome::editor_pill_label(hovered_or_focused, just_opened)
-    } else {
-        preview_chrome::EDIT_LABEL
-    };
-    match label {
-        preview_chrome::EDITOR_PRESENT_LABEL => c"In editor".as_ptr(),
-        preview_chrome::EDITOR_SHOW_LABEL => c"Show in editor".as_ptr(),
-        _ => c"Edit".as_ptr(),
-    }
+    crate::ffi_catch(std::ptr::null(), || {
+        let label = if editor_phase(phase).present() {
+            preview_chrome::editor_pill_label(hovered_or_focused, just_opened)
+        } else {
+            preview_chrome::EDIT_LABEL
+        };
+        match label {
+            preview_chrome::EDITOR_PRESENT_LABEL => c"In editor".as_ptr(),
+            preview_chrome::EDITOR_SHOW_LABEL => c"Show in editor".as_ptr(),
+            _ => c"Edit".as_ptr(),
+        }
+    })
 }
 
 /// Width of the present pill for measured label widths (both labels share one
@@ -1021,7 +1098,9 @@ pub extern "C" fn captures_preview_editor_pill_width_v1(
     rest_label_width: f64,
     hover_label_width: f64,
 ) -> f64 {
-    preview_chrome::editor_pill_width(rest_label_width, hover_label_width)
+    crate::ffi_catch(0.0, || {
+        preview_chrome::editor_pill_width(rest_label_width, hover_label_width)
+    })
 }
 
 /// Stale-pointer hover lock a host stores for its stack.
@@ -1072,25 +1151,27 @@ pub unsafe extern "C" fn captures_preview_hover_lock_v1(
     x: f64,
     y: f64,
 ) -> bool {
-    // SAFETY: The caller guarantees a valid, exclusive pointer when non-null.
-    let Some(raw) = (unsafe { lock.as_mut() }) else {
-        return false;
-    };
-    let mut state = hover_lock(raw);
-    match command {
-        CAPTURES_HOVER_LOCK_LOCK => state.lock(),
-        CAPTURES_HOVER_LOCK_POINTER => {
-            state.pointer(Some((x, y)));
+    crate::ffi_catch(false, || {
+        // SAFETY: The caller guarantees a valid, exclusive pointer when non-null.
+        let Some(raw) = (unsafe { lock.as_mut() }) else {
+            return false;
+        };
+        let mut state = hover_lock(raw);
+        match command {
+            CAPTURES_HOVER_LOCK_LOCK => state.lock(),
+            CAPTURES_HOVER_LOCK_POINTER => {
+                state.pointer(Some((x, y)));
+            }
+            CAPTURES_HOVER_LOCK_POINTER_OUTSIDE => {
+                state.pointer(None);
+            }
+            CAPTURES_HOVER_LOCK_RESAMPLE => state.resample_origin(),
+            CAPTURES_HOVER_LOCK_UNLOCK => state.unlock(),
+            _ => {}
         }
-        CAPTURES_HOVER_LOCK_POINTER_OUTSIDE => {
-            state.pointer(None);
-        }
-        CAPTURES_HOVER_LOCK_RESAMPLE => state.resample_origin(),
-        CAPTURES_HOVER_LOCK_UNLOCK => state.unlock(),
-        _ => {}
-    }
-    store_hover_lock(raw, state);
-    state.locked()
+        store_hover_lock(raw, state);
+        state.locked()
+    })
 }
 
 /// Card and stack icon tooltip frame (y-down): centered on `anchor`, opening
@@ -1169,11 +1250,13 @@ pub extern "C" fn captures_preview_card_warning_v1(
     history_saved: bool,
     copy_failed: bool,
 ) -> *const c_char {
-    match preview_chrome::card_warning(clipboard_current, history_saved, copy_failed) {
-        Some(preview_chrome::WARNING_NOT_IN_HISTORY) => c"Not in History".as_ptr(),
-        Some(_) => c"Clipboard unavailable".as_ptr(),
-        None => std::ptr::null(),
-    }
+    crate::ffi_catch(std::ptr::null(), || {
+        match preview_chrome::card_warning(clipboard_current, history_saved, copy_failed) {
+            Some(preview_chrome::WARNING_NOT_IN_HISTORY) => c"Not in History".as_ptr(),
+            Some(_) => c"Clipboard unavailable".as_ptr(),
+            None => std::ptr::null(),
+        }
+    })
 }
 
 /// Dust chips for a Delete as a JSON array of `DustParticle` objects
@@ -1188,30 +1271,32 @@ pub extern "C" fn captures_preview_dust_particles_v1(
     origin_y: f64,
     seed: u32,
 ) -> *mut c_char {
-    let finite = [
-        card_width,
-        card_height,
-        image_width,
-        image_height,
-        origin_x,
-        origin_y,
-    ]
-    .iter()
-    .all(|value| value.is_finite());
-    if !finite {
-        return std::ptr::null_mut();
-    }
-    let particles = preview_motion::dust_particles(
-        card_width,
-        card_height,
-        (image_width, image_height),
-        (origin_x, origin_y),
-        seed,
-    );
-    serde_json::to_string(&particles)
-        .ok()
-        .and_then(|json| CString::new(json).ok())
-        .map_or(std::ptr::null_mut(), CString::into_raw)
+    crate::ffi_catch(std::ptr::null_mut(), || {
+        let finite = [
+            card_width,
+            card_height,
+            image_width,
+            image_height,
+            origin_x,
+            origin_y,
+        ]
+        .iter()
+        .all(|value| value.is_finite());
+        if !finite {
+            return std::ptr::null_mut();
+        }
+        let particles = preview_motion::dust_particles(
+            card_width,
+            card_height,
+            (image_width, image_height),
+            (origin_x, origin_y),
+            seed,
+        );
+        serde_json::to_string(&particles)
+            .ok()
+            .and_then(|json| CString::new(json).ok())
+            .map_or(std::ptr::null_mut(), CString::into_raw)
+    })
 }
 
 /// Exit holds and settle delays and the Clear all stagger:
@@ -1220,10 +1305,12 @@ pub extern "C" fn captures_preview_dust_particles_v1(
 /// after_close_x,y}}}`. Owned UTF-8; free with captures_settings_free_v1.
 #[unsafe(no_mangle)]
 pub extern "C" fn captures_preview_motion_tables_v1() -> *mut c_char {
-    let tables = serde_json::json!({
-        "exits": preview_motion::exit_catalog(),
-    });
-    CString::new(tables.to_string()).map_or(std::ptr::null_mut(), CString::into_raw)
+    crate::ffi_catch(std::ptr::null_mut(), || {
+        let tables = serde_json::json!({
+            "exits": preview_motion::exit_catalog(),
+        });
+        CString::new(tables.to_string()).map_or(std::ptr::null_mut(), CString::into_raw)
+    })
 }
 
 /// Clear all's start delay for chronological `index` of `count` cards.
@@ -1233,13 +1320,15 @@ pub extern "C" fn captures_preview_clear_delay_ms_v1(
     index: usize,
     top_anchor: bool,
 ) -> f64 {
-    preview_motion::clear_delay_ms(count, index, top_anchor)
+    crate::ffi_catch(0.0, || {
+        preview_motion::clear_delay_ms(count, index, top_anchor)
+    })
 }
 
 /// When an expanded card from pile `depth` starts easing its labels in.
 #[unsafe(no_mangle)]
 pub extern "C" fn captures_preview_label_reveal_delay_ms_v1(depth: usize) -> f64 {
-    preview_motion::label_reveal_delay_ms(depth)
+    crate::ffi_catch(0.0, || preview_motion::label_reveal_delay_ms(depth))
 }
 
 /// The dragged card's pose (see `preview_drag_style::CardPose`).
@@ -1298,21 +1387,25 @@ pub extern "C" fn captures_preview_drag_out_new_v1(
     now_ms: f64,
     reduced_motion: bool,
 ) -> *mut CapturesPreviewDragOut {
-    Box::into_raw(Box::new(CapturesPreviewDragOut(DragOut::new(
-        drag_style(style),
-        now_ms,
-        reduced_motion,
-    ))))
+    crate::ffi_catch(std::ptr::null_mut(), || {
+        Box::into_raw(Box::new(CapturesPreviewDragOut(DragOut::new(
+            drag_style(style),
+            now_ms,
+            reduced_motion,
+        ))))
+    })
 }
 
 /// # Safety
 /// A non-null handle must be live, uniquely owned and freed exactly once.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn captures_preview_drag_out_free_v1(handle: *mut CapturesPreviewDragOut) {
-    if !handle.is_null() {
-        // SAFETY: The caller transfers the Box allocated by new, once.
-        drop(unsafe { Box::from_raw(handle) });
-    }
+    crate::ffi_catch((), || {
+        if !handle.is_null() {
+            // SAFETY: The caller transfers the Box allocated by new, once.
+            drop(unsafe { Box::from_raw(handle) });
+        }
+    })
 }
 
 /// The drag ended: `dropped` when another app took the file. First end counts.
@@ -1324,15 +1417,17 @@ pub unsafe extern "C" fn captures_preview_drag_out_end_v1(
     dropped: bool,
     now_ms: f64,
 ) {
-    // SAFETY: Caller guarantees null or exclusive live storage.
-    if let Some(handle) = unsafe { handle.as_mut() } {
-        let end = if dropped {
-            DragEnd::Dropped
-        } else {
-            DragEnd::Returned
-        };
-        handle.0.end(end, now_ms);
-    }
+    crate::ffi_catch((), || {
+        // SAFETY: Caller guarantees null or exclusive live storage.
+        if let Some(handle) = unsafe { handle.as_mut() } {
+            let end = if dropped {
+                DragEnd::Dropped
+            } else {
+                DragEnd::Returned
+            };
+            handle.0.end(end, now_ms);
+        }
+    })
 }
 
 /// Mark whether the drag started with the pointer still over its own stack
@@ -1344,10 +1439,12 @@ pub unsafe extern "C" fn captures_preview_drag_out_set_departing_v1(
     handle: *mut CapturesPreviewDragOut,
     departing: bool,
 ) {
-    // SAFETY: Caller guarantees null or exclusive live storage.
-    if let Some(handle) = unsafe { handle.as_mut() } {
-        handle.0.set_departing(departing);
-    }
+    crate::ffi_catch((), || {
+        // SAFETY: Caller guarantees null or exclusive live storage.
+        if let Some(handle) = unsafe { handle.as_mut() } {
+            handle.0.set_departing(departing);
+        }
+    })
 }
 
 /// The file came back over its own stack (`over`) or left it again (see
@@ -1361,8 +1458,10 @@ pub unsafe extern "C" fn captures_preview_drag_out_hover_v1(
     over: bool,
     now_ms: f64,
 ) -> bool {
-    // SAFETY: Caller guarantees null or exclusive live storage.
-    unsafe { handle.as_mut() }.is_some_and(|handle| handle.0.hover(over, now_ms))
+    crate::ffi_catch(false, || {
+        // SAFETY: Caller guarantees null or exclusive live storage.
+        unsafe { handle.as_mut() }.is_some_and(|handle| handle.0.hover(over, now_ms))
+    })
 }
 
 /// The pose at `now_ms`; returns whether the end has finished playing (the
@@ -1376,16 +1475,18 @@ pub unsafe extern "C" fn captures_preview_drag_out_pose_v1(
     now_ms: f64,
     output: *mut CapturesPreviewDragPose,
 ) -> bool {
-    // SAFETY: Caller guarantees null or live storage.
-    let Some(handle) = (unsafe { handle.as_ref() }) else {
-        return true;
-    };
-    if output.is_null() {
-        return true;
-    }
-    // SAFETY: Validated writable output.
-    unsafe { output.write(handle.0.pose(now_ms).into()) };
-    handle.0.finished(now_ms)
+    crate::ffi_catch(false, || {
+        // SAFETY: Caller guarantees null or live storage.
+        let Some(handle) = (unsafe { handle.as_ref() }) else {
+            return true;
+        };
+        if output.is_null() {
+            return true;
+        }
+        // SAFETY: Validated writable output.
+        unsafe { output.write(handle.0.pose(now_ms).into()) };
+        handle.0.finished(now_ms)
+    })
 }
 
 /// Whether the pose still changes at `now_ms` (see `DragOut::moving`).
@@ -1398,31 +1499,37 @@ pub unsafe extern "C" fn captures_preview_drag_out_moving_v1(
     handle: *const CapturesPreviewDragOut,
     now_ms: f64,
 ) -> bool {
-    // SAFETY: Caller guarantees null or live storage.
-    unsafe { handle.as_ref() }.is_some_and(|handle| handle.0.moving(now_ms))
+    crate::ffi_catch(false, || {
+        // SAFETY: Caller guarantees null or live storage.
+        unsafe { handle.as_ref() }.is_some_and(|handle| handle.0.moving(now_ms))
+    })
 }
 
 /// How far a card older than a closing slot moves toward the anchored edge
 /// (points, y down) for that slot's `slot` value.
 #[unsafe(no_mangle)]
 pub extern "C" fn captures_preview_closing_shift_v1(slot: f64, top_anchor: bool) -> f64 {
-    preview_drag_style::closing_shift(slot, top_anchor)
+    crate::ffi_catch(0.0, || preview_drag_style::closing_shift(slot, top_anchor))
 }
 
 /// A press that moved (dx, dy) points: 0 undecided, 1 reorder, 2 file drag.
 #[unsafe(no_mangle)]
 pub extern "C" fn captures_preview_press_intent_v1(dx: f64, dy: f64, count: usize) -> u32 {
-    match preview_drag_style::press_intent(dx, dy, count) {
-        None => 0,
-        Some(PressIntent::Reorder) => 1,
-        Some(PressIntent::FileDrag) => 2,
-    }
+    crate::ffi_catch(0, || {
+        match preview_drag_style::press_intent(dx, dy, count) {
+            None => 0,
+            Some(PressIntent::Reorder) => 1,
+            Some(PressIntent::FileDrag) => 2,
+        }
+    })
 }
 
 /// Whether a reorder hands off to a file drag (see `reorder_escapes`).
 #[unsafe(no_mangle)]
 pub extern "C" fn captures_preview_reorder_escapes_v1(dx_outside: f64, beyond: f64) -> bool {
-    preview_drag_style::reorder_escapes(dx_outside, beyond)
+    crate::ffi_catch(false, || {
+        preview_drag_style::reorder_escapes(dx_outside, beyond)
+    })
 }
 
 /// Chronological slot nearest `pointer_y` in stack content (`drop_index`).
@@ -1432,7 +1539,9 @@ pub extern "C" fn captures_preview_drop_index_v1(
     pointer_y: f64,
     top_anchor: bool,
 ) -> usize {
-    preview_drag_style::drop_index(count, pointer_y, top_anchor)
+    crate::ffi_catch(0, || {
+        preview_drag_style::drop_index(count, pointer_y, top_anchor)
+    })
 }
 
 /// Chronological slot a hovering file aims at relative to `current`
@@ -1445,7 +1554,9 @@ pub extern "C" fn captures_preview_hover_drop_index_v1(
     pointer_y: f64,
     top_anchor: bool,
 ) -> usize {
-    preview_drag_style::hover_drop_index(count, current, pointer_y, top_anchor)
+    crate::ffi_catch(0, || {
+        preview_drag_style::hover_drop_index(count, current, pointer_y, top_anchor)
+    })
 }
 
 /// Opaque, single-owner reorder of one card. Calls must never overlap.
@@ -1459,13 +1570,15 @@ pub extern "C" fn captures_preview_reorder_new_v1(
     now_ms: f64,
     reduced_motion: bool,
 ) -> *mut CapturesPreviewReorder {
-    Box::into_raw(Box::new(CapturesPreviewReorder(Reorder::new(
-        count,
-        from,
-        top_anchor,
-        now_ms,
-        reduced_motion,
-    ))))
+    crate::ffi_catch(std::ptr::null_mut(), || {
+        Box::into_raw(Box::new(CapturesPreviewReorder(Reorder::new(
+            count,
+            from,
+            top_anchor,
+            now_ms,
+            reduced_motion,
+        ))))
+    })
 }
 
 /// A card whose file was dropped back on its stack, already let go at `to`
@@ -1479,14 +1592,16 @@ pub extern "C" fn captures_preview_reorder_landing_v1(
     now_ms: f64,
     reduced_motion: bool,
 ) -> *mut CapturesPreviewReorder {
-    Box::into_raw(Box::new(CapturesPreviewReorder(Reorder::landing(
-        count,
-        from,
-        to,
-        top_anchor,
-        now_ms,
-        reduced_motion,
-    ))))
+    crate::ffi_catch(std::ptr::null_mut(), || {
+        Box::into_raw(Box::new(CapturesPreviewReorder(Reorder::landing(
+            count,
+            from,
+            to,
+            top_anchor,
+            now_ms,
+            reduced_motion,
+        ))))
+    })
 }
 
 /// A card whose file is back over its own stack, opening the slot it is
@@ -1499,13 +1614,15 @@ pub extern "C" fn captures_preview_reorder_hovering_v1(
     now_ms: f64,
     reduced_motion: bool,
 ) -> *mut CapturesPreviewReorder {
-    Box::into_raw(Box::new(CapturesPreviewReorder(Reorder::hovering(
-        count,
-        from,
-        top_anchor,
-        now_ms,
-        reduced_motion,
-    ))))
+    crate::ffi_catch(std::ptr::null_mut(), || {
+        Box::into_raw(Box::new(CapturesPreviewReorder(Reorder::hovering(
+            count,
+            from,
+            top_anchor,
+            now_ms,
+            reduced_motion,
+        ))))
+    })
 }
 
 /// Where a hovering card would land now; its home slot once the file left
@@ -1517,10 +1634,12 @@ pub unsafe extern "C" fn captures_preview_reorder_aim_v1(
     handle: *mut CapturesPreviewReorder,
     to: usize,
 ) {
-    // SAFETY: Caller guarantees null or exclusive live storage.
-    if let Some(handle) = unsafe { handle.as_mut() } {
-        handle.0.aim(to);
-    }
+    crate::ffi_catch((), || {
+        // SAFETY: Caller guarantees null or exclusive live storage.
+        if let Some(handle) = unsafe { handle.as_mut() } {
+            handle.0.aim(to);
+        }
+    })
 }
 
 /// Take over an in-flight reorder (such as a cancelled direct carry still
@@ -1533,10 +1652,12 @@ pub unsafe extern "C" fn captures_preview_reorder_resume_hover_v1(
     handle: *mut CapturesPreviewReorder,
     to: usize,
 ) {
-    // SAFETY: Caller guarantees null or exclusive live storage.
-    if let Some(handle) = unsafe { handle.as_mut() } {
-        handle.0.resume_hovering(to);
-    }
+    crate::ffi_catch((), || {
+        // SAFETY: Caller guarantees null or exclusive live storage.
+        if let Some(handle) = unsafe { handle.as_mut() } {
+            handle.0.resume_hovering(to);
+        }
+    })
 }
 
 /// Current aimed chronological index (`Reorder::to`). Null returns 0.
@@ -1546,8 +1667,10 @@ pub unsafe extern "C" fn captures_preview_reorder_resume_hover_v1(
 pub unsafe extern "C" fn captures_preview_reorder_to_v1(
     handle: *const CapturesPreviewReorder,
 ) -> usize {
-    // SAFETY: Caller guarantees null or live storage.
-    unsafe { handle.as_ref() }.map_or(0, |handle| handle.0.to())
+    crate::ffi_catch(0, || {
+        // SAFETY: Caller guarantees null or live storage.
+        unsafe { handle.as_ref() }.map_or(0, |handle| handle.0.to())
+    })
 }
 
 /// Whether the reorder is an active file-drag hover (`Reorder::is_hovering`).
@@ -1558,8 +1681,10 @@ pub unsafe extern "C" fn captures_preview_reorder_to_v1(
 pub unsafe extern "C" fn captures_preview_reorder_is_hovering_v1(
     handle: *const CapturesPreviewReorder,
 ) -> bool {
-    // SAFETY: Caller guarantees null or live storage.
-    unsafe { handle.as_ref() }.is_some_and(|handle| handle.0.is_hovering())
+    crate::ffi_catch(false, || {
+        // SAFETY: Caller guarantees null or live storage.
+        unsafe { handle.as_ref() }.is_some_and(|handle| handle.0.is_hovering())
+    })
 }
 
 /// How much of its slot the carried card takes now (its drag-out pose's
@@ -1573,20 +1698,24 @@ pub unsafe extern "C" fn captures_preview_reorder_set_slot_v1(
     handle: *mut CapturesPreviewReorder,
     open: f64,
 ) {
-    // SAFETY: Caller guarantees null or exclusive live storage.
-    if let Some(handle) = unsafe { handle.as_mut() } {
-        handle.0.set_slot(open);
-    }
+    crate::ffi_catch((), || {
+        // SAFETY: Caller guarantees null or exclusive live storage.
+        if let Some(handle) = unsafe { handle.as_mut() } {
+            handle.0.set_slot(open);
+        }
+    })
 }
 
 /// # Safety
 /// A non-null handle must be live, uniquely owned and freed exactly once.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn captures_preview_reorder_free_v1(handle: *mut CapturesPreviewReorder) {
-    if !handle.is_null() {
-        // SAFETY: The caller transfers the Box allocated by new, once.
-        drop(unsafe { Box::from_raw(handle) });
-    }
+    crate::ffi_catch((), || {
+        if !handle.is_null() {
+            // SAFETY: The caller transfers the Box allocated by new, once.
+            drop(unsafe { Box::from_raw(handle) });
+        }
+    })
 }
 
 /// The pointer moved `dy` points (y down) since the press.
@@ -1597,10 +1726,12 @@ pub unsafe extern "C" fn captures_preview_reorder_pointer_v1(
     handle: *mut CapturesPreviewReorder,
     dy: f64,
 ) {
-    // SAFETY: Caller guarantees null or exclusive live storage.
-    if let Some(handle) = unsafe { handle.as_mut() } {
-        handle.0.pointer(dy);
-    }
+    crate::ffi_catch((), || {
+        // SAFETY: Caller guarantees null or exclusive live storage.
+        if let Some(handle) = unsafe { handle.as_mut() } {
+            handle.0.pointer(dy);
+        }
+    })
 }
 
 /// Let go (`cancel` false) or give up (`cancel` true, as a hand-off to a
@@ -1613,14 +1744,16 @@ pub unsafe extern "C" fn captures_preview_reorder_release_v1(
     cancel: bool,
     now_ms: f64,
 ) {
-    // SAFETY: Caller guarantees null or exclusive live storage.
-    if let Some(handle) = unsafe { handle.as_mut() } {
-        if cancel {
-            handle.0.cancel(now_ms);
-        } else {
-            handle.0.drop(now_ms);
+    crate::ffi_catch((), || {
+        // SAFETY: Caller guarantees null or exclusive live storage.
+        if let Some(handle) = unsafe { handle.as_mut() } {
+            if cancel {
+                handle.0.cancel(now_ms);
+            } else {
+                handle.0.drop(now_ms);
+            }
         }
-    }
+    })
 }
 
 /// Advance to `now_ms`: writes up to `capacity` visual y offsets (points,
@@ -1640,29 +1773,31 @@ pub unsafe extern "C" fn captures_preview_reorder_frame_v1(
     from: *mut usize,
     to: *mut usize,
 ) -> bool {
-    // SAFETY: Caller guarantees null or exclusive live storage.
-    let Some(handle) = (unsafe { handle.as_mut() }) else {
-        return true;
-    };
-    let (values, raised) = handle.0.frame(now_ms);
-    // SAFETY: Caller guarantees each output is null or writable.
-    unsafe {
-        if !offsets.is_null() {
-            for (i, value) in values.iter().take(capacity).enumerate() {
-                offsets.add(i).write(*value);
+    crate::ffi_catch(false, || {
+        // SAFETY: Caller guarantees null or exclusive live storage.
+        let Some(handle) = (unsafe { handle.as_mut() }) else {
+            return true;
+        };
+        let (values, raised) = handle.0.frame(now_ms);
+        // SAFETY: Caller guarantees each output is null or writable.
+        unsafe {
+            if !offsets.is_null() {
+                for (i, value) in values.iter().take(capacity).enumerate() {
+                    offsets.add(i).write(*value);
+                }
+            }
+            if !lift.is_null() {
+                lift.write(raised);
+            }
+            if !from.is_null() {
+                from.write(handle.0.from());
+            }
+            if !to.is_null() {
+                to.write(handle.0.to());
             }
         }
-        if !lift.is_null() {
-            lift.write(raised);
-        }
-        if !from.is_null() {
-            from.write(handle.0.from());
-        }
-        if !to.is_null() {
-            to.write(handle.0.to());
-        }
-    }
-    handle.0.settled(now_ms)
+        handle.0.settled(now_ms)
+    })
 }
 
 /// Whether a frame would still move anything (see `Reorder::moving`): only
@@ -1674,8 +1809,10 @@ pub unsafe extern "C" fn captures_preview_reorder_frame_v1(
 pub unsafe extern "C" fn captures_preview_reorder_moving_v1(
     handle: *const CapturesPreviewReorder,
 ) -> bool {
-    // SAFETY: Caller guarantees null or live storage.
-    unsafe { handle.as_ref() }.is_some_and(|handle| handle.0.moving())
+    crate::ffi_catch(false, || {
+        // SAFETY: Caller guarantees null or live storage.
+        unsafe { handle.as_ref() }.is_some_and(|handle| handle.0.moving())
+    })
 }
 
 /// Preferences' looping preview of a style (see `preview_drag_style::demo`).

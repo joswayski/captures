@@ -200,10 +200,12 @@ impl Drop for RecordingEditorFrame {
 pub unsafe extern "C" fn captures_recording_editor_frame_v1(
     session: *const RecordingEditorSession,
 ) -> *mut RecordingEditorFrame {
-    // SAFETY: caller retains a live session for this call.
-    unsafe { session.as_ref() }
-        .map(|session| RecordingEditorFrame::shared(session.frame()))
-        .unwrap_or(ptr::null_mut())
+    crate::ffi_catch(std::ptr::null_mut(), || {
+        // SAFETY: caller retains a live session for this call.
+        unsafe { session.as_ref() }
+            .map(|session| RecordingEditorFrame::shared(session.frame()))
+            .unwrap_or(ptr::null_mut())
+    })
 }
 
 /// Borrow top-down straight-alpha sRGB RGBA8. False leaves output unchanged.
@@ -215,31 +217,35 @@ pub unsafe extern "C" fn captures_recording_editor_frame_pixels_v1(
     frame: *const RecordingEditorFrame,
     output: *mut RegionPixels,
 ) -> bool {
-    if frame.is_null() || output.is_null() {
-        return false;
-    }
-    // SAFETY: caller retains immutable frame and writable output.
-    let image = unsafe { &*frame }.pixels();
-    unsafe {
-        output.write(RegionPixels {
-            data: image.as_ptr(),
-            length: image.len(),
-            width: image.width(),
-            height: image.height(),
-            bytes_per_row: image.width() as usize * 4,
-        })
-    };
-    true
+    crate::ffi_catch(false, || {
+        if frame.is_null() || output.is_null() {
+            return false;
+        }
+        // SAFETY: caller retains immutable frame and writable output.
+        let image = unsafe { &*frame }.pixels();
+        unsafe {
+            output.write(RegionPixels {
+                data: image.as_ptr(),
+                length: image.len(),
+                width: image.width(),
+                height: image.height(),
+                bytes_per_row: image.width() as usize * 4,
+            })
+        };
+        true
+    })
 }
 
 /// # Safety
 /// Null or a live frame owner, released once after all pixel reads finish.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn captures_recording_editor_frame_free_v1(frame: *mut RecordingEditorFrame) {
-    if !frame.is_null() {
-        // SAFETY: caller transfers unique box ownership.
-        drop(unsafe { Box::from_raw(frame) });
-    }
+    crate::ffi_catch((), || {
+        if !frame.is_null() {
+            // SAFETY: caller transfers unique box ownership.
+            drop(unsafe { Box::from_raw(frame) });
+        }
+    })
 }
 
 /// Decode and retain the immutable full source at the accepted position.
@@ -342,10 +348,12 @@ pub unsafe extern "C" fn captures_recording_editor_comparison_v1(
 pub unsafe extern "C" fn captures_recording_editor_comparison_before_frame_v1(
     comparison: *const RecordingEditorComparison,
 ) -> *mut RecordingEditorFrame {
-    // SAFETY: caller retains comparison during this call.
-    unsafe { comparison.as_ref() }
-        .map(|comparison| RecordingEditorFrame::shared(comparison.0.before_frame()))
-        .unwrap_or(ptr::null_mut())
+    crate::ffi_catch(std::ptr::null_mut(), || {
+        // SAFETY: caller retains comparison during this call.
+        unsafe { comparison.as_ref() }
+            .map(|comparison| RecordingEditorFrame::shared(comparison.0.before_frame()))
+            .unwrap_or(ptr::null_mut())
+    })
 }
 
 /// # Safety
@@ -354,10 +362,12 @@ pub unsafe extern "C" fn captures_recording_editor_comparison_before_frame_v1(
 pub unsafe extern "C" fn captures_recording_editor_comparison_after_frame_v1(
     comparison: *const RecordingEditorComparison,
 ) -> *mut RecordingEditorFrame {
-    // SAFETY: caller retains comparison during this call.
-    unsafe { comparison.as_ref() }
-        .map(|comparison| RecordingEditorFrame::shared(comparison.0.after_frame()))
-        .unwrap_or(ptr::null_mut())
+    crate::ffi_catch(std::ptr::null_mut(), || {
+        // SAFETY: caller retains comparison during this call.
+        unsafe { comparison.as_ref() }
+            .map(|comparison| RecordingEditorFrame::shared(comparison.0.after_frame()))
+            .unwrap_or(ptr::null_mut())
+    })
 }
 
 /// # Safety
@@ -366,10 +376,12 @@ pub unsafe extern "C" fn captures_recording_editor_comparison_after_frame_v1(
 pub unsafe extern "C" fn captures_recording_editor_comparison_free_v1(
     comparison: *mut RecordingEditorComparison,
 ) {
-    if !comparison.is_null() {
-        // SAFETY: caller transfers the uniquely owned box.
-        drop(unsafe { Box::from_raw(comparison) });
-    }
+    crate::ffi_catch((), || {
+        if !comparison.is_null() {
+            // SAFETY: caller transfers the uniquely owned box.
+            drop(unsafe { Box::from_raw(comparison) });
+        }
+    })
 }
 
 /// Open persistent silent playback of the accepted edit and preview export.
@@ -478,9 +490,11 @@ pub struct RecordingEditorPlaybackLoop(Arc<AtomicBool>);
 pub extern "C" fn captures_recording_editor_playback_loop_create_v1(
     enabled: bool,
 ) -> *mut RecordingEditorPlaybackLoop {
-    Box::into_raw(Box::new(RecordingEditorPlaybackLoop(Arc::new(
-        AtomicBool::new(enabled),
-    ))))
+    crate::ffi_catch(std::ptr::null_mut(), || {
+        Box::into_raw(Box::new(RecordingEditorPlaybackLoop(Arc::new(
+            AtomicBool::new(enabled),
+        ))))
+    })
 }
 
 /// Thread-safe Loop preview change. Null is a no-op.
@@ -492,10 +506,12 @@ pub unsafe extern "C" fn captures_recording_editor_playback_loop_set_v1(
     looping: *const RecordingEditorPlaybackLoop,
     enabled: bool,
 ) {
-    // SAFETY: caller retains the live flag for this call.
-    if let Some(looping) = unsafe { looping.as_ref() } {
-        looping.0.store(enabled, Ordering::Relaxed);
-    }
+    crate::ffi_catch((), || {
+        // SAFETY: caller retains the live flag for this call.
+        if let Some(looping) = unsafe { looping.as_ref() } {
+            looping.0.store(enabled, Ordering::Relaxed);
+        }
+    })
 }
 
 /// Thread-safe Loop preview read. Null reads false.
@@ -506,8 +522,10 @@ pub unsafe extern "C" fn captures_recording_editor_playback_loop_set_v1(
 pub unsafe extern "C" fn captures_recording_editor_playback_loop_enabled_v1(
     looping: *const RecordingEditorPlaybackLoop,
 ) -> bool {
-    // SAFETY: caller retains the live flag for this call.
-    unsafe { looping.as_ref() }.is_some_and(|looping| looping.0.load(Ordering::Relaxed))
+    crate::ffi_catch(false, || {
+        // SAFETY: caller retains the live flag for this call.
+        unsafe { looping.as_ref() }.is_some_and(|looping| looping.0.load(Ordering::Relaxed))
+    })
 }
 
 /// # Safety
@@ -517,10 +535,12 @@ pub unsafe extern "C" fn captures_recording_editor_playback_loop_enabled_v1(
 pub unsafe extern "C" fn captures_recording_editor_playback_loop_free_v1(
     looping: *mut RecordingEditorPlaybackLoop,
 ) {
-    if !looping.is_null() {
-        // SAFETY: caller transfers unique box ownership.
-        drop(unsafe { Box::from_raw(looping) });
-    }
+    crate::ffi_catch((), || {
+        if !looping.is_null() {
+            // SAFETY: caller transfers unique box ownership.
+            drop(unsafe { Box::from_raw(looping) });
+        }
+    })
 }
 
 /// Open Loop preview playback: v1 (`sound` false) or v2 (`sound` true)
@@ -683,10 +703,12 @@ pub unsafe extern "C" fn captures_recording_editor_playback_next_v1(
 pub unsafe extern "C" fn captures_recording_editor_playback_free_v1(
     playback: *mut RecordingEditorPlayback,
 ) {
-    if !playback.is_null() {
-        // SAFETY: caller transfers unique box ownership.
-        drop(unsafe { Box::from_raw(playback) });
-    }
+    crate::ffi_catch((), || {
+        if !playback.is_null() {
+            // SAFETY: caller transfers unique box ownership.
+            drop(unsafe { Box::from_raw(playback) });
+        }
+    })
 }
 
 /// Generate and retain the immutable source timeline strip.
@@ -794,21 +816,23 @@ pub unsafe extern "C" fn captures_recording_editor_thumbnails_pixels_v1(
     thumbnails: *const RecordingEditorThumbnails,
     output: *mut RegionPixels,
 ) -> bool {
-    if thumbnails.is_null() || output.is_null() {
-        return false;
-    }
-    // SAFETY: caller retains immutable owner and writable output.
-    let image = unsafe { &*thumbnails }.0.pixels();
-    unsafe {
-        output.write(RegionPixels {
-            data: image.as_ptr(),
-            length: image.len(),
-            width: image.width(),
-            height: image.height(),
-            bytes_per_row: image.width() as usize * 4,
-        })
-    };
-    true
+    crate::ffi_catch(false, || {
+        if thumbnails.is_null() || output.is_null() {
+            return false;
+        }
+        // SAFETY: caller retains immutable owner and writable output.
+        let image = unsafe { &*thumbnails }.0.pixels();
+        unsafe {
+            output.write(RegionPixels {
+                data: image.as_ptr(),
+                length: image.len(),
+                width: image.width(),
+                height: image.height(),
+                bytes_per_row: image.width() as usize * 4,
+            })
+        };
+        true
+    })
 }
 
 /// # Safety
@@ -817,15 +841,19 @@ pub unsafe extern "C" fn captures_recording_editor_thumbnails_pixels_v1(
 pub unsafe extern "C" fn captures_recording_editor_thumbnails_free_v1(
     thumbnails: *mut RecordingEditorThumbnails,
 ) {
-    if !thumbnails.is_null() {
-        // SAFETY: caller transfers unique box ownership.
-        drop(unsafe { Box::from_raw(thumbnails) });
-    }
+    crate::ffi_catch((), || {
+        if !thumbnails.is_null() {
+            // SAFETY: caller transfers unique box ownership.
+            drop(unsafe { Box::from_raw(thumbnails) });
+        }
+    })
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn captures_recording_editor_cancel_create_v1() -> *mut CancelToken {
-    Box::into_raw(Box::new(CancelToken::default()))
+    crate::ffi_catch(std::ptr::null_mut(), || {
+        Box::into_raw(Box::new(CancelToken::default()))
+    })
 }
 
 /// Thread-safe cancellation request. Null is a no-op.
@@ -834,19 +862,23 @@ pub extern "C" fn captures_recording_editor_cancel_create_v1() -> *mut CancelTok
 /// Non-null token remains live for this call and until the export worker returns.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn captures_recording_editor_cancel_v1(cancel: *const CancelToken) {
-    if let Some(cancel) = unsafe { cancel.as_ref() } {
-        cancel.cancel();
-    }
+    crate::ffi_catch((), || {
+        if let Some(cancel) = unsafe { cancel.as_ref() } {
+            cancel.cancel();
+        }
+    })
 }
 
 /// # Safety
 /// Null or a live token, freed once only after the export call has returned.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn captures_recording_editor_cancel_free_v1(cancel: *mut CancelToken) {
-    if !cancel.is_null() {
-        // SAFETY: caller transfers unique ownership after export completion.
-        drop(unsafe { Box::from_raw(cancel) });
-    }
+    crate::ffi_catch((), || {
+        if !cancel.is_null() {
+            // SAFETY: caller transfers unique ownership after export completion.
+            drop(unsafe { Box::from_raw(cancel) });
+        }
+    })
 }
 
 /// Blocking estimate for the session's accepted edit and preview export.
@@ -944,16 +976,18 @@ pub unsafe extern "C" fn captures_recording_editor_replace_original_v1(
     progress: RecordingEditorProgress,
     context: *mut c_void,
 ) -> *mut c_char {
-    // SAFETY: identical lifetime/ownership contract; null keeps v1's path.
-    unsafe {
-        captures_recording_editor_replace_original_v2(
-            session,
-            ptr::null(),
-            cancel,
-            progress,
-            context,
-        )
-    }
+    crate::ffi_catch(std::ptr::null_mut(), || {
+        // SAFETY: identical lifetime/ownership contract; null keeps v1's path.
+        unsafe {
+            captures_recording_editor_replace_original_v2(
+                session,
+                ptr::null(),
+                cancel,
+                progress,
+                context,
+            )
+        }
+    })
 }
 
 /// Same-identity Save at an explicit path; null retains the original v1 path.
@@ -1022,10 +1056,12 @@ fn emit_progress(
 /// Null or a live exclusive session, released once after all calls return.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn captures_recording_editor_free_v1(session: *mut RecordingEditorSession) {
-    if !session.is_null() {
-        // SAFETY: caller transfers unique session ownership.
-        drop(unsafe { Box::from_raw(session) });
-    }
+    crate::ffi_catch((), || {
+        if !session.is_null() {
+            // SAFETY: caller transfers unique session ownership.
+            drop(unsafe { Box::from_raw(session) });
+        }
+    })
 }
 
 #[cfg(test)]

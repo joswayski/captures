@@ -79,11 +79,20 @@ impl Tokens {
     }
 
     pub fn n(&self, name: &str) -> f32 {
-        self.numbers[name]
+        debug_assert!(
+            self.numbers.contains_key(name),
+            "missing number token {name}"
+        );
+        self.numbers.get(name).copied().unwrap_or(0.0)
     }
 
     pub fn color(&self, name: &str) -> D2D1_COLOR_F {
-        let [r, g, b, a] = self.colors[name];
+        debug_assert!(self.colors.contains_key(name), "missing color token {name}");
+        let [r, g, b, a] = self
+            .colors
+            .get(name)
+            .copied()
+            .unwrap_or([0.0, 0.0, 0.0, 1.0]);
         D2D1_COLOR_F { r, g, b, a }
     }
 
@@ -95,11 +104,22 @@ impl Tokens {
     }
 
     pub fn easing(&self, name: &str) -> [f64; 4] {
-        self.easings[name]
+        debug_assert!(
+            self.easings.contains_key(name),
+            "missing easing token {name}"
+        );
+        self.easings
+            .get(name)
+            .copied()
+            .unwrap_or([0.0, 0.0, 1.0, 1.0])
     }
 
     pub fn shadow(&self, name: &str) -> &[Shadow] {
-        &self.shadows[name]
+        debug_assert!(
+            self.shadows.contains_key(name),
+            "missing shadow token {name}"
+        );
+        self.shadows.get(name).map(Vec::as_slice).unwrap_or(&[])
     }
 
     /// An em-based token (`tracking-tight`) in pixels at `size`.

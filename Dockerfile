@@ -1,9 +1,9 @@
 # syntax=docker/dockerfile:1
 
-# Node server for the Captures website (TanStack Start + /api/*).
+# Node server for the Captures website (TanStack Start).
 # Build from the monorepo root:
 #   docker build -t captures-web .
-#   docker run --rm -p 8080:3000 -e DISCORD_WEBHOOK_URL="$DISCORD_WEBHOOK_URL" captures-web
+#   docker run --rm -p 8080:3000 captures-web
 
 FROM node:24-alpine AS build
 
@@ -36,7 +36,9 @@ ENV NODE_ENV=production
 ENV HOST=0.0.0.0
 ENV PORT=3000
 
-COPY --from=build /app/apps/web/.output ./.output
+COPY --from=build --chown=node:node /app/apps/web/.output ./.output
+
+USER node
 
 EXPOSE 3000
 

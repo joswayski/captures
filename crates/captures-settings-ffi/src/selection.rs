@@ -41,40 +41,42 @@ pub unsafe extern "C" fn captures_selection_drag_v1(
     force_square: bool,
     output: *mut Rect,
 ) -> bool {
-    let mode = match mode {
-        0 => DragMode::Create,
-        1 => DragMode::Move,
-        2 => DragMode::Nw,
-        3 => DragMode::Ne,
-        4 => DragMode::Sw,
-        5 => DragMode::Se,
-        _ => return false,
-    };
-    if output.is_null()
-        || !valid(initial, bounds, aspect)
-        || ![origin.x, origin.y, current.x, current.y]
-            .into_iter()
-            .all(f64::is_finite)
-    {
-        return false;
-    }
-    let rect = selection::drag(
-        mode,
-        origin,
-        current,
-        initial,
-        bounds,
-        DragOptions {
-            aspect_ratio: (aspect > 0.).then_some(aspect),
-            force_square,
-            ..Default::default()
-        },
-    );
-    // SAFETY: The caller supplies writable aligned output; no references survive.
-    unsafe {
-        output.write(rect);
-    }
-    true
+    crate::ffi_catch(false, || {
+        let mode = match mode {
+            0 => DragMode::Create,
+            1 => DragMode::Move,
+            2 => DragMode::Nw,
+            3 => DragMode::Ne,
+            4 => DragMode::Sw,
+            5 => DragMode::Se,
+            _ => return false,
+        };
+        if output.is_null()
+            || !valid(initial, bounds, aspect)
+            || ![origin.x, origin.y, current.x, current.y]
+                .into_iter()
+                .all(f64::is_finite)
+        {
+            return false;
+        }
+        let rect = selection::drag(
+            mode,
+            origin,
+            current,
+            initial,
+            bounds,
+            DragOptions {
+                aspect_ratio: (aspect > 0.).then_some(aspect),
+                force_square,
+                ..Default::default()
+            },
+        );
+        // SAFETY: The caller supplies writable aligned output; no references survive.
+        unsafe {
+            output.write(rect);
+        }
+        true
+    })
 }
 
 /// Change a settled selection's aspect, preserving the shipping center/min rules.
@@ -88,15 +90,17 @@ pub unsafe extern "C" fn captures_selection_constrain_v1(
     aspect: f64,
     output: *mut Rect,
 ) -> bool {
-    if output.is_null() || !valid(rect, bounds, aspect) {
-        return false;
-    }
-    let result = selection::constrain(rect, (aspect > 0.).then_some(aspect), Some(bounds), 16.);
-    // SAFETY: The caller supplies writable aligned output; no references survive.
-    unsafe {
-        output.write(result);
-    }
-    true
+    crate::ffi_catch(false, || {
+        if output.is_null() || !valid(rect, bounds, aspect) {
+            return false;
+        }
+        let result = selection::constrain(rect, (aspect > 0.).then_some(aspect), Some(bounds), 16.);
+        // SAFETY: The caller supplies writable aligned output; no references survive.
+        unsafe {
+            output.write(result);
+        }
+        true
+    })
 }
 
 #[cfg(test)]

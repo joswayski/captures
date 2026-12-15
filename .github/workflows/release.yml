@@ -161,33 +161,22 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: ${{ needs.queue.outputs.release_sha }}
+      - name: Restore cached apt packages
+        if: runner.os == 'Linux'
+        uses: actions/cache@v4
+        with:
+          path: ~/apt-archives
+          key: rust-checks-apt-ubuntu-24.04-v2
       - name: Install Linux build dependencies
         if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y \
-            build-essential \
-            curl \
-            file \
-            libayatana-appindicator3-dev \
-            libasound2-dev \
-            libclang-dev \
-            libdbus-1-dev \
-            libegl-dev \
-            libgbm-dev \
-            libpipewire-0.3-dev \
-            libspa-0.2-dev \
-            librsvg2-dev \
-            libssl-dev \
-            libwayland-dev \
-            libwebkit2gtk-4.1-dev \
-            libxcb1-dev \
-            libxdo-dev \
-            libxrandr-dev \
-            pkg-config \
-            wget \
-            xauth \
-            xvfb
+        timeout-minutes: 15
+        run: >-
+          bash scripts/ci-apt-install.sh
+          build-essential curl file
+          libasound2-dev libclang-dev libdbus-1-dev
+          libegl-dev libgbm-dev libpipewire-0.3-dev libspa-0.2-dev librsvg2-dev libssl-dev
+          libwayland-dev libxcb1-dev libxdo-dev libxrandr-dev
+          pkg-config wget xauth xvfb
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
@@ -433,41 +422,22 @@ jobs:
             .github/actions/prepare-media/action.yml
           sparse-checkout-cone-mode: false
           path: release-tools
+      - name: Restore cached apt packages
+        if: runner.os == 'Linux'
+        uses: actions/cache@v4
+        with:
+          path: ~/apt-archives
+          key: desktop-package-apt-ubuntu-24.04-v3
       - name: Install Linux build dependencies
         if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y \
-            build-essential \
-            curl \
-            file \
-            libayatana-appindicator3-dev \
-            libasound2-dev \
-            libclang-dev \
-            libdbus-1-dev \
-            libegl-dev \
-            libgbm-dev \
-            libpipewire-0.3-dev \
-            libspa-0.2-dev \
-            librsvg2-dev \
-            libssl-dev \
-            libwayland-dev \
-            libwebkit2gtk-4.1-dev \
-            libxcb1-dev \
-            libxdo-dev \
-            libxrandr-dev \
-            patchelf \
-            nasm \
-            pkg-config \
-            wget \
-            xdg-utils \
-            xz-utils \
-            yasm \
-            zlib1g-dev \
-            libgtk-4-dev \
-            libxkbcommon-dev \
-            libx11-dev \
-            libxi-dev
+        timeout-minutes: 15
+        run: >-
+          bash scripts/ci-apt-install.sh
+          build-essential curl file libasound2-dev
+          libclang-dev libdbus-1-dev libegl-dev libgbm-dev libpipewire-0.3-dev
+          libspa-0.2-dev librsvg2-dev libssl-dev libwayland-dev
+          libxcb1-dev libxdo-dev libxrandr-dev patchelf nasm pkg-config wget
+          xdg-utils xz-utils yasm zlib1g-dev libgtk-4-dev libxkbcommon-dev libx11-dev libxi-dev
       - uses: actions/setup-node@v4
         with:
           node-version: 24
@@ -607,6 +577,18 @@ jobs:
           fi
           echo "APPLE_SIGNING_IDENTITY=$identity" >> "$GITHUB_ENV"
       # The public app is native (AppKit, Win32, GTK4) since November 2026.
+      - name: Run shipping native host unit tests
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          node apps/native/prepare.mjs --output apps/native/gtk/resources
+          cargo +1.95.0 test --manifest-path apps/native/gtk/Cargo.toml --locked
+      - name: Run shipping native host unit tests
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          node apps/native/prepare.mjs --output apps/native/windows/resources
+          cargo +1.95.0 test --manifest-path apps/native/windows/Cargo.toml --locked
       # The Tauri CLI only bundles installers; existing Tauri installs update
       # to it through the same identity, signing key and latest.json format.
       # Rebuilding a commit from before the switch is unsupported.
@@ -831,36 +813,6 @@ jobs:
             "repos/${GITHUB_REPOSITORY}/releases?per_page=100" \
             | jq -s add \
             > "$releases_file"
-          # Earlier dated releases were published as experimental pre-releases
-          # ("Captures Preview", before that "Captures Nightly"). Give each a
-          # plain title and body and publish it as a full release.
-          while IFS= read -r release; do
-            release_id="$(jq -er .id <<< "$release")"
-            release_tag="$(jq -er .tag_name <<< "$release")"
-            current_name="$(jq -r '.name // ""' <<< "$release")"
-            current_body="$(jq -r '.body // ""' <<< "$release")"
-            current_prerelease="$(jq -r .prerelease <<< "$release")"
-            release_name="Captures ${release_tag#v}"
-            release_body="$(
-              jq -r '.body // "" | sub("^> \\[!WARNING\\]\r?\n(> [^\n]*\n)*\r?\n*"; "")' <<< "$release"
-            )"
-            release_body="${release_body//No user-facing desktop changes in this Preview./No user-facing desktop changes in this release.}"
-            if [[ "$current_name" != "$release_name" || "$current_body" != "$release_body" || "$current_prerelease" != "false" ]]; then
-              gh api \
-                --method PATCH \
-                "repos/${GITHUB_REPOSITORY}/releases/${release_id}" \
-                -f name="$release_name" \
-                -f body="$release_body" \
-                -F prerelease=false \
-                -f make_latest=false \
-                --silent \
-                || echo "::warning::Could not retitle ${release_tag}; the next release retries it."
-            fi
-          done < <(
-            jq -c \
-              '.[] | select(.draft == false and (.tag_name | test("^v[0-9]{4}\\.[0-9]{2}\\.[0-9]{2}\\.[1-9][0-9]?$")))' \
-              "$releases_file"
-          )
 
           newest_tag="$(node scripts/preview-release.mjs "$releases_file")"
           newest_release="$(
@@ -1006,28 +958,6 @@ jobs:
             echo "The permanent download page metadata is incorrect." >&2
             exit 1
           fi
-
-          legacy_release=""
-          if ! legacy_release="$(
-            gh api \
-              "repos/${GITHUB_REPOSITORY}/releases/tags/nightly" \
-              2>/dev/null
-          )"; then
-            legacy_release=""
-          fi
-          if [[ -n "$legacy_release" ]]; then
-            legacy_release_id="$(jq -er .id <<< "$legacy_release")"
-            gh api \
-              --method DELETE \
-              "repos/${GITHUB_REPOSITORY}/releases/${legacy_release_id}" \
-              --silent
-          fi
-          gh api \
-            --method DELETE \
-            "repos/${GITHUB_REPOSITORY}/git/refs/tags/nightly" \
-            --silent \
-            2>/dev/null \
-            || true
 
   cleanup:
     name: Remove incomplete release

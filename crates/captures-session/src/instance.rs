@@ -235,7 +235,9 @@ impl Instance {
                 if let Err(error) = result {
                     let _ = ready_tx.try_send(Err(io::Error::new(error.kind(), error.to_string())));
                     let wake = {
-                        let mut inbox = shared.lock().unwrap();
+                        let mut inbox = shared
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
                         inbox.failure = Some(error.to_string());
                         inbox.wake.clone()
                     };
@@ -263,7 +265,10 @@ impl Instance {
     pub fn set_wake(&self, wake: impl Fn() + Send + Sync + 'static) {
         let wake: Wake = Arc::new(wake);
         let pending = {
-            let mut inbox = self.inbox.lock().unwrap();
+            let mut inbox = self
+                .inbox
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             inbox.wake = Some(wake.clone());
             !inbox.requests.is_empty() || inbox.failure.is_some()
         };
@@ -273,7 +278,10 @@ impl Instance {
     }
 
     pub fn next_request(&self) -> io::Result<Option<OpenRequest>> {
-        let mut inbox = self.inbox.lock().unwrap();
+        let mut inbox = self
+            .inbox
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(error) = inbox.failure.take() {
             return Err(io::Error::other(error));
         }
@@ -338,7 +346,9 @@ async fn receive(stream: Stream, shared: &Arc<Mutex<Inbox>>) -> io::Result<()> {
     }
     envelope.request.validate()?;
     let (reply, wake) = {
-        let mut inbox = shared.lock().unwrap();
+        let mut inbox = shared
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if inbox.requests.len() == MAX_QUEUED {
             (2, None)
         } else {

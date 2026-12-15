@@ -2,7 +2,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
     cell::RefCell,
-    ffi::{CStr, CString, c_char},
+    ffi::{CStr, c_char},
     panic::{AssertUnwindSafe, catch_unwind},
     path::PathBuf,
 };
@@ -77,14 +77,13 @@ pub unsafe extern "C" fn captures_crash_request_v1(request_json: *const c_char) 
         Ok(result) => json!({"ok":true, "result":result}),
         Err(error) => json!({"ok":false, "error":error}),
     };
-    CString::new(value.to_string())
-        .expect("JSON has no NUL")
-        .into_raw()
+    crate::region::response(value)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::ffi::CString;
     #[test]
     fn unstarted_and_invalid_requests_never_read_profiles_or_send() {
         for request in [

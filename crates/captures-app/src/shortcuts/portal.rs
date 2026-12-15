@@ -66,7 +66,9 @@ impl Worker {
             if let Err(error) = result {
                 revoke(&dispatcher);
                 if !worker_cancelled.load(Ordering::Acquire) {
-                    let mut status = worker_status.lock().unwrap();
+                    let mut status = worker_status
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
                     if !matches!(*status, PortalShortcutStatus::Unavailable(_)) {
                         *status = PortalShortcutStatus::Unavailable(error);
                     }
@@ -88,7 +90,12 @@ impl Worker {
     /// Its own connection cannot interrupt the wait it is blocked in, so a
     /// short-lived connection sends it a signal addressed to it alone.
     fn nudge(&self) {
-        let Some(address) = self.address.lock().unwrap().clone() else {
+        let Some(address) = self
+            .address
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+        else {
             // Before it connects, the worker checks its flags between calls.
             return;
         };
@@ -103,7 +110,10 @@ impl Worker {
     }
 
     pub(super) fn status(&self) -> PortalShortcutStatus {
-        self.status.lock().unwrap().clone()
+        self.status
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 
     pub(super) fn configure(&self) -> Result<(), String> {
@@ -164,7 +174,10 @@ fn run(
     let session = Session::open(desired, dispatcher, status)?;
     // Published before the flags are next checked, so a `nudge` that finds no
     // address leaves a cancellation the worker sees before it waits.
-    *address.lock().unwrap() = Some(session.connection.unique_name().to_string());
+    *address
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) =
+        Some(session.connection.unique_name().to_string());
     session.pending(cancelled)?;
     let version: u32 = session
         .connection
@@ -230,7 +243,9 @@ fn run(
             if let PortalShortcutStatus::Bound {
                 configuration_error,
                 ..
-            } = &mut *status.lock().unwrap()
+            } = &mut *status
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
             {
                 *configuration_error = result.err().map(error);
             }
@@ -372,7 +387,12 @@ impl Session {
                 move |_: (), _, message| {
                     if !ours(message, &pinned, ROOT)
                         || stopped.load(Ordering::Acquire)
-                        || !matches!(*status.lock().unwrap(), PortalShortcutStatus::Bound { .. })
+                        || !matches!(
+                            *status
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner),
+                            PortalShortcutStatus::Bound { .. }
+                        )
                     {
                         return true;
                     }
@@ -489,7 +509,10 @@ fn ours(message: &dbus::Message, owner: &str, path: &str) -> bool {
 }
 
 fn revoke(dispatcher: &Dispatcher) {
-    let mut routes = dispatcher.routes.lock().unwrap();
+    let mut routes = dispatcher
+        .routes
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     routes.bindings.clear();
     routes.clear();
 }
@@ -501,11 +524,16 @@ fn publish(
     dispatcher: &Dispatcher,
     status: &Mutex<PortalShortcutStatus>,
 ) {
-    let mut routes = dispatcher.routes.lock().unwrap();
+    let mut routes = dispatcher
+        .routes
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     routes.clear();
     routes.bindings = bindings;
     drop(routes);
-    *status.lock().unwrap() = PortalShortcutStatus::Bound {
+    *status
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = PortalShortcutStatus::Bound {
         configurable,
         triggers,
         configuration_error: None,

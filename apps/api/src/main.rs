@@ -66,10 +66,8 @@ async fn main() {
             std::process::exit(2)
         });
     }
-    let pool = connect(&config.database_url).await.unwrap_or_else(|_| {
-        eprintln!("database connection failed");
-        std::process::exit(2)
-    });
+    // Keep startup migration enforcement intact, without holding an idle
+    // runtime PgPool open until account routes actually query PostgreSQL.
     let bind = config.bind;
     let listener = tokio::net::TcpListener::bind(bind)
         .await
@@ -82,10 +80,13 @@ async fn main() {
         .with_graceful_shutdown(shutdown())
         .await
         .unwrap_or_else(|_| eprintln!("server stopped unexpectedly"));
-    pool.close().await;
 }
 
 fn router(discord_webhook_url: Option<String>) -> Router {
+    router_with_state(public_api::ApiState::new(discord_webhook_url))
+}
+
+fn router_with_state(state: public_api::ApiState) -> Router {
     Router::new()
         .route("/health", get(|| async { Json(json!({"status":"ok"})) }))
         .route(
@@ -102,9 +103,10 @@ fn router(discord_webhook_url: Option<String>) -> Router {
                     public_api::MAX_BODY_BYTES * 2,
                 )),
         )
-        .with_state(public_api::ApiState::new(discord_webhook_url))
+        .with_state(state)
 }
 
+#[cfg(test)]
 async fn connect(url: &str) -> Result<PgPool, sqlx::Error> {
     // Keep the default public search path; do not send pooler startup overrides.
     let options = PgConnectOptions::from_str(url)?;

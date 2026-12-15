@@ -9,7 +9,9 @@ billing, public profiles, organizations, or desktop login.
 
 | Route | Contract |
 | --- | --- |
-| `GET /health` | Public liveness; not a database readiness probe |
+| `GET /health`, `GET /api/health` | Public liveness; not a database readiness probe |
+| `GET /api/updates/preview` | Cached proxy for the latest updater manifest (`latest.json`) |
+| `POST /api/feedback`, `OPTIONS /api/feedback` | Rate-limited in-app feedback and crash-diagnostic delivery to Discord |
 | `GET /api/account/me` | Always 503 with `Cache-Control: no-store`; credentials do not enable access |
 
 The website shows an unavailable notice at `/account`. It does not create sessions,
@@ -25,6 +27,7 @@ files itself. Never put secrets in the image or desktop bundle.
 | `DATABASE_URL` | Captures runtime role, pooled PlanetScale port **6432**, database **`captures`** |
 | `MIGRATION_DATABASE_URL` | Captures migration role, direct port **5432**, same host and database; required at startup |
 | `CAPTURES_API_BIND` | `127.0.0.1:3001`; image uses `0.0.0.0:3001` |
+| `DISCORD_WEBHOOK_URL` | Optional Discord webhook URL for `POST /api/feedback` (returns 503 if unset) |
 | `RUST_LOG` | Optional filter; do not enable request/body or SQL parameter logging in production |
 
 The Node website receives neither database URL nor account secrets.

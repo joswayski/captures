@@ -270,7 +270,9 @@ pub extern "C" fn captures_capture_guidance_pointer_over_v1(
     bottom: f64,
     currently_over: bool,
 ) -> bool {
-    capture_menu::pointer_over_guidance(x, y, left, top, right, bottom, currently_over)
+    crate::ffi_catch(false, || {
+        capture_menu::pointer_over_guidance(x, y, left, top, right, bottom, currently_over)
+    })
 }
 
 /// `capture_menu::menu_opacity`: the bar fades while a region drag covers it.
@@ -289,16 +291,18 @@ pub extern "C" fn captures_capture_menu_opacity_v1(
     bar_right: f64,
     bar_bottom: f64,
 ) -> f64 {
-    capture_menu::menu_opacity(
-        dragging,
-        has_selection.then_some([
-            selection_left,
-            selection_top,
-            selection_right,
-            selection_bottom,
-        ]),
-        [bar_left, bar_top, bar_right, bar_bottom],
-    )
+    crate::ffi_catch(0.0, || {
+        capture_menu::menu_opacity(
+            dragging,
+            has_selection.then_some([
+                selection_left,
+                selection_top,
+                selection_right,
+                selection_bottom,
+            ]),
+            [bar_left, bar_top, bar_right, bar_bottom],
+        )
+    })
 }
 
 #[cfg(test)]

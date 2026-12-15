@@ -1,4 +1,4 @@
-import { HeadContent, Outlet, Scripts, createRootRoute } from "@tanstack/react-router";
+import { HeadContent, Link, Outlet, Scripts, createRootRoute } from "@tanstack/react-router";
 import type { ReactNode } from "react";
 import "../index.css";
 
@@ -20,11 +20,14 @@ export const Route = createRootRoute({
         property: "og:description",
         content: "A cross-platform screen capture utility by Jose Valerio.",
       },
-      { name: "twitter:card", content: "summary" },
-      { name: "theme-color", content: "#131416" },
+      { property: "og:image", content: "https://captur.es/favicon.png" },
+      { name: "twitter:card", content: "summary_large_image" },
+      { name: "twitter:image", content: "https://captur.es/favicon.png" },
+      { name: "theme-color", content: "#0c0c0e" },
       { title: "Captures" },
     ],
     links: [
+      { rel: "canonical", href: "https://captur.es" },
       // The weights above the fold; fetched before layout asks for them, so
       // the swap from the fallback font is less likely to shift the page.
       ...["Regular", "Medium", "SemiBold"].map((weight) => ({
@@ -55,20 +58,20 @@ function NotFound() {
       <p className="text-sm text-ink-muted">404</p>
       <h1 className="mt-2 text-2xl font-medium tracking-tight text-ink">Page not found</h1>
       <p className="mt-3 text-sm leading-relaxed text-ink-muted">This page doesn’t exist.</p>
-      <a href="/" className="mt-6 font-semibold text-ink underline-offset-4 hover:underline">
+      <Link to="/" className="mt-6 font-semibold text-ink underline-offset-4 hover:underline">
         Back to Captures
-      </a>
+      </Link>
     </main>
   );
 }
 
 function RootDocument({ children }: Readonly<{ children: ReactNode }>) {
   return (
-    <html lang="en" style={{ colorScheme: "dark", backgroundColor: "#131416" }}>
+    <html lang="en" style={{ colorScheme: "dark", backgroundColor: "#0c0c0e" }}>
       <head>
         <HeadContent />
       </head>
-      <body style={{ backgroundColor: "#131416", color: "#f4f4f5" }}>
+      <body>
         {children}
         <Scripts />
       </body>

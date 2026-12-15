@@ -1,9 +1,10 @@
 use std::{
     collections::HashMap,
     sync::{Arc, Mutex as StdMutex, RwLock},
-    time::{Duration, Instant, SystemTime},
+    time::{Duration, Instant},
 };
 
+use aws_lc_rs::digest;
 use axum::{
     Json,
     body::Bytes,
@@ -26,6 +27,7 @@ const FEEDBACK_COOLDOWN: Duration = Duration::from_secs(60);
 pub struct ApiState {
     client: reqwest::Client,
     webhook: Option<String>,
+    manifest_url: Arc<str>,
     manifest: Arc<RwLock<ManifestCache>>,
     manifest_refresh: Arc<Mutex<()>>,
     feedback_clients: Arc<StdMutex<HashMap<String, Instant>>>,
@@ -39,16 +41,25 @@ struct ManifestCache {
 
 struct CachedManifest {
     bytes: Bytes,
-    fetched: SystemTime,
+    fetched: Instant,
     expires: Instant,
 }
 
 impl ApiState {
     pub fn new(webhook: Option<String>) -> Self {
+        Self::with_manifest_url(webhook, MANIFEST_URL)
+    }
+
+    pub(crate) fn with_manifest_url(webhook: Option<String>, manifest_url: &str) -> Self {
         crate::ensure_tls_provider();
+        let client = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(5))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
         Self {
-            client: reqwest::Client::new(),
+            client,
             webhook,
+            manifest_url: Arc::from(manifest_url),
             manifest: Arc::new(RwLock::new(ManifestCache::default())),
             manifest_refresh: Arc::new(Mutex::new(())),
             feedback_clients: Arc::new(StdMutex::new(HashMap::new())),
@@ -68,56 +79,80 @@ pub async fn preview(State(state): State<ApiState>) -> Response {
     }
     let fetched = state
         .client
-        .get(MANIFEST_URL)
+        .get(state.manifest_url.as_ref())
         .header(header::ACCEPT, "application/json")
         .header(header::USER_AGENT, "captures-api")
         .timeout(Duration::from_secs(5))
         .send()
         .await;
-    if let Ok(mut response) = fetched
-        && response.status().is_success()
-        && response
-            .content_length()
-            .is_none_or(|len| len <= 256 * 1024)
-    {
-        const MAX_MANIFEST_BYTES: usize = 256 * 1024;
-        let mut bytes = Vec::with_capacity(
-            response
+    match fetched {
+        Ok(mut response) if response.status().is_success() => {
+            const MAX_MANIFEST_BYTES: usize = 256 * 1024;
+            if response
                 .content_length()
-                .and_then(|len| usize::try_from(len).ok())
-                .unwrap_or(4096)
-                .min(MAX_MANIFEST_BYTES),
-        );
-        let mut within_limit = true;
-        while let Ok(Some(chunk)) = response.chunk().await {
-            if bytes.len() + chunk.len() > MAX_MANIFEST_BYTES {
-                within_limit = false;
-                break;
-            }
-            bytes.extend_from_slice(&chunk);
-        }
-        if within_limit
-            && let Ok(value) = serde_json::from_slice::<Value>(&bytes)
-            && value
-                .get("version")
-                .and_then(Value::as_str)
-                .is_some_and(|v| !v.trim().is_empty())
-            && value.get("platforms").is_some_and(Value::is_object)
-        {
-            let payload = if std::str::from_utf8(&bytes).is_ok() {
-                Bytes::from(bytes)
+                .is_none_or(|len| len <= MAX_MANIFEST_BYTES as u64)
+            {
+                let mut bytes = Vec::with_capacity(
+                    response
+                        .content_length()
+                        .and_then(|len| usize::try_from(len).ok())
+                        .unwrap_or(4096)
+                        .min(MAX_MANIFEST_BYTES),
+                );
+                let mut stream_ok = true;
+                loop {
+                    match response.chunk().await {
+                        Ok(Some(chunk)) => {
+                            if bytes.len() + chunk.len() > MAX_MANIFEST_BYTES {
+                                tracing::warn!("updater manifest exceeded byte limit");
+                                stream_ok = false;
+                                break;
+                            }
+                            bytes.extend_from_slice(&chunk);
+                        }
+                        Ok(None) => break,
+                        Err(err) => {
+                            tracing::warn!(error = %err, "failed reading updater manifest stream");
+                            stream_ok = false;
+                            break;
+                        }
+                    }
+                }
+                if stream_ok
+                    && let Ok(value) = serde_json::from_slice::<Value>(&bytes)
+                    && value
+                        .get("version")
+                        .and_then(Value::as_str)
+                        .is_some_and(|v| !v.trim().is_empty())
+                    && value.get("platforms").is_some_and(Value::is_object)
+                {
+                    let payload = if std::str::from_utf8(&bytes).is_ok() {
+                        Bytes::from(bytes)
+                    } else {
+                        Bytes::from(String::from_utf8_lossy(&bytes).into_owned())
+                    };
+                    let now = Instant::now();
+                    if let Ok(mut cache) = state.manifest.write() {
+                        cache.current = Some(CachedManifest {
+                            bytes: payload.clone(),
+                            fetched: now,
+                            expires: now + MANIFEST_TTL,
+                        });
+                        cache.retry_after = None;
+                    }
+                    return manifest_response(payload, 0, false);
+                } else if stream_ok {
+                    tracing::warn!("updater manifest payload failed schema validation");
+                }
             } else {
-                Bytes::from(String::from_utf8_lossy(&bytes).into_owned())
-            };
-            if let Ok(mut cache) = state.manifest.write() {
-                cache.current = Some(CachedManifest {
-                    bytes: payload.clone(),
-                    fetched: SystemTime::now(),
-                    expires: Instant::now() + MANIFEST_TTL,
-                });
-                cache.retry_after = None;
+                tracing::warn!("updater manifest content-length exceeded byte limit");
             }
-            return manifest_response(payload, 0);
+        }
+        Ok(response) => {
+            tracing::warn!(status = %response.status(), "updater manifest upstream returned error");
+        }
+        Err(err) => {
+            tracing::warn!(error = %err, "updater manifest upstream request failed");
         }
     }
     if let Ok(mut cache) = state.manifest.write() {
@@ -140,11 +175,9 @@ fn cached_manifest(state: &ApiState, stale: bool) -> Option<Response> {
         if !stale && !backed_off && now >= value.expires {
             return None;
         }
-        let age = SystemTime::now()
-            .duration_since(value.fetched)
-            .unwrap_or_default()
-            .as_secs();
-        return Some(manifest_response(value.bytes.clone(), age));
+        let age = now.saturating_duration_since(value.fetched).as_secs();
+        let is_stale = stale || now >= value.expires;
+        return Some(manifest_response(value.bytes.clone(), age, is_stale));
     }
     if !stale && cache.retry_after.is_some_and(|until| now < until) {
         return Some(api_json(
@@ -156,7 +189,7 @@ fn cached_manifest(state: &ApiState, stale: bool) -> Option<Response> {
     None
 }
 
-fn manifest_response(bytes: Bytes, age: u64) -> Response {
+fn manifest_response(bytes: Bytes, age: u64, stale: bool) -> Response {
     let mut response = (StatusCode::OK, bytes).into_response();
     response.headers_mut().insert(
         header::CONTENT_TYPE,
@@ -164,7 +197,11 @@ fn manifest_response(bytes: Bytes, age: u64) -> Response {
     );
     response.headers_mut().insert(
         header::CACHE_CONTROL,
-        HeaderValue::from_static("public, max-age=60"),
+        HeaderValue::from_static(if stale {
+            "public, max-age=15"
+        } else {
+            "public, max-age=60"
+        }),
     );
     response.headers_mut().insert(
         header::AGE,
@@ -224,15 +261,20 @@ pub async fn feedback(State(state): State<ApiState>, headers: HeaderMap, body: B
             .feedback_clients
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        if limits
-            .get(&client)
-            .is_some_and(|time| now.saturating_duration_since(*time) < FEEDBACK_COOLDOWN)
-        {
-            return api_json(
-                StatusCode::TOO_MANY_REQUESTS,
-                json!({"error":"please wait a minute before sending more feedback"}),
-                origin,
-            );
+        if let Some(previous) = limits.get(&client) {
+            let elapsed = now.saturating_duration_since(*previous);
+            if elapsed < FEEDBACK_COOLDOWN {
+                let retry_after = FEEDBACK_COOLDOWN.saturating_sub(elapsed).as_secs().max(1);
+                let mut response = api_json(
+                    StatusCode::TOO_MANY_REQUESTS,
+                    json!({"error":"please wait a minute before sending more feedback"}),
+                    origin,
+                );
+                if let Ok(value) = HeaderValue::from_str(&retry_after.to_string()) {
+                    response.headers_mut().insert(header::RETRY_AFTER, value);
+                }
+                return response;
+            }
         }
         if limits.len() >= MAX_FEEDBACK_CLIENTS {
             limits.retain(|_, time| now.saturating_duration_since(*time) < FEEDBACK_COOLDOWN);
@@ -247,26 +289,50 @@ pub async fn feedback(State(state): State<ApiState>, headers: HeaderMap, body: B
         }
         limits.insert(client.clone(), now);
     }
+    let client_tag = client_fingerprint(&client);
     let result = state
         .client
         .post(webhook)
         .timeout(Duration::from_secs(10))
-        .json(&discord_payload(&feedback, &client))
+        .json(&discord_payload(&feedback, &client_tag))
         .send()
         .await;
-    if !result.is_ok_and(|r| r.status().is_success()) {
-        state
-            .feedback_clients
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&client);
-        return api_json(
-            StatusCode::BAD_GATEWAY,
-            json!({"error":"failed to deliver feedback"}),
-            origin,
-        );
+    match result {
+        Ok(response) if response.status().is_success() => {
+            api_json(StatusCode::CREATED, json!({"ok":true}), origin)
+        }
+        Ok(response) => {
+            let status = response.status();
+            tracing::warn!(%status, "discord feedback webhook returned non-success");
+            // Keep the client rate-limited when Discord itself throttles us so
+            // callers cannot immediately amplify 429s against the webhook.
+            if status != StatusCode::TOO_MANY_REQUESTS {
+                state
+                    .feedback_clients
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&client);
+            }
+            api_json(
+                StatusCode::BAD_GATEWAY,
+                json!({"error":"failed to deliver feedback"}),
+                origin,
+            )
+        }
+        Err(err) => {
+            tracing::warn!(error = %err, "discord feedback webhook request failed");
+            state
+                .feedback_clients
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&client);
+            api_json(
+                StatusCode::BAD_GATEWAY,
+                json!({"error":"failed to deliver feedback"}),
+                origin,
+            )
+        }
     }
-    api_json(StatusCode::CREATED, json!({"ok":true}), origin)
 }
 
 pub async fn feedback_options(headers: HeaderMap) -> Response {
@@ -364,6 +430,19 @@ fn string(
     }
     Ok(Some(text))
 }
+fn client_fingerprint(client: &str) -> String {
+    if client == "unknown" {
+        return "unknown".to_owned();
+    }
+    let hash = digest::digest(&digest::SHA256, client.as_bytes());
+    let mut hex = String::with_capacity(16);
+    for byte in &hash.as_ref()[..8] {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{byte:02x}");
+    }
+    hex
+}
+
 fn discord_payload(f: &Feedback, client: &str) -> Value {
     let (title, color) = match f.category.as_str() {
         "idea" => ("Idea", 0x58a6ff),
@@ -390,7 +469,10 @@ fn discord_payload(f: &Feedback, client: &str) -> Value {
         fields.push(json!({"name":"Contact","value":v,"inline":true}));
     }
     fields.push(json!({"name":"Client","value":truncate(client,64),"inline":true}));
-    json!({"embeds":[{"title":title,"description":description(f),"color":color,"fields":fields}]})
+    json!({
+        "allowed_mentions": {"parse": []},
+        "embeds": [{"title":title,"description":description(f),"color":color,"fields":fields}]
+    })
 }
 fn description(f: &Feedback) -> String {
     if f.category != "crash" {
@@ -430,11 +512,11 @@ fn api_json(status: StatusCode, value: Value, origin: Option<&str>) -> Response 
     r
 }
 fn add_cors(headers: &mut HeaderMap, origin: Option<&str>) {
+    headers.insert(header::VARY, HeaderValue::from_static("Origin"));
     if let Some(v) = origin.filter(|v| allowed_origin(v)) {
         headers.insert(
             header::ACCESS_CONTROL_ALLOW_ORIGIN,
             HeaderValue::from_str(v).expect("allowed origin"),
         );
-        headers.insert(header::VARY, HeaderValue::from_static("Origin"));
     }
 }

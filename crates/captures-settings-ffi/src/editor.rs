@@ -33,14 +33,16 @@ pub struct DrawGeometry(Vec<AbiPoint>);
 /// Returns owned JSON; free with captures_settings_free_v1.
 #[unsafe(no_mangle)]
 pub extern "C" fn captures_editor_default_shadow_v1(stroke_width: f64) -> *mut c_char {
-    if !stroke_width.is_finite() || !(2. ..=40.).contains(&stroke_width) {
-        return response(json!({"ok":false,"error":"Stroke width must be from 2 to 40."}));
-    }
-    let style = ElementStyle {
-        stroke_width,
-        ..ElementStyle::default()
-    };
-    response(json!({"ok":true,"result":style.resolved_drop_shadow_style()}))
+    crate::ffi_catch(std::ptr::null_mut(), || {
+        if !stroke_width.is_finite() || !(2. ..=40.).contains(&stroke_width) {
+            return response(json!({"ok":false,"error":"Stroke width must be from 2 to 40."}));
+        }
+        let style = ElementStyle {
+            stroke_width,
+            ..ElementStyle::default()
+        };
+        response(json!({"ok":true,"result":style.resolved_drop_shadow_style()}))
+    })
 }
 
 /// Owns crop preview geometry on the UI thread, independent of any document.
@@ -52,29 +54,31 @@ pub extern "C" fn captures_editor_crop_begin_v1(
     aspect: f64,
     shift: bool,
 ) -> *mut CropDrag {
-    if ![origin.x, origin.y, canvas.width, canvas.height, aspect]
-        .into_iter()
-        .all(f64::is_finite)
-        || canvas.width < 1.
-        || canvas.height < 1.
-        || aspect < 0.
-    {
-        return ptr::null_mut();
-    }
-    Box::into_raw(Box::new(CropDrag::new(
-        Point {
-            x: origin.x,
-            y: origin.y,
-        },
-        captures_app::editor::Rect {
-            x: 0.,
-            y: 0.,
-            width: canvas.width,
-            height: canvas.height,
-        },
-        (aspect > 0.).then_some(aspect),
-        shift,
-    )))
+    crate::ffi_catch(std::ptr::null_mut(), || {
+        if ![origin.x, origin.y, canvas.width, canvas.height, aspect]
+            .into_iter()
+            .all(f64::is_finite)
+            || canvas.width < 1.
+            || canvas.height < 1.
+            || aspect < 0.
+        {
+            return ptr::null_mut();
+        }
+        Box::into_raw(Box::new(CropDrag::new(
+            Point {
+                x: origin.x,
+                y: origin.y,
+            },
+            captures_app::editor::Rect {
+                x: 0.,
+                y: 0.,
+                width: canvas.width,
+                height: canvas.height,
+            },
+            (aspect > 0.).then_some(aspect),
+            shift,
+        )))
+    })
 }
 
 /// # Safety
@@ -89,43 +93,47 @@ pub unsafe extern "C" fn captures_editor_crop_update_v1(
     shift: bool,
     output: *mut captures_app::selection::Rect,
 ) -> bool {
-    if drag.is_null()
-        || output.is_null()
-        || ![current.x, current.y, aspect]
-            .into_iter()
-            .all(f64::is_finite)
-        || aspect < 0.
-    {
-        return false;
-    }
-    // SAFETY: caller supplies exclusive live geometry and separate writable output.
-    let rect = unsafe { &mut *drag }.update(
-        Point {
-            x: current.x,
-            y: current.y,
-        },
-        (aspect > 0.).then_some(aspect),
-        shift,
-    );
-    unsafe {
-        output.write(captures_app::selection::Rect {
-            x: rect.x,
-            y: rect.y,
-            width: rect.width,
-            height: rect.height,
-        })
-    };
-    true
+    crate::ffi_catch(false, || {
+        if drag.is_null()
+            || output.is_null()
+            || ![current.x, current.y, aspect]
+                .into_iter()
+                .all(f64::is_finite)
+            || aspect < 0.
+        {
+            return false;
+        }
+        // SAFETY: caller supplies exclusive live geometry and separate writable output.
+        let rect = unsafe { &mut *drag }.update(
+            Point {
+                x: current.x,
+                y: current.y,
+            },
+            (aspect > 0.).then_some(aspect),
+            shift,
+        );
+        unsafe {
+            output.write(captures_app::selection::Rect {
+                x: rect.x,
+                y: rect.y,
+                width: rect.width,
+                height: rect.height,
+            })
+        };
+        true
+    })
 }
 
 /// # Safety
 /// Null or a live crop owner from begin, freed exactly once after all updates finish.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn captures_editor_crop_free_v1(drag: *mut CropDrag) {
-    if !drag.is_null() {
-        // SAFETY: caller transfers unique ownership.
-        drop(unsafe { Box::from_raw(drag) });
-    }
+    crate::ffi_catch((), || {
+        if !drag.is_null() {
+            // SAFETY: caller transfers unique ownership.
+            drop(unsafe { Box::from_raw(drag) });
+        }
+    })
 }
 
 /// Ephemeral viewport geometry; inputs are copied and no document is accessed.
@@ -138,31 +146,33 @@ pub unsafe extern "C" fn captures_editor_viewport_rect_v1(
     canvas: captures_app::selection::Bounds,
     output: *mut captures_app::selection::Rect,
 ) -> bool {
-    if output.is_null() {
-        return false;
-    }
-    let Some(rect) = viewport.rect(
-        captures_app::editor::Rect {
-            x: fit.x,
-            y: fit.y,
-            width: fit.width,
-            height: fit.height,
-        },
-        canvas.width,
-        canvas.height,
-    ) else {
-        return false;
-    };
-    // SAFETY: caller supplies writable output; copied geometry only.
-    unsafe {
-        output.write(captures_app::selection::Rect {
-            x: rect.x,
-            y: rect.y,
-            width: rect.width,
-            height: rect.height,
-        })
-    };
-    true
+    crate::ffi_catch(false, || {
+        if output.is_null() {
+            return false;
+        }
+        let Some(rect) = viewport.rect(
+            captures_app::editor::Rect {
+                x: fit.x,
+                y: fit.y,
+                width: fit.width,
+                height: fit.height,
+            },
+            canvas.width,
+            canvas.height,
+        ) else {
+            return false;
+        };
+        // SAFETY: caller supplies writable output; copied geometry only.
+        unsafe {
+            output.write(captures_app::selection::Rect {
+                x: rect.x,
+                y: rect.y,
+                width: rect.width,
+                height: rect.height,
+            })
+        };
+        true
+    })
 }
 
 /// # Safety
@@ -176,47 +186,49 @@ pub unsafe extern "C" fn captures_editor_viewport_zoom_v1(
     anchor: AbiPoint,
     output: *mut Viewport,
 ) -> bool {
-    if output.is_null() {
-        return false;
-    }
-    let Some(next) = viewport.zoom_at(
-        captures_app::editor::Rect {
-            x: fit.x,
-            y: fit.y,
-            width: fit.width,
-            height: fit.height,
-        },
-        canvas.width,
-        canvas.height,
-        percent,
-        Point {
-            x: anchor.x,
-            y: anchor.y,
-        },
-    ) else {
-        return false;
-    };
-    // SAFETY: caller supplies writable output; copied state only.
-    unsafe { output.write(next) };
-    true
+    crate::ffi_catch(false, || {
+        if output.is_null() {
+            return false;
+        }
+        let Some(next) = viewport.zoom_at(
+            captures_app::editor::Rect {
+                x: fit.x,
+                y: fit.y,
+                width: fit.width,
+                height: fit.height,
+            },
+            canvas.width,
+            canvas.height,
+            percent,
+            Point {
+                x: anchor.x,
+                y: anchor.y,
+            },
+        ) else {
+            return false;
+        };
+        // SAFETY: caller supplies writable output; copied state only.
+        unsafe { output.write(next) };
+        true
+    })
 }
 
 /// Returns zero for invalid delta; otherwise the shared positive zoom factor.
 #[unsafe(no_mangle)]
 pub extern "C" fn captures_editor_viewport_wheel_factor_v1(delta_pixels: f64) -> f64 {
-    wheel_zoom_factor(delta_pixels).unwrap_or(0.)
+    crate::ffi_catch(0.0, || wheel_zoom_factor(delta_pixels).unwrap_or(0.))
 }
 
 /// Map displayed percent to the logarithmic 0–1 slider; NaN for invalid input.
 #[unsafe(no_mangle)]
 pub extern "C" fn captures_editor_viewport_slider_position_v1(percent: f64) -> f64 {
-    zoom_slider_position(percent).unwrap_or(f64::NAN)
+    crate::ffi_catch(0.0, || zoom_slider_position(percent).unwrap_or(f64::NAN))
 }
 
 /// Map logarithmic 0–1 slider to rounded 5–800 percent; NaN for invalid input.
 #[unsafe(no_mangle)]
 pub extern "C" fn captures_editor_viewport_slider_zoom_v1(position: f64) -> f64 {
-    zoom_from_slider(position).unwrap_or(f64::NAN)
+    crate::ffi_catch(0.0, || zoom_from_slider(position).unwrap_or(f64::NAN))
 }
 
 #[repr(C)]
@@ -284,10 +296,18 @@ pub unsafe extern "C" fn captures_editor_move_begin_v1(
     display_scale: f64,
     output: *mut *mut MoveDrag,
 ) -> *mut c_char {
-    // SAFETY: forwards the caller's input and output contracts; null selects legacy geometry.
-    unsafe {
-        captures_editor_move_begin_v2(document_json, ptr::null(), layer_id, display_scale, output)
-    }
+    crate::ffi_catch(std::ptr::null_mut(), || {
+        // SAFETY: forwards the caller's input and output contracts; null selects legacy geometry.
+        unsafe {
+            captures_editor_move_begin_v2(
+                document_json,
+                ptr::null(),
+                layer_id,
+                display_scale,
+                output,
+            )
+        }
+    })
 }
 
 /// Begin a move using published, ephemeral text bounds. Null bounds retain v1 behavior.
@@ -350,8 +370,10 @@ pub unsafe extern "C" fn captures_editor_move_preview_v1(
     delta: AbiPoint,
     output: *mut ResizePreview,
 ) -> bool {
-    // SAFETY: forwards the v1 input/output contracts.
-    unsafe { captures_editor_move_preview_v2(drag, ptr::null(), delta, output) }
+    crate::ffi_catch(false, || {
+        // SAFETY: forwards the v1 input/output contracts.
+        unsafe { captures_editor_move_preview_v2(drag, ptr::null(), delta, output) }
+    })
 }
 
 /// Move preview using the same snapshot bounds as begin_v2. Moving does not reflow text.
@@ -410,10 +432,12 @@ pub unsafe extern "C" fn captures_editor_move_preview_v2(
 /// Null or a live move drag, released once after all preview calls complete.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn captures_editor_move_free_v1(drag: *mut MoveDrag) {
-    if !drag.is_null() {
-        // SAFETY: caller transfers unique ownership.
-        drop(unsafe { Box::from_raw(drag) });
-    }
+    crate::ffi_catch((), || {
+        if !drag.is_null() {
+            // SAFETY: caller transfers unique ownership.
+            drop(unsafe { Box::from_raw(drag) });
+        }
+    })
 }
 
 /// Hit-test the selected layer and retain an independent immutable resize drag.
@@ -429,17 +453,19 @@ pub unsafe extern "C" fn captures_editor_resize_begin_v1(
     display_scale: f64,
     output: *mut *mut ResizeDrag,
 ) -> *mut c_char {
-    // SAFETY: forwards the v1 contracts; null selects legacy geometry.
-    unsafe {
-        captures_editor_resize_begin_v2(
-            document_json,
-            ptr::null(),
-            layer_id,
-            point,
-            display_scale,
-            output,
-        )
-    }
+    crate::ffi_catch(std::ptr::null_mut(), || {
+        // SAFETY: forwards the v1 contracts; null selects legacy geometry.
+        unsafe {
+            captures_editor_resize_begin_v2(
+                document_json,
+                ptr::null(),
+                layer_id,
+                point,
+                display_scale,
+                output,
+            )
+        }
+    })
 }
 
 /// Pick a measured resize grip. Text candidates must use worker drawing previews,
@@ -553,10 +579,12 @@ pub unsafe extern "C" fn captures_editor_resize_preview_v1(
 /// Null or a live resize drag returned by begin, released exactly once after use.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn captures_editor_resize_free_v1(drag: *mut ResizeDrag) {
-    if !drag.is_null() {
-        // SAFETY: caller transfers ownership after all preview calls complete.
-        drop(unsafe { Box::from_raw(drag) });
-    }
+    crate::ffi_catch((), || {
+        if !drag.is_null() {
+            // SAFETY: caller transfers ownership after all preview calls complete.
+            drop(unsafe { Box::from_raw(drag) });
+        }
+    })
 }
 
 /// Shared rotation grip. False leaves output untouched, including when no grip fits.
@@ -571,33 +599,36 @@ pub unsafe extern "C" fn captures_editor_rotation_handle_v1(
     canvas: captures_app::selection::Bounds,
     output: *mut RotationHandle,
 ) -> bool {
-    if outline.is_null() || output.is_null() {
-        return false;
-    }
-    // SAFETY: caller provides four readable points for this call.
-    let outline = unsafe { *outline.cast::<[AbiPoint; 4]>() }.map(|point| Point {
-        x: point.x,
-        y: point.y,
-    });
-    let Some(value) = rotation_handle(outline, radians, display_scale, canvas.width, canvas.height)
-    else {
-        return false;
-    };
-    // SAFETY: caller provides writable output, with no retained pointer.
-    unsafe {
-        output.write(RotationHandle {
-            anchor: AbiPoint {
-                x: value.anchor.x,
-                y: value.anchor.y,
-            },
-            handle: AbiPoint {
-                x: value.handle.x,
-                y: value.handle.y,
-            },
-            hit_radius: value.hit_radius,
-        })
-    };
-    true
+    crate::ffi_catch(false, || {
+        if outline.is_null() || output.is_null() {
+            return false;
+        }
+        // SAFETY: caller provides four readable points for this call.
+        let outline = unsafe { *outline.cast::<[AbiPoint; 4]>() }.map(|point| Point {
+            x: point.x,
+            y: point.y,
+        });
+        let Some(value) =
+            rotation_handle(outline, radians, display_scale, canvas.width, canvas.height)
+        else {
+            return false;
+        };
+        // SAFETY: caller provides writable output, with no retained pointer.
+        unsafe {
+            output.write(RotationHandle {
+                anchor: AbiPoint {
+                    x: value.anchor.x,
+                    y: value.anchor.y,
+                },
+                handle: AbiPoint {
+                    x: value.handle.x,
+                    y: value.handle.y,
+                },
+                hit_radius: value.hit_radius,
+            })
+        };
+        true
+    })
 }
 
 /// Shared rotation gesture from the original press state, with optional Shift snap.
@@ -613,18 +644,20 @@ pub unsafe extern "C" fn captures_editor_rotation_preview_v1(
     snap: bool,
     output: *mut RotationPreview,
 ) -> bool {
-    // SAFETY: v2 has the same pointer ownership and lifetime contract as v1.
-    unsafe {
-        captures_editor_rotation_preview_v2(
-            outline,
-            initial,
-            start,
-            current,
-            snap,
-            DEFAULT_ROTATION_SNAP_DEGREES,
-            output,
-        )
-    }
+    crate::ffi_catch(false, || {
+        // SAFETY: v2 has the same pointer ownership and lifetime contract as v1.
+        unsafe {
+            captures_editor_rotation_preview_v2(
+                outline,
+                initial,
+                start,
+                current,
+                snap,
+                DEFAULT_ROTATION_SNAP_DEGREES,
+                output,
+            )
+        }
+    })
 }
 
 /// Configurable Shift snapping; finite increments clamp to 1–180 degrees,
@@ -641,40 +674,42 @@ pub unsafe extern "C" fn captures_editor_rotation_preview_v2(
     snap_degrees: f64,
     output: *mut RotationPreview,
 ) -> bool {
-    if outline.is_null() || output.is_null() {
-        return false;
-    }
-    // SAFETY: caller provides four readable points for this call.
-    let outline = unsafe { *outline.cast::<[AbiPoint; 4]>() }.map(|point| Point {
-        x: point.x,
-        y: point.y,
-    });
-    let Some(value) = preview_rotation(
-        outline,
-        initial,
-        Point {
-            x: start.x,
-            y: start.y,
-        },
-        Point {
-            x: current.x,
-            y: current.y,
-        },
-        snap.then_some(snap_degrees),
-    ) else {
-        return false;
-    };
-    // SAFETY: caller provides writable output, with no retained pointer.
-    unsafe {
-        output.write(RotationPreview {
-            radians: value.radians,
-            outline: value.outline.map(|point| AbiPoint {
-                x: point.x,
-                y: point.y,
-            }),
-        })
-    };
-    true
+    crate::ffi_catch(false, || {
+        if outline.is_null() || output.is_null() {
+            return false;
+        }
+        // SAFETY: caller provides four readable points for this call.
+        let outline = unsafe { *outline.cast::<[AbiPoint; 4]>() }.map(|point| Point {
+            x: point.x,
+            y: point.y,
+        });
+        let Some(value) = preview_rotation(
+            outline,
+            initial,
+            Point {
+                x: start.x,
+                y: start.y,
+            },
+            Point {
+                x: current.x,
+                y: current.y,
+            },
+            snap.then_some(snap_degrees),
+        ) else {
+            return false;
+        };
+        // SAFETY: caller provides writable output, with no retained pointer.
+        unsafe {
+            output.write(RotationPreview {
+                radians: value.radians,
+                outline: value.outline.map(|point| AbiPoint {
+                    x: point.x,
+                    y: point.y,
+                }),
+            })
+        };
+        true
+    })
 }
 
 /// Pick from an immutable published document, without borrowing a worker-owned
@@ -691,8 +726,10 @@ pub unsafe extern "C" fn captures_editor_hit_test_document_v1(
     y: f64,
     tolerance: f64,
 ) -> *mut c_char {
-    // SAFETY: forwards the v1 readable-input contract.
-    unsafe { captures_editor_hit_test_document_v2(document_json, ptr::null(), x, y, tolerance) }
+    crate::ffi_catch(std::ptr::null_mut(), || {
+        // SAFETY: forwards the v1 readable-input contract.
+        unsafe { captures_editor_hit_test_document_v2(document_json, ptr::null(), x, y, tolerance) }
+    })
 }
 
 /// Pick any layer using bounds published with the document, without accessing fonts.
@@ -873,16 +910,18 @@ pub unsafe extern "C" fn captures_editor_draw_geometry_v1(
     length: usize,
     output: *mut DrawPoints,
 ) -> *mut DrawGeometry {
-    // SAFETY: v1 has the same pointer contract and keeps its original default width.
-    unsafe {
-        captures_editor_draw_geometry_v2(
-            kind,
-            input,
-            length,
-            ElementStyle::default().stroke_width,
-            output,
-        )
-    }
+    crate::ffi_catch(std::ptr::null_mut(), || {
+        // SAFETY: v1 has the same pointer contract and keeps its original default width.
+        unsafe {
+            captures_editor_draw_geometry_v2(
+                kind,
+                input,
+                length,
+                ElementStyle::default().stroke_width,
+                output,
+            )
+        }
+    })
 }
 
 /// Like v1, with an explicit finite positive stroke width for new drawing controls.
@@ -1005,10 +1044,12 @@ pub unsafe extern "C" fn captures_editor_draw_geometry_v2(
 /// Free a live geometry handle exactly once, after all point borrows end. Null is allowed.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn captures_editor_draw_geometry_free_v1(handle: *mut DrawGeometry) {
-    if !handle.is_null() {
-        // SAFETY: caller transfers the uniquely owned live handle.
-        drop(unsafe { Box::from_raw(handle) });
-    }
+    crate::ffi_catch((), || {
+        if !handle.is_null() {
+            // SAFETY: caller transfers the uniquely owned live handle.
+            drop(unsafe { Box::from_raw(handle) });
+        }
+    })
 }
 
 /// Open from isolated native History/draft roots on a host worker.
@@ -1327,10 +1368,12 @@ pub unsafe extern "C" fn captures_editor_request_v1(
 pub unsafe extern "C" fn captures_editor_layer_clipboard_v1(
     session: *const EditorSession,
 ) -> *const CopiedLayer {
-    // SAFETY: caller retains a live serialized session.
-    unsafe { session.as_ref() }
-        .and_then(EditorSession::copied_layer)
-        .map_or(ptr::null(), Arc::into_raw)
+    crate::ffi_catch(std::ptr::null(), || {
+        // SAFETY: caller retains a live serialized session.
+        unsafe { session.as_ref() }
+            .and_then(EditorSession::copied_layer)
+            .map_or(ptr::null(), Arc::into_raw)
+    })
 }
 
 /// # Safety
@@ -1338,10 +1381,12 @@ pub unsafe extern "C" fn captures_editor_layer_clipboard_v1(
 /// Release exactly once, after all calls using it finish, on any thread.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn captures_editor_layer_clipboard_free_v1(clipboard: *const CopiedLayer) {
-    if !clipboard.is_null() {
-        // SAFETY: caller transfers one retained strong reference.
-        drop(unsafe { Arc::from_raw(clipboard) });
-    }
+    crate::ffi_catch((), || {
+        if !clipboard.is_null() {
+            // SAFETY: caller transfers one retained strong reference.
+            drop(unsafe { Arc::from_raw(clipboard) });
+        }
+    })
 }
 
 /// Paste retained contents, without consulting the current clipboard. Request
@@ -1443,18 +1488,20 @@ pub unsafe extern "C" fn captures_editor_export_bytes_v1(
     export: *const Vec<u8>,
     output: *mut EditorBytes,
 ) -> bool {
-    if export.is_null() || output.is_null() {
-        return false;
-    }
-    // SAFETY: caller retains live export storage and aligned writable output.
-    let bytes = unsafe { &*export };
-    unsafe {
-        output.write(EditorBytes {
-            data: bytes.as_ptr(),
-            length: bytes.len(),
-        })
-    };
-    true
+    crate::ffi_catch(false, || {
+        if export.is_null() || output.is_null() {
+            return false;
+        }
+        // SAFETY: caller retains live export storage and aligned writable output.
+        let bytes = unsafe { &*export };
+        unsafe {
+            output.write(EditorBytes {
+                data: bytes.as_ptr(),
+                length: bytes.len(),
+            })
+        };
+        true
+    })
 }
 
 /// # Safety
@@ -1462,10 +1509,12 @@ pub unsafe extern "C" fn captures_editor_export_bytes_v1(
 /// after all byte borrows end. May run on a different thread from the session.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn captures_editor_export_free_v1(export: *mut Vec<u8>) {
-    if !export.is_null() {
-        // SAFETY: caller transfers unique ownership after all reads finish.
-        drop(unsafe { Box::from_raw(export) });
-    }
+    crate::ffi_catch((), || {
+        if !export.is_null() {
+            // SAFETY: caller transfers unique ownership after all reads finish.
+            drop(unsafe { Box::from_raw(export) });
+        }
+    })
 }
 
 /// A previewed gesture ended without an edit: free the frames its previews
@@ -1474,10 +1523,12 @@ pub unsafe extern "C" fn captures_editor_export_free_v1(export: *mut Vec<u8>) {
 /// Null, or a live session not accessed concurrently.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn captures_editor_end_preview_v1(session: *mut EditorSession) {
-    // SAFETY: caller retains a live serialized session or passes null.
-    if let Some(session) = unsafe { session.as_mut() } {
-        session.end_preview();
-    }
+    crate::ffi_catch((), || {
+        // SAFETY: caller retains a live serialized session or passes null.
+        if let Some(session) = unsafe { session.as_mut() } {
+            session.end_preview();
+        }
+    })
 }
 
 /// Render drawing pixels without publishing an edit or writing a draft.
@@ -1591,10 +1642,12 @@ pub unsafe extern "C" fn captures_editor_decode_image_v1(
 pub unsafe extern "C" fn captures_editor_frame_v1(
     handle: *const EditorSession,
 ) -> *mut Arc<RgbaImage> {
-    // SAFETY: caller retains a live session without concurrent mutations.
-    unsafe { handle.as_ref() }
-        .map(|session| Box::into_raw(Box::new(session.pixels())))
-        .unwrap_or(ptr::null_mut())
+    crate::ffi_catch(std::ptr::null_mut(), || {
+        // SAFETY: caller retains a live session without concurrent mutations.
+        unsafe { handle.as_ref() }
+            .map(|session| Box::into_raw(Box::new(session.pixels())))
+            .unwrap_or(ptr::null_mut())
+    })
 }
 
 /// Borrow top-down straight-alpha sRGB RGBA8. False leaves output unchanged.
@@ -1607,21 +1660,23 @@ pub unsafe extern "C" fn captures_editor_frame_pixels_v1(
     frame: *const Arc<RgbaImage>,
     output: *mut RegionPixels,
 ) -> bool {
-    if frame.is_null() || output.is_null() {
-        return false;
-    }
-    // SAFETY: caller retains a valid immutable frame through all pixel reads.
-    let image = unsafe { &*frame };
-    let pixels = RegionPixels {
-        data: image.as_ptr(),
-        length: image.len(),
-        width: image.width(),
-        height: image.height(),
-        bytes_per_row: image.width() as usize * 4,
-    };
-    // SAFETY: output is aligned writable storage.
-    unsafe { output.write(pixels) };
-    true
+    crate::ffi_catch(false, || {
+        if frame.is_null() || output.is_null() {
+            return false;
+        }
+        // SAFETY: caller retains a valid immutable frame through all pixel reads.
+        let image = unsafe { &*frame };
+        let pixels = RegionPixels {
+            data: image.as_ptr(),
+            length: image.len(),
+            width: image.width(),
+            height: image.height(),
+            bytes_per_row: image.width() as usize * 4,
+        };
+        // SAFETY: output is aligned writable storage.
+        unsafe { output.write(pixels) };
+        true
+    })
 }
 
 /// # Safety
@@ -1629,10 +1684,12 @@ pub unsafe extern "C" fn captures_editor_frame_pixels_v1(
 /// after every borrow has ended. May run on the UI thread.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn captures_editor_frame_free_v1(frame: *mut Arc<RgbaImage>) {
-    if !frame.is_null() {
-        // SAFETY: caller transfers unique box ownership; shared pixels use Arc.
-        drop(unsafe { Box::from_raw(frame) });
-    }
+    crate::ffi_catch((), || {
+        if !frame.is_null() {
+            // SAFETY: caller transfers unique box ownership; shared pixels use Arc.
+            drop(unsafe { Box::from_raw(frame) });
+        }
+    })
 }
 
 /// No implicit save on close. Hosts explicitly flush drafts before freeing.
@@ -1641,10 +1698,12 @@ pub unsafe extern "C" fn captures_editor_frame_free_v1(frame: *mut Arc<RgbaImage
 /// Null or live exclusive session from open, released once on its owner worker.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn captures_editor_free_v1(handle: *mut EditorSession) {
-    if !handle.is_null() {
-        // SAFETY: caller transfers unique ownership after all calls complete.
-        drop(unsafe { Box::from_raw(handle) });
-    }
+    crate::ffi_catch((), || {
+        if !handle.is_null() {
+            // SAFETY: caller transfers unique ownership after all calls complete.
+            drop(unsafe { Box::from_raw(handle) });
+        }
+    })
 }
 
 #[cfg(test)]

@@ -68,16 +68,22 @@ jobs:
             exit 1
           fi
       - uses: actions/checkout@v4
+      - name: Restore cached apt packages
+        if: runner.os == 'Linux'
+        uses: actions/cache@v4
+        with:
+          path: ~/apt-archives
+          key: desktop-package-apt-ubuntu-24.04-v3
       - name: Install Linux build dependencies
         if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y \
-            build-essential curl file libayatana-appindicator3-dev libasound2-dev \
-            libclang-dev libdbus-1-dev libegl-dev libgbm-dev libpipewire-0.3-dev \
-            libspa-0.2-dev librsvg2-dev libssl-dev libwayland-dev libwebkit2gtk-4.1-dev \
-            libxcb1-dev libxdo-dev libxrandr-dev nasm patchelf xdg-utils pkg-config wget \
-            xz-utils yasm zlib1g-dev libgtk-4-dev libxkbcommon-dev libx11-dev libxi-dev
+        timeout-minutes: 15
+        run: >-
+          bash scripts/ci-apt-install.sh
+          build-essential curl file libasound2-dev
+          libclang-dev libdbus-1-dev libegl-dev libgbm-dev libpipewire-0.3-dev
+          libspa-0.2-dev librsvg2-dev libssl-dev libwayland-dev
+          libxcb1-dev libxdo-dev libxrandr-dev nasm patchelf xdg-utils pkg-config wget
+          xz-utils yasm zlib1g-dev libgtk-4-dev libxkbcommon-dev libx11-dev libxi-dev
       - uses: actions/setup-node@v4
         with:
           node-version: 24

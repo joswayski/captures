@@ -335,6 +335,18 @@ pub(crate) fn recording_hidden(hidden: bool) {
     });
 }
 
+/// Suspend global shortcuts while a Preferences shortcut recorder is active so
+/// pressing an already-bound chord records it instead of firing a capture.
+pub(crate) fn suspend_shortcuts(suspended: bool) {
+    SHORTCUTS.with(|cell| {
+        if let Some(shortcuts) = cell.borrow_mut().as_mut()
+            && let Err(error) = shortcuts.set_suspended(suspended)
+        {
+            eprintln!("Could not update capture shortcut suspension: {error}");
+        }
+    });
+}
+
 /// The desktop's description of the New Capture trigger once the
 /// GlobalShortcuts portal has bound it; `None` before then or off the portal.
 pub(crate) fn portal_new_capture_trigger() -> Option<String> {

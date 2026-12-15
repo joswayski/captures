@@ -40,6 +40,10 @@ use std::{
     time::Instant,
 };
 
+pub(crate) fn ffi_catch<T>(default: T, f: impl FnOnce() -> T) -> T {
+    catch_unwind(AssertUnwindSafe(f)).unwrap_or(default)
+}
+
 const MAX_REQUEST_BYTES: usize = 8 * 1024 * 1024;
 static ONBOARDING: Mutex<captures_app::onboarding::Session> =
     Mutex::new(captures_app::onboarding::Session::new());
@@ -186,9 +190,7 @@ pub unsafe extern "C" fn captures_flow_request_v1(request_json: *const c_char) -
         }
     }))
     .unwrap_or_else(|_| json!({"ok":false,"error":"internal panic"}));
-    CString::new(value.to_string())
-        .expect("JSON contains no NUL bytes")
-        .into_raw()
+    region::response(value)
 }
 
 #[derive(Deserialize)]
@@ -512,11 +514,7 @@ fn permission_recovery_reset(path: &Path, bundle_id: &str) -> Result<(), String>
 pub unsafe extern "C" fn captures_settings_request_v1(request_json: *const c_char) -> *mut c_char {
     let value = catch_unwind(AssertUnwindSafe(|| response(request_json)))
         .unwrap_or_else(|_| json!({"ok":false,"error":"internal panic"}));
-    let text = serde_json::to_string(&value)
-        .unwrap_or_else(|_| "{\"ok\":false,\"error\":\"serialization failed\"}".into());
-    CString::new(text)
-        .expect("JSON contains no NUL bytes")
-        .into_raw()
+    region::response(value)
 }
 
 /// Runs a native application command. Heavy work must be scheduled off the UI thread.
@@ -545,9 +543,7 @@ pub unsafe extern "C" fn captures_app_request_v1(request_json: *const c_char) ->
         }
     }))
     .unwrap_or_else(|_| json!({"ok":false,"error":"internal panic"}));
-    CString::new(value.to_string())
-        .expect("JSON contains no NUL bytes")
-        .into_raw()
+    region::response(value)
 }
 
 /// Releases a response returned by either native JSON request entry point.
@@ -557,12 +553,14 @@ pub unsafe extern "C" fn captures_app_request_v1(request_json: *const c_char) ->
 /// one of this library's JSON request entry points that has not previously been freed.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn captures_settings_free_v1(response: *mut c_char) {
-    if !response.is_null() {
-        // SAFETY: The ABI requires this pointer to come from request_v1, exactly once.
-        unsafe {
-            drop(CString::from_raw(response));
+    crate::ffi_catch((), || {
+        if !response.is_null() {
+            // SAFETY: The ABI requires this pointer to come from request_v1, exactly once.
+            unsafe {
+                drop(CString::from_raw(response));
+            }
         }
-    }
+    })
 }
 
 fn busy_capture_route(

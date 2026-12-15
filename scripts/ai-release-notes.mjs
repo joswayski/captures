@@ -237,12 +237,18 @@ function plainText(value, max) {
   );
 }
 
-async function post(fetch, url, headers, body) {
+const PER_REQUEST_TIMEOUT_MS = 60_000;
+const TOTAL_BUDGET_MS = 360_000;
+
+async function post(fetch, url, headers, body, deadlineMs) {
+  const remainingMs = deadlineMs - Date.now();
+  if (remainingMs <= 0) throw new Error("budget exhausted");
+  const timeoutMs = Math.min(PER_REQUEST_TIMEOUT_MS, remainingMs);
   const response = await fetch(url, {
     method: "POST",
     headers: { "Content-Type": "application/json", ...headers },
     body,
-    signal: AbortSignal.timeout(300_000),
+    signal: AbortSignal.timeout(timeoutMs),
   });
   if (!response.ok) throw new Error("provider unavailable");
   const chunks = [];
@@ -255,12 +261,18 @@ async function post(fetch, url, headers, body) {
   return JSON.parse(Buffer.concat(chunks).toString("utf8"));
 }
 
-async function askGemini(source, env, fetch) {
+async function askGemini(source, env, fetch, deadlineMs) {
   const model = env.GEMINI_MODEL || "gemini-4-hydrogen";
   if (!/^[a-z0-9][a-z0-9.-]{0,63}$/u.test(model)) throw new Error("invalid model");
   const body = requestBody(source, env);
   const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`;
-  const response = await post(fetch, url, { "x-goog-api-key": env.GEMINI_API_KEY }, body);
+  const response = await post(
+    fetch,
+    url,
+    { "x-goog-api-key": env.GEMINI_API_KEY },
+    body,
+    deadlineMs,
+  );
   const [candidate, ...others] = Array.isArray(response.candidates) ? response.candidates : [];
   const parts = candidate?.content?.parts;
   if (others.length || candidate?.finishReason !== "STOP" || !Array.isArray(parts))
@@ -273,7 +285,7 @@ async function askGemini(source, env, fetch) {
 }
 
 /** Claude's answer, asked first when ANTHROPIC_API_KEY is set. */
-async function askClaude(source, env, fetch) {
+async function askClaude(source, env, fetch, deadlineMs) {
   const model = env.CLAUDE_MODEL || "claude-opus-5-5";
   if (!/^[a-z0-9][a-z0-9.-]{0,63}$/u.test(model)) throw new Error("invalid model");
   const effort = env.CLAUDE_EFFORT || "medium";
@@ -294,6 +306,7 @@ async function askClaude(source, env, fetch) {
     "https://api.anthropic.com/v1/messages",
     { "x-api-key": env.ANTHROPIC_API_KEY, "anthropic-version": "2026-10-21" },
     body,
+    deadlineMs,
   );
   if (response?.stop_reason !== "end_turn" || !Array.isArray(response.content))
     throw new Error("incomplete response");
@@ -325,7 +338,7 @@ function openRouterModels(env) {
 }
 
 /** One OpenRouter fallback attempt, used when Gemini fails or answers invalidly. */
-async function askOpenRouter(source, env, fetch, model) {
+async function askOpenRouter(source, env, fetch, model, deadlineMs) {
   if (!OPENROUTER_MODEL_ID.test(model)) throw new Error("invalid fallback model");
   // The same system prompt and budgeted evidence Gemini receives.
   const gemini = JSON.parse(requestBody(source, { ...env, GEMINI_THINKING_LEVEL: "" }));
@@ -348,6 +361,7 @@ async function askOpenRouter(source, env, fetch, model) {
     "https://openrouter.ai/api/v1/chat/completions",
     { Authorization: `Bearer ${env.OPENROUTER_API_KEY}` },
     body,
+    deadlineMs,
   );
   const [choice, ...others] = Array.isArray(response.choices) ? response.choices : [];
   if (
@@ -362,14 +376,16 @@ async function askOpenRouter(source, env, fetch, model) {
 /** Claude's validated answer when ANTHROPIC_API_KEY is set, else Gemini's when
  * GEMINI_API_KEY is, else the OpenRouter fallbacks when OPENROUTER_API_KEY is set. */
 async function ask(source, env, fetch) {
+  const deadlineMs = Date.now() + TOTAL_BUDGET_MS;
   const primaries = [
     ...(env.ANTHROPIC_API_KEY ? [askClaude] : []),
     ...(env.GEMINI_API_KEY ? [askGemini] : []),
   ];
   for (const [index, primary] of primaries.entries()) {
     try {
-      return render(await primary(source, env, fetch), source);
+      return render(await primary(source, env, fetch, deadlineMs), source);
     } catch (error) {
+      if (Date.now() >= deadlineMs) throw error;
       if (index === primaries.length - 1 && !env.OPENROUTER_API_KEY) throw error;
     }
   }
@@ -377,9 +393,9 @@ async function ask(source, env, fetch) {
   const models = openRouterModels(env);
   for (const [index, model] of models.entries()) {
     try {
-      return render(await askOpenRouter(source, env, fetch, model), source);
+      return render(await askOpenRouter(source, env, fetch, model, deadlineMs), source);
     } catch (error) {
-      if (index === models.length - 1) throw error;
+      if (Date.now() >= deadlineMs || index === models.length - 1) throw error;
     }
   }
 }

@@ -7,7 +7,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
     cell::RefCell,
-    ffi::{CStr, CString, c_char},
+    ffi::{CStr, c_char},
     panic::{AssertUnwindSafe, catch_unwind},
 };
 
@@ -187,14 +187,13 @@ pub unsafe extern "C" fn captures_shortcuts_request_v1(
         Ok(result) => json!({"ok":true,"result":result}),
         Err(error) => json!({"ok":false,"error":error}),
     };
-    CString::new(envelope.to_string())
-        .expect("JSON has no NUL bytes")
-        .into_raw()
+    crate::region::response(envelope)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::ffi::CString;
 
     fn call(request: &str) -> Value {
         let request = CString::new(request).unwrap();

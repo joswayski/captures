@@ -55,48 +55,50 @@ pub unsafe extern "C" fn captures_startup_notice_placement_v1(
     fallback_edge: u32,
     output: *mut CapturesTrayNoticePlacement,
 ) -> bool {
-    if output.is_null() || !finite_area(monitor) || !finite_area(work_area) {
-        return false;
-    }
-    let fallback_edge = match fallback_edge {
-        0 => FallbackEdge::Top,
-        1 => FallbackEdge::Bottom,
-        2 => FallbackEdge::WorkAreaInsets,
-        _ => return false,
-    };
-    // SAFETY: The caller guarantees a readable aligned tray rect or null.
-    // A non-finite or empty rect is an unlaid-out icon: use the fallback.
-    let tray = unsafe { tray.as_ref() }.map(|tray| LogicalRect::from(*tray));
-    let placement = tray_notice::startup_notice_placement(
-        monitor.into(),
-        work_area.into(),
-        tray,
-        menu_bar_at_top,
-        fallback_edge,
-    );
-    let card = placement.card_rect();
-    // SAFETY: Checked non-null above; the caller guarantees aligned storage.
-    unsafe {
-        output.write(CapturesTrayNoticePlacement {
-            x: placement.x,
-            y: placement.y,
-            width: placement.width,
-            height: placement.height,
-            caret_x: placement.caret_x,
-            card: CapturesTrayNoticeRect {
-                x: card.x,
-                y: card.y,
-                width: card.width,
-                height: card.height,
-            },
-            caret: match placement.caret {
-                Caret::None => 0,
-                Caret::Top => 1,
-                Caret::Bottom => 2,
-            },
-        });
-    }
-    true
+    crate::ffi_catch(false, || {
+        if output.is_null() || !finite_area(monitor) || !finite_area(work_area) {
+            return false;
+        }
+        let fallback_edge = match fallback_edge {
+            0 => FallbackEdge::Top,
+            1 => FallbackEdge::Bottom,
+            2 => FallbackEdge::WorkAreaInsets,
+            _ => return false,
+        };
+        // SAFETY: The caller guarantees a readable aligned tray rect or null.
+        // A non-finite or empty rect is an unlaid-out icon: use the fallback.
+        let tray = unsafe { tray.as_ref() }.map(|tray| LogicalRect::from(*tray));
+        let placement = tray_notice::startup_notice_placement(
+            monitor.into(),
+            work_area.into(),
+            tray,
+            menu_bar_at_top,
+            fallback_edge,
+        );
+        let card = placement.card_rect();
+        // SAFETY: Checked non-null above; the caller guarantees aligned storage.
+        unsafe {
+            output.write(CapturesTrayNoticePlacement {
+                x: placement.x,
+                y: placement.y,
+                width: placement.width,
+                height: placement.height,
+                caret_x: placement.caret_x,
+                card: CapturesTrayNoticeRect {
+                    x: card.x,
+                    y: card.y,
+                    width: card.width,
+                    height: card.height,
+                },
+                caret: match placement.caret {
+                    Caret::None => 0,
+                    Caret::Top => 1,
+                    Caret::Bottom => 2,
+                },
+            });
+        }
+        true
+    })
 }
 
 #[cfg(test)]

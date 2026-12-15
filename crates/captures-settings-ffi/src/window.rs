@@ -13,7 +13,9 @@ use std::{
 /// Allocation-free shared macOS radius fallback; the host discovers its OS version.
 #[unsafe(no_mangle)]
 pub extern "C" fn captures_macos_window_corner_radius_v1(major_version: i64) -> f64 {
-    captures_app::window::macos_window_corner_radius_for_major_version(major_version)
+    crate::ffi_catch(0.0, || {
+        captures_app::window::macos_window_corner_radius_for_major_version(major_version)
+    })
 }
 
 /// Prepare on a worker after hiding capture windows. Retain the event-loop flow.
@@ -76,25 +78,27 @@ pub unsafe extern "C" fn captures_window_pixels_v1(
     session: *const WindowSession,
     output: *mut RegionPixels,
 ) -> bool {
-    if session.is_null() || output.is_null() {
-        return false;
-    }
-    // SAFETY: caller retains the immutable handle until all borrows finish.
-    let Some(image) = (unsafe { &*session }).frozen_preview() else {
-        return false;
-    };
-    let pixels = RegionPixels {
-        data: image.as_ptr(),
-        length: image.len(),
-        width: image.width(),
-        height: image.height(),
-        bytes_per_row: image.width() as usize * 4,
-    };
-    // SAFETY: caller supplies writable aligned storage.
-    unsafe {
-        output.write(pixels);
-    }
-    true
+    crate::ffi_catch(false, || {
+        if session.is_null() || output.is_null() {
+            return false;
+        }
+        // SAFETY: caller retains the immutable handle until all borrows finish.
+        let Some(image) = (unsafe { &*session }).frozen_preview() else {
+            return false;
+        };
+        let pixels = RegionPixels {
+            data: image.as_ptr(),
+            length: image.len(),
+            width: image.width(),
+            height: image.height(),
+            bytes_per_row: image.width() as usize * 4,
+        };
+        // SAFETY: caller supplies writable aligned storage.
+        unsafe {
+            output.write(pixels);
+        }
+        true
+    })
 }
 
 /// Allocation-free pointer hit testing in display-local overlay coordinates.
@@ -110,17 +114,19 @@ pub unsafe extern "C" fn captures_window_hit_test_v1(
     point: Point,
     output: *mut i64,
 ) -> bool {
-    if session.is_null() || output.is_null() || !point.x.is_finite() || !point.y.is_finite() {
-        return false;
-    }
-    // SAFETY: caller retains the immutable session and aligned output storage.
-    let index = unsafe { &*session }
-        .hit_test(point)
-        .map_or(-1, |index| index as i64);
-    unsafe {
-        output.write(index);
-    }
-    true
+    crate::ffi_catch(false, || {
+        if session.is_null() || output.is_null() || !point.x.is_finite() || !point.y.is_finite() {
+            return false;
+        }
+        // SAFETY: caller retains the immutable session and aligned output storage.
+        let index = unsafe { &*session }
+            .hit_test(point)
+            .map_or(-1, |index| index as i64);
+        unsafe {
+            output.write(index);
+        }
+        true
+    })
 }
 
 /// Capture/save after hiding the selector/countdown. Target JSON is
@@ -167,12 +173,14 @@ pub unsafe extern "C" fn captures_window_capture_v1(
 /// pixel borrows or capture calls may outlive or race this destruction.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn captures_window_free_v1(session: *mut WindowSession) {
-    if !session.is_null() {
-        // SAFETY: caller transfers unique ownership after all borrows finish.
-        unsafe {
-            drop(Box::from_raw(session));
+    crate::ffi_catch((), || {
+        if !session.is_null() {
+            // SAFETY: caller transfers unique ownership after all borrows finish.
+            unsafe {
+                drop(Box::from_raw(session));
+            }
         }
-    }
+    })
 }
 
 #[cfg(test)]

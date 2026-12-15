@@ -1,5 +1,5 @@
 //! Pure recording-editor copy and presentation for AppKit.
-use std::ffi::{CStr, CString, c_char};
+use std::ffi::{CStr, c_char};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use captures_app::{
@@ -241,20 +241,21 @@ pub unsafe extern "C" fn captures_recording_editor_ui_v1(
         }
     }))
     .unwrap_or_else(|_| json!({"ok":false,"error":"internal panic"}));
-    CString::new(value.to_string())
-        .expect("JSON contains no NUL bytes")
-        .into_raw()
+    crate::region::response(value)
 }
 
 /// Shared recording preview wheel/pinch zoom; zero `zoom` and result mean Fit.
 #[unsafe(no_mangle)]
 pub extern "C" fn captures_recording_preview_zoom_v1(zoom: f64, fit: f64, factor: f64) -> f64 {
-    recording_editor_ui::preview_zoom((zoom > 0.).then_some(zoom), fit, factor).unwrap_or(0.)
+    crate::ffi_catch(0.0, || {
+        recording_editor_ui::preview_zoom((zoom > 0.).then_some(zoom), fit, factor).unwrap_or(0.)
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::ffi::CString;
 
     fn call(request: Value) -> Value {
         let input = CString::new(request.to_string()).unwrap();

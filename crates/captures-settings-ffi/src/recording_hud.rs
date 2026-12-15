@@ -1,6 +1,6 @@
 //! Pure recording HUD policy for AppKit: control states, copy, the inline error
 //! line and tooltip placement. See `captures_app::recording_hud`.
-use std::ffi::{CStr, CString, c_char};
+use std::ffi::{CStr, c_char};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use captures_app::{
@@ -122,14 +122,13 @@ pub unsafe extern "C" fn captures_recording_hud_request_v1(
         }
     }))
     .unwrap_or_else(|_| json!({"ok":false,"error":"internal panic"}));
-    CString::new(value.to_string())
-        .expect("JSON contains no NUL bytes")
-        .into_raw()
+    crate::region::response(value)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::ffi::CString;
 
     fn call(request: &str) -> Value {
         let input = CString::new(request).unwrap();

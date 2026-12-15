@@ -4,7 +4,7 @@ import tailwindcss from "@tailwindcss/vite";
 import { nitro } from "nitro/vite";
 import { defineConfig, searchForWorkspaceRoot } from "vite";
 import { imagetools } from "vite-imagetools";
-import { isDependencyUpdateTitle } from "./src/dependencyUpdates";
+import { isDependencyUpdateTitle } from "./src/dependencyUpdates.ts";
 
 const REPOSITORY = "joswayski/captures";
 const CHANGE_COUNT = 10;
@@ -113,9 +113,16 @@ async function fetchLatestChanges(): Promise<LatestChange[]> {
   return productChanges;
 }
 
-export default defineConfig(async () => {
-  const latestChanges = await fetchLatestChanges();
-  console.log(`Fetched ${latestChanges.length} latest changes from the GitHub API.`);
+export default defineConfig(async ({ command }) => {
+  let latestChanges: LatestChange[];
+  try {
+    latestChanges = await fetchLatestChanges();
+    console.log(`Fetched ${latestChanges.length} latest changes from the GitHub API.`);
+  } catch (error) {
+    if (command !== "serve") throw error;
+    console.warn("GitHub history unavailable in dev; falling back to empty change list.", error);
+    latestChanges = [];
+  }
 
   return {
     plugins: [

@@ -1308,7 +1308,8 @@ impl Mux {
                 // Access unit delimiters carry nothing an MP4 sample needs.
                 9 => {}
                 _ => {
-                    bytes.extend_from_slice(&(nal.len() as u32).to_be_bytes());
+                    let nal_len = u32::try_from(nal.len()).map_err(|_| Error::empty())?;
+                    bytes.extend_from_slice(&nal_len.to_be_bytes());
                     bytes.extend_from_slice(nal);
                 }
             }

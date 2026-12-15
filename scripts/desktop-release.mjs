@@ -7,6 +7,14 @@ const ZERO_SHA = /^0{40}$/u;
 const DESKTOP_ROOTS = [".cargo/", "apps/native/", "crates/", "shared/"];
 const DESKTOP_EXACT_PATHS = new Set(["Cargo.lock", "Cargo.toml"]);
 const TEST_ONLY_PATH = /(?:^|\/)[^/]+\.test\.(?:[cm]?[jt]sx?)$/u;
+const NON_SHIPPING_NATIVE_PATHS = [
+  /^apps\/native\/wgpu\//u,
+  /^apps\/native\/wayland_drag_probe\//u,
+  /^apps\/native\/macos\/Tests\//u,
+  /^apps\/native\/.*\.md$/u,
+  /^apps\/native\/(?:[^/]+\/)?(?:.*_(?:smoke|fixture|probe|source|receiver)|test_.*|smoke|profile)\.py$/u,
+  /^apps\/native\/(?:build_.*_fixture\.sh|pipewire_.*\.(?:c|py|sh)|pipewire-fixture-sync\.patch|package\.py|thumbnail-dust\.ts)$/u,
+];
 
 /** Files whose contents can change the installed desktop app. */
 export function isDesktopReleasePath(path) {
@@ -17,9 +25,9 @@ export function isDesktopReleasePath(path) {
   );
 }
 
-/** The egui/wgpu workbench is maintenance-only and never ships in Previews. */
+/** Non-shipping native harnesses, docs, probes, tests, and the retired wgpu workbench. */
 export function isUnreleasedNativePath(path) {
-  return path.startsWith("apps/native/wgpu/");
+  return NON_SHIPPING_NATIVE_PATHS.some((pattern) => pattern.test(path));
 }
 
 function dependencyNames(pkg) {
