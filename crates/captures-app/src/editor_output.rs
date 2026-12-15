@@ -48,7 +48,7 @@ pub enum SavedExport {
 
 struct Encoded {
     /// Separate export bytes when different from `history_png`; `None` reuses `history_png`.
-    output: Option<Vec<u8>>,
+    output: Option<std::sync::Arc<[u8]>>,
     history_png: std::sync::Arc<[u8]>,
     preview_png: Vec<u8>,
 }
@@ -73,9 +73,28 @@ fn encode_lossless_png_for_export(image: &RgbaImage) -> Result<Vec<u8>, Error> {
 /// A PNG Preserve export is byte-for-byte History's PNG (the same fast, Sub
 /// filter encode), so the default Save reuses any cached lossless PNG or
 /// encodes the frame once instead of twice. Other exports also reuse cached
-/// encodes from the live export estimate whenever the frame matches.
-fn encode_outputs(image: &RgbaImage, options: ExportOptions) -> Result<Encoded, Error> {
+/// encodes from the live export estimate whenever the frame matches (including
+/// resized exports whose cached bytes were matched before resizing).
+fn encode_outputs(
+    image: &RgbaImage,
+    options: ExportOptions,
+    precomputed_output: Option<std::sync::Arc<[u8]>>,
+) -> Result<Encoded, Error> {
     let cached_lossless = crate::editor_export::cached_lossless_png(image);
+    if let Some(output) = precomputed_output {
+        let (history_png, preview_png) = match cached_lossless {
+            Some(png) => (png, captures_history::encode_thumbnail_png(image)?),
+            None => {
+                let (png, preview) = captures_history::encode_png_and_thumbnail(image)?;
+                (std::sync::Arc::from(png), preview)
+            }
+        };
+        return Ok(Encoded {
+            output: Some(output),
+            history_png,
+            preview_png,
+        });
+    }
     if options.format == ExportFormat::Png && options.quality == ExportQuality::Preserve {
         let (history_png, preview_png) = match cached_lossless {
             Some(png) => (png, captures_history::encode_thumbnail_png(image)?),
@@ -96,10 +115,10 @@ fn encode_outputs(image: &RgbaImage, options: ExportOptions) -> Result<Encoded, 
         let output = if fits {
             None
         } else {
-            Some(
+            Some(std::sync::Arc::from(
                 captures_image::encode_export_with_lossless_png(image, options, &history_png)
                     .map_err(Error::Image)?,
-            )
+            ))
         };
         return Ok(Encoded {
             output,
@@ -139,7 +158,7 @@ fn encode_outputs(image: &RgbaImage, options: ExportOptions) -> Result<Encoded, 
             Ok::<_, Error>((output.map_err(Error::Image)?, thumbnail?))
         })?;
         return Ok(Encoded {
-            output: Some(output),
+            output: Some(std::sync::Arc::from(output)),
             history_png,
             preview_png,
         });
@@ -157,7 +176,7 @@ fn encode_outputs(image: &RgbaImage, options: ExportOptions) -> Result<Encoded, 
             .map_err(Error::Image)?;
         let (history_png, preview_png) = history?;
         Ok(Encoded {
-            output: Some(output),
+            output: Some(std::sync::Arc::from(output)),
             history_png,
             preview_png,
         })
@@ -178,6 +197,9 @@ pub fn save_new_export(
     mode: CaptureMode,
 ) -> Result<SavedExport, Error> {
     let parent = validate_destination(destination, options.format)?;
+    // Match `LAST_EXPORT` before resizing: the estimate caches against the
+    // pre-resize rendered frame pointer and the requested `options.size`.
+    let precomputed = crate::editor_export::encoded_export(image, options);
     let resized = captures_image::resize_for_export(image, options.size).map_err(Error::Image)?;
     let image = resized.as_ref();
     // The export and its History pixels share the same once-resized frame.
@@ -185,7 +207,7 @@ pub fn save_new_export(
         size: ExportSize::Original,
         ..options
     };
-    let encoded = encode_outputs(image, options)?;
+    let encoded = encode_outputs(image, options, precomputed)?;
     let output = encoded.output_bytes();
 
     fs::create_dir_all(parent)?;
@@ -267,13 +289,14 @@ pub fn save_original_export(
         ));
     }
 
+    let precomputed = crate::editor_export::encoded_export(image, options);
     let resized = captures_image::resize_for_export(image, options.size).map_err(Error::Image)?;
     let image = resized.as_ref();
     let options = ExportOptions {
         size: ExportSize::Original,
         ..options
     };
-    let encoded = encode_outputs(image, options)?;
+    let encoded = encode_outputs(image, options, precomputed)?;
     let output = encoded.output_bytes();
 
     let parent = destination.parent().expect("validated destination parent");

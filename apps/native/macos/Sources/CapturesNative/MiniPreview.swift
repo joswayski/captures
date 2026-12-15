@@ -4426,16 +4426,43 @@ final class MiniPreviewController {
         return (width, height)
     }
 
-    private static func decodeFullImage(path: String) throws -> CGImage {
+    private static func decodeForCardThumbnail(path: String) throws -> CGImage {
         guard let source = CGImageSourceCreateWithURL(URL(fileURLWithPath: path) as CFURL, nil) else {
             throw AppBridgeError.invalidResponse
         }
         let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any]
         let orientation = props?[kCGImagePropertyOrientation] as? Int ?? 1
+        let rawWidth = props?[kCGImagePropertyPixelWidth] as? Int ?? 0
+        let rawHeight = props?[kCGImagePropertyPixelHeight] as? Int ?? 0
+        let orientedWidth = (5...8).contains(orientation) ? rawHeight : rawWidth
+        let orientedHeight = (5...8).contains(orientation) ? rawWidth : rawHeight
+        // Compute the smallest max-pixel dimension that still covers the
+        // 568×320 card thumbnail, avoiding a 33-59 MB full-resolution 4K/5K
+        // decode before `coverThumbnail` crops and downsamples it.
+        var targetMaxPixel: Int?
+        if orientedWidth > 0 && orientedHeight > 0 {
+            let coverScale = max(
+                Double(cardThumbnailWidth) / Double(orientedWidth),
+                Double(cardThumbnailHeight) / Double(orientedHeight)
+            )
+            if coverScale < 1.0 {
+                let scaledLongEdge = Int(ceil(Double(max(orientedWidth, orientedHeight)) * coverScale))
+                targetMaxPixel = max(scaledLongEdge, max(cardThumbnailWidth, cardThumbnailHeight))
+            }
+        }
         let image: CGImage?
-        if orientation != 1 {
-            let maxDim = max(props?[kCGImagePropertyPixelWidth] as? Int ?? 0,
-                             props?[kCGImagePropertyPixelHeight] as? Int ?? 0)
+        if let maxDim = targetMaxPixel {
+            let options: [CFString: Any] = [
+                kCGImageSourceCreateThumbnailFromImageAlways: true,
+                kCGImageSourceCreateThumbnailWithTransform: true,
+                kCGImageSourceThumbnailMaxPixelSize: maxDim,
+                kCGImageSourceShouldCacheImmediately: true,
+            ]
+            image = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary)
+                ?? CGImageSourceCreateImageAtIndex(source, 0,
+                    [kCGImageSourceShouldCacheImmediately: true] as CFDictionary)
+        } else if orientation != 1 {
+            let maxDim = max(rawWidth, rawHeight)
             let options: [CFString: Any] = [
                 kCGImageSourceCreateThumbnailFromImageAlways: true,
                 kCGImageSourceCreateThumbnailWithTransform: true,
@@ -4454,7 +4481,7 @@ final class MiniPreviewController {
     }
 
     static func loadImage(path: String) throws -> NSImage {
-        let covered = coverThumbnail(try decodeFullImage(path: path))
+        let covered = coverThumbnail(try decodeForCardThumbnail(path: path))
         return NSImage(cgImage: covered, size: NSSize(width: covered.width, height: covered.height))
     }
 
@@ -4481,10 +4508,10 @@ final class MiniPreviewController {
             : (originalPath != primary ? originalPath : nil)
         let decoded: CGImage
         do {
-            decoded = try decodeFullImage(path: primary)
+            decoded = try decodeForCardThumbnail(path: primary)
         } catch {
             guard let fallback else { throw error }
-            decoded = try decodeFullImage(path: fallback)
+            decoded = try decodeForCardThumbnail(path: fallback)
         }
         let covered = coverThumbnail(decoded)
         return NSImage(cgImage: covered, size: NSSize(width: covered.width, height: covered.height))

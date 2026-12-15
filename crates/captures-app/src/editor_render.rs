@@ -83,10 +83,67 @@ pub(crate) fn paints_layer_by_layer(
     text: Option<(&mut TextRenderer, &BTreeMap<String, String>)>,
 ) -> Result<bool, String> {
     let (width, height) = validate_canvas(document)?;
-    let (layers, shadows) = build_layers(&document.elements, assets, text)?;
-    Ok(captures_image::paints_layer_by_layer(
-        width, height, &layers, &shadows,
-    ))
+    // Validate visible elements without shaping/rasterizing text or orienting
+    // 4K bitmaps just to check blend modes and layer-0 coverage.
+    let mut first_visible: Option<&Element> = None;
+    let mut all_normal = true;
+    for element in document
+        .elements
+        .iter()
+        .filter(|element| element.base().visible)
+    {
+        match element {
+            Element::Image(image) => validate_image(image, assets)?,
+            Element::Text(element) => {
+                let Some((_, families)) = text.as_ref() else {
+                    return Err(unsupported_layer("text", &element.base.id));
+                };
+                validate_text(element, families)?;
+            }
+            Element::Shape(shape) => validate_shape(shape)?,
+            Element::Path(path) => validate_path(path)?,
+        }
+        if first_visible.is_none() {
+            first_visible = Some(element);
+        }
+        if element.base().blend_mode != "source-over" {
+            all_normal = false;
+        }
+    }
+    if !all_normal {
+        return Ok(false);
+    }
+    let Some(Element::Image(image)) = first_visible else {
+        return Ok(false);
+    };
+    let Some(asset) = assets.get(&image.src) else {
+        return Ok(false);
+    };
+    let (asset_w, asset_h) = match image.resolved_orientation() {
+        ImageOrientation::Rotate90
+        | ImageOrientation::Rotate270
+        | ImageOrientation::Transpose
+        | ImageOrientation::Transverse => (asset.height(), asset.width()),
+        ImageOrientation::Normal
+        | ImageOrientation::Rotate180
+        | ImageOrientation::FlipHorizontal
+        | ImageOrientation::FlipVertical => asset.dimensions(),
+    };
+    let x = finite_f32(image.base.x, "x", &image.base.id)?;
+    let y = finite_f32(image.base.y, "y", &image.base.id)?;
+    let w = positive_f32(image.width, "width", &image.base.id)?;
+    let h = positive_f32(image.height, "height", &image.base.id)?;
+    let rotation = radians_to_degrees(image.base.rotation(), "image", &image.base.id)?;
+    let alpha = (image.base.opacity.clamp(0., 100.) * 2.55).round() as u8;
+    Ok(x == 0.
+        && y == 0.
+        && w == width as f32
+        && h == height as f32
+        && asset_w == width
+        && asset_h == height
+        && rotation == 0.
+        && alpha == 255
+        && is_opaque_rgba(asset.as_raw()))
 }
 
 /// Paint `elements` (in document paint order) onto `frame` at their canvas
@@ -229,21 +286,46 @@ fn render_inner_arc(
         && pixels.width() == width
         && pixels.height() == height
         && if background.0 == [0; 4] {
-            pixels
-                .as_raw()
-                .chunks_exact(4)
-                .all(|px| px[3] == 255 || px == [0, 0, 0, 0])
+            is_opaque_rgba(pixels.as_raw())
+                || pixels
+                    .as_raw()
+                    .chunks_exact(4)
+                    .all(|px| px[3] == 255 || px == [0, 0, 0, 0])
         } else {
-            pixels.as_raw().chunks_exact(4).all(|px| px[3] == 255)
+            is_opaque_rgba(pixels.as_raw())
         }
     {
         return Ok(Arc::clone(pixels));
     }
+    let skip_background_fill = background.0 == [0; 4]
+        || (layers
+            .iter()
+            .all(|layer| layer.blend_mode == BlendMode::Normal)
+            && layers.first().is_some_and(|layer| {
+                layer.rotation_degrees == 0.
+                    && layer.color[3] == 255
+                    && !shadows.contains_key(&layer.id)
+                    && matches!(
+                        &layer.shape,
+                        Shape::Image {
+                            origin,
+                            width: layer_w,
+                            height: layer_h,
+                            pixels,
+                        } if origin.x == 0.
+                            && origin.y == 0.
+                            && *layer_w == width as f32
+                            && *layer_h == height as f32
+                            && pixels.dimensions() == (width, height)
+                            && is_opaque_rgba(pixels.as_raw())
+                    )
+            }));
     captures_image::render_with_shadows_owned(
         captures_image::Document {
-            // A transparent background (the default) is a zeroed allocation,
-            // which skips filling every pixel before the layers cover it.
-            source: Arc::new(if background.0 == [0; 4] {
+            // A transparent background (or an opaque full-canvas first layer
+            // that immediately overwrites every pixel) avoids filling 33 MB on
+            // CPU before compositing.
+            source: Arc::new(if skip_background_fill {
                 RgbaImage::new(width, height)
             } else {
                 RgbaImage::from_pixel(width, height, background)
@@ -254,6 +336,22 @@ fn render_inner_arc(
         &shadows,
     )
     .map(Arc::new)
+}
+
+/// Fast 8-pixel SWAR alpha check: every RGBA pixel's alpha byte is 255.
+fn is_opaque_rgba(bytes: &[u8]) -> bool {
+    const ALPHA_MASK: u64 = 0xFF00_0000_FF00_0000;
+    let (chunks, rest) = bytes.as_chunks::<32>();
+    for chunk in chunks {
+        let a = u64::from_le_bytes(chunk[0..8].try_into().unwrap());
+        let b = u64::from_le_bytes(chunk[8..16].try_into().unwrap());
+        let c = u64::from_le_bytes(chunk[16..24].try_into().unwrap());
+        let d = u64::from_le_bytes(chunk[24..32].try_into().unwrap());
+        if ((a & b & c & d) & ALPHA_MASK) != ALPHA_MASK {
+            return false;
+        }
+    }
+    rest.chunks_exact(4).all(|px| px[3] == 255)
 }
 
 fn scale_layer(layer: &mut Layer, scale: f32) {

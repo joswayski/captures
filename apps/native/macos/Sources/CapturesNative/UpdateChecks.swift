@@ -113,6 +113,7 @@ final class UpdateCheckModel {
         let timer = Timer(timeInterval: 300, repeats: true) { [weak self] _ in
             self?.check(quietly: true)
         }
+        timer.tolerance = 30
         previewTimer = timer
         RunLoop.main.add(timer, forMode: .common)
     }

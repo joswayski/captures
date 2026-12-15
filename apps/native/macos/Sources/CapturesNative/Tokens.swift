@@ -68,10 +68,12 @@ enum BoxShadowLayers {
     static let layerName = "captures-box-shadow"
 
     /// Insert (or replace) the layers under `host`'s content for a
-    /// `bounds`-sized element with `radius` corners.
+    /// `bounds`-sized element with `radius` corners. Pass `maskInterior: false`
+    /// when the host view's own opaque background already covers the shadow's
+    /// interior, avoiding an offscreen Metal mask render pass per shadow layer.
     @discardableResult
     static func install(_ shadows: [BoxShadowLayer], on host: CALayer, bounds: CGRect,
-                        radius: CGFloat, opacity: Float = 1) -> [CALayer] {
+                        radius: CGFloat, opacity: Float = 1, maskInterior: Bool = true) -> [CALayer] {
         CATransaction.begin(); CATransaction.setDisableActions(true)
         defer { CATransaction.commit() }
         remove(from: host)
@@ -91,16 +93,18 @@ enum BoxShadowLayers {
             layer.shadowRadius = CGFloat(shadow.blur) / 2
             layer.shadowOffset = CGSize(width: shadow.x, height: -shadow.y)
             layer.opacity = opacity
-            // CSS never paints an outer shadow under its element.
-            let outside = CAShapeLayer()
-            let reach = CGFloat(shadow.blur) * 2 + abs(spread) + CGFloat(max(abs(shadow.x), abs(shadow.y))) + 4
-            let cutout = CGMutablePath()
-            cutout.addRect(local.insetBy(dx: -reach, dy: -reach))
-            cutout.addPath(roundedPath(local, radius: radius))
-            outside.frame = local
-            outside.path = cutout
-            outside.fillRule = .evenOdd
-            layer.mask = outside
+            if maskInterior {
+                // CSS never paints an outer shadow under its element.
+                let outside = CAShapeLayer()
+                let reach = CGFloat(shadow.blur) * 2 + abs(spread) + CGFloat(max(abs(shadow.x), abs(shadow.y))) + 4
+                let cutout = CGMutablePath()
+                cutout.addRect(local.insetBy(dx: -reach, dy: -reach))
+                cutout.addPath(roundedPath(local, radius: radius))
+                outside.frame = local
+                outside.path = cutout
+                outside.fillRule = .evenOdd
+                layer.mask = outside
+            }
             host.insertSublayer(layer, at: UInt32(installed.count))
             installed.append(layer)
         }

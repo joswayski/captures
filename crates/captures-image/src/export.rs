@@ -199,11 +199,11 @@ fn resize_opaque_lanczos3(image: &RgbaImage, dst_w: u32, dst_h: u32) -> RgbaImag
                 let mut r = 0.0_f32;
                 let mut g = 0.0_f32;
                 let mut b = 0.0_f32;
-                for (i, &w) in ws.iter().enumerate() {
-                    let idx = (start + i) * 4;
-                    r += f32::from(src_row[idx]) * w;
-                    g += f32::from(src_row[idx + 1]) * w;
-                    b += f32::from(src_row[idx + 2]) * w;
+                let tap_pixels = &src_row[start * 4..(start + ws.len()) * 4];
+                for (px, &w) in tap_pixels.chunks_exact(4).zip(ws) {
+                    r += f32::from(px[0]) * w;
+                    g += f32::from(px[1]) * w;
+                    b += f32::from(px[2]) * w;
                 }
                 *out_px = [r, g, b];
             }
@@ -274,13 +274,13 @@ fn resize_premultiplied_lanczos3(image: &RgbaImage, dst_w: u32, dst_h: u32) -> R
                 let mut g = 0.0_f32;
                 let mut b = 0.0_f32;
                 let mut a = 0.0_f32;
-                for (i, &w) in ws.iter().enumerate() {
-                    let idx = (start + i) * 4;
-                    let wa = w * (f32::from(src_row[idx + 3]) * inv_255);
+                let tap_pixels = &src_row[start * 4..(start + ws.len()) * 4];
+                for (px, &w) in tap_pixels.chunks_exact(4).zip(ws) {
+                    let wa = w * (f32::from(px[3]) * inv_255);
                     let wa_rgb = wa * inv_255;
-                    r += f32::from(src_row[idx]) * wa_rgb;
-                    g += f32::from(src_row[idx + 1]) * wa_rgb;
-                    b += f32::from(src_row[idx + 2]) * wa_rgb;
+                    r += f32::from(px[0]) * wa_rgb;
+                    g += f32::from(px[1]) * wa_rgb;
+                    b += f32::from(px[2]) * wa_rgb;
                     a += wa;
                 }
                 *out_px = [r, g, b, a];

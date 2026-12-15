@@ -4975,6 +4975,14 @@ impl Previews {
             // Nothing is left to click through to: stop the pointer poll.
             self.set_passthrough(false);
             self.sync_visibility();
+            // Release the hidden composition surface until a new capture arrives.
+            if let Some((_, visual, _)) = self.target.take() {
+                let _ = unsafe { visual.SetContent(None) };
+                if let Some(dcomp) = &self.g.dcomp {
+                    let _ = unsafe { dcomp.Commit() };
+                }
+                self.g.release_unused();
+            }
             return Ok(());
         }
         self.place()

@@ -24,7 +24,7 @@ use xcap::Monitor;
 
 use crate::{
     audio::AudioSegment,
-    overlay::{PointerCaptureSpace, PointerLayout, PointerOverlay},
+    overlay::{OverlayPatch, PointerCaptureSpace, PointerLayout, PointerOverlay},
     pointer::{PointerSource, pointer_features_available},
     transform::{FrameRect, FrameTransform},
 };
@@ -178,11 +178,16 @@ impl VideoWriter {
         Ok((Self::Software(Box::new(writer)), frame_rate))
     }
 
-    fn encode_rgb(&mut self, rgb: &[u8], timestamp_ms: u64) -> Result<bool, H264Mp4Error> {
+    fn encode_rgba_strided(
+        &mut self,
+        rgba: &[u8],
+        stride: usize,
+        timestamp_ms: u64,
+    ) -> Result<bool, H264Mp4Error> {
         match self {
-            Self::Software(writer) => writer.encode_rgb(rgb, timestamp_ms),
+            Self::Software(writer) => writer.encode_rgba_strided(rgba, stride, timestamp_ms),
             #[cfg(target_os = "linux")]
-            Self::Hardware(writer) => writer.encode_rgb(rgb, timestamp_ms),
+            Self::Hardware(writer) => writer.encode_rgba_strided(rgba, stride, timestamp_ms),
         }
     }
 
@@ -907,20 +912,26 @@ fn record_frames(
         .lock()
         .take()
         .ok_or(XcapRecordingError::FirstFrameUnavailable)?;
-    let mut last_rgb = Vec::new();
-    transform.rgb_into(&first_image, &mut last_rgb);
-    recycle(first_image);
+    let mut last_image: Option<RgbaImage> = None;
+    let mut overlay_patch = OverlayPatch::default();
     let mut skipped_frames = 0_u64;
     let pointer_source = pointer_overlay.as_ref().map(|_| PointerSource::new());
-    let mut last_overlay = encode_frame(
-        &mut writer,
-        &mut last_rgb,
-        0,
-        &mut pointer_overlay,
-        pointer_source.as_ref(),
-        Instant::now(),
-        None,
-    )?;
+    let mut last_overlay = {
+        let (rgba, stride) = transform
+            .rgba_mut(&mut last_image, Some(first_image), recycle)
+            .ok_or(XcapRecordingError::FirstFrameUnavailable)?;
+        encode_frame(
+            &mut writer,
+            rgba,
+            stride,
+            0,
+            &mut pointer_overlay,
+            pointer_source.as_ref(),
+            &mut overlay_patch,
+            Instant::now(),
+            None,
+        )?
+    };
     let mut next_frame_at = started_at + frame_interval;
 
     while !stop_requested.load(Ordering::Acquire) {
@@ -933,20 +944,20 @@ fn record_frames(
         // receiver can store the next frame meanwhile.
         let image = latest_frame.lock().take();
         let has_new_image = image.is_some();
-        if let Some(image) = image {
-            transform.rgb_into(&image, &mut last_rgb);
-            recycle(image);
-        }
         let elapsed_ms = u64::try_from(started_at.elapsed().as_millis()).unwrap_or(u64::MAX);
-        last_overlay = encode_frame(
-            &mut writer,
-            &mut last_rgb,
-            elapsed_ms,
-            &mut pointer_overlay,
-            pointer_source.as_ref(),
-            Instant::now(),
-            (!has_new_image).then_some(&last_overlay),
-        )?;
+        if let Some((rgba, stride)) = transform.rgba_mut(&mut last_image, image, recycle) {
+            last_overlay = encode_frame(
+                &mut writer,
+                rgba,
+                stride,
+                elapsed_ms,
+                &mut pointer_overlay,
+                pointer_source.as_ref(),
+                &mut overlay_patch,
+                Instant::now(),
+                (!has_new_image).then_some(&last_overlay),
+            )?;
+        }
 
         next_frame_at += frame_interval;
         skipped_frames = skipped_frames.saturating_add(skip_ended_ticks(
@@ -954,6 +965,10 @@ fn record_frames(
             frame_interval,
             Instant::now(),
         ));
+    }
+
+    if let Some(image) = last_image {
+        recycle(image);
     }
 
     let duration_ms = u64::try_from(started_at.elapsed().as_millis())
@@ -1035,12 +1050,15 @@ impl PartialEq for StaticOverlayState {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn encode_frame(
     writer: &mut VideoWriter,
-    rgb: &mut [u8],
+    rgba: &mut [u8],
+    stride: usize,
     elapsed_ms: u64,
     overlay: &mut Option<PointerOverlay>,
     pointer: Option<&PointerSource>,
+    patch: &mut OverlayPatch,
     now: Instant,
     previous_static: Option<&StaticOverlayState>,
 ) -> XcapRecordingResult<StaticOverlayState> {
@@ -1048,7 +1066,7 @@ fn encode_frame(
         if previous_static == Some(&StaticOverlayState::None) {
             let _ = writer.repeat_last_frame(elapsed_ms)?;
         } else {
-            let _ = writer.encode_rgb(rgb, elapsed_ms)?;
+            let _ = writer.encode_rgba_strided(rgba, stride, elapsed_ms)?;
         }
         return Ok(StaticOverlayState::None);
     };
@@ -1073,9 +1091,9 @@ fn encode_frame(
         let _ = writer.repeat_last_frame(elapsed_ms)?;
         return Ok(current_state);
     }
-    let patch = overlay.draw(rgb, sample, cursor.as_deref(), now);
-    let encoded = writer.encode_rgb(rgb, elapsed_ms);
-    patch.restore(rgb);
+    overlay.draw_rgba_into(rgba, stride, sample, cursor.as_deref(), now, patch);
+    let encoded = writer.encode_rgba_strided(rgba, stride, elapsed_ms);
+    patch.restore_in_place(rgba);
     let _ = encoded?;
     Ok(current_state)
 }

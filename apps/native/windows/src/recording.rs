@@ -1808,6 +1808,11 @@ impl Recording {
             return;
         }
         self.released = true;
+        // Stop active video/GIF decoding while minimized or covered so FFmpeg
+        // does not burn CPU decoding frames nobody can see.
+        if self.preview.playing {
+            self.stop_preview();
+        }
         crate::thumbnail::set_iconic(self.hwnd, true);
         for layer in &mut self.layers {
             if layer.surface.take().is_some() {
@@ -1815,6 +1820,7 @@ impl Recording {
             }
         }
         self.preview.release_bitmap();
+        self.compare.release_bitmaps();
         self.dirty = [true; COUNT];
         self.g.release_unused();
         unsafe {
@@ -1833,6 +1839,13 @@ impl Recording {
         if self.released && !unsafe { IsIconic(self.hwnd) }.as_bool() {
             self.released = false;
             crate::thumbnail::set_iconic(self.hwnd, false);
+            if self.compare_visible()
+                && !self.compare.has_bitmaps()
+                && !self.compare.pending
+                && self.compare.due.is_none()
+            {
+                self.schedule_compare();
+            }
             if let Err(error) = self.frame() {
                 eprintln!("recording frame: {error}");
             }

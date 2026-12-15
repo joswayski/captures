@@ -1045,13 +1045,22 @@ impl State {
             let Some(surface) = self.window.surface().and_downcast::<gdk4_x11::X11Surface>() else {
                 return;
             };
-            let (Some((x, y)), Some(bounds)) =
-                (placer.pointer(&surface), placer.bounds(&surface, true))
-            else {
+            let Some(((x, y), bounds)) = placer.pointer_and_bounds(&surface) else {
                 return;
             };
             self.carry_with(bounds, (x, y), (press_x, press_y));
-            self.place(&surface, true);
+            let stack = self.stack.borrow();
+            let dragged = self.dragged.get();
+            placer.place_in_bounds(
+                &surface,
+                bounds,
+                self.pile.display_count().max(stack.ids().len()),
+                stack.is_collapsed(),
+                (
+                    dragged.map_or(self.placement.get(), |(_, placement)| placement),
+                    dragged.map(|(origin, _)| origin),
+                ),
+            );
         }
         #[cfg(not(feature = "x11"))]
         let _ = (press_x, press_y);

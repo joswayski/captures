@@ -171,7 +171,42 @@ impl H264Mp4Writer {
             .encode_at(&yuv, Timestamp::from_millis(timestamp_ms))
             .map_err(|error| H264Mp4Error::Encoder(error.to_string()))?;
         let frame_type = bitstream.frame_type();
-        let encoded = collect_sample_bytes(&bitstream)?;
+        let encoded = collect_sample_bytes(&bitstream, self.writer.is_none())?;
+        self.record_encoded_frame(frame_type, encoded, timestamp_ms)
+    }
+
+    /// Encode a strided RGBA frame directly into BT.601 limited-range I420,
+    /// skipping the intermediate RGBA-to-RGB24 copy and keeping 4-byte pixel
+    /// alignment for faster color conversion.
+    pub fn encode_rgba_strided(
+        &mut self,
+        rgba: &[u8],
+        stride: usize,
+        timestamp_ms: u64,
+    ) -> Result<bool, H264Mp4Error> {
+        let (width, height) = (self.width as usize, self.height as usize);
+        let row_bytes = width.checked_mul(4).ok_or(H264Mp4Error::InvalidFrame)?;
+        let required = height
+            .checked_sub(1)
+            .and_then(|rows| rows.checked_mul(stride))
+            .and_then(|offset| offset.checked_add(row_bytes))
+            .ok_or(H264Mp4Error::InvalidFrame)?;
+        if stride < row_bytes || rgba.len() < required {
+            return Err(H264Mp4Error::InvalidFrame);
+        }
+
+        let pixels = width * height;
+        let [y, u, v] = self
+            .yuv
+            .get_or_insert_with(|| [vec![0; pixels], vec![0; pixels / 4], vec![0; pixels / 4]]);
+        rgba_to_i420_strided(rgba, width, height, stride, y, u, v);
+        let yuv = YUVSlices::new((y, u, v), (width, height), (width, width / 2, width / 2));
+        let bitstream = self
+            .encoder
+            .encode_at(&yuv, Timestamp::from_millis(timestamp_ms))
+            .map_err(|error| H264Mp4Error::Encoder(error.to_string()))?;
+        let frame_type = bitstream.frame_type();
+        let encoded = collect_sample_bytes(&bitstream, self.writer.is_none())?;
         self.record_encoded_frame(frame_type, encoded, timestamp_ms)
     }
 
@@ -188,7 +223,7 @@ impl H264Mp4Writer {
             .encode_at(&yuv, Timestamp::from_millis(timestamp_ms))
             .map_err(|error| H264Mp4Error::Encoder(error.to_string()))?;
         let frame_type = bitstream.frame_type();
-        let encoded = collect_sample_bytes(&bitstream)?;
+        let encoded = collect_sample_bytes(&bitstream, self.writer.is_none())?;
         self.record_encoded_frame(frame_type, encoded, timestamp_ms)
     }
 
@@ -217,7 +252,7 @@ impl H264Mp4Writer {
             .encode_at(&yuv, Timestamp::from_millis(timestamp_ms))
             .map_err(|error| H264Mp4Error::Encoder(error.to_string()))?;
         let frame_type = bitstream.frame_type();
-        let encoded = collect_sample_bytes(&bitstream)?;
+        let encoded = collect_sample_bytes(&bitstream, self.writer.is_none())?;
         self.record_encoded_frame(frame_type, encoded, timestamp_ms)
     }
 
@@ -315,6 +350,7 @@ struct EncodedNals {
 
 fn collect_sample_bytes(
     bitstream: &openh264::encoder::EncodedBitStream<'_>,
+    capture_parameter_sets: bool,
 ) -> Result<EncodedNals, H264Mp4Error> {
     if matches!(bitstream.frame_type(), FrameType::Skip | FrameType::Invalid) {
         return Ok(EncodedNals {
@@ -347,8 +383,16 @@ fn collect_sample_bytes(
                 .ok_or(H264Mp4Error::MalformedNalUnit)?;
             let payload = strip_annex_b_start_code(nal)?;
             match payload[0] & 0x1f {
-                7 => sequence_parameter_set = Some(payload.to_vec()),
-                8 => picture_parameter_set = Some(payload.to_vec()),
+                7 => {
+                    if capture_parameter_sets {
+                        sequence_parameter_set = Some(payload.to_vec());
+                    }
+                }
+                8 => {
+                    if capture_parameter_sets {
+                        picture_parameter_set = Some(payload.to_vec());
+                    }
+                }
                 _ => {
                     let length =
                         u32::try_from(payload.len()).map_err(|_| H264Mp4Error::MalformedNalUnit)?;
@@ -372,7 +416,7 @@ fn create_mp4_writer(
     sequence_parameter_set: Vec<u8>,
     picture_parameter_set: Vec<u8>,
 ) -> Result<Mp4Writer<BufWriter<File>>, H264Mp4Error> {
-    let file = BufWriter::new(File::create(output_path)?);
+    let file = BufWriter::with_capacity(64 * 1024, File::create(output_path)?);
     let config = Mp4Config {
         major_brand: FourCC::from(*b"isom"),
         minor_version: 512,
@@ -506,11 +550,13 @@ fn i420_rows(rgb: &[u8], width: usize, y: &mut [u8], u: &mut [u8], v: &mut [u8])
 /// the exact same luma and chroma bytes as [`rgb_to_i420`] with interleaved UV
 /// chroma so VA-API FFmpeg can `hwupload` directly without a CPU `format=nv12`
 /// pass.
+#[cfg(any(target_os = "linux", test))]
 pub(crate) fn rgb_to_nv12(rgb: &[u8], width: usize, y: &mut [u8], uv: &mut [u8]) {
     let pairs = y.len() / width.max(1) / 2;
     nv12_bands(rgb, width, worker_threads().min(pairs / 32).max(1), y, uv);
 }
 
+#[cfg(any(target_os = "linux", test))]
 fn nv12_bands(rgb: &[u8], width: usize, bands: usize, y: &mut [u8], uv: &mut [u8]) {
     use rayon::prelude::*;
 
@@ -534,6 +580,7 @@ fn nv12_bands(rgb: &[u8], width: usize, bands: usize, y: &mut [u8], uv: &mut [u8
     }
 }
 
+#[cfg(any(target_os = "linux", test))]
 #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
 fn nv12_rows(rgb: &[u8], width: usize, y: &mut [u8], uv: &mut [u8]) {
     let row_bytes = width * 3;
@@ -571,6 +618,216 @@ fn i420_luma(row: &[u8], y: &mut [u8]) {
     for (pixel, y) in pixels.iter().zip(y.iter_mut()) {
         let sum = 66 * u16::from(pixel[0]) + 129 * u16::from(pixel[1]) + 25 * u16::from(pixel[2]);
         *y = ((sum >> 8) + 16) as u8;
+    }
+}
+
+/// BT.601 limited-range I420 directly from strided RGBA with even dimensions,
+/// byte-identical to [`rgb_to_i420`] while keeping 4-byte pixel alignment and
+/// skipping any intermediate RGBA-to-RGB24 packing pass.
+pub(crate) fn rgba_to_i420_strided(
+    rgba: &[u8],
+    width: usize,
+    height: usize,
+    stride: usize,
+    y: &mut [u8],
+    u: &mut [u8],
+    v: &mut [u8],
+) {
+    let pairs = height / 2;
+    rgba_i420_bands(
+        rgba,
+        width,
+        stride,
+        worker_threads().min(pairs / 32).max(1),
+        y,
+        u,
+        v,
+    );
+}
+
+fn rgba_i420_bands(
+    rgba: &[u8],
+    width: usize,
+    stride: usize,
+    bands: usize,
+    y: &mut [u8],
+    u: &mut [u8],
+    v: &mut [u8],
+) {
+    use rayon::prelude::*;
+
+    if bands <= 1 {
+        rgba_i420_rows(rgba, width, stride, 0, y, u, v);
+        return;
+    }
+    let pairs = y.len() / width.max(1) / 2;
+    let per_band = pairs.div_ceil(bands).max(1);
+    let half = width / 2;
+    if let Some(pool) = i420_pool() {
+        pool.install(|| {
+            y.par_chunks_mut(per_band * width * 2)
+                .zip(u.par_chunks_mut(per_band * half))
+                .zip(v.par_chunks_mut(per_band * half))
+                .enumerate()
+                .for_each(|(band, ((y, u), v))| {
+                    rgba_i420_rows(rgba, width, stride, band * per_band, y, u, v);
+                });
+        });
+    } else {
+        rgba_i420_rows(rgba, width, stride, 0, y, u, v);
+    }
+}
+
+#[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+fn rgba_i420_rows(
+    rgba: &[u8],
+    width: usize,
+    stride: usize,
+    start_pair: usize,
+    y: &mut [u8],
+    u: &mut [u8],
+    v: &mut [u8],
+) {
+    let half = width / 2;
+    let row_bytes = width * 4;
+    for (pair_offset, ((y_pair, u_row), v_row)) in y
+        .chunks_exact_mut(width * 2)
+        .zip(u.chunks_exact_mut(half))
+        .zip(v.chunks_exact_mut(half))
+        .enumerate()
+    {
+        let top_start = (start_pair + pair_offset) * 2 * stride;
+        let bottom_start = top_start + stride;
+        let top = &rgba[top_start..top_start + row_bytes];
+        let bottom = &rgba[bottom_start..bottom_start + row_bytes];
+        let (y_top, y_bottom) = y_pair.split_at_mut(width);
+        rgba_luma(top, y_top);
+        rgba_luma(bottom, y_bottom);
+        let (top, _) = top.as_chunks::<8>();
+        let (bottom, _) = bottom.as_chunks::<8>();
+        for (((top, bottom), u), v) in top
+            .iter()
+            .zip(bottom)
+            .zip(u_row.iter_mut())
+            .zip(v_row.iter_mut())
+        {
+            let average = |channel: usize| {
+                ((u16::from(top[channel])
+                    + u16::from(top[channel + 4])
+                    + u16::from(bottom[channel])
+                    + u16::from(bottom[channel + 4])
+                    + 2)
+                    >> 2) as i16
+            };
+            let (r, g, b) = (average(0), average(1), average(2));
+            *u = (((-38 * r + 112 * b - 74 * g) >> 8) + 128) as u8;
+            *v = (((112 * r - 18 * b - 94 * g) >> 8) + 128) as u8;
+        }
+    }
+}
+
+#[allow(clippy::cast_possible_truncation)]
+fn rgba_luma(row: &[u8], y: &mut [u8]) {
+    let (pixels, _) = row.as_chunks::<4>();
+    for (pixel, y) in pixels.iter().zip(y.iter_mut()) {
+        let sum = 66 * u16::from(pixel[0]) + 129 * u16::from(pixel[1]) + 25 * u16::from(pixel[2]);
+        *y = ((sum >> 8) + 16) as u8;
+    }
+}
+
+/// BT.601 limited-range semi-planar NV12 directly from strided RGBA,
+/// writing interleaved UV pairs so Linux VA-API and NVENC do not need a
+/// second CPU `format=nv12` conversion inside FFmpeg.
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn rgba_to_nv12_strided(
+    rgba: &[u8],
+    width: usize,
+    height: usize,
+    stride: usize,
+    y: &mut [u8],
+    uv: &mut [u8],
+) {
+    let pairs = height / 2;
+    rgba_nv12_bands(
+        rgba,
+        width,
+        stride,
+        worker_threads().min(pairs / 32).max(1),
+        y,
+        uv,
+    );
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn rgba_nv12_bands(
+    rgba: &[u8],
+    width: usize,
+    stride: usize,
+    bands: usize,
+    y: &mut [u8],
+    uv: &mut [u8],
+) {
+    use rayon::prelude::*;
+
+    if bands <= 1 {
+        rgba_nv12_rows(rgba, width, stride, 0, y, uv);
+        return;
+    }
+    let pairs = y.len() / width.max(1) / 2;
+    let per_band = pairs.div_ceil(bands).max(1);
+    if let Some(pool) = i420_pool() {
+        pool.install(|| {
+            y.par_chunks_mut(per_band * width * 2)
+                .zip(uv.par_chunks_mut(per_band * width))
+                .enumerate()
+                .for_each(|(band, (y, uv))| {
+                    rgba_nv12_rows(rgba, width, stride, band * per_band, y, uv);
+                });
+        });
+    } else {
+        rgba_nv12_rows(rgba, width, stride, 0, y, uv);
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+#[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+fn rgba_nv12_rows(
+    rgba: &[u8],
+    width: usize,
+    stride: usize,
+    start_pair: usize,
+    y: &mut [u8],
+    uv: &mut [u8],
+) {
+    let row_bytes = width * 4;
+    for (pair_offset, (y_pair, uv_row)) in y
+        .chunks_exact_mut(width * 2)
+        .zip(uv.chunks_exact_mut(width))
+        .enumerate()
+    {
+        let top_start = (start_pair + pair_offset) * 2 * stride;
+        let bottom_start = top_start + stride;
+        let top = &rgba[top_start..top_start + row_bytes];
+        let bottom = &rgba[bottom_start..bottom_start + row_bytes];
+        let (y_top, y_bottom) = y_pair.split_at_mut(width);
+        rgba_luma(top, y_top);
+        rgba_luma(bottom, y_bottom);
+        let (top, _) = top.as_chunks::<8>();
+        let (bottom, _) = bottom.as_chunks::<8>();
+        let (uv_pairs, _) = uv_row.as_chunks_mut::<2>();
+        for ((top, bottom), uv_pair) in top.iter().zip(bottom).zip(uv_pairs.iter_mut()) {
+            let average = |channel: usize| {
+                ((u16::from(top[channel])
+                    + u16::from(top[channel + 4])
+                    + u16::from(bottom[channel])
+                    + u16::from(bottom[channel + 4])
+                    + 2)
+                    >> 2) as i16
+            };
+            let (r, g, b) = (average(0), average(1), average(2));
+            uv_pair[0] = (((-38 * r + 112 * b - 74 * g) >> 8) + 128) as u8;
+            uv_pair[1] = (((112 * r - 18 * b - 94 * g) >> 8) + 128) as u8;
+        }
     }
 }
 
@@ -661,6 +918,81 @@ mod tests {
             assert_eq!(y, expected.y(), "Y with {bands} bands");
             assert_eq!(u, expected.u(), "U with {bands} bands");
             assert_eq!(v, expected.v(), "V with {bands} bands");
+        }
+    }
+
+    #[test]
+    fn rgba_strided_i420_and_nv12_match_rgb_i420() {
+        let (width, height) = (38, 26);
+        let stride = (width + 7) * 4; // non-tight row stride
+        let rgb: Vec<u8> = (0..width * height * 3)
+            .map(|index| (index * 97 % 251 + index / 7 % 5) as u8)
+            .collect();
+        let mut rgba = vec![0xAA_u8; stride * height];
+        for row in 0..height {
+            for col in 0..width {
+                let src = (row * width + col) * 3;
+                let dst = row * stride + col * 4;
+                rgba[dst] = rgb[src];
+                rgba[dst + 1] = rgb[src + 1];
+                rgba[dst + 2] = rgb[src + 2];
+                rgba[dst + 3] = ((row + col) % 256) as u8;
+            }
+        }
+        let pixels = width * height;
+        let (mut expected_y, mut expected_u, mut expected_v) =
+            (vec![0; pixels], vec![0; pixels / 4], vec![0; pixels / 4]);
+        super::rgb_to_i420(
+            &rgb,
+            width,
+            &mut expected_y,
+            &mut expected_u,
+            &mut expected_v,
+        );
+
+        for bands in [1, 2, 4, 13] {
+            let (mut y, mut u, mut v) = (vec![0; pixels], vec![0; pixels / 4], vec![0; pixels / 4]);
+            super::rgba_i420_bands(&rgba, width, stride, bands, &mut y, &mut u, &mut v);
+            assert_eq!(y, expected_y, "RGBA I420 Y with {bands} bands");
+            assert_eq!(u, expected_u, "RGBA I420 U with {bands} bands");
+            assert_eq!(v, expected_v, "RGBA I420 V with {bands} bands");
+
+            let (mut nv_y, mut nv_uv) = (vec![0; pixels], vec![0; pixels / 2]);
+            super::rgba_nv12_bands(&rgba, width, stride, bands, &mut nv_y, &mut nv_uv);
+            assert_eq!(nv_y, expected_y, "RGBA NV12 Y with {bands} bands");
+            for (i, pair) in nv_uv.chunks_exact(2).enumerate() {
+                assert_eq!(
+                    pair[0], expected_u[i],
+                    "RGBA NV12 U[{i}] with {bands} bands"
+                );
+                assert_eq!(
+                    pair[1], expected_v[i],
+                    "RGBA NV12 V[{i}] with {bands} bands"
+                );
+            }
+        }
+
+        let (mut direct_nv_y, mut direct_nv_uv) = (vec![0; pixels], vec![0; pixels / 2]);
+        super::rgba_to_nv12_strided(
+            &rgba,
+            width,
+            height,
+            stride,
+            &mut direct_nv_y,
+            &mut direct_nv_uv,
+        );
+        assert_eq!(direct_nv_y, expected_y);
+        for (i, pair) in direct_nv_uv.chunks_exact(2).enumerate() {
+            assert_eq!(pair[0], expected_u[i]);
+            assert_eq!(pair[1], expected_v[i]);
+        }
+
+        let (mut rgb_nv_y, mut rgb_nv_uv) = (vec![0; pixels], vec![0; pixels / 2]);
+        super::rgb_to_nv12(&rgb, width, &mut rgb_nv_y, &mut rgb_nv_uv);
+        assert_eq!(rgb_nv_y, expected_y);
+        for (i, pair) in rgb_nv_uv.chunks_exact(2).enumerate() {
+            assert_eq!(pair[0], expected_u[i]);
+            assert_eq!(pair[1], expected_v[i]);
         }
     }
 

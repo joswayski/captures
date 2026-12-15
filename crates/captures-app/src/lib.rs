@@ -383,13 +383,16 @@ fn open_image(root: &Path, path: &Path, open_artifact_ids: &[String]) -> Result<
     if !source.is_file() {
         return Err(Error::Missing);
     }
+    let source_name = source.file_name();
     let previous = captures_history::load(root, Utc::now())?
         .into_iter()
         .find(|entry| {
             entry.kind == ArtifactKind::Screenshot
                 && entry.saved_path.as_deref().is_some_and(|saved| {
                     let candidate = Path::new(saved);
-                    candidate == source || candidate.canonicalize().is_ok_and(|p| p == source)
+                    candidate == source
+                        || (candidate.file_name() == source_name
+                            && candidate.canonicalize().is_ok_and(|p| p == source))
                 })
         });
     open_image_with_previous(root, &source, previous, open_artifact_ids)
@@ -467,12 +470,15 @@ fn open_media(
     if !source.is_file() {
         return Err(Error::Missing);
     }
+    let source_name = source.file_name();
     let previous = captures_history::load(root, Utc::now())?
         .into_iter()
         .find(|entry| {
             entry.saved_path.as_deref().is_some_and(|saved| {
                 let candidate = Path::new(saved);
-                candidate == source || candidate.canonicalize().is_ok_and(|p| p == source)
+                candidate == source
+                    || (candidate.file_name() == source_name
+                        && candidate.canonicalize().is_ok_and(|p| p == source))
             })
         });
     if let Some(entry) = previous.as_ref()

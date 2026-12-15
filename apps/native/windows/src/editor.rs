@@ -51,7 +51,9 @@ use windows::Win32::Graphics::DirectComposition::*;
 use windows::Win32::Graphics::DirectWrite::{
     DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING,
 };
-use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
+use windows::Win32::Graphics::Dxgi::Common::{
+    DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM,
+};
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -5979,24 +5981,32 @@ impl Editor {
             return Ok(());
         }
         let mut uploads = std::mem::take(&mut self.uploads);
+        let mut opaque_restore = None;
         if fresh && uploads.first().is_none_or(|first| first.damage.is_some()) {
             // Damage alone can't fill a new surface; the committed frame
             // already holds every committed change.
-            let Some(frame) = self
+            let Some(presented) = self
                 .presented
                 .as_ref()
-                .map(|p| &p.frame)
-                .filter(|f| f.dimensions() == size)
+                .filter(|p| p.frame.dimensions() == size)
             else {
                 self.uploads = uploads;
                 return Ok(());
             };
-            uploads = vec![Pixels {
-                width: size.0,
-                height: size.1,
-                bgra: convert(frame, (0, 0, size.0, size.1)),
-                damage: None,
-            }];
+            if captures_app::editor_render::has_opaque_background(&presented.document) {
+                // Opaque RGBA frames upload directly via DXGI_FORMAT_R8G8B8A8_UNORM
+                // with D2D1_ALPHA_MODE_IGNORE, skipping a 33 MB CPU swizzle on
+                // the UI thread when restoring a 4K editor.
+                opaque_restore = Some(std::sync::Arc::clone(&presented.frame));
+                uploads.clear();
+            } else {
+                uploads = vec![Pixels {
+                    width: size.0,
+                    height: size.1,
+                    bgra: convert(&presented.frame, (0, 0, size.0, size.1)),
+                    damage: None,
+                }];
+            }
         }
         if fresh {
             // A plain surface: partial updates to a tiled virtual surface left
@@ -6008,6 +6018,39 @@ impl Editor {
             self.need = true;
         }
         let surface = self.surfaces[i].as_ref().expect("surface").0.clone();
+        if let Some(frame) = opaque_restore {
+            let (w, h) = size;
+            if w > 0 && h > 0 {
+                unsafe {
+                    let update = RECT {
+                        left: 0,
+                        top: 0,
+                        right: w as i32,
+                        bottom: h as i32,
+                    };
+                    let mut offset = POINT::default();
+                    let dc: ID2D1DeviceContext = surface.BeginDraw(Some(&update), &mut offset)?;
+                    dc.SetDpi(96., 96.);
+                    dc.SetTransform(&Matrix3x2::identity());
+                    let (ox, oy) = (offset.x as f32, offset.y as f32);
+                    let area = rect(ox, oy, ox + w as f32, oy + h as f32);
+                    dc.PushAxisAlignedClip(&area, D2D1_ANTIALIAS_MODE_ALIASED);
+                    let result = bitmap_opaque_rgba(&dc, frame.as_raw(), (w, h)).map(|bitmap| {
+                        let target: &ID2D1RenderTarget = &dc;
+                        target.DrawBitmap(
+                            &bitmap,
+                            Some(&area),
+                            1.,
+                            D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
+                            None,
+                        );
+                    });
+                    dc.PopAxisAlignedClip();
+                    surface.EndDraw()?;
+                    result?;
+                }
+            }
+        }
         for pixels in &uploads {
             let (x, y, w, h) = pixels.damage.unwrap_or((0, 0, size.0, size.1));
             if w == 0 || h == 0 {
@@ -6063,6 +6106,12 @@ impl Editor {
                 self.nodes[i].dirty = true;
             }
         }
+        // Drop the GPU comparison After bitmap too (up to 33 MB VRAM at 4K);
+        // `restore_surfaces` re-populates it from the cached export bytes.
+        if self.compare.bitmap.take().is_some() {
+            self.export.compare_sent = false;
+            self.nodes[self.compare_node].dirty = true;
+        }
         // The rebuilt image surface starts from the committed frame.
         self.uploads.clear();
         self.g.release_unused();
@@ -6075,6 +6124,13 @@ impl Editor {
         if self.released && !unsafe { IsIconic(self.hwnd) }.as_bool() {
             self.released = false;
             crate::thumbnail::set_iconic(self.hwnd, false);
+            if self.compare_visible()
+                && self.compare.bitmap.is_none()
+                && !self.export.estimating
+                && !self.export.compare_sent
+            {
+                self.schedule_estimate();
+            }
             self.relayout = true;
             self.present();
         }
@@ -6968,6 +7024,35 @@ fn cover(a: Rect, b: Rect) -> Rect {
     let (x0, y0) = (a.x.min(b.x), a.y.min(b.y));
     let (x1, y1) = ((a.x + a.w).max(b.x + b.w), (a.y + a.h).max(b.y + b.h));
     Rect::new(x0, y0, x1 - x0, y1 - y0)
+}
+
+/// Packed opaque RGBA rows uploaded directly without CPU BGRA swizzling.
+fn bitmap_opaque_rgba(
+    dc: &ID2D1DeviceContext,
+    rgba: &[u8],
+    (w, h): (u32, u32),
+) -> Result<ID2D1Bitmap1> {
+    debug_assert_eq!(rgba.len(), w as usize * h as usize * 4);
+    unsafe {
+        dc.CreateBitmap(
+            D2D_SIZE_U {
+                width: w,
+                height: h,
+            },
+            Some(rgba.as_ptr() as *const _),
+            w * 4,
+            &D2D1_BITMAP_PROPERTIES1 {
+                pixelFormat: D2D1_PIXEL_FORMAT {
+                    format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                    alphaMode: D2D1_ALPHA_MODE_IGNORE,
+                },
+                dpiX: 96.,
+                dpiY: 96.,
+                bitmapOptions: D2D1_BITMAP_OPTIONS_NONE,
+                colorContext: std::mem::ManuallyDrop::new(None),
+            },
+        )
+    }
 }
 
 /// Packed premultiplied BGRA rows as a bitmap.

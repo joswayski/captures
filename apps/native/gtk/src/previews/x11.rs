@@ -144,35 +144,36 @@ impl Placer {
         follow_pointer: bool,
     ) -> Option<ThumbnailMonitorBounds> {
         let monitor = self.monitor(surface, follow_pointer)?;
-        let scale = monitor.scale_factor();
-        let (full, work) = (monitor.geometry(), monitor.workarea());
-        Some(ThumbnailMonitorBounds {
-            work_x: work.x() * scale,
-            work_y: work.y() * scale,
-            work_width: (work.width() * scale).max(0) as u32,
-            work_height: (work.height() * scale).max(0) as u32,
-            full_x: full.x() * scale,
-            full_y: full.y() * scale,
-            full_width: (full.width() * scale).max(0) as u32,
-            full_height: (full.height() * scale).max(0) as u32,
-            scale_factor: f64::from(scale),
-        })
+        Some(monitor_bounds(&monitor))
     }
 
-    /// The pointer on the desktop in logical pixels. A carried window moves
-    /// under the pointer, so widget coordinates cannot track the carry.
-    pub fn pointer(&self, surface: &X11Surface) -> Option<(f64, f64)> {
+    /// The pointer in logical desktop pixels and its monitor's bounds, using a
+    /// single X11 `QueryPointer` round-trip (instead of 3-4 during pile carry).
+    pub fn pointer_and_bounds(
+        &self,
+        surface: &X11Surface,
+    ) -> Option<((f64, f64), ThumbnailMonitorBounds)> {
         let pointer = self
             .connection
             .query_pointer(self.root)
             .ok()?
             .reply()
             .ok()?;
-        let scale = f64::from(self.monitor(surface, true)?.scale_factor());
+        let monitor = self.monitor_for_pointer(surface, Some((pointer.root_x, pointer.root_y)))?;
+        let bounds = monitor_bounds(&monitor);
         Some((
-            f64::from(pointer.root_x) / scale,
-            f64::from(pointer.root_y) / scale,
+            (
+                f64::from(pointer.root_x) / bounds.scale_factor,
+                f64::from(pointer.root_y) / bounds.scale_factor,
+            ),
+            bounds,
         ))
+    }
+
+    /// The pointer on the desktop in logical pixels. A carried window moves
+    /// under the pointer, so widget coordinates cannot track the carry.
+    pub fn pointer(&self, surface: &X11Surface) -> Option<(f64, f64)> {
+        self.pointer_and_bounds(surface).map(|(pointer, _)| pointer)
     }
 
     /// Move the window to its corner of the work area, or to a carried
@@ -184,12 +185,24 @@ impl Placer {
         surface: &X11Surface,
         count: usize,
         collapsed: bool,
-        (placement, origin): (MiniPreviewPlacement, Option<ThumbnailStackOrigin>),
+        target: (MiniPreviewPlacement, Option<ThumbnailStackOrigin>),
         follow_pointer: bool,
     ) {
         let Some(bounds) = self.bounds(surface, follow_pointer) else {
             return;
         };
+        self.place_in_bounds(surface, bounds, count, collapsed, target);
+    }
+
+    /// Like [`Self::place`], reusing already-queried monitor bounds.
+    pub fn place_in_bounds(
+        &self,
+        surface: &X11Surface,
+        bounds: ThumbnailMonitorBounds,
+        count: usize,
+        collapsed: bool,
+        (placement, origin): (MiniPreviewPlacement, Option<ThumbnailStackOrigin>),
+    ) {
         let scale = bounds.scale_factor;
         let geometry =
             preview::thumbnail_geometry(bounds, count.max(1), collapsed, origin, placement);
@@ -327,13 +340,29 @@ impl Placer {
     }
 
     fn monitor(&self, surface: &X11Surface, follow_pointer: bool) -> Option<X11Monitor> {
-        let display = surface.display();
         let pointer = follow_pointer
-            .then(|| self.connection.query_pointer(self.root).ok()?.reply().ok())
+            .then(|| {
+                let reply = self
+                    .connection
+                    .query_pointer(self.root)
+                    .ok()?
+                    .reply()
+                    .ok()?;
+                Some((reply.root_x, reply.root_y))
+            })
             .flatten();
+        self.monitor_for_pointer(surface, pointer)
+    }
+
+    fn monitor_for_pointer(
+        &self,
+        surface: &X11Surface,
+        pointer: Option<(i16, i16)>,
+    ) -> Option<X11Monitor> {
+        let display = surface.display();
         let monitors = display.monitors();
-        let under_pointer = pointer.and_then(|pointer| {
-            let (x, y) = (i32::from(pointer.root_x), i32::from(pointer.root_y));
+        let under_pointer = pointer.and_then(|(px, py)| {
+            let (x, y) = (i32::from(px), i32::from(py));
             (0..monitors.n_items())
                 .filter_map(|index| monitors.item(index).and_downcast::<gdk::Monitor>())
                 .find(|monitor| {
@@ -346,6 +375,22 @@ impl Placer {
             .or_else(|| display.monitor_at_surface(surface))?
             .downcast()
             .ok()
+    }
+}
+
+fn monitor_bounds(monitor: &X11Monitor) -> ThumbnailMonitorBounds {
+    let scale = monitor.scale_factor();
+    let (full, work) = (monitor.geometry(), monitor.workarea());
+    ThumbnailMonitorBounds {
+        work_x: work.x() * scale,
+        work_y: work.y() * scale,
+        work_width: (work.width() * scale).max(0) as u32,
+        work_height: (work.height() * scale).max(0) as u32,
+        full_x: full.x() * scale,
+        full_y: full.y() * scale,
+        full_width: (full.width() * scale).max(0) as u32,
+        full_height: (full.height() * scale).max(0) as u32,
+        scale_factor: f64::from(scale),
     }
 }
 

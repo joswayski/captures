@@ -181,32 +181,65 @@ fn start_segment(
 /// before the capture bar opens; Windows and Linux probe on a background
 /// thread, since their hosts load capabilities on the UI thread.
 fn warm_video_encoding() {
-    for (display, refresh_rate_hz) in XcapBackend
-        .displays_with_refresh_rates()
-        .unwrap_or_default()
+    #[cfg(target_os = "macos")]
     {
-        let (width, height) = display.pixel_size();
-        let fps = display_frames_per_second(refresh_rate_hz);
-        #[cfg(target_os = "macos")]
-        captures_recording_macos::video_encoding(width & !1, height & !1, fps.max(60));
-        #[cfg(any(target_os = "windows", target_os = "linux"))]
-        if captures_recording_xcap::recorded_frame_rate(width & !1, height & !1, fps, false)
-            .is_none()
+        for (display, refresh_rate_hz) in XcapBackend
+            .displays_with_refresh_rates()
+            .unwrap_or_default()
         {
-            static STARTED: std::sync::Mutex<Vec<(u32, u32, u16)>> =
-                std::sync::Mutex::new(Vec::new());
-            let key = (width & !1, height & !1, fps);
-            let mut started = STARTED.lock().unwrap_or_else(|error| error.into_inner());
-            if !started.contains(&key) {
-                started.push(key);
-                let _ = std::thread::Builder::new()
-                    .name("captures-encoder-probe".into())
-                    .spawn(move || {
-                        captures_recording_xcap::recorded_frame_rate(key.0, key.1, key.2, true);
-                    });
-            }
+            let (width, height) = display.pixel_size();
+            let fps = display_frames_per_second(refresh_rate_hz);
+            captures_recording_macos::video_encoding(width & !1, height & !1, fps.max(60));
         }
     }
+    #[cfg(target_os = "linux")]
+    {
+        // Linux hosts load capabilities on the UI thread; keep display
+        // enumeration and FFmpeg hardware probes off that thread, and run at
+        // most one warm-up sweep at a time.
+        use std::sync::atomic::{AtomicBool, Ordering};
+        static PROBING: AtomicBool = AtomicBool::new(false);
+        if PROBING
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            let _ = std::thread::Builder::new()
+                .name("captures-encoder-probe".into())
+                .spawn(|| {
+                    struct Reset;
+                    impl Drop for Reset {
+                        fn drop(&mut self) {
+                            PROBING.store(false, Ordering::Release);
+                        }
+                    }
+                    let _reset = Reset;
+                    for (display, refresh_rate_hz) in XcapBackend
+                        .displays_with_refresh_rates()
+                        .unwrap_or_default()
+                    {
+                        let (width, height) = display.pixel_size();
+                        let fps = display_frames_per_second(refresh_rate_hz);
+                        if captures_recording_xcap::recorded_frame_rate(
+                            width & !1,
+                            height & !1,
+                            fps,
+                            false,
+                        )
+                        .is_none()
+                        {
+                            captures_recording_xcap::recorded_frame_rate(
+                                width & !1,
+                                height & !1,
+                                fps,
+                                true,
+                            );
+                        }
+                    }
+                });
+        }
+    }
+    // Windows checks Media Foundation registration without spawning probes, so
+    // no warm-up display enumeration or background thread is needed.
 }
 
 /// A video set to match the display, at the target display's current refresh

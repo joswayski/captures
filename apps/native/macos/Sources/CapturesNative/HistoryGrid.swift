@@ -863,8 +863,10 @@ final class HistoryCardView: NSView {
         let rest = tokens.shadow("shadow-sm"), hover = tokens.shadow("shadow-md")
         let lifted = hovered && enabled
         // `install` inserts the last shadow lowest: the hover layers come first.
+        // The card's opaque `surface-raised` background covers the interior, so
+        // no per-shadow cutout mask (which forces offscreen Metal passes) is needed.
         let layers = BoxShadowLayers.install(rest + hover, on: layer, bounds: bounds,
-                                             radius: tokens.number("r-xl"))
+                                             radius: tokens.number("r-xl"), maskInterior: false)
         hoverShadows = Array(layers.prefix(hover.count))
         restShadows = Array(layers.dropFirst(hover.count))
         CATransaction.begin(); CATransaction.setDisableActions(true)

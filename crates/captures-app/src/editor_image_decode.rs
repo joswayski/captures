@@ -690,7 +690,8 @@ fn hdr_to_srgb(image: &DynamicImage, primaries: &ColorProfile, hlg: bool) -> Rgb
     };
 
     let (width, height) = (image.width(), image.height());
-    let mut output = vec![0_u8; width as usize * height as usize * 4];
+    let pixel_count = width as usize * height as usize;
+    let mut output = vec![0_u8; pixel_count * 4];
     let eval_eotf = |v: f32| {
         if hlg {
             hlg_inverse_oetf(v)
@@ -698,78 +699,142 @@ fn hdr_to_srgb(image: &DynamicImage, primaries: &ColorProfile, hlg: bool) -> Rgb
             pq_eotf(v) / HDR_REFERENCE_WHITE
         }
     };
+    let workers = if pixel_count >= 131_072 {
+        std::thread::available_parallelism().map_or(1, |n| n.get().min(4))
+    } else {
+        1
+    };
+
+    fn run_bands<T: Sync>(
+        src: &[T],
+        src_stride: usize,
+        dst: &mut [u8],
+        workers: usize,
+        f: &(impl Fn(&[T], &mut [u8]) + Sync),
+    ) {
+        let pixels = dst.len() / 4;
+        if workers <= 1 || pixels < 131_072 {
+            f(src, dst);
+            return;
+        }
+        let per_band = pixels.div_ceil(workers);
+        std::thread::scope(|scope| {
+            for (src_band, dst_band) in src
+                .chunks(per_band * src_stride)
+                .zip(dst.chunks_mut(per_band * 4))
+            {
+                scope.spawn(move || f(src_band, dst_band));
+            }
+        });
+    }
 
     match image {
         DynamicImage::ImageRgb8(src) => {
             let lut: [f32; 256] = std::array::from_fn(|i| eval_eotf(i as f32 / 255.));
-            for (px, dst) in src.as_raw().chunks_exact(3).zip(output.chunks_exact_mut(4)) {
-                dst.copy_from_slice(&map_linear(
-                    [
-                        lut[usize::from(px[0])],
-                        lut[usize::from(px[1])],
-                        lut[usize::from(px[2])],
-                    ],
-                    255,
-                ));
-            }
+            run_bands(
+                src.as_raw(),
+                3,
+                &mut output,
+                workers,
+                &|src_band, dst_band| {
+                    for (px, dst) in src_band.chunks_exact(3).zip(dst_band.chunks_exact_mut(4)) {
+                        dst.copy_from_slice(&map_linear(
+                            [
+                                lut[usize::from(px[0])],
+                                lut[usize::from(px[1])],
+                                lut[usize::from(px[2])],
+                            ],
+                            255,
+                        ));
+                    }
+                },
+            );
         }
         DynamicImage::ImageRgba8(src) => {
             let lut: [f32; 256] = std::array::from_fn(|i| eval_eotf(i as f32 / 255.));
-            for (px, dst) in src.as_raw().chunks_exact(4).zip(output.chunks_exact_mut(4)) {
-                dst.copy_from_slice(&map_linear(
-                    [
-                        lut[usize::from(px[0])],
-                        lut[usize::from(px[1])],
-                        lut[usize::from(px[2])],
-                    ],
-                    px[3],
-                ));
-            }
+            run_bands(
+                src.as_raw(),
+                4,
+                &mut output,
+                workers,
+                &|src_band, dst_band| {
+                    for (px, dst) in src_band.chunks_exact(4).zip(dst_band.chunks_exact_mut(4)) {
+                        dst.copy_from_slice(&map_linear(
+                            [
+                                lut[usize::from(px[0])],
+                                lut[usize::from(px[1])],
+                                lut[usize::from(px[2])],
+                            ],
+                            px[3],
+                        ));
+                    }
+                },
+            );
         }
         DynamicImage::ImageRgb16(src) => {
             let lut: Vec<f32> = (0..=65535_u16)
                 .map(|i| eval_eotf(f32::from(i) / 65535.))
                 .collect();
-            for (px, dst) in src.as_raw().chunks_exact(3).zip(output.chunks_exact_mut(4)) {
-                dst.copy_from_slice(&map_linear(
-                    [
-                        lut[usize::from(px[0])],
-                        lut[usize::from(px[1])],
-                        lut[usize::from(px[2])],
-                    ],
-                    255,
-                ));
-            }
+            run_bands(
+                src.as_raw(),
+                3,
+                &mut output,
+                workers,
+                &|src_band, dst_band| {
+                    for (px, dst) in src_band.chunks_exact(3).zip(dst_band.chunks_exact_mut(4)) {
+                        dst.copy_from_slice(&map_linear(
+                            [
+                                lut[usize::from(px[0])],
+                                lut[usize::from(px[1])],
+                                lut[usize::from(px[2])],
+                            ],
+                            255,
+                        ));
+                    }
+                },
+            );
         }
         DynamicImage::ImageRgba16(src) => {
             let lut: Vec<f32> = (0..=65535_u16)
                 .map(|i| eval_eotf(f32::from(i) / 65535.))
                 .collect();
-            for (px, dst) in src.as_raw().chunks_exact(4).zip(output.chunks_exact_mut(4)) {
-                let a = ((f32::from(px[3]) / 65535.).clamp(0., 1.) * 255.).round() as u8;
-                dst.copy_from_slice(&map_linear(
-                    [
-                        lut[usize::from(px[0])],
-                        lut[usize::from(px[1])],
-                        lut[usize::from(px[2])],
-                    ],
-                    a,
-                ));
-            }
+            run_bands(
+                src.as_raw(),
+                4,
+                &mut output,
+                workers,
+                &|src_band, dst_band| {
+                    for (px, dst) in src_band.chunks_exact(4).zip(dst_band.chunks_exact_mut(4)) {
+                        let a = ((f32::from(px[3]) / 65535.).clamp(0., 1.) * 255.).round() as u8;
+                        dst.copy_from_slice(&map_linear(
+                            [
+                                lut[usize::from(px[0])],
+                                lut[usize::from(px[1])],
+                                lut[usize::from(px[2])],
+                            ],
+                            a,
+                        ));
+                    }
+                },
+            );
         }
         _ => {
             let source = image.to_rgba32f();
-            for (px, dst) in source
-                .as_raw()
-                .chunks_exact(4)
-                .zip(output.chunks_exact_mut(4))
-            {
-                let a = (px[3].clamp(0., 1.) * 255.).round() as u8;
-                dst.copy_from_slice(&map_linear(
-                    [eval_eotf(px[0]), eval_eotf(px[1]), eval_eotf(px[2])],
-                    a,
-                ));
-            }
+            run_bands(
+                source.as_raw(),
+                4,
+                &mut output,
+                workers,
+                &|src_band, dst_band| {
+                    for (px, dst) in src_band.chunks_exact(4).zip(dst_band.chunks_exact_mut(4)) {
+                        let a = (px[3].clamp(0., 1.) * 255.).round() as u8;
+                        dst.copy_from_slice(&map_linear(
+                            [eval_eotf(px[0]), eval_eotf(px[1]), eval_eotf(px[2])],
+                            a,
+                        ));
+                    }
+                },
+            );
         }
     }
     RgbaImage::from_raw(width, height, output).expect("exact HDR output dimensions")

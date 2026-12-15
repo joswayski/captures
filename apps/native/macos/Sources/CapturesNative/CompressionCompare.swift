@@ -147,6 +147,7 @@ final class CompressionCompareView: NSView {
     private var hoverPoint: NSPoint?
     private var dismissHovered = false
     private var afterHintVisible = false
+    private var lastHintRect: NSRect?
     private var hoverTracking: NSTrackingArea?
 
     static let handleSide: CGFloat = 36
@@ -287,18 +288,51 @@ final class CompressionCompareView: NSView {
         let dismissChanged = overDismiss != dismissHovered
         dismissHovered = overDismiss
         let visible = visibleMedia
-        let overAfter = afterHint != nil && afterImage != nil && !dragging
+        let overAfter = afterHint != nil && afterImage != nil && !dragging && !processing
             && visible.contains(point) && point.x > dividerX
-        let hintChanged = overAfter || afterHintVisible
+        let prevHintRect = lastHintRect
+        let nextHintRect = overAfter ? afterHintBox(at: point, visible: visible) : nil
         afterHintVisible = overAfter
-        if dismissChanged || hintChanged { needsDisplay = true }
+        if dismissChanged {
+            setNeedsDisplay(dismissRect.insetBy(dx: -4, dy: -4))
+        }
+        if prevHintRect != nextHintRect {
+            if let prev = prevHintRect { setNeedsDisplay(prev.insetBy(dx: -4, dy: -4)) }
+            if let next = nextHintRect { setNeedsDisplay(next.insetBy(dx: -4, dy: -4)) }
+            lastHintRect = nextHintRect
+        }
     }
     override func mouseExited(with event: NSEvent) {
         hoverPoint = nil
-        let changed = dismissHovered || afterHintVisible
+        let dismissWasHovered = dismissHovered
+        let prevHintRect = lastHintRect
         dismissHovered = false
         afterHintVisible = false
-        if changed { needsDisplay = true }
+        lastHintRect = nil
+        if dismissWasHovered {
+            setNeedsDisplay(dismissRect.insetBy(dx: -4, dy: -4))
+        }
+        if let prev = prevHintRect {
+            setNeedsDisplay(prev.insetBy(dx: -4, dy: -4))
+        }
+    }
+
+    private func afterHintAttributes() -> [NSAttributedString.Key: Any] {
+        [
+            .font: NSFont.capturesUI(ofSize: tokens.number("text-xs"), weight: .medium),
+            .foregroundColor: tokens.color("glass-text"),
+        ]
+    }
+
+    private func afterHintBox(at point: NSPoint, visible: NSRect) -> NSRect? {
+        guard let afterHint else { return nil }
+        let text = afterHint as NSString
+        let bounding = text.boundingRect(with: NSSize(width: 220 - 16, height: 200),
+                                         options: [.usesLineFragmentOrigin],
+                                         attributes: afterHintAttributes())
+        let size = NSSize(width: ceil(bounding.width) + 16, height: ceil(bounding.height) + 10)
+        let origin = CompressionCompareView.afterHintOrigin(pointer: point, area: visible, hint: size)
+        return NSRect(origin: origin, size: size)
     }
 
     private func pill(_ rect: NSRect, hovered: Bool = false) {
@@ -407,21 +441,17 @@ final class CompressionCompareView: NSView {
                       options: [.usesLineFragmentOrigin], attributes: attributes)
         }
         if let afterHint, afterImage != nil, !processing, let point = hoverPoint,
-           visible.contains(point), point.x > dividerX {
-            let attributes: [NSAttributedString.Key: Any] = [
-                .font: NSFont.capturesUI(ofSize: tokens.number("text-xs"), weight: .medium),
-                .foregroundColor: tokens.color("glass-text"),
-            ]
+           visible.contains(point), point.x > dividerX,
+           let box = afterHintBox(at: point, visible: visible) {
+            lastHintRect = box
+            let attributes = afterHintAttributes()
             let text = afterHint as NSString
-            let bounding = text.boundingRect(with: NSSize(width: 220 - 16, height: 200),
-                                             options: [.usesLineFragmentOrigin], attributes: attributes)
-            let size = NSSize(width: ceil(bounding.width) + 16, height: ceil(bounding.height) + 10)
-            let origin = CompressionCompareView.afterHintOrigin(pointer: point, area: visible, hint: size)
-            let box = NSRect(origin: origin, size: size)
             let path = NSBezierPath(roundedRect: box, xRadius: tokens.number("r-sm"), yRadius: tokens.number("r-sm"))
             tokens.color("glass-strong").setFill(); path.fill()
             tokens.color("glass-border").setStroke(); path.lineWidth = 1; path.stroke()
             text.draw(with: box.insetBy(dx: 8, dy: 5), options: [.usesLineFragmentOrigin], attributes: attributes)
+        } else {
+            lastHintRect = nil
         }
         NSGraphicsContext.restoreGraphicsState()
     }

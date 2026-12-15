@@ -163,7 +163,14 @@ pub fn draw_imprint(
     }
     if pose.glyph > 0. {
         let (cx, cy) = (f64::from(w) / 2., f64::from(h) / 2.);
-        let cr = snapshot.append_cairo(&graphene::Rect::new(0., 0., w, h));
+        let half = ((drag_style::GLYPH_DIAMETER / 2.) * pose.glyph_scale * glyph_size).ceil() + 2.;
+        let rect = graphene::Rect::new(
+            (cx - half).max(0.) as f32,
+            (cy - half).max(0.) as f32,
+            (half * 2.).min(f64::from(w)) as f32,
+            (half * 2.).min(f64::from(h)) as f32,
+        );
+        let cr = snapshot.append_cairo(&rect);
         cr.translate(cx, cy);
         cr.scale(pose.glyph_scale * glyph_size, pose.glyph_scale * glyph_size);
         cr.arc(

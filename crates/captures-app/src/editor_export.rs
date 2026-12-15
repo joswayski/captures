@@ -362,26 +362,33 @@ pub(crate) fn cached_lossless_png(image: &RgbaImage) -> Option<std::sync::Arc<[u
 /// The export an estimate last encoded, which Save and Copy of the same frame
 /// with the same options write instead of encoding it again (see
 /// [`encoded_export`]). It also holds only a `Weak` to the frame.
-type EncodedExport = (std::sync::Weak<RgbaImage>, ExportOptions, Vec<u8>);
+type EncodedExport = (
+    std::sync::Weak<RgbaImage>,
+    ExportOptions,
+    std::sync::Arc<[u8]>,
+);
 
 static LAST_EXPORT: std::sync::Mutex<Option<EncodedExport>> = std::sync::Mutex::new(None);
 
 pub(crate) fn store_export(
     image: &std::sync::Arc<RgbaImage>,
     options: ExportOptions,
-    bytes: Vec<u8>,
+    bytes: impl Into<std::sync::Arc<[u8]>>,
 ) {
     *LAST_EXPORT
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner) =
-        Some((std::sync::Arc::downgrade(image), options, bytes));
+        Some((std::sync::Arc::downgrade(image), options, bytes.into()));
 }
 
 /// The bytes `captures_image::encode_export(image, options)` returns, when an
 /// estimate of this very frame already encoded them. While the slot's `Weak`
 /// upgrades, no other image can share the frame's address and its pixels
 /// cannot change, so matching the address matches the pixels.
-pub(crate) fn encoded_export(image: &RgbaImage, options: ExportOptions) -> Option<Vec<u8>> {
+pub(crate) fn encoded_export(
+    image: &RgbaImage,
+    options: ExportOptions,
+) -> Option<std::sync::Arc<[u8]>> {
     let slot = LAST_EXPORT
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -390,14 +397,14 @@ pub(crate) fn encoded_export(image: &RgbaImage, options: ExportOptions) -> Optio
         && weak
             .upgrade()
             .is_some_and(|frame| std::ptr::eq(&*frame, image)))
-    .then(|| bytes.clone())
+    .then(|| std::sync::Arc::clone(bytes))
 }
 
 /// `captures_image::encode_export(image, options)`, taken from the last
 /// estimate when it encoded this frame with these options.
 pub(crate) fn export_bytes(image: &RgbaImage, options: ExportOptions) -> Result<Vec<u8>, String> {
     match encoded_export(image, options) {
-        Some(bytes) => Ok(bytes),
+        Some(bytes) => Ok(bytes.to_vec()),
         None => captures_image::encode_export(image, options),
     }
 }
@@ -506,7 +513,7 @@ pub(crate) fn encode_with_baseline(
     validate_options(options, image.width(), image.height())?;
     if let Some(baseline) = cached_lossless_png_bytes(image) {
         if let Some(bytes) = encoded_export(image, options) {
-            return Ok((bytes, baseline));
+            return Ok((bytes.to_vec(), baseline));
         }
         if options.format == ExportFormat::Png
             && at_full_size(image, options)

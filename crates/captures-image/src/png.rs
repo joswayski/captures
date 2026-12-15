@@ -6,7 +6,13 @@ use image::{
     RgbImage, RgbaImage,
     codecs::png::{CompressionType, FilterType},
 };
-use quantette::{ImageBuf, PaletteSize, Pipeline, dither::FloydSteinberg};
+use quantette::{
+    ImageBuf, PaletteSize, Pipeline,
+    color_space::{oklab_to_srgb8, srgb8_to_oklab_par},
+    deps::palette::Oklab,
+    dither::FloydSteinberg,
+    wu::{BinnerF32x3, WuF32x3},
+};
 
 fn encode_png_with_filter(image: &RgbaImage, filter: FilterType) -> Result<Vec<u8>, String> {
     encode_png_with_quality(image, CompressionType::Fast, filter)
@@ -142,14 +148,73 @@ fn classify_alpha(image: &RgbaImage) -> AlphaKind {
     }
 }
 
+struct QuantettePrepared {
+    oklab: ImageBuf<Oklab>,
+    wu: WuF32x3<Oklab, 32, 16, 16>,
+}
+
+impl QuantettePrepared {
+    fn from_image(image: &RgbaImage) -> Result<Self, String> {
+        let rgb = prepare_quantette_rgb_image(image)?;
+        let oklab = rgb.as_ref().map_ref(srgb8_to_oklab_par);
+        drop(rgb);
+        let wu = WuF32x3::run_image_par(oklab.as_ref(), BinnerF32x3::oklab_from_srgb8())
+            .ok_or_else(|| "PNG color quantization produced an empty palette".to_owned())?;
+        Ok(Self { oklab, wu })
+    }
+
+    fn quantize(&self, max_colors: u16, dither: bool) -> Result<(Vec<[u8; 4]>, Vec<u8>), String> {
+        let k = PaletteSize::from_u16_clamped(max_colors.clamp(2, 256));
+        let color_map = self.wu.parallel_color_map(k);
+        let indexed = if dither {
+            let ditherer = FloydSteinberg::with_error_diffusion(1.0).unwrap_or_default();
+            ditherer.dither_image_to_indexed_par(self.oklab.as_ref(), color_map)
+        } else {
+            self.oklab.as_ref().map_to_indexed(color_map)
+        };
+        let (oklab_palette, indices) = indexed.into_parts();
+        if oklab_palette.is_empty() || indices.is_empty() {
+            return Err("PNG color quantization produced an empty palette".to_owned());
+        }
+        let palette = oklab_to_srgb8(&oklab_palette)
+            .into_iter()
+            .map(|color| [color.red, color.green, color.blue, 255])
+            .collect();
+        Ok((palette, indices))
+    }
+
+    fn quantize_binary_alpha(
+        &self,
+        image: &RgbaImage,
+        max_colors: u16,
+        dither: bool,
+    ) -> Result<(Vec<[u8; 4]>, Vec<u8>), String> {
+        let budget = max_colors.saturating_sub(1).clamp(2, 255);
+        let (rgb_palette, mut indices) = self.quantize(budget, dither)?;
+        let mut palette = Vec::with_capacity(rgb_palette.len() + 1);
+        palette.push([0, 0, 0, 0]);
+        palette.extend(rgb_palette);
+        let (pixels, _) = image.as_raw().as_chunks::<4>();
+        for (pixel, index) in pixels.iter().zip(&mut indices) {
+            if pixel[3] == 0 {
+                *index = 0;
+            } else {
+                *index = index.saturating_add(1);
+            }
+        }
+        Ok((palette, indices))
+    }
+}
+
 /// Shared quantization work across PNG max-size search steps: alpha
-/// classification, exact-palette failure bound, RGB conversion for quantette,
-/// and median-cut palettes computed once to the largest size.
+/// classification, exact-palette failure bound, Oklab + Wu 3D histogram
+/// for quantette, and median-cut palettes computed once to the largest size.
 pub(crate) struct PngQuantizeCache<'a> {
     sizes: &'a [u16],
     alpha_kind: Option<AlphaKind>,
     exact_failed_at: u16,
     rgb_image: Option<ImageBuf<quantette::deps::palette::Srgb<u8>>>,
+    quantette: Option<QuantettePrepared>,
     palettes: Option<Vec<Vec<[u8; 4]>>>,
 }
 
@@ -160,6 +225,7 @@ impl<'a> PngQuantizeCache<'a> {
             alpha_kind: None,
             exact_failed_at: 0,
             rgb_image: None,
+            quantette: None,
             palettes: None,
         }
     }
@@ -190,10 +256,10 @@ impl<'a> PngQuantizeCache<'a> {
                         .get_or_insert_with(|| median_cut_palettes(image, self.sizes));
                 }
                 AlphaKind::Opaque | AlphaKind::BinaryAlpha => {
-                    if self.rgb_image.is_none()
-                        && let Ok(rgb) = prepare_quantette_rgb_image(image)
+                    if self.quantette.is_none()
+                        && let Ok(prepared) = QuantettePrepared::from_image(image)
                     {
-                        self.rgb_image = Some(rgb);
+                        self.quantette = Some(prepared);
                     }
                 }
             }
@@ -325,24 +391,34 @@ fn index_image_shared(
 
     let alpha_kind = cache.alpha_kind.unwrap_or_else(|| classify_alpha(image));
     match alpha_kind {
-        AlphaKind::Opaque => match &cache.rgb_image {
-            Some(rgb) => quantette_rgb_indexed_from(rgb, max_colors, dither),
-            None => {
-                let rgb = prepare_quantette_rgb_image(image)?;
-                quantette_rgb_indexed_from(&rgb, max_colors, dither)
+        AlphaKind::Opaque => {
+            if let Some(prepared) = &cache.quantette {
+                return prepared.quantize(max_colors, dither);
             }
-        },
+            match &cache.rgb_image {
+                Some(rgb) => quantette_rgb_indexed_from(rgb, max_colors, dither),
+                None => {
+                    let rgb = prepare_quantette_rgb_image(image)?;
+                    quantette_rgb_indexed_from(&rgb, max_colors, dither)
+                }
+            }
+        }
         AlphaKind::PartialAlpha => {
             let palette = cache.palette_ref(image, max_colors);
             Ok(remap_rgba(image, palette, dither, workers))
         }
-        AlphaKind::BinaryAlpha => match &cache.rgb_image {
-            Some(rgb) => quantette_rgb_binary_alpha_from(image, rgb, max_colors, dither),
-            None => {
-                let rgb = prepare_quantette_rgb_image(image)?;
-                quantette_rgb_binary_alpha_from(image, &rgb, max_colors, dither)
+        AlphaKind::BinaryAlpha => {
+            if let Some(prepared) = &cache.quantette {
+                return prepared.quantize_binary_alpha(image, max_colors, dither);
             }
-        },
+            match &cache.rgb_image {
+                Some(rgb) => quantette_rgb_binary_alpha_from(image, rgb, max_colors, dither),
+                None => {
+                    let rgb = prepare_quantette_rgb_image(image)?;
+                    quantette_rgb_binary_alpha_from(image, &rgb, max_colors, dither)
+                }
+            }
+        }
     }
 }
 
@@ -407,12 +483,12 @@ fn quantette_rgb_indexed_from(
     dither: bool,
 ) -> Result<(Vec<[u8; 4]>, Vec<u8>), String> {
     let indexed = quantette_rgb_from(quant_image, max_colors, dither)?;
-    let palette = indexed
-        .palette()
-        .iter()
+    let (raw_palette, indices) = indexed.into_parts();
+    let palette = raw_palette
+        .into_iter()
         .map(|color| [color.red, color.green, color.blue, 255])
         .collect();
-    Ok((palette, indexed.indices().to_vec()))
+    Ok((palette, indices))
 }
 
 fn quantette_rgb_binary_alpha_from(
@@ -423,21 +499,20 @@ fn quantette_rgb_binary_alpha_from(
 ) -> Result<(Vec<[u8; 4]>, Vec<u8>), String> {
     let budget = max_colors.saturating_sub(1).clamp(2, 255);
     let indexed = quantette_rgb_from(quant_image, budget, dither)?;
-    let mut palette = Vec::with_capacity(indexed.palette().len() + 1);
+    let (raw_palette, mut indices) = indexed.into_parts();
+    let mut palette = Vec::with_capacity(raw_palette.len() + 1);
     palette.push([0, 0, 0, 0]);
     palette.extend(
-        indexed
-            .palette()
-            .iter()
+        raw_palette
+            .into_iter()
             .map(|color| [color.red, color.green, color.blue, 255]),
     );
     let (pixels, _) = image.as_raw().as_chunks::<4>();
-    let mut indices = Vec::with_capacity(pixels.len());
-    for (pixel, &index) in pixels.iter().zip(indexed.indices()) {
+    for (pixel, index) in pixels.iter().zip(&mut indices) {
         if pixel[3] == 0 {
-            indices.push(0);
+            *index = 0;
         } else {
-            indices.push(index.saturating_add(1));
+            *index = index.saturating_add(1);
         }
     }
     Ok((palette, indices))
@@ -901,17 +976,17 @@ fn dither_rgba_indices(image: &RgbaImage, palette: &[[u8; 4]]) -> Vec<u8> {
     let mut last_query: Option<[u8; 4]> = None;
     let mut last_index: u8 = 0;
     let (pixels, _) = image.as_raw().as_chunks::<4>();
-    let mut current_error = vec![[0_i16; 4]; width];
-    let mut next_error = vec![[0_i16; 4]; width];
-    for (y, (row_pixels, row_indices)) in pixels
+    // Pad error rows with 1 sentinel slot on each side so the inner loop writes
+    // `[x - 1, x, x + 1]` unconditionally with no edge branches.
+    let mut current_error = vec![[0_i16; 4]; width + 2];
+    let mut next_error = vec![[0_i16; 4]; width + 2];
+    for (row_pixels, row_indices) in pixels
         .chunks_exact(width)
         .zip(indices.chunks_exact_mut(width))
-        .enumerate()
     {
-        let _ = y;
-        for x in 0..width {
-            let pixel = row_pixels[x];
-            let err = current_error[x];
+        for (x, (&pixel, out_index)) in row_pixels.iter().zip(row_indices.iter_mut()).enumerate() {
+            let slot = x + 1;
+            let err = current_error[slot];
             let c0 = (i16::from(pixel[0]) + err[0]).clamp(0, 255);
             let c1 = (i16::from(pixel[1]) + err[1]).clamp(0, 255);
             let c2 = (i16::from(pixel[2]) + err[2]).clamp(0, 255);
@@ -925,7 +1000,7 @@ fn dither_rgba_indices(image: &RgbaImage, palette: &[[u8; 4]]) -> Vec<u8> {
                 last_index = index;
                 index
             };
-            row_indices[x] = best_index;
+            *out_index = best_index;
             let chosen = palette[usize::from(best_index)];
             let q0 = c0 - i16::from(chosen[0]);
             let q1 = c1 - i16::from(chosen[1]);
@@ -935,14 +1010,10 @@ fn dither_rgba_indices(image: &RgbaImage, palette: &[[u8; 4]]) -> Vec<u8> {
                 continue;
             }
             let quant_error = [q0, q1, q2, q3];
-            if x + 1 < width {
-                add_row_error_slot(&mut current_error[x + 1], quant_error, 7);
-                add_row_error_slot(&mut next_error[x + 1], quant_error, 1);
-            }
-            if x > 0 {
-                add_row_error_slot(&mut next_error[x - 1], quant_error, 3);
-            }
-            add_row_error_slot(&mut next_error[x], quant_error, 5);
+            add_row_error_slot(&mut current_error[slot + 1], quant_error, 7);
+            add_row_error_slot(&mut next_error[slot - 1], quant_error, 3);
+            add_row_error_slot(&mut next_error[slot], quant_error, 5);
+            add_row_error_slot(&mut next_error[slot + 1], quant_error, 1);
         }
         std::mem::swap(&mut current_error, &mut next_error);
         next_error.fill([0; 4]);

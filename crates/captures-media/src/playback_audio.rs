@@ -25,11 +25,11 @@ use crate::{
 const BUFFER_MILLISECONDS: u64 = 250;
 const PREROLL_MILLISECONDS: u64 = 100;
 const PRODUCER_POLL_INTERVAL: Duration = Duration::from_millis(2);
-/// Wait while the ring is full. The 250 ms ring stays at least 240 ms ahead
-/// of the device, and playback's clock comes from the device callback, so
-/// this only sets how often a playing preview wakes: 100 times a second
-/// instead of 500.
-const FULL_RING_POLL_INTERVAL: Duration = Duration::from_millis(10);
+/// Wait while the ring is full. The 250 ms ring stays at least 225 ms ahead
+/// of the device (well above `LOOP_DECISION_MILLISECONDS`), and playback's
+/// clock comes from the device callback, so this only sets how often a
+/// playing preview wakes: 40 times a second instead of 100.
+const FULL_RING_POLL_INTERVAL: Duration = Duration::from_millis(25);
 const OUTPUT_ERROR_NONE: u8 = 0;
 const OUTPUT_ERROR_DEVICE: u8 = 1;
 const OUTPUT_ERROR_BACKEND: u8 = 2;
@@ -617,12 +617,18 @@ pub(crate) fn read_audio_laps(
             if cancel.is_cancelled() || control.stopped() {
                 return;
             }
-            let due = control.0.queued_samples.load(Ordering::Acquire) <= decision_samples;
+            let queued = control.0.queued_samples.load(Ordering::Acquire);
+            let due = queued <= decision_samples;
             if let Some(decision) = gate.audio_finished(lap, due) {
                 break decision;
             }
             control.0.producer_waiting.store(true, Ordering::Release);
-            gate.wait(PRODUCER_POLL_INTERVAL);
+            let wait_ms = ((queued.saturating_sub(decision_samples)) as u64)
+                .saturating_mul(1_000)
+                .checked_div(samples_per_second)
+                .unwrap_or(PRODUCER_POLL_INTERVAL.as_millis() as u64)
+                .clamp(PRODUCER_POLL_INTERVAL.as_millis() as u64, 40);
+            gate.wait(Duration::from_millis(wait_ms));
         };
         control.0.producer_waiting.store(false, Ordering::Release);
         if !continue_playback {

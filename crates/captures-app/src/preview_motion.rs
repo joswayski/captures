@@ -1096,16 +1096,6 @@ pub struct DustBridge {
     pub source_height: f64,
 }
 
-/// Where a point `offset` from a chip's centre is drawn at `visual`.
-fn dust_posed(p: &DustParticle, v: &DustVisual, (x, y): (f64, f64)) -> (f64, f64) {
-    let (sin, cos) = v.rotate.to_radians().sin_cos();
-    let (x, y) = (x * v.scale, y * v.scale);
-    (
-        p.left + p.width / 2.0 + v.dx + cos * x - sin * y,
-        p.top + p.height / 2.0 + v.dy + sin * x + cos * y,
-    )
-}
-
 /// The neck between `pair` `elapsed` after the delete, while one of them
 /// has started to leave, their facing edges are within [`DUST_GOO_REACH`]
 /// and neither has turned to ash. It thins and fades as it stretches.
@@ -1119,21 +1109,54 @@ pub fn dust_bridge_at(
         return None;
     }
     let (va, vb) = (dust_visual_at(a, elapsed_ms), dust_visual_at(b, elapsed_ms));
+    dust_bridge_from_visuals(a, b, &va, &vb, pair.vertical)
+}
+
+/// Like [`dust_bridge_at`], reusing precomputed per-particle [`DustVisual`]s
+/// when painting all chips and bridges for a frame.
+pub fn dust_bridge_from_visuals(
+    a: &DustParticle,
+    b: &DustParticle,
+    va: &DustVisual,
+    vb: &DustVisual,
+    vertical: bool,
+) -> Option<DustBridge> {
     let ash = va.ash.max(vb.ash);
-    let (from, to) = if pair.vertical {
+    if ash >= 1.0 {
+        return None;
+    }
+    // Centres do not depend on rotation (`local = (0, 0)`), avoiding two
+    // redundant `sin_cos()` calls per bridge.
+    let ca = (
+        a.left + a.width / 2.0 + va.dx,
+        a.top + a.height / 2.0 + va.dy,
+    );
+    let cb = (
+        b.left + b.width / 2.0 + vb.dx,
+        b.top + b.height / 2.0 + vb.dy,
+    );
+    let (from, to) = if vertical {
+        let (sa, ca_rot) = va.rotate.to_radians().sin_cos();
+        let (sb, cb_rot) = vb.rotate.to_radians().sin_cos();
+        let ay = a.height / 2.0 * va.scale;
+        let by = -b.height / 2.0 * vb.scale;
         (
-            dust_posed(a, &va, (0.0, a.height / 2.0)),
-            dust_posed(b, &vb, (0.0, -b.height / 2.0)),
+            (ca.0 - sa * ay, ca.1 + ca_rot * ay),
+            (cb.0 - sb * by, cb.1 + cb_rot * by),
         )
     } else {
+        let (sa, ca_rot) = va.rotate.to_radians().sin_cos();
+        let (sb, cb_rot) = vb.rotate.to_radians().sin_cos();
+        let ax = a.width / 2.0 * va.scale;
+        let bx = -b.width / 2.0 * vb.scale;
         (
-            dust_posed(a, &va, (a.width / 2.0, 0.0)),
-            dust_posed(b, &vb, (-b.width / 2.0, 0.0)),
+            (ca.0 + ca_rot * ax, ca.1 + sa * ax),
+            (cb.0 + cb_rot * bx, cb.1 + sb * bx),
         )
     };
     let gap = (to.0 - from.0).hypot(to.1 - from.1);
     let stretch = gap / DUST_GOO_REACH;
-    if stretch >= 1.0 || ash >= 1.0 {
+    if stretch >= 1.0 {
         return None;
     }
     // Gone before the pieces have turned to ash.
@@ -1145,16 +1168,12 @@ pub fn dust_bridge_at(
         return None;
     }
     // Along the line between the chips' centres, so it never flips.
-    let (ca, cb) = (
-        dust_posed(a, &va, (0.0, 0.0)),
-        dust_posed(b, &vb, (0.0, 0.0)),
-    );
     let along = (cb.1 - ca.1).atan2(cb.0 - ca.0).to_degrees();
     let scale = va.scale.min(vb.scale);
     let length = gap + 2.0 * DUST_GOO_TUCK;
     let (x, y) = ((from.0 + to.0) / 2.0, (from.1 + to.1) / 2.0);
     let half = DUST_GOO_STRIP / 2.0;
-    Some(if pair.vertical {
+    Some(if vertical {
         let edge = a.width.min(b.width);
         DustBridge {
             x,

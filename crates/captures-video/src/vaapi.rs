@@ -11,13 +11,17 @@ use std::{
     process::{Child, Command, Stdio},
     sync::{
         Mutex,
+        atomic::{AtomicBool, Ordering},
         mpsc::{self, Receiver, SyncSender},
     },
     thread,
     time::{Duration, Instant},
 };
 
-use crate::{H264Mp4Error, H264Mp4Info, MAX_FRAME_RATE, rgb_to_i420, rgb_to_nv12};
+use crate::{
+    H264Mp4Error, H264Mp4Info, MAX_FRAME_RATE, rgb_to_i420, rgb_to_nv12, rgba_to_i420_strided,
+    rgba_to_nv12_strided,
+};
 
 /// Raw pixel layout written to FFmpeg's stdin pipe.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -43,6 +47,12 @@ type ProbeKey = (u32, u32, u16);
 static VAAPI_PROBES: Mutex<Vec<(ProbeKey, Option<PathBuf>)>> = Mutex::new(Vec::new());
 /// Whether NVENC encoded a test clip, per size and rate.
 static NVENC_PROBES: Mutex<Vec<(ProbeKey, bool)>> = Mutex::new(Vec::new());
+/// Serializes in-flight FFmpeg probes so a warm-up thread and a concurrent
+/// `VideoWriter::create` share one test encode instead of spawning two.
+static PROBE_LOCK: Mutex<()> = Mutex::new(());
+/// Set once `Command::new("ffmpeg").spawn()` returns `NotFound` so new region
+/// dimensions skip spawning missing processes.
+static FFMPEG_MISSING: AtomicBool = AtomicBool::new(false);
 
 /// A frame for the pipe-writer thread: a new I420 frame written `n` times,
 /// or `n` more copies of the last one.
@@ -278,6 +288,51 @@ impl FfmpegH264Writer {
         Ok(true)
     }
 
+    /// Encode a strided RGBA frame directly into this writer's YUV 4:2:0
+    /// input layout (I420 or NV12) without packing an intermediate RGB24 buffer.
+    pub fn encode_rgba_strided(
+        &mut self,
+        rgba: &[u8],
+        stride: usize,
+        timestamp_ms: u64,
+    ) -> Result<bool, H264Mp4Error> {
+        let pixels = self.frame_len / 3 * 2;
+        let height = pixels / self.width.max(1);
+        let row_bytes = self
+            .width
+            .checked_mul(4)
+            .ok_or(H264Mp4Error::InvalidFrame)?;
+        let required = height
+            .checked_sub(1)
+            .and_then(|rows| rows.checked_mul(stride))
+            .and_then(|offset| offset.checked_add(row_bytes))
+            .ok_or(H264Mp4Error::InvalidFrame)?;
+        if stride < row_bytes || rgba.len() < required {
+            return Err(H264Mp4Error::InvalidFrame);
+        }
+        let slot = self.slot(timestamp_ms);
+        if slot < self.frames {
+            return Ok(false);
+        }
+        let mut frame = self
+            .recycled
+            .try_recv()
+            .unwrap_or_else(|_| vec![0; self.frame_len]);
+        let (y, chroma) = frame.split_at_mut(pixels);
+        match self.pixel_format {
+            InputPixelFormat::I420 => {
+                let (u, v) = chroma.split_at_mut(pixels / 4);
+                rgba_to_i420_strided(rgba, self.width, height, stride, y, u, v);
+            }
+            InputPixelFormat::Nv12 => {
+                rgba_to_nv12_strided(rgba, self.width, height, stride, y, chroma);
+            }
+        }
+        self.send(PipeWrite::Frame(frame, slot + 1 - self.frames))?;
+        self.frames = slot + 1;
+        Ok(true)
+    }
+
     /// Repeat the last encoded I420 frame up to `timestamp_ms` without
     /// re-running `rgb_to_i420` or re-allocating a frame buffer.
     pub fn repeat_frame(&mut self, timestamp_ms: u64) -> Result<bool, H264Mp4Error> {
@@ -457,6 +512,18 @@ fn nvenc_available(key: ProbeKey) -> bool {
             return *available;
         }
     }
+    if FFMPEG_MISSING.load(Ordering::Acquire) {
+        return false;
+    }
+    let _probe_guard = PROBE_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+    {
+        let probes = NVENC_PROBES
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if let Some((_, available)) = probes.iter().find(|(probed, _)| *probed == key) {
+            return *available;
+        }
+    }
     let available = encodes_test_clip(&[], &[], &nvenc_encoder_args(1_000_000, key.2), key);
     let mut probes = NVENC_PROBES
         .lock()
@@ -472,6 +539,18 @@ fn nvenc_available(key: ProbeKey) -> bool {
 
 fn vaapi_device(width: u32, height: u32, frame_rate: u16) -> Option<PathBuf> {
     let key = (width, height, frame_rate);
+    {
+        let probes = VAAPI_PROBES
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if let Some((_, device)) = probes.iter().find(|(probed, _)| *probed == key) {
+            return device.clone();
+        }
+    }
+    if FFMPEG_MISSING.load(Ordering::Acquire) {
+        return None;
+    }
+    let _probe_guard = PROBE_LOCK.lock().unwrap_or_else(|error| error.into_inner());
     {
         let probes = VAAPI_PROBES
             .lock()
@@ -520,7 +599,10 @@ fn encodes_test_clip(
     encoder_args: &[String],
     (width, height, frame_rate): (u32, u32, u16),
 ) -> bool {
-    let Ok(mut child) = Command::new("ffmpeg")
+    if FFMPEG_MISSING.load(Ordering::Acquire) {
+        return false;
+    }
+    let mut child = match Command::new("ffmpeg")
         .envs(env.iter().copied())
         .args(["-hide_banner", "-nostdin", "-loglevel", "error"])
         .args(device_args)
@@ -533,15 +615,23 @@ fn encodes_test_clip(
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
-    else {
-        return false;
+    {
+        Ok(child) => child,
+        Err(error) => {
+            if error.kind() == std::io::ErrorKind::NotFound {
+                FFMPEG_MISSING.store(true, Ordering::Release);
+            }
+            return false;
+        }
     };
     let started = Instant::now();
+    let mut poll = Duration::from_millis(2);
     loop {
         match child.try_wait() {
             Ok(Some(status)) => return status.success(),
             Ok(None) if started.elapsed() < PROBE_TIMEOUT => {
-                thread::sleep(Duration::from_millis(20));
+                thread::sleep(poll);
+                poll = (poll * 2).min(Duration::from_millis(20));
             }
             _ => {
                 let _ = child.kill();

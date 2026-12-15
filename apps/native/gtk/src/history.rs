@@ -1603,7 +1603,7 @@ impl CardView {
             button.set_tooltip_text(action.tooltip());
             set_class(button, "primary", action == CardAction::Edit);
         }
-        self.restyle(state);
+        self.restyle_with_card(state, &item.entry.id, card);
     }
 
     fn unbind(&self, state: &State) {
@@ -1623,9 +1623,10 @@ impl CardView {
         let id = self.id.borrow().clone();
         let scale = self.root.scale_factor().max(1);
         let width = state.column_width.get().ceil() as i32;
-        // Decoded at the card's width: the frame clips the height.
+        // Decoded at the card's width, capping height to 3× width so ultra-tall
+        // portrait captures don't allocate ~11 MB per clipped card viewport.
         let width = width.max(1) * scale;
-        let size = (width, width * 8);
+        let size = (width, width * 3);
         let key = id.clone();
         state
             .thumbnails
@@ -1644,21 +1645,16 @@ impl CardView {
     /// Busy/done action feedback, delete confirmation, and inline errors.
     fn restyle(&self, state: &State) {
         let id = self.id.borrow();
-        let Some(card) = state
-            .items
-            .borrow()
-            .iter()
-            .find(|item| item.entry.id == *id)
-            .map(|item| item.card.clone())
-        else {
+        let items = state.items.borrow();
+        let Some(item) = items.iter().find(|item| item.entry.id == *id) else {
             return;
         };
-        let busy = state.card_busy.borrow().get(&*id).copied();
-        let done = state
-            .card_done
-            .borrow()
-            .get(&*id)
-            .map(|(action, _)| *action);
+        self.restyle_with_card(state, &id, &item.card);
+    }
+
+    fn restyle_with_card(&self, state: &State, id: &str, card: &Card) {
+        let busy = state.card_busy.borrow().get(id).copied();
+        let done = state.card_done.borrow().get(id).map(|(action, _)| *action);
         let idle = busy.is_none();
         self.open.set_sensitive(idle && card.open_label.is_some());
         self.delete.set_sensitive(idle);
@@ -1706,7 +1702,7 @@ impl CardView {
         self.delete
             .update_property(&[gtk::accessible::Property::Label(label)]);
         self.delete.set_tooltip_text(Some(title));
-        let error = state.card_errors.borrow().get(&*id).cloned();
+        let error = state.card_errors.borrow().get(id).cloned();
         self.error.set_visible(error.is_some());
         self.error.set_label(error.as_deref().unwrap_or_default());
     }

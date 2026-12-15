@@ -676,13 +676,21 @@ impl Thumbnail {
 
     /// A collapsed pile's rear-card media blur in logical pixels (0: none).
     pub fn set_blur(&self, blur: f32) {
-        if self.imp().blur.replace(blur) != blur {
+        let imp = self.imp();
+        if imp.blur.replace(blur) != blur {
+            if blur <= 0. && !imp.dimmed.get() && imp.media.get().is_none() {
+                imp.dimmed_texture.borrow_mut().take();
+            }
             self.queue_draw();
         }
     }
 
     pub fn set_dimmed(&self, dimmed: bool) {
-        if self.imp().dimmed.replace(dimmed) != dimmed {
+        let imp = self.imp();
+        if imp.dimmed.replace(dimmed) != dimmed {
+            if !dimmed && imp.blur.get() <= 0. && imp.media.get().is_none() {
+                imp.dimmed_texture.borrow_mut().take();
+            }
             self.queue_draw();
         }
     }
@@ -716,7 +724,14 @@ impl Thumbnail {
 
     /// Draw the media under a dragged mini preview's pose (`None`: as usual).
     pub fn set_media(&self, media: Option<MediaPose>) {
-        if self.imp().media.replace(media) != media {
+        let imp = self.imp();
+        if imp.media.replace(media) != media {
+            if media.is_none() {
+                imp.frosted.borrow_mut().take();
+                if !imp.dimmed.get() && imp.blur.get() <= 0. {
+                    imp.dimmed_texture.borrow_mut().take();
+                }
+            }
             self.queue_draw();
         }
     }
@@ -780,7 +795,7 @@ impl Thumbnail {
     pub fn set_streak(&self, streak: Option<Streak>) {
         let imp = self.imp();
         let old = imp.streak.replace(streak);
-        if old.map(|s| s.keep_look) != streak.map(|s| s.keep_look) {
+        if streak.is_none() || old.map(|s| s.keep_look) != streak.map(|s| s.keep_look) {
             imp.streak_textures.borrow_mut().clear();
         }
         if old != streak {
@@ -857,12 +872,43 @@ fn dim_and_blur(
 
 fn dim_and_blur_pixels(
     mut pixels: Vec<u8>,
-    width: usize,
-    height: usize,
-    sigma: f32,
+    mut width: usize,
+    mut height: usize,
+    mut sigma: f32,
     brightness: f32,
     vertical: bool,
 ) -> gtk::gdk::Texture {
+    // A 2D Gaussian blur with σ >= 4 has negligible energy above half Nyquist;
+    // blurring at 0.5× scale cuts CPU blur work and cached texture RAM 4× while
+    // GSK linear filtering keeps the soft backdrop visually indistinguishable.
+    if vertical && sigma >= 4.0 && width >= 64 && height >= 64 {
+        let half_w = width / 2;
+        let half_h = height / 2;
+        let mut small = vec![0u8; half_w * half_h * 4];
+        for y in 0..half_h {
+            let row0 = (y * 2) * width * 4;
+            let row1 = (y * 2 + 1) * width * 4;
+            let dst_row = y * half_w * 4;
+            for x in 0..half_w {
+                let p00 = row0 + (x * 2) * 4;
+                let p10 = p00 + 4;
+                let p01 = row1 + (x * 2) * 4;
+                let p11 = p01 + 4;
+                let dst = dst_row + x * 4;
+                for c in 0..4 {
+                    let sum = u16::from(pixels[p00 + c])
+                        + u16::from(pixels[p10 + c])
+                        + u16::from(pixels[p01 + c])
+                        + u16::from(pixels[p11 + c]);
+                    small[dst + c] = ((sum + 2) >> 2) as u8;
+                }
+            }
+        }
+        pixels = small;
+        width = half_w;
+        height = half_h;
+        sigma *= 0.5;
+    }
     let stride = width * 4;
     // n box passes of width w have variance n(w² − 1)/12: three per axis,
     // or six along rows alone.

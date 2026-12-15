@@ -894,10 +894,28 @@ fn draw_shadow(
     else {
         return Ok(());
     };
-    // Only raster source pixels that can influence the clipped output. This
-    // bounds allocation and convolution by the output canvas plus blur support,
-    // even when authored geometry is far outside or much larger than the image.
-    let domain = expanded(target, support + 1.0);
+    // Only raster source pixels that can influence the clipped output, and only
+    // extend outside `target` where non-zero source pixels can exist (with a
+    // 1 px zero guard so `fast_blur`'s edge clamping replicates zero). On
+    // unclipped sides, `target` already includes `support` pixels of zeroes, so
+    // skipping a second `support + 1` band cuts shadow raster & blur area 2-3x.
+    let domain = if shadow.blur > 0.0 {
+        let nonzero = expanded(source_bounds, 2.0);
+        let min_x = (target.x - 1.0).min((nonzero.x - 1.0).max(target.x - support - 1.0));
+        let min_y = (target.y - 1.0).min((nonzero.y - 1.0).max(target.y - support - 1.0));
+        let max_x = (target.x + target.width + 1.0)
+            .max((nonzero.x + nonzero.width + 1.0).min(target.x + target.width + support + 1.0));
+        let max_y = (target.y + target.height + 1.0)
+            .max((nonzero.y + nonzero.height + 1.0).min(target.y + target.height + support + 1.0));
+        Bounds {
+            x: min_x,
+            y: min_y,
+            width: max_x - min_x,
+            height: max_y - min_y,
+        }
+    } else {
+        expanded(target, 1.0)
+    };
     let left = domain.x.floor();
     let top = domain.y.floor();
     let width = (domain.x + domain.width).ceil() - left;
@@ -1784,11 +1802,7 @@ fn render_validated(
         // RGBA are byte-identical and every subsequent SourceOver layer keeps
         // alpha == 255, so we can draw directly into `output` with zero second
         // full-size plane and zero copy-back.
-        let opaque_first = first_bitmap.filter(|pixels| {
-            pixels.as_raw()[..byte_len]
-                .chunks_exact(4)
-                .all(|pixel| pixel[3] == 255)
-        });
+        let opaque_first = first_bitmap.filter(|pixels| opaque_row(&pixels.as_raw()[..byte_len]));
         if let Some(pixels) =
             opaque_first.filter(|_| layers.len() == 1 || output.as_raw().len() == byte_len)
         {

@@ -65,10 +65,13 @@ pub(super) fn capture_session_available() -> bool {
     let mut cache = CACHED_DBUS
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    session_allows_capture(
-        login1_session_state(&mut cache),
-        screen_saver_locked(&mut cache),
-    )
+    let login1 = login1_session_state(&mut cache);
+    // Short-circuit the session-bus screensaver RPC when login1 already
+    // reports an inactive or locked session.
+    if login1.is_some_and(|(active, locked)| !active || locked) {
+        return false;
+    }
+    session_allows_capture(login1, screen_saver_locked(&mut cache))
 }
 
 fn resolve_login1_session_path(connection: &Connection) -> Option<Path<'static>> {
@@ -95,12 +98,12 @@ fn query_login1_session(
     connection: &Connection,
     session_path: &Path<'static>,
 ) -> Option<(bool, bool)> {
-    use dbus::arg::prop_cast;
-
     let session = connection.with_proxy(LOGIN1_DESTINATION, session_path.clone(), QUERY_TIMEOUT);
-    let props = session.get_all(LOGIN1_SESSION_INTERFACE).ok()?;
-    let active = *prop_cast::<bool>(&props, "Active")?;
-    let locked = *prop_cast::<bool>(&props, "LockedHint")?;
+    let active: bool = session.get(LOGIN1_SESSION_INTERFACE, "Active").ok()?;
+    if !active {
+        return Some((false, false));
+    }
+    let locked: bool = session.get(LOGIN1_SESSION_INTERFACE, "LockedHint").ok()?;
     Some((active, locked))
 }
 

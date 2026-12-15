@@ -85,34 +85,53 @@ impl FrameTransform {
         (self.output_width, self.output_height)
     }
 
-    #[cfg(test)]
-    pub fn rgb(&mut self, frame: &RgbaImage) -> Vec<u8> {
-        let mut rgb = Vec::new();
-        self.rgb_into(frame, &mut rgb);
-        rgb
+    pub const fn is_unscaled(&self) -> bool {
+        self.source.width == self.output_width && self.source.height == self.output_height
     }
 
-    /// The selected area of `frame` as packed RGB at the output size. A
-    /// frame of exactly the selection's size is that area already, cropped
-    /// by its source (a portal Region, see `PortalVideoSource::crop_to`).
-    pub fn rgb_into(&mut self, frame: &RgbaImage, rgb: &mut Vec<u8>) {
-        let width = self.output_width as usize;
-        // Every byte is overwritten below, so a reused buffer is not
-        // cleared (zero-filling 25 MB per 4K frame cost about 4 ms).
-        rgb.resize(width * self.output_height as usize * 3, 0);
+    /// Return a mutable strided RGBA view of the selected area at the output
+    /// size, consuming `incoming` when a new captured frame arrived and
+    /// recycling any superseded frame. Unscaled recordings borrow the captured
+    /// `RgbaImage` directly with zero copy; scaled recordings resize into
+    /// `self.scaled` and immediately recycle `incoming`.
+    pub fn rgba_mut<'a>(
+        &'a mut self,
+        last_image: &'a mut Option<RgbaImage>,
+        incoming: Option<RgbaImage>,
+        recycle: impl FnOnce(RgbaImage),
+    ) -> Option<(&'a mut [u8], usize)> {
+        if self.is_unscaled() {
+            if let Some(frame) = incoming
+                && let Some(previous) = last_image.replace(frame)
+            {
+                recycle(previous);
+            }
+            let frame = last_image.as_mut()?;
+            let (x, y) = if frame.dimensions() == (self.source.width, self.source.height) {
+                (0, 0)
+            } else {
+                (self.source.x, self.source.y)
+            };
+            let stride = frame.width() as usize * 4;
+            let start = y as usize * stride + x as usize * 4;
+            return frame.as_mut().get_mut(start..).map(|raw| (raw, stride));
+        }
+        let len = self.output_width as usize * self.output_height as usize * 4;
+        if let Some(frame) = incoming {
+            self.resize_into(&frame);
+            recycle(frame);
+        } else if self.scaled.len() != len {
+            self.scaled.resize(len, 0);
+        }
+        Some((&mut self.scaled, self.output_width as usize * 4))
+    }
+
+    fn resize_into(&mut self, frame: &RgbaImage) {
         let (x, y) = if frame.dimensions() == (self.source.width, self.source.height) {
             (0, 0)
         } else {
             (self.source.x, self.source.y)
         };
-        if self.source.width == self.output_width && self.source.height == self.output_height {
-            let stride = frame.width() as usize * 4;
-            let start = y as usize * stride + x as usize * 4;
-            if let Some(raw) = frame.as_raw().get(start..) {
-                copy_rgb(raw, stride, width, rgb);
-            }
-            return;
-        }
         // Runs for every captured frame. image's generic resize took about
         // 200 ms per 4K frame, which capped downscaled recordings near 5 FPS.
         let len = self.output_width as usize * self.output_height as usize * 4;
@@ -141,66 +160,61 @@ impl FrameTransform {
         let options = ResizeOptions::new()
             .resize_alg(ResizeAlg::Convolution(FilterType::Bilinear))
             .use_alpha(false);
-        if self.resizer.resize(&source, &mut output, &options).is_ok() {
-            copy_rgb(&self.scaled, width * 4, width, rgb);
+        let _ = self.resizer.resize(&source, &mut output, &options);
+    }
+
+    #[cfg(test)]
+    pub fn rgb(&mut self, frame: &RgbaImage) -> Vec<u8> {
+        let mut rgb = Vec::new();
+        self.rgb_into(frame, &mut rgb);
+        rgb
+    }
+
+    /// The selected area of `frame` as packed RGB at the output size. A
+    /// frame of exactly the selection's size is that area already, cropped
+    /// by its source (a portal Region, see `PortalVideoSource::crop_to`).
+    #[cfg(test)]
+    pub fn rgb_into(&mut self, frame: &RgbaImage, rgb: &mut Vec<u8>) {
+        let width = self.output_width as usize;
+        // Every byte is overwritten below, so a reused buffer is not
+        // cleared (zero-filling 25 MB per 4K frame cost about 4 ms).
+        rgb.resize(width * self.output_height as usize * 3, 0);
+        let (x, y) = if frame.dimensions() == (self.source.width, self.source.height) {
+            (0, 0)
+        } else {
+            (self.source.x, self.source.y)
+        };
+        if self.is_unscaled() {
+            let stride = frame.width() as usize * 4;
+            let start = y as usize * stride + x as usize * 4;
+            if let Some(raw) = frame.as_raw().get(start..) {
+                copy_rgb(raw, stride, width, rgb);
+            }
+            return;
         }
+        self.resize_into(frame);
+        copy_rgb(&self.scaled, width * 4, width, rgb);
     }
 }
 
 /// The RGB channels of `rgb.len() / (width * 3)` rows of RGBA pixels that
-/// start `stride` bytes apart, split across a persistent capped thread pool
-/// with 4-pixel unrolled packing so 4K recordings neither stall on one thread
-/// nor spawn OS threads on every frame.
+/// start `stride` bytes apart.
+#[cfg(test)]
 fn copy_rgb(rgba: &[u8], stride: usize, width: usize, rgb: &mut [u8]) {
-    use rayon::prelude::*;
-
     let row_len = width * 3;
     if row_len == 0 {
         return;
     }
-    let rows = rgb.len() / row_len;
-    static POOL: std::sync::OnceLock<Option<rayon::ThreadPool>> = std::sync::OnceLock::new();
-    let pool = POOL.get_or_init(|| {
-        let threads =
-            std::thread::available_parallelism().map_or(1, |threads| threads.get().min(4));
-        (threads > 1).then(|| {
-            rayon::ThreadPoolBuilder::new()
-                .num_threads(threads)
-                .thread_name(|index| format!("captures-rgb-copy-{index}"))
-                .build()
-                .ok()
-        })?
-    });
-
-    let threads = pool
-        .as_ref()
-        .map_or(1, rayon::ThreadPool::current_num_threads);
-    let band_count = threads.min(rows / 64).max(1);
-    let per_band = rows.div_ceil(band_count).max(1);
-
-    let copy_band = |band: usize, band_rgb: &mut [u8]| {
-        for (row, output) in band_rgb.chunks_exact_mut(row_len).enumerate() {
-            let start = (band * per_band + row) * stride;
-            let Some(pixels) = rgba.get(start..start + width * 4) else {
-                return;
-            };
-            copy_rgb_row(pixels, output);
-        }
-    };
-
-    if band_count > 1
-        && let Some(pool) = pool.as_ref()
-    {
-        pool.install(|| {
-            rgb.par_chunks_mut(per_band * row_len)
-                .enumerate()
-                .for_each(|(band, band_rgb)| copy_band(band, band_rgb));
-        });
-    } else {
-        copy_band(0, rgb);
+    for (row, output) in rgb.chunks_exact_mut(row_len).enumerate() {
+        let start = row * stride;
+        let Some(pixels) = rgba.get(start..start + width * 4) else {
+            return;
+        };
+        copy_rgb_row(pixels, output);
     }
 }
 
+#[cfg(test)]
 #[inline]
 fn copy_rgb_row(pixels: &[u8], output: &mut [u8]) {
     let mut src_chunks = pixels.chunks_exact(16);

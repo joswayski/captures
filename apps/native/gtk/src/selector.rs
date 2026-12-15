@@ -156,7 +156,7 @@ struct Overlay {
     hidden: Vec<gtk::Window>,
     settings: captures_settings::AppSettings,
     started: Instant,
-    texture: Option<gdk::Texture>,
+    texture: RefCell<Option<gdk::Texture>>,
     tokens: Rc<Tokens>,
     host: std::rc::Weak<Host>,
     /// The height the guidance chip's 16% offset was laid out for.
@@ -786,7 +786,7 @@ fn overlay(
         hidden,
         settings,
         started,
-        texture,
+        texture: RefCell::new(texture),
         tokens: host.tokens.borrow().clone(),
         host: Rc::downgrade(host),
         laid_out: Cell::new(0),
@@ -924,7 +924,7 @@ fn overlay(
                 Kind::Window => "window",
                 Kind::Menu => "new-capture",
             },
-            "portal": portal, "frozen": overlay.texture.is_some(),
+            "portal": portal, "frozen": overlay.texture.borrow().is_some(),
             "windows": overlay.windows().len()}),
     );
 }
@@ -1725,10 +1725,14 @@ impl Overlay {
         use captures_recording::{CaptureRect, RecordingTarget};
         let (target, region) = match choice {
             Choice::Region(rect) => {
-                let Some(texture) = &self.texture else {
+                let Some((width, height)) = self
+                    .texture
+                    .borrow()
+                    .as_ref()
+                    .map(|texture| (texture.width() as u32, texture.height() as u32))
+                else {
                     return self.cancel(host);
                 };
-                let (width, height) = (texture.width() as u32, texture.height() as u32);
                 let scale = f64::from(width) / self.bounds.get().0.max(1.);
                 let crop = rect.to_physical(scale, width, height);
                 if crop.width == 0 || crop.height == 0 {
@@ -1888,7 +1892,7 @@ impl Overlay {
 
     fn draw(&self, snapshot: &gtk::Snapshot, width: f32, height: f32) {
         let surface = graphene::Rect::new(0., 0., width, height);
-        if let Some(texture) = &self.texture {
+        if let Some(texture) = self.texture.borrow().as_ref() {
             snapshot.append_texture(texture, &surface);
         }
         // The portal still maps onto the surface as laid out; the chip sits
@@ -1931,7 +1935,8 @@ impl Overlay {
                 {
                     Some(rect) => {
                         let rect = to_widget(rect);
-                        match &self.texture {
+                        let texture_ref = self.texture.borrow();
+                        match texture_ref.as_ref() {
                             // Over a frozen still, keep the shade one constant
                             // node and redraw the still inside the selection:
                             // a drag then changes only that clip, so GSK
@@ -2195,6 +2200,9 @@ impl Overlay {
 
     fn close(&self) {
         self.done.set(true);
+        // Release the 4K frozen desktop texture immediately so it is not kept
+        // resident across countdown, capture, and PNG encoding.
+        self.texture.borrow_mut().take();
         if self.kind == Kind::Menu {
             crate::live::route_shortcuts_to_selector(None);
         }
@@ -2242,6 +2250,9 @@ impl Overlay {
         if countdown_failed {
             return self.cancel(&host);
         }
+        let scale = self.texture.borrow().as_ref().map_or(1., |texture| {
+            f64::from(texture.width()) / self.bounds.get().0.max(1.)
+        });
         self.close();
         let Some(source) = self.source.borrow_mut().take() else {
             return;
@@ -2253,13 +2264,7 @@ impl Overlay {
             Source::Portal(_) => None,
         };
         let generation = host.capture.borrow().as_ref().map_or(0, Flow::generation);
-        let (overlay, root, scale) = (
-            self.clone(),
-            host.history_root.clone(),
-            self.texture.as_ref().map_or(1., |texture| {
-                f64::from(texture.width()) / self.bounds.get().0.max(1.)
-            }),
-        );
+        let (overlay, root) = (self.clone(), host.history_root.clone());
         glib::spawn_future_local(async move {
             crate::countdown::wait(&host, generation, seconds, display.as_ref()).await;
             glib::timeout_future(SETTLE).await;

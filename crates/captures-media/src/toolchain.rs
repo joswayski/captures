@@ -1009,9 +1009,27 @@ impl MediaToolchain {
         let temporary = temporary_output_path(destination, "poster.png");
         let mut command = media_command(&self.ffmpeg);
         command
-            .args(["-hide_banner", "-loglevel", "error", "-y", "-ss", "0", "-i"])
+            .args([
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-y",
+                "-threads",
+                "2",
+                "-an",
+                "-sn",
+                "-dn",
+                "-ss",
+                "0",
+                "-i",
+            ])
             .arg(input)
-            .args(["-frames:v", "1", "-vf", "scale='min(960,iw)':-2"])
+            .args([
+                "-frames:v",
+                "1",
+                "-vf",
+                "scale='min(960,iw)':-2:flags=bilinear",
+            ])
             .arg(&temporary);
         let result = run_command(&mut command, cancel, "FFmpeg")
             .and_then(|()| commit_temporary(&temporary, destination));
@@ -1102,7 +1120,7 @@ impl MediaToolchain {
                     ])
                     .arg(input);
                 graph.push(format!(
-                    "[{index}:v]trim=end_frame=1,scale={}:{}:force_original_aspect_ratio=increase,crop={}:{},setsar=1[t{index}]",
+                    "[{index}:v]trim=end_frame=1,scale={}:{}:force_original_aspect_ratio=increase:flags=bilinear,crop={}:{},setsar=1[t{index}]",
                     spec.frame_width, spec.frame_height, spec.frame_width, spec.frame_height,
                 ));
                 inputs.push_str(&format!("[t{index}]"));
@@ -1147,7 +1165,7 @@ impl MediaToolchain {
         // `tpad` never clones 60-240 full-resolution 4K frames) so short or
         // end-of-clip zoomed ranges always supply all `frame_count` tiles.
         let filter = format!(
-            "trim=duration={},fps={frames_per_second:.6},scale={}:{}:force_original_aspect_ratio=increase,crop={}:{},setsar=1,tpad=stop_mode=clone:stop_duration=1,tile={}x1",
+            "trim=duration={},fps={frames_per_second:.6},scale={}:{}:force_original_aspect_ratio=increase:flags=bilinear,crop={}:{},setsar=1,tpad=stop_mode=clone:stop_duration=1,tile={}x1",
             seconds(spec.duration_ms),
             spec.frame_width,
             spec.frame_height,
@@ -1161,7 +1179,7 @@ impl MediaToolchain {
             command.args(["-ss", &seconds(spec.start_ms)]);
         }
         command
-            .args(["-an", "-sn", "-dn", "-i"])
+            .args(["-threads", "4", "-an", "-sn", "-dn", "-i"])
             .arg(input)
             .args([
                 "-frames:v",
@@ -1235,6 +1253,8 @@ impl MediaToolchain {
                 "-loglevel",
                 "error",
                 "-y",
+                "-threads",
+                "2",
                 "-ss",
                 &seconds(at_ms),
                 "-an",
@@ -1292,6 +1312,8 @@ impl MediaToolchain {
                         "-loglevel",
                         "error",
                         "-y",
+                        "-threads",
+                        "2",
                         "-ss",
                         &seconds(seek_ms),
                         "-an",
@@ -1529,6 +1551,8 @@ impl MediaToolchain {
                     "-hide_banner",
                     "-loglevel",
                     "error",
+                    "-threads",
+                    "2",
                     "-ss",
                     &seconds(seek_ms),
                     "-an",

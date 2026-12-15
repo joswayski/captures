@@ -454,6 +454,7 @@ impl PointerOverlay {
         }
     }
 
+    #[cfg(test)]
     pub fn draw(
         &mut self,
         rgb: &mut [u8],
@@ -461,41 +462,78 @@ impl PointerOverlay {
         cursor: Option<&captures_capture::CursorImage>,
         now: Instant,
     ) -> OverlayPatch {
+        let mut patch = OverlayPatch::default();
+        let stride = self.layout.output_width as usize * 3;
+        self.draw_strided_into(rgb, stride, 3, sample, cursor, now, &mut patch);
+        patch
+    }
+
+    /// Composite clicks and cursor directly onto a strided RGBA buffer,
+    /// recording touched RGB pixels in `patch` (reusing its allocation across
+    /// frames) so [`OverlayPatch::restore_in_place`] can undo them after encode.
+    pub fn draw_rgba_into(
+        &mut self,
+        rgba: &mut [u8],
+        stride: usize,
+        sample: Option<PointerSample>,
+        cursor: Option<&captures_capture::CursorImage>,
+        now: Instant,
+        patch: &mut OverlayPatch,
+    ) {
+        self.draw_strided_into(rgba, stride, 4, sample, cursor, now, patch);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_strided_into(
+        &mut self,
+        buf: &mut [u8],
+        stride: usize,
+        channels: usize,
+        sample: Option<PointerSample>,
+        cursor: Option<&captures_capture::CursorImage>,
+        now: Instant,
+        patch: &mut OverlayPatch,
+    ) {
+        patch.pixels.clear();
         let mapped = sample.and_then(|sample| self.layout.map(sample));
         self.advance_clicks(sample, mapped, now);
 
-        let mut patch = OverlayPatch::default();
         for click in &self.clicks {
-            draw_click(
-                rgb,
+            draw_click_strided(
+                buf,
                 self.layout.output_width,
                 self.layout.output_height,
+                stride,
+                channels,
                 click,
                 now,
-                Some(&mut patch),
+                Some(patch),
             );
         }
         if self.show_cursor
             && let Some(position) = mapped
         {
             if let Some(cursor) = cursor {
-                self.draw_native_cursor(rgb, position, cursor, &mut patch);
+                self.draw_native_cursor_strided(buf, stride, channels, position, cursor, patch);
             } else if !cfg!(target_os = "windows") {
-                draw_cursor(
-                    rgb,
+                draw_cursor_strided(
+                    buf,
                     self.layout.output_width,
                     self.layout.output_height,
+                    stride,
+                    channels,
                     position,
-                    Some(&mut patch),
+                    Some(patch),
                 );
             }
         }
-        patch
     }
 
-    fn draw_native_cursor(
+    fn draw_native_cursor_strided(
         &mut self,
-        rgb: &mut [u8],
+        buf: &mut [u8],
+        stride: usize,
+        channels: usize,
         position: (i32, i32),
         cursor: &captures_capture::CursorImage,
         patch: &mut OverlayPatch,
@@ -519,20 +557,71 @@ impl PointerOverlay {
                 .pixels
                 .reserve((x1 - x0) as usize * (y1 - y0) as usize);
             for y in y0..y1 {
+                let row_offset = y as usize * stride;
                 for x in x0..x1 {
-                    let index = (y as usize * width as usize + x as usize) * 3;
-                    patch
-                        .pixels
-                        .push((index, [rgb[index], rgb[index + 1], rgb[index + 2]]));
+                    let index = row_offset + x as usize * channels;
+                    if let Some(px) = buf.get(index..index + 3) {
+                        patch.pixels.push((index, [px[0], px[1], px[2]]));
+                    }
                 }
             }
         }
         let scaled = self.cached_scaled_cursor(cursor, scale_x, scale_y);
-        if let Some(mut image) =
-            image::ImageBuffer::<image::Rgb<u8>, _>::from_raw(width, height, rgb)
-        {
-            scaled.overlay(&mut image, position, scale_x, scale_y);
+        if channels == 3 && stride == width as usize * 3 {
+            if let Some(mut image) =
+                image::ImageBuffer::<image::Rgb<u8>, _>::from_raw(width, height, buf)
+            {
+                scaled.overlay(&mut image, position, scale_x, scale_y);
+            }
+        } else if channels == 4 {
+            let mut view = StridedRgbInRgbaView {
+                buf,
+                width,
+                height,
+                stride,
+            };
+            scaled.overlay(&mut view, position, scale_x, scale_y);
         }
+    }
+}
+
+/// View over a strided RGBA buffer that reads/writes only the RGB channels so
+/// `CursorImage::overlay` composites directly into a cropped/unscaled RGBA
+/// frame without touching alpha or copying rows.
+struct StridedRgbInRgbaView<'a> {
+    buf: &'a mut [u8],
+    width: u32,
+    height: u32,
+    stride: usize,
+}
+
+impl image::GenericImageView for StridedRgbInRgbaView<'_> {
+    type Pixel = image::Rgb<u8>;
+
+    fn dimensions(&self) -> (u32, u32) {
+        (self.width, self.height)
+    }
+
+    fn get_pixel(&self, x: u32, y: u32) -> Self::Pixel {
+        let index = y as usize * self.stride + x as usize * 4;
+        image::Rgb([self.buf[index], self.buf[index + 1], self.buf[index + 2]])
+    }
+}
+
+impl image::GenericImage for StridedRgbInRgbaView<'_> {
+    fn get_pixel_mut(&mut self, _x: u32, _y: u32) -> &mut Self::Pixel {
+        unreachable!("CursorImage::overlay uses get_pixel and put_pixel")
+    }
+
+    fn put_pixel(&mut self, x: u32, y: u32, pixel: Self::Pixel) {
+        let index = y as usize * self.stride + x as usize * 4;
+        self.buf[index] = pixel.0[0];
+        self.buf[index + 1] = pixel.0[1];
+        self.buf[index + 2] = pixel.0[2];
+    }
+
+    fn blend_pixel(&mut self, x: u32, y: u32, pixel: Self::Pixel) {
+        self.put_pixel(x, y, pixel);
     }
 }
 
@@ -546,19 +635,42 @@ pub struct OverlayPatch {
 }
 
 impl OverlayPatch {
-    pub fn restore(self, rgb: &mut [u8]) {
-        for (index, pixel) in self.pixels.into_iter().rev() {
-            if let Some(destination) = rgb.get_mut(index..index.saturating_add(3)) {
+    #[cfg(test)]
+    pub fn restore(mut self, rgb: &mut [u8]) {
+        self.restore_in_place(rgb);
+    }
+
+    /// Restore all saved RGB pixels in reverse order and clear the patch while
+    /// retaining its heap capacity for the next frame.
+    pub fn restore_in_place(&mut self, buf: &mut [u8]) {
+        for &(index, pixel) in self.pixels.iter().rev() {
+            if let Some(destination) = buf.get_mut(index..index.saturating_add(3)) {
                 destination.copy_from_slice(&pixel);
             }
         }
+        self.pixels.clear();
     }
 }
 
+#[cfg(any(target_os = "windows", test))]
 fn draw_click(
     rgb: &mut [u8],
     width: u32,
     height: u32,
+    click: &ClickAnimation,
+    now: Instant,
+    patch: Option<&mut OverlayPatch>,
+) {
+    draw_click_strided(rgb, width, height, width as usize * 3, 3, click, now, patch);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_click_strided(
+    buf: &mut [u8],
+    width: u32,
+    height: u32,
+    stride: usize,
+    channels: usize,
     click: &ClickAnimation,
     now: Instant,
     mut patch: Option<&mut OverlayPatch>,
@@ -585,10 +697,12 @@ fn draw_click(
             }
             let distance = f64::from(d2).sqrt();
             if (distance - radius).abs() <= thickness {
-                blend_pixel(
-                    rgb,
+                blend_pixel_strided(
+                    buf,
                     width,
                     height,
+                    stride,
+                    channels,
                     click.position.0 + x,
                     click.position.1 + y,
                     CLICK_COLOR,
@@ -600,15 +714,17 @@ fn draw_click(
     }
 }
 
-fn draw_cursor(
-    rgb: &mut [u8],
+fn draw_cursor_strided(
+    buf: &mut [u8],
     width: u32,
     height: u32,
+    stride: usize,
+    channels: usize,
     position: (i32, i32),
     patch: Option<&mut OverlayPatch>,
 ) {
     let scale = (f64::from(height) / 1_080.0).round().clamp(1.0, 2.0) as i32;
-    draw_cursor_with_scale(rgb, width, height, position, scale, patch);
+    draw_cursor_with_scale_strided(buf, width, height, stride, channels, position, scale, patch);
 }
 
 fn rasterize_cursor(scale: i32) -> Vec<(i32, i32, [u8; 3])> {
@@ -641,20 +757,46 @@ fn cached_cursor_pixels(scale: i32) -> Option<&'static [(i32, i32, [u8; 3])]> {
     }
 }
 
+#[cfg(any(target_os = "windows", test))]
 fn draw_cursor_with_scale(
     rgb: &mut [u8],
     width: u32,
     height: u32,
     position: (i32, i32),
     scale: i32,
+    patch: Option<&mut OverlayPatch>,
+) {
+    draw_cursor_with_scale_strided(
+        rgb,
+        width,
+        height,
+        width as usize * 3,
+        3,
+        position,
+        scale,
+        patch,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_cursor_with_scale_strided(
+    buf: &mut [u8],
+    width: u32,
+    height: u32,
+    stride: usize,
+    channels: usize,
+    position: (i32, i32),
+    scale: i32,
     mut patch: Option<&mut OverlayPatch>,
 ) {
     if let Some(pixels) = cached_cursor_pixels(scale) {
         for &(dx, dy, color) in pixels {
-            blend_pixel(
-                rgb,
+            blend_pixel_strided(
+                buf,
                 width,
                 height,
+                stride,
+                channels,
                 position.0 + dx,
                 position.1 + dy,
                 color,
@@ -665,10 +807,12 @@ fn draw_cursor_with_scale(
         return;
     }
     for (dx, dy, color) in rasterize_cursor(scale) {
-        blend_pixel(
-            rgb,
+        blend_pixel_strided(
+            buf,
             width,
             height,
+            stride,
+            channels,
             position.0 + dx,
             position.1 + dy,
             color,
@@ -696,10 +840,12 @@ fn point_in_polygon(x: i32, y: i32, polygon: &[(i32, i32)]) -> bool {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn blend_pixel(
-    rgb: &mut [u8],
+fn blend_pixel_strided(
+    buf: &mut [u8],
     width: u32,
     height: u32,
+    stride: usize,
+    channels: usize,
     x: i32,
     y: i32,
     color: [u8; 3],
@@ -712,12 +858,15 @@ fn blend_pixel(
     if x >= width || y >= height {
         return;
     }
-    let pixel = usize::try_from(y)
+    let index = usize::try_from(y)
         .unwrap_or_default()
-        .saturating_mul(usize::try_from(width).unwrap_or_default())
-        .saturating_add(usize::try_from(x).unwrap_or_default());
-    let index = pixel.saturating_mul(3);
-    let Some(destination) = rgb.get_mut(index..index.saturating_add(3)) else {
+        .saturating_mul(stride)
+        .saturating_add(
+            usize::try_from(x)
+                .unwrap_or_default()
+                .saturating_mul(channels),
+        );
+    let Some(destination) = buf.get_mut(index..index.saturating_add(3)) else {
         return;
     };
     if let Some(patch) = patch {
@@ -1059,5 +1208,80 @@ mod tests {
             }
         }
         assert_eq!(patched, full_rgb);
+    }
+
+    #[test]
+    fn draw_rgba_into_matches_draw_and_restores_strided_buffer() {
+        let now = Instant::now();
+        let cursor = captures_capture::CursorImage {
+            pixels: image::RgbaImage::from_fn(24, 24, |x, y| {
+                if x < 16 && y < 16 {
+                    image::Rgba([255, 255, 255, 220])
+                } else {
+                    image::Rgba([0, 0, 0, 0])
+                }
+            }),
+            and_mask: None,
+            logical_width: 24.,
+            logical_height: 24.,
+            hot_spot_x: 3.,
+            hot_spot_y: 4.,
+        };
+        let (width, height) = (1_600usize, 900usize);
+        let stride = (width + 13) * 4; // padded row stride (e.g. cropped region)
+        let original_rgb: Vec<u8> = (0..width * height * 3)
+            .map(|i| ((i * 29 + 11) % 256) as u8)
+            .collect();
+        let mut rgba = vec![0x77_u8; stride * height];
+        for y in 0..height {
+            for x in 0..width {
+                let src = (y * width + x) * 3;
+                let dst = y * stride + x * 4;
+                rgba[dst] = original_rgb[src];
+                rgba[dst + 1] = original_rgb[src + 1];
+                rgba[dst + 2] = original_rgb[src + 2];
+                rgba[dst + 3] = 255;
+            }
+        }
+        let original_rgba = rgba.clone();
+
+        let sample = Some(PointerSample {
+            x: 500,
+            y: 300,
+            primary_down: true,
+            secondary_down: false,
+        });
+        let mut rgb_overlay = PointerOverlay::new(layout(), true, true);
+        let mut expected_rgb = original_rgb.clone();
+        let rgb_patch = rgb_overlay.draw(&mut expected_rgb, sample, Some(&cursor), now);
+
+        let mut rgba_overlay = PointerOverlay::new(layout(), true, true);
+        let mut reusable_patch = super::OverlayPatch::default();
+        rgba_overlay.draw_rgba_into(
+            &mut rgba,
+            stride,
+            sample,
+            Some(&cursor),
+            now,
+            &mut reusable_patch,
+        );
+
+        for y in 0..height {
+            for x in 0..width {
+                let src = (y * width + x) * 3;
+                let dst = y * stride + x * 4;
+                assert_eq!(
+                    &rgba[dst..dst + 3],
+                    &expected_rgb[src..src + 3],
+                    "RGB mismatch at ({x}, {y})"
+                );
+                assert_eq!(rgba[dst + 3], 255, "alpha changed at ({x}, {y})");
+            }
+        }
+
+        rgb_patch.restore(&mut expected_rgb);
+        assert_eq!(expected_rgb, original_rgb);
+        reusable_patch.restore_in_place(&mut rgba);
+        assert_eq!(rgba, original_rgba);
     }
 }

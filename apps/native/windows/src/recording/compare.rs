@@ -43,6 +43,16 @@ impl Default for Compare {
     }
 }
 
+impl Compare {
+    pub(super) fn has_bitmaps(&self) -> bool {
+        self.bitmaps.is_some()
+    }
+
+    pub(super) fn release_bitmaps(&mut self) {
+        self.bitmaps = None;
+    }
+}
+
 impl Recording {
     pub(super) fn compresses(&self) -> bool {
         self.presented.is_some()
