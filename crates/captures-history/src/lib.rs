@@ -370,7 +370,7 @@ pub fn load(root: &Path, now: DateTime<Utc>) -> Result<Vec<HistoryEntry>, Error>
             continue;
         }
         match classify_entry(&path, &name, cutoff) {
-            EntryCheck::Valid(valid) => history.push(valid),
+            EntryCheck::Valid(valid) => history.push(*valid),
             EntryCheck::Expired | EntryCheck::Invalid => {
                 let _ = fs::remove_dir_all(path);
             }
@@ -399,13 +399,13 @@ pub fn load_entry(
     }
     let cutoff = now - Duration::days(HISTORY_RETENTION_DAYS);
     Ok(match classify_entry(&path, id, cutoff) {
-        EntryCheck::Valid((_, entry)) => Some(entry),
+        EntryCheck::Valid(valid) => Some(valid.1),
         EntryCheck::Expired | EntryCheck::Invalid | EntryCheck::TransientIo => None,
     })
 }
 
 enum EntryCheck {
-    Valid((DateTime<Utc>, HistoryEntry)),
+    Valid(Box<(DateTime<Utc>, HistoryEntry)>),
     Expired,
     Invalid,
     TransientIo,
@@ -446,7 +446,7 @@ fn classify_entry(path: &Path, name: &str, cutoff: DateTime<Utc>) -> EntryCheck 
             }
         };
     if valid {
-        EntryCheck::Valid((created, entry))
+        EntryCheck::Valid(Box::new((created, entry)))
     } else {
         EntryCheck::Invalid
     }
