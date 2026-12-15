@@ -283,12 +283,33 @@ pub fn build(
     });
     window.add_controller(keys);
 
+    // The last listing shows at once; the reload then corrects it.
+    if let Some(entries) = history_view::cached_listing(&state.root) {
+        state.set_entries(entries);
+        state.loading.set(false);
+    }
     state.rebuild();
     state.reload();
     History { window, state }
 }
 
 impl History {
+    /// Keep what this window shows (deletes since the last load included)
+    /// for the next one to show while it loads.
+    pub fn remember(&self) {
+        if self.state.loading.get() {
+            return;
+        }
+        let items = self.state.items.borrow();
+        history_view::remember_listing(
+            &self.state.root,
+            items
+                .iter()
+                .map(|item| (item.entry.clone(), item.card.missing))
+                .collect(),
+        );
+    }
+
     /// Load History again from disk (after a capture or an edit).
     pub fn reload(&self) {
         self.state.reload();
@@ -321,16 +342,7 @@ impl State {
                 // fails until it ends; the rows already shown stay.
                 let drafts =
                     RecordingRecovery::new(root.clone(), crate::recording::toolchain()).list();
-                captures_history::load(&root, chrono::Utc::now()).map(|entries| {
-                    let entries = entries
-                        .into_iter()
-                        .map(|entry| {
-                            let missing = history_view::media_missing(&root, &entry);
-                            (entry, missing)
-                        })
-                        .collect::<Vec<_>>();
-                    (entries, drafts)
-                })
+                history_view::load_listing(&root).map(|entries| (entries, drafts))
             })
             .await;
             let Some(state) = weak.upgrade() else { return };
@@ -348,13 +360,7 @@ impl State {
             });
             match loaded {
                 Ok(Ok(entries)) => {
-                    *state.items.borrow_mut() = entries
-                        .into_iter()
-                        .map(|(entry, missing)| Item {
-                            card: history_view::card(&entry, missing),
-                            entry,
-                        })
-                        .collect();
+                    state.set_entries(entries);
                     *state.error.borrow_mut() = None;
                 }
                 Ok(Err(error)) => {
@@ -367,6 +373,16 @@ impl State {
             }
             state.rebuild();
         });
+    }
+
+    fn set_entries(&self, entries: history_view::Listing) {
+        *self.items.borrow_mut() = entries
+            .into_iter()
+            .map(|(entry, missing)| Item {
+                card: history_view::card(&entry, missing),
+                entry,
+            })
+            .collect();
     }
 
     /// Recompute the rows; the list rebinds only the rows on screen.

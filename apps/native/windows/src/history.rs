@@ -3945,15 +3945,8 @@ fn clipboard_image(
 }
 
 /// Entries with whether their media is missing (I/O, off the UI thread).
-fn load(root: &std::path::Path) -> std::result::Result<Vec<(HistoryEntry, bool)>, String> {
-    let entries = captures_history::load(root, chrono::Utc::now()).map_err(|e| e.to_string())?;
-    Ok(entries
-        .into_iter()
-        .map(|entry| {
-            let missing = history_view::media_missing(root, &entry);
-            (entry, missing)
-        })
-        .collect())
+fn load(root: &std::path::Path) -> std::result::Result<history_view::Listing, String> {
+    history_view::load_listing(root).map_err(|e| e.to_string())
 }
 
 /// Shipping `reveal_recording_artifact`: select the file in Explorer.
@@ -4136,6 +4129,10 @@ pub fn open(options: &Options, size: Option<(u32, u32)>) -> Result<()> {
         history._target = Some(dcomp.CreateTargetForHwnd(hwnd, true)?);
         history.dcomp = Some(dcomp);
         appearance::title_bar(hwnd, &history.t);
+        // The last listing shows at once; the reload then corrects it.
+        if let Some(entries) = history_view::cached_listing(&history.root) {
+            history.set_entries(entries);
+        }
         history.reload();
         HISTORY.with(|h| *h.borrow_mut() = Some(history));
         let _ = ShowWindow(hwnd, SW_SHOW);
@@ -4176,8 +4173,16 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
             WM_DESTROY => {
                 let _ = UiaReturnRawElementProvider(hwnd, WPARAM(0), LPARAM(0), None);
                 HISTORY.with(|h| {
-                    if let Ok(mut h) = h.try_borrow_mut() {
-                        h.take();
+                    if let Ok(mut h) = h.try_borrow_mut()
+                        && let Some(history) = h.take()
+                        && !history.loading
+                    {
+                        // Deletes since the last load show on the next open.
+                        let listing = history.items.iter();
+                        history_view::remember_listing(
+                            &history.root,
+                            listing.map(|i| (i.entry.clone(), i.card.missing)).collect(),
+                        );
                     }
                 });
                 if !crate::host::exists()
