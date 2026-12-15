@@ -145,6 +145,15 @@ every Captures process before restoring the backup to the `installed` location i
 to repair an executable. There is no automatic timeout rollback or profile rollback.
 Windows delegates replacement/relaunch to NSIS; Debian remains a manual update.
 
+An install on quit cannot confirm startup before Captures next opens, so it keeps
+the previous package (the `.Captures-previous-*` backup, or Windows patch installs'
+`*.captures-previous` files) and records it in that directory's
+`quit-install.json`. The new version's startup recovery companion removes them and
+marks the directory completed once that version acknowledges readiness or quits
+normally. A failed install on quit leaves the directory without `completed`, as
+above; a failed swap restores the previous package before the helper exits. A
+silent NSIS install on quit (`/S /UPDATE`, without `/R`) keeps no backup.
+
 ### Native staging feed (update testing)
 
 `.github/workflows/native-staging.yml` (manual dispatch on main, input
@@ -459,14 +468,25 @@ manifest about every five minutes (and again shortly after launch). While an
 update is offered or downloaded but not installed, those checks only look for a
 newer release, and the notice and Preferences switch to it in place; Download
 rechecks the manifest first. A notice left open while releases land therefore
-never installs a release that is already superseded. An update restart reopens
+never installs a release that is already superseded. Installable apps (macOS,
+Windows, AppImage) download, verify and stage each offered release in the
+background, with the same signature, hash and patch checks as Update now, so a
+prepared update shows as Update now and only restarts into it. A background
+download that fails is retried by the next checks (three attempts per release);
+cancelling one waits for a newer release. If a prepared update is ready when the
+user quits from the menu bar or tray (or Command-Q / the Dock on macOS), the
+copied helper installs it once Captures has exited and does not reopen it, so the
+next launch is the new version. Logout, restart, shutdown and signals only quit.
+An update restart reopens
 Preferences only if it was on screen when the user chose Restart (macOS: on the
 current Space and not fully covered; Windows: not minimized and not on another
 virtual desktop; GTK: not minimized). On Windows and macOS, Preferences and
 editors reopen at their place in the window stack without taking focus, so one
 that sat behind another app stays behind it (macOS relaunches in the background
 from the update after the one that delivers this); GTK still reopens them in
-front. The website
+front. Each also reopens where it sat on screen at the same size (GTK: the same
+size only, as Wayland does not let apps place windows), unless it was minimized,
+maximized or full screen, or no display shows that place any more. The website
 caches GitHub's `latest.json` for one minute and serves it unchanged; installed
 apps still fall back to the GitHub download URL if captur.es is unreachable.
 Platform download URLs in `latest.json` are rewritten from GitHub API asset

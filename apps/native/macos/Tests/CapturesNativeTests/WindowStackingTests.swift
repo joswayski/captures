@@ -39,6 +39,28 @@ final class WindowStackingTests: XCTestCase {
         XCTAssertTrue(reopen.opensInFront("unrecorded"), "an older intent reopens in front")
     }
 
+    func testReopenedWindowsComeBackWhereTheySatAtTheSameSize() throws {
+        _ = NSApplication.shared
+        guard let screen = NSScreen.main?.visibleFrame else { throw XCTSkip("A window server is required") }
+        let editor = NSWindow(contentRect: NSRect(x: 100, y: 100, width: 200, height: 160),
+                              styleMask: [.titled, .resizable], backing: .buffered, defer: false)
+        editor.isReleasedWhenClosed = false
+        defer { editor.close() }
+        editor.setFrame(NSRect(x: screen.minX + 37, y: screen.minY + 41, width: 433, height: 311), display: false)
+        let recorded = try XCTUnwrap(UpdateReopen.frame(editor))
+        XCTAssertEqual(recorded, ["x": Int(screen.minX) + 37, "y": Int(screen.minY) + 41, "width": 433, "height": 311])
+        editor.setFrame(NSRect(x: screen.minX, y: screen.minY, width: 200, height: 160), display: false)
+        // A frame no display shows is ignored rather than losing the window.
+        let reopen = UpdateReopen(restart: [UpdateReopen.framesKey: [
+            "editor": recorded, "offscreen": ["x": -90000, "y": -90000, "width": 300, "height": 200],
+        ]])
+        reopen.activate = {}
+        reopen.show(editor, for: "editor")
+        XCTAssertEqual(editor.frame, NSRect(x: screen.minX + 37, y: screen.minY + 41, width: 433, height: 311))
+        reopen.show(editor, for: "offscreen")
+        XCTAssertEqual(editor.frame.size, NSSize(width: 433, height: 311))
+    }
+
     func testReopenedWindowsOnlyActivateWhenTheyWereInFront() throws {
         _ = NSApplication.shared
         guard NSScreen.main != nil else { throw XCTSkip("A window server is required") }

@@ -76,6 +76,15 @@ enum Request {
         installing: bool,
         restart: captures_app::updater::RestartIntent,
     },
+    /// The user's Quit: hand a downloaded update to the helper, which
+    /// installs it once Captures exits, without reopening it.
+    InstallOnQuit {
+        show_changelog: Option<bool>,
+        #[serde(default)]
+        open_captures: bool,
+        #[serde(default)]
+        installing: bool,
+    },
 }
 
 #[derive(Deserialize)]
@@ -267,6 +276,11 @@ pub unsafe extern "C" fn captures_update_checks_request_v1(
                     open_captures,
                     installing,
                     ..
+                }
+                | Request::InstallOnQuit {
+                    show_changelog,
+                    open_captures,
+                    installing,
                 } => (show_changelog.unwrap_or(true), open_captures, installing),
             };
             let accepted = match request {
@@ -280,6 +294,7 @@ pub unsafe extern "C" fn captures_update_checks_request_v1(
                 Request::DownloadVerify { .. } => worker.download(),
                 Request::CancelDownload { .. } => worker.cancel_download(),
                 Request::Poll { .. } => false,
+                Request::InstallOnQuit { .. } => worker.install_on_quit(),
                 Request::InstallPreview { restart, .. } => {
                     worker
                         .launch_preview_install(restart)
@@ -356,6 +371,8 @@ mod tests {
         for request in [
             r#"{"operation":"download_verify"}"#,
             r#"{"operation":"cancel_download"}"#,
+            // Development endpoints never install on quit.
+            r#"{"operation":"install_on_quit"}"#,
         ] {
             let reply = call(handle, request);
             assert_eq!(reply["result"]["accepted"], false);

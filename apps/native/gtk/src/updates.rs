@@ -13,7 +13,7 @@
 //! `ReleaseInfo` keeps `Renderer::Wgpu`: the Preview `latest.json` has no
 //! renderer field, and shutdown intents and the recovery helper match Wgpu for
 //! every non-macOS host.
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::{Rc, Weak};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -22,6 +22,7 @@ use captures_app::update_notice::{UpdateStatus, format_update_size};
 use captures_app::updater::checks::{CheckStatus, CheckWorker};
 use captures_app::updater::{
     HealthAcknowledgement, ReleaseInfo, Renderer, RestartCaptureWindow, RestartIntent, Target,
+    WindowFrame,
 };
 use gtk::prelude::*;
 use gtk::{gio, glib};
@@ -786,6 +787,14 @@ impl Source {
             worker.shutdown();
         }
     }
+
+    fn install_on_quit(&mut self) -> bool {
+        match self {
+            Self::Preview(worker) => worker.install_on_quit(),
+            // The script installs nothing.
+            Self::Fake(fake) => matches!(fake.status, CheckStatus::Staged { .. }),
+        }
+    }
 }
 
 struct Resident {
@@ -811,6 +820,33 @@ thread_local! {
     static SCRIPT: RefCell<Option<Fake>> = const { RefCell::new(None) };
     /// The floating update notice, while open.
     static NOTICE: RefCell<Option<Rc<UpdateNotice>>> = const { RefCell::new(None) };
+    /// While an update restart reopens a window, its size before the update.
+    static REOPEN_SIZE: Cell<Option<(i32, i32)>> = const { Cell::new(None) };
+}
+
+/// A new Preferences or editor window, before it is first shown: while an
+/// update restart reopens it, at the size it had. GTK cannot place windows
+/// among others on Wayland, so the compositor still chooses where.
+pub fn size_reopened(window: &impl IsA<gtk::Window>) {
+    if let Some((width, height)) = REOPEN_SIZE.take() {
+        window.set_default_size(width, height);
+    }
+}
+
+/// `window`'s size for [`RestartIntent::window_frames`], unless it is
+/// maximized or fullscreen (which reopen at their usual size).
+fn window_frame(window: &impl IsA<gtk::Window>) -> Option<WindowFrame> {
+    let window = window.as_ref();
+    if window.is_maximized() || window.is_fullscreen() {
+        return None;
+    }
+    let (width, height) = window.default_size();
+    (width > 0 && height > 0).then_some(WindowFrame {
+        x: 0,
+        y: 0,
+        width,
+        height,
+    })
 }
 
 /// Show `card` in Preferences instead of a live state (fixtures only).
@@ -906,6 +942,20 @@ pub fn stop() {
     }
     if let Some(mut resident) = RESIDENT.with(|resident| resident.borrow_mut().take()) {
         resident.source.shutdown();
+    }
+}
+
+/// The tray's Quit: a downloaded update installs once Captures has exited,
+/// without reopening it, so the next launch is already the new version.
+/// Logout and signals only quit.
+pub fn install_on_quit() {
+    let installed = RESIDENT.with(|resident| {
+        let mut resident = resident.borrow_mut();
+        let resident = resident.as_mut().filter(|resident| !resident.restarting)?;
+        Some(resident.source.install_on_quit())
+    });
+    if installed == Some(true) {
+        emit("update-install-on-quit", serde_json::json!({}));
     }
 }
 
@@ -1180,7 +1230,7 @@ fn install() -> bool {
         host.show_error(message);
         return false;
     }
-    let restart = RestartIntent {
+    let mut restart = RestartIntent {
         // Reopen Preferences in front only when the user can see it now, not
         // when it sits minimized (where the compositor reports that).
         restore_preferences: host.preferences.borrow().as_ref().is_some_and(|window| {
@@ -1218,6 +1268,27 @@ fn install() -> bool {
         // forbids it), so it reopens editors where the compositor puts them.
         ..Default::default()
     };
+    // Their sizes. GTK cannot place a window on screen (Wayland forbids
+    // it), so the compositor still chooses where.
+    restart.window_frames = host
+        .preferences
+        .borrow()
+        .iter()
+        .filter(|window| restart.restore_preferences && window.is_visible())
+        .filter_map(|window| Some(("preferences".to_owned(), window_frame(window)?)))
+        .chain(
+            host.editors
+                .borrow()
+                .iter()
+                .filter_map(|(id, editor)| Some((id.clone(), window_frame(&editor.window)?))),
+        )
+        .chain(
+            host.recordings
+                .borrow()
+                .iter()
+                .filter_map(|(id, editor)| Some((id.clone(), window_frame(&editor.window)?))),
+        )
+        .collect();
     let result = RESIDENT.with(|resident| {
         let mut resident = resident.borrow_mut();
         let resident = resident.as_mut().ok_or("Captures is closing")?;
@@ -1296,7 +1367,19 @@ pub fn restore(host: &Rc<Host>, restart: &RestartIntent) {
             host.show_preview(entry.clone());
         }
     }
+    let size = |key: &str| {
+        REOPEN_SIZE.set(
+            restart
+                .window_frames
+                .get(key)
+                .map(|frame| (frame.width, frame.height)),
+        )
+    };
     for window in &restart.capture_windows {
+        match window {
+            RestartCaptureWindow::ScreenshotEditor { artifact_id, .. }
+            | RestartCaptureWindow::RecordingEditor { artifact_id } => size(artifact_id),
+        }
         match window {
             RestartCaptureWindow::ScreenshotEditor { artifact_id, .. } => {
                 match entry(artifact_id) {
@@ -1310,8 +1393,10 @@ pub fn restore(host: &Rc<Host>, restart: &RestartIntent) {
         }
     }
     if restart.restore_preferences {
+        size("preferences");
         host.show_preferences();
     }
+    REOPEN_SIZE.set(None);
     emit(
         "update-restored",
         serde_json::json!({

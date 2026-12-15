@@ -152,7 +152,6 @@ enum Job {
     Download(CancelToken),
     /// Rechecks behind an Available or Staged update without showing a check.
     Refresh(CancelToken),
-    TakePreview(mpsc::Sender<Option<super::preview::Download>>),
     Shutdown,
 }
 
@@ -164,6 +163,207 @@ enum Event {
     Retarget(ReleaseInfo),
     Progress(u64, u64),
     Verifying,
+    /// A background preparation finished: this release is verified and
+    /// staged, so Update now only has to restart into it.
+    Prepared {
+        release: ReleaseInfo,
+        sha256: String,
+    },
+}
+
+/// The verified package a Restart or Quit installs, by release version.
+/// Shared with the UI side so handing it to the helper never waits behind
+/// a check or download on the worker thread.
+type Staged = Arc<std::sync::Mutex<Option<(String, Stage)>>>;
+
+fn take_staged(staged: &Staged) -> Option<(String, Stage)> {
+    staged.lock().unwrap_or_else(|e| e.into_inner()).take()
+}
+
+fn staged_version(staged: &Staged) -> Option<(String, String)> {
+    staged
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .map(|(version, stage)| (version.clone(), stage.sha256()))
+}
+
+/// A release downloading, verifying and staging on its own thread while the
+/// app keeps running, so checks and the UI never wait for it.
+struct Preparation {
+    version: String,
+    cancel: CancelToken,
+    /// Update now joined it: report its progress.
+    shown: Arc<std::sync::atomic::AtomicBool>,
+    thread: JoinHandle<()>,
+}
+
+impl Preparation {
+    /// Cancel at the next I/O boundary and wait for its cleanup.
+    fn stop(self) {
+        self.cancel.cancel();
+        let _ = self.thread.join();
+    }
+}
+
+/// Background attempts per release before waiting for a newer one, so a
+/// release that keeps failing (a full disk, a bad mirror) is not fetched
+/// again every five minutes. Update now still tries it.
+const PREPARE_ATTEMPTS: u32 = 3;
+
+/// The worker thread's background preparation of the offered release.
+struct Preparer {
+    directory: PathBuf,
+    staged: Staged,
+    finished: mpsc::Sender<Event>,
+    wake: Arc<dyn Fn() + Send + Sync>,
+    running: Option<Preparation>,
+    /// Attempts at one release.
+    attempts: Option<(String, u32)>,
+    /// A release whose download the user cancelled; only a newer one is
+    /// fetched in the background.
+    declined: Option<String>,
+}
+
+impl Preparer {
+    /// Prepare `update` unless it is already staged, preparing, declined or
+    /// out of attempts. A preparation of another release stops first.
+    fn ensure(&mut self, update: &Arc<Pending>) {
+        let version = update.info().version.clone();
+        if self.declined.as_ref() == Some(&version)
+            || staged_version(&self.staged).is_some_and(|(staged, _)| staged == version)
+        {
+            return;
+        }
+        if let Some(running) = self.running.take() {
+            if running.version == version && !running.thread.is_finished() {
+                self.running = Some(running);
+                return;
+            }
+            running.stop();
+        }
+        let attempts = match &self.attempts {
+            Some((known, count)) if *known == version => count + 1,
+            _ => 1,
+        };
+        if attempts > PREPARE_ATTEMPTS {
+            return;
+        }
+        self.attempts = Some((version.clone(), attempts));
+        let cancel = CancelToken::default();
+        let shown = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let thread = {
+            let (update, directory, staged) =
+                (update.clone(), self.directory.clone(), self.staged.clone());
+            let (finished, wake, cancel, shown) = (
+                self.finished.clone(),
+                self.wake.clone(),
+                cancel.clone(),
+                shown.clone(),
+            );
+            thread::spawn(move || {
+                let live = {
+                    let cancel = cancel.clone();
+                    move || {
+                        !cancel.is_cancelled() && shown.load(std::sync::atomic::Ordering::Acquire)
+                    }
+                };
+                // Progress and Verifying only show once Update now joins this
+                // download; until then the update reads as available.
+                let result = update.stage(
+                    &directory,
+                    &cancel,
+                    progress_events(finished.clone(), wake.clone(), live.clone()),
+                    || {
+                        if live() {
+                            let _ = finished.send(Event::Verifying);
+                            wake();
+                        }
+                    },
+                );
+                // Failures stay quiet: the next check or Update now retries.
+                let Ok(package) = result else {
+                    return;
+                };
+                if cancel.is_cancelled() {
+                    return;
+                }
+                let release = update.info().clone();
+                let sha256 = package.sha256();
+                let replaced = staged
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .replace((release.version.clone(), package));
+                // An older release's package goes once the newer one is ready.
+                drop(replaced);
+                let _ = finished.send(Event::Prepared { release, sha256 });
+                wake();
+            })
+        };
+        self.running = Some(Preparation {
+            version,
+            cancel,
+            shown,
+            thread,
+        });
+    }
+
+    /// Update now asked for `version`: wait for its background download,
+    /// passing on a cancellation, or stop one for another release.
+    fn wait(&mut self, version: &str, token: &CancelToken, cancelled: &CancelToken) {
+        let Some(running) = self.running.take() else {
+            return;
+        };
+        if running.version != version {
+            return running.stop();
+        }
+        running
+            .shown
+            .store(true, std::sync::atomic::Ordering::Release);
+        while !running.thread.is_finished() {
+            if token.is_cancelled() || cancelled.is_cancelled() {
+                running.cancel.cancel();
+            }
+            thread::sleep(std::time::Duration::from_millis(50));
+        }
+        let _ = running.thread.join();
+    }
+
+    fn stop(&mut self) {
+        if let Some(running) = self.running.take() {
+            running.stop();
+        }
+    }
+}
+
+/// Throttled byte progress (at most every 100 ms, plus the first, last and
+/// total changes) for one acquisition, silent once `live` turns false.
+fn progress_events(
+    finished: mpsc::Sender<Event>,
+    wake: Arc<dyn Fn() + Send + Sync>,
+    live: impl Fn() -> bool,
+) -> impl FnMut(u64, u64) {
+    let mut last_progress: Option<std::time::Instant> = None;
+    let mut last_total: Option<u64> = None;
+    move |received, total| {
+        if !live() {
+            return;
+        }
+        let done = total > 0 && received >= total;
+        let total_changed = last_total != Some(total);
+        if received == 0
+            || done
+            || total_changed
+            || last_progress.is_none_or(|t| t.elapsed() >= std::time::Duration::from_millis(100))
+        {
+            if received > 0 {
+                last_progress = Some(std::time::Instant::now());
+            }
+            last_total = Some(total);
+            let _ = finished.send(Event::Progress(received, total));
+            wake();
+        }
+    }
 }
 
 enum Source {
@@ -239,6 +439,9 @@ pub struct CheckWorker {
     /// worker still holds the verified package for a Restart already chosen.
     superseded_stage: bool,
     preview: bool,
+    /// Prepare offered updates in the background (an installable release).
+    prepare: bool,
+    staged: Staged,
     automatic_check: bool,
     jobs: mpsc::Sender<Job>,
     results: mpsc::Receiver<Event>,
@@ -289,180 +492,235 @@ impl CheckWorker {
         };
         let preview = matches!(client, Source::Preview(_));
         let staging_enabled = staging_directory.is_some();
+        // An installable release build prepares each update it finds in the
+        // background; development endpoints still download only when asked.
+        let prepare = preview && staging_enabled;
         let (jobs, requests) = mpsc::channel();
         let (finished, results) = mpsc::channel();
         let cancel = CancelToken::default();
         let cancelled = cancel.clone();
-        let thread = thread::spawn(move || {
-            let mut pending = None;
-            let mut staged = None;
-            while let Ok(job) = requests.recv() {
-                if cancelled.is_cancelled() {
-                    break;
-                }
-                let status = match job {
-                    Job::Shutdown => break,
-                    Job::TakePreview(reply) => {
-                        let value = match staged.take() {
-                            Some(Stage::Preview(package)) => Some(package),
-                            other => {
-                                staged = other;
-                                None
+        let staged: Staged = Arc::default();
+        let thread = {
+            let staged = staged.clone();
+            thread::spawn(move || {
+                let mut pending: Option<Arc<Pending>> = None;
+                let mut preparer = staging_directory
+                    .clone()
+                    .filter(|_| prepare)
+                    .map(|directory| Preparer {
+                        directory,
+                        staged: staged.clone(),
+                        finished: finished.clone(),
+                        wake: wake.clone(),
+                        running: None,
+                        attempts: None,
+                        declined: None,
+                    });
+                while let Ok(job) = requests.recv() {
+                    if cancelled.is_cancelled() {
+                        break;
+                    }
+                    // Prepare `pending` once this job's status has been sent.
+                    let mut prepare_next = false;
+                    let status = match job {
+                        Job::Shutdown => break,
+                        Job::Check(token) => {
+                            if !prepare {
+                                // Drop verified temporary storage before rechecking.
+                                take_staged(&staged);
                             }
-                        };
-                        let _ = reply.send(value);
-                        continue;
-                    }
-                    Job::Check(token) => {
-                        // Drop verified temporary storage before rechecking.
-                        staged.take();
-                        pending = None;
-                        match client.check(&token) {
-                            Ok(Some(update)) => {
-                                let release = update.info().clone();
-                                pending = Some(update);
-                                CheckStatus::Available { release }
-                            }
-                            Ok(None) => CheckStatus::UpToDate,
-                            Err(error) => CheckStatus::Error {
-                                message: error.to_string(),
-                            },
-                        }
-                    }
-                    Job::Refresh(token) => {
-                        // Only a newer release changes anything; failures and
-                        // the same release keep the offer the user is reading.
-                        let Ok(Some(update)) = client.check(&token) else {
-                            continue;
-                        };
-                        if pending
-                            .as_ref()
-                            .is_some_and(|known| known.info().version == update.info().version)
-                        {
-                            continue;
-                        }
-                        // Keep a package staged for the older release until a
-                        // download replaces it: a Restart chosen just before
-                        // this result reached the UI still installs it rather
-                        // than failing.
-                        let release = update.info().clone();
-                        pending = Some(update);
-                        if cancelled.is_cancelled()
-                            || finished.send(Event::Refreshed(release)).is_err()
-                        {
-                            break;
-                        }
-                        wake();
-                        continue;
-                    }
-                    Job::Download(token) => {
-                        if pending.is_none() || staging_directory.is_none() {
-                            continue;
-                        }
-                        // A package a refresh superseded is never installed now.
-                        staged.take();
-                        // An offer can sit open for hours while releases land.
-                        // Download what the feed offers now, not what it offered
-                        // then, or the restart lands on an already old version.
-                        match client.check(&token) {
-                            Ok(Some(latest)) => {
-                                if pending.as_ref().is_some_and(|known| {
-                                    known.info().version != latest.info().version
-                                }) {
-                                    let release = latest.info().clone();
-                                    pending = Some(latest);
-                                    if !cancelled.is_cancelled() && !token.is_cancelled() {
-                                        let _ = finished.send(Event::Retarget(release));
-                                        wake();
+                            pending = None;
+                            match client.check(&token) {
+                                Ok(Some(update)) => {
+                                    let release = update.info().clone();
+                                    pending = Some(Arc::new(update));
+                                    match staged_version(&staged) {
+                                        // Already prepared: Update now restarts at once.
+                                        Some((version, sha256)) if version == release.version => {
+                                            CheckStatus::Staged { release, sha256 }
+                                        }
+                                        _ => {
+                                            take_staged(&staged);
+                                            prepare_next = true;
+                                            CheckStatus::Available { release }
+                                        }
+                                    }
+                                }
+                                Ok(None) => {
+                                    take_staged(&staged);
+                                    if let Some(preparer) = &mut preparer {
+                                        preparer.stop();
+                                    }
+                                    CheckStatus::UpToDate
+                                }
+                                Err(error) => {
+                                    take_staged(&staged);
+                                    if let Some(preparer) = &mut preparer {
+                                        preparer.stop();
+                                    }
+                                    CheckStatus::Error {
+                                        message: error.to_string(),
                                     }
                                 }
                             }
-                            Ok(None) => {
-                                pending = None;
-                                if cancelled.is_cancelled()
-                                    || finished
-                                        .send(Event::Finished(CheckStatus::UpToDate))
-                                        .is_err()
-                                {
-                                    break;
+                        }
+                        Job::Refresh(token) => {
+                            // Only a newer release changes anything; failures and
+                            // the same release keep the offer the user is reading.
+                            let Ok(Some(update)) = client.check(&token) else {
+                                continue;
+                            };
+                            if let Some(known) = pending
+                                .as_ref()
+                                .filter(|known| known.info().version == update.info().version)
+                            {
+                                // A background download that failed tries again.
+                                if let Some(preparer) = &mut preparer {
+                                    preparer.ensure(known);
                                 }
-                                wake();
                                 continue;
                             }
-                            // A failed or cancelled recheck leaves the known
-                            // release to the download, which reports its own
-                            // failure or cancellation as before.
-                            Err(_) => {}
-                        }
-                        let (Some(update), Some(directory)) = (&pending, &staging_directory) else {
+                            // Keep a package staged for the older release until a
+                            // download replaces it: a Restart chosen just before
+                            // this result reached the UI still installs it rather
+                            // than failing.
+                            let release = update.info().clone();
+                            let update = Arc::new(update);
+                            pending = Some(update.clone());
+                            if cancelled.is_cancelled()
+                                || finished.send(Event::Refreshed(release)).is_err()
+                            {
+                                break;
+                            }
+                            wake();
+                            if let Some(preparer) = &mut preparer {
+                                preparer.ensure(&update);
+                            }
                             continue;
-                        };
-                        let release = update.info().clone();
-                        let mut last_progress: Option<std::time::Instant> = None;
-                        let mut last_total: Option<u64> = None;
-                        let result = update.stage(
-                            directory,
-                            &token,
-                            |received, total| {
-                                if !cancelled.is_cancelled() && !token.is_cancelled() {
-                                    let done = total > 0 && received >= total;
-                                    let total_changed = last_total != Some(total);
-                                    if received == 0
-                                        || done
-                                        || total_changed
-                                        || last_progress.is_none_or(|t| {
-                                            t.elapsed() >= std::time::Duration::from_millis(100)
-                                        })
-                                    {
-                                        if received > 0 {
-                                            last_progress = Some(std::time::Instant::now());
+                        }
+                        Job::Download(token) => {
+                            if pending.is_none() || staging_directory.is_none() {
+                                continue;
+                            }
+                            // An offer can sit open for hours while releases land.
+                            // Download what the feed offers now, not what it offered
+                            // then, or the restart lands on an already old version.
+                            match client.check(&token) {
+                                Ok(Some(latest)) => {
+                                    if pending.as_ref().is_some_and(|known| {
+                                        known.info().version != latest.info().version
+                                    }) {
+                                        let release = latest.info().clone();
+                                        pending = Some(Arc::new(latest));
+                                        if !cancelled.is_cancelled() && !token.is_cancelled() {
+                                            let _ = finished.send(Event::Retarget(release));
+                                            wake();
                                         }
-                                        last_total = Some(total);
-                                        let _ = finished.send(Event::Progress(received, total));
-                                        wake();
                                     }
                                 }
-                            },
-                            || {
-                                if !cancelled.is_cancelled() && !token.is_cancelled() {
-                                    let _ = finished.send(Event::Verifying);
+                                Ok(None) => {
+                                    pending = None;
+                                    if cancelled.is_cancelled()
+                                        || finished
+                                            .send(Event::Finished(CheckStatus::UpToDate))
+                                            .is_err()
+                                    {
+                                        break;
+                                    }
                                     wake();
+                                    continue;
                                 }
-                            },
-                        );
-                        if token.is_cancelled() {
-                            // Cleanup precedes the cancellation acknowledgement.
-                            drop(result);
-                            CheckStatus::Available { release }
-                        } else {
-                            match result {
-                                Ok(package) => {
-                                    let sha256 = package.sha256();
-                                    staged = Some(package);
-                                    CheckStatus::Staged { release, sha256 }
+                                // A failed or cancelled recheck leaves the known
+                                // release to the download, which reports its own
+                                // failure or cancellation as before.
+                                Err(_) => {}
+                            }
+                            let (Some(update), Some(directory)) =
+                                (pending.clone(), &staging_directory)
+                            else {
+                                continue;
+                            };
+                            let release = update.info().clone();
+                            // Update now during a background download joins it:
+                            // its progress is this download's progress.
+                            if let Some(preparer) = &mut preparer {
+                                preparer.wait(&release.version, &token, &cancelled);
+                            }
+                            let prepared = staged_version(&staged)
+                                .filter(|(version, _)| *version == release.version);
+                            if token.is_cancelled() {
+                                if let Some(preparer) = &mut preparer {
+                                    preparer.declined = Some(release.version.clone());
                                 }
-                                Err(error) => CheckStatus::DownloadError {
-                                    release,
-                                    message: match error {
-                                        Error::Io(_) => {
-                                            "Native update file operation failed.".into()
+                                CheckStatus::Available { release }
+                            } else if let Some((_, sha256)) = prepared {
+                                CheckStatus::Staged { release, sha256 }
+                            } else {
+                                // A package a refresh superseded is never installed now.
+                                take_staged(&staged);
+                                let live = {
+                                    let (cancelled, token) = (cancelled.clone(), token.clone());
+                                    move || !cancelled.is_cancelled() && !token.is_cancelled()
+                                };
+                                let result = update.stage(
+                                    directory,
+                                    &token,
+                                    progress_events(finished.clone(), wake.clone(), live.clone()),
+                                    || {
+                                        if live() {
+                                            let _ = finished.send(Event::Verifying);
+                                            wake();
                                         }
-                                        _ => error.to_string(),
                                     },
-                                },
+                                );
+                                if token.is_cancelled() {
+                                    // Cleanup precedes the cancellation acknowledgement.
+                                    drop(result);
+                                    if let Some(preparer) = &mut preparer {
+                                        preparer.declined = Some(release.version.clone());
+                                    }
+                                    CheckStatus::Available { release }
+                                } else {
+                                    match result {
+                                        Ok(package) => {
+                                            let sha256 = package.sha256();
+                                            *staged.lock().unwrap_or_else(|e| e.into_inner()) =
+                                                Some((release.version.clone(), package));
+                                            CheckStatus::Staged { release, sha256 }
+                                        }
+                                        Err(error) => CheckStatus::DownloadError {
+                                            release,
+                                            message: match error {
+                                                Error::Io(_) => {
+                                                    "Native update file operation failed.".into()
+                                                }
+                                                _ => error.to_string(),
+                                            },
+                                        },
+                                    }
+                                }
                             }
                         }
+                    };
+                    if cancelled.is_cancelled() {
+                        break;
                     }
-                };
-                if cancelled.is_cancelled() {
-                    break;
+                    if finished.send(Event::Finished(status)).is_err() {
+                        break;
+                    }
+                    wake();
+                    if prepare_next
+                        && let (Some(preparer), Some(update)) = (&mut preparer, &pending)
+                    {
+                        preparer.ensure(update);
+                    }
                 }
-                if finished.send(Event::Finished(status)).is_err() {
-                    break;
+                // Cancel and clean up a background download before exiting.
+                if let Some(preparer) = &mut preparer {
+                    preparer.stop();
                 }
-                wake();
-            }
-        });
+            })
+        };
         Ok(Self {
             current_version,
             status: CheckStatus::Idle,
@@ -471,6 +729,8 @@ impl CheckWorker {
             install_request_enabled: false,
             superseded_stage: false,
             preview,
+            prepare,
+            staged,
             automatic_check: false,
             jobs,
             results,
@@ -494,16 +754,11 @@ impl CheckWorker {
         {
             return Err(Error::Installation("a verified update is not available"));
         }
-        let (sender, receiver) = mpsc::channel();
-        self.jobs
-            .send(Job::TakePreview(sender))
-            .map_err(|_| Error::Installation("update worker stopped"))?;
-        let package = receiver
-            .recv()
-            .map_err(|_| Error::Installation("update worker stopped"))?
-            .ok_or(Error::Installation(
+        let Some((_, Stage::Preview(package))) = take_staged(&self.staged) else {
+            return Err(Error::Installation(
                 "verified update package is no longer available",
-            ))?;
+            ));
+        };
         self.superseded_stage = false;
         if let Err(error) = package.launch(restart) {
             if let CheckStatus::Staged { release, .. } = &self.status {
@@ -515,6 +770,31 @@ impl CheckWorker {
             return Err(error);
         }
         Ok(())
+    }
+
+    /// An ordinary Quit with a prepared update: hand it to the copied helper,
+    /// which installs it once Captures has exited, without reopening it, so
+    /// the next launch is the new version. Call once the quit is final (after
+    /// any veto), before shutting this worker down. Returns whether the
+    /// helper took the package; without one, Quit just quits.
+    pub fn install_on_quit(&mut self) -> bool {
+        self.poll();
+        if !self.prepare
+            || !self.install_request_enabled
+            || !matches!(self.status, CheckStatus::Staged { .. })
+        {
+            return false;
+        }
+        let Some((_, Stage::Preview(package))) = take_staged(&self.staged) else {
+            return false;
+        };
+        match package.launch_on_quit() {
+            Ok(()) => true,
+            Err(error) => {
+                eprintln!("Could not install the update on quit: {error}");
+                false
+            }
+        }
     }
 
     /// Development hosts enable this only under the explicit supervisor.
@@ -680,7 +960,32 @@ impl CheckWorker {
                         release: release.clone(),
                     };
                 }
+                // Only the offered release turns into a verified one; a
+                // download in progress reports its own result.
+                Event::Prepared { release, sha256 } => {
+                    if !matches!(&self.status, CheckStatus::Available { release: offered }
+                        if offered.version == release.version)
+                    {
+                        continue;
+                    }
+                    self.superseded_stage = false;
+                    self.status = CheckStatus::Staged { release, sha256 };
+                }
             }
+            changed = true;
+        }
+        // A check can finish just after the background download it found
+        // was prepared, so its Available may already be verified.
+        if self.prepare
+            && let CheckStatus::Available { release } = &self.status
+            && let Some((version, sha256)) = staged_version(&self.staged)
+            && version == release.version
+        {
+            self.superseded_stage = false;
+            self.status = CheckStatus::Staged {
+                release: release.clone(),
+                sha256,
+            };
             changed = true;
         }
         changed
@@ -1230,7 +1535,7 @@ impl CheckWorker {
                 _ => presentation.status,
             };
             presentation.detail = if self.staging_enabled {
-                "Signed updates. Restart and install closes open captures after preserving drafts. Ordinary Quit does not install."
+                "Signed updates download in the background. Restart and install closes open captures after preserving drafts; quitting installs a downloaded update for the next launch."
             } else {
                 "Debian packages use manual updates. Download the latest version from captur.es."
             };
@@ -1271,6 +1576,8 @@ impl CheckWorker {
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
+        // Quit removes a verified package nothing installed.
+        take_staged(&self.staged);
     }
 }
 
@@ -1329,6 +1636,99 @@ mod tests {
         artifact["size"] = serde_json::json!(body.len());
         artifact["sha256"] = serde_json::json!(format!("{:x}", Sha256::digest(body)));
         signed(&value)
+    }
+
+    #[test]
+    fn installable_releases_prepare_an_update_in_the_background_before_update_now() {
+        let pair = minisign::KeyPair::generate_unencrypted_keypair().unwrap();
+        let key = pair.pk.to_box().unwrap().to_string();
+        let payload = b"native package fixture";
+        let signature = minisign::sign(
+            None,
+            &pair.sk,
+            std::io::Cursor::new(payload),
+            Some("timestamp:1\tfile:Captures-2026.10.1101-x86_64-unknown-linux-gnu.AppImage"),
+            None,
+        )
+        .unwrap();
+        let signature = crate::editor_layers::base64(signature.into_string().as_bytes());
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let metadata = serde_json::to_vec(&serde_json::json!({
+            "version": "2026.10.1101",
+            "platforms": {"linux-x86_64": {"url": format!("{url}/package"), "signature": signature}}
+        }))
+        .unwrap();
+        // One check, then the package, with no download asked for. A second
+        // check finds it prepared and fetches nothing more.
+        let server = serve(
+            listener,
+            vec![
+                (200, metadata.clone()),
+                (200, payload.to_vec()),
+                (200, metadata),
+            ],
+        );
+        let client = super::super::preview::Client::new(
+            &[&format!("{url}/latest.json")],
+            &key,
+            Renderer::Wgpu,
+            Target::LinuxX64,
+            "2026.10.1001",
+            super::super::preview::InstallTarget::Manual,
+        )
+        .unwrap();
+        let scratch = tempfile::tempdir().unwrap();
+        let mut worker = CheckWorker::with_source(
+            Source::Preview(client),
+            Arc::new(|| {}),
+            Some(scratch.path().to_owned()),
+        )
+        .unwrap();
+        worker.install_request_enabled = true;
+        assert!(worker.check_automatically());
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while !matches!(worker.status(), CheckStatus::Staged { .. }) {
+            worker.poll();
+            assert!(
+                !matches!(
+                    worker.status(),
+                    CheckStatus::Downloading { .. } | CheckStatus::Verifying { .. }
+                ),
+                "a background download shows no progress"
+            );
+            assert!(
+                Instant::now() < deadline,
+                "never prepared: {:?}",
+                worker.status()
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+        // Update now goes straight to the restart: nothing to download.
+        assert!(!worker.download());
+        assert_eq!(
+            worker.preview_card().step,
+            Some(CardStep::Install),
+            "Update now installs the prepared package"
+        );
+        assert!(worker.check());
+        wait_idle(&mut worker);
+        assert!(
+            matches!(worker.status(), CheckStatus::Staged { release, .. } if release.version == "2026.10.1101"),
+            "{:?}",
+            worker.status()
+        );
+        assert_eq!(
+            server.join().unwrap(),
+            ["/latest.json", "/package", "/latest.json"]
+        );
+        assert_eq!(std::fs::read_dir(scratch.path()).unwrap().count(), 1);
+        worker.shutdown();
+        assert_eq!(
+            std::fs::read_dir(scratch.path()).unwrap().count(),
+            0,
+            "quit without installing removes the prepared package"
+        );
     }
 
     #[test]

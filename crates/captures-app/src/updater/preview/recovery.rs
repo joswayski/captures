@@ -230,7 +230,7 @@ pub fn watch(request_path: &Path) -> Result<(), Error> {
     let started = Instant::now();
     loop {
         match monitor.state()? {
-            State::Finished => return complete(directory),
+            State::Finished => return healthy(&request, directory),
             State::Failed => break,
             State::Starting if started.elapsed() < STARTUP_TIMEOUT => {}
             State::Starting => {
@@ -272,7 +272,7 @@ fn repair(request: &Request, monitor: &mut Monitor, directory: &Path) -> Result<
     let started = Instant::now();
     loop {
         if monitor.state()? == State::Finished {
-            return complete(directory);
+            return healthy(request, directory);
         }
         match lock.try_lock() {
             Ok(()) => break,
@@ -299,7 +299,7 @@ fn repair(request: &Request, monitor: &mut Monitor, directory: &Path) -> Result<
         std::thread::sleep(Duration::from_secs(1));
     }
     if monitor.state()? == State::Finished {
-        return complete(directory);
+        return healthy(request, directory);
     }
     if !request.installation.installable() {
         return Err(Error::Installation(
@@ -381,6 +381,15 @@ fn acquire_fix(
     Err(Error::Installation(
         "no installable fix found within the retry budget; reopen Captures to retry",
     ))
+}
+
+/// This version started healthy (or quit normally): a quit install that put
+/// it in place no longer needs the package it replaced.
+fn healthy(request: &Request, directory: &Path) -> Result<(), Error> {
+    if let Ok(profile) = crate::preview_channel::profile_path() {
+        finish_quit_installs(&profile.join("updates"), &request.version);
+    }
+    complete(directory)
 }
 
 fn complete(directory: &Path) -> Result<(), Error> {

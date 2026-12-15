@@ -205,6 +205,7 @@ impl ShutdownIntent {
             capture_windows: record.capture_windows,
             preferences_stacking: record.preferences_stacking,
             capture_stacking: record.capture_stacking,
+            ..Default::default()
         })
     }
 
@@ -339,6 +340,7 @@ mod tests {
                     },
                 )]
                 .into(),
+                ..Default::default()
             };
             assert!(destination.write(&status, restart.clone(), None).unwrap());
             let original = fs::read(&output).unwrap();

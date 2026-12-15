@@ -1103,6 +1103,16 @@ func requestApplicationTermination(terminate: @escaping () -> Void = { NSApp.ter
     RunLoop.main.perform(inModes: [.default], block: terminate)
 }
 
+/// Logout, restart and shutdown quit apps with a reason on the quit event;
+/// the user's own Quit (menu, Dock, Command-Q) has none.
+func systemIsEndingSession() -> Bool {
+    guard let reason = NSAppleEventManager.shared().currentAppleEvent?
+        .attributeDescriptor(forKeyword: AEKeyword(kAEQuitReason))?.typeCodeValue
+    else { return false }
+    return [kAELogOut, kAEReallyLogOut, kAEShowRestartDialog, kAERestart, kAEShowShutdownDialog, kAEShutDown]
+        .map { OSType($0) }.contains(reason)
+}
+
 func performTermination(flushPreferences: () -> Void, cancelCapture: () -> Void,
                         closeShortcuts: () -> Void, closePreviews: () -> Void,
                         drainActions: () -> Void,
@@ -1402,6 +1412,9 @@ final class Workbench: NSObject, NSApplicationDelegate, NSTableViewDataSource, N
         }
         let found = WindowStacking.record(Set(ours.values.map(\.windowNumber)))
         var result: [String: Any] = [:]
+        // And where each sits on screen, to reopen there at the same size.
+        let frames = ours.compactMapValues(UpdateReopen.frame)
+        if !frames.isEmpty { result[UpdateReopen.framesKey] = frames }
         if let preferences = ours.removeValue(forKey: UpdateReopen.preferences),
            let stacking = found[preferences.windowNumber] {
             result[WindowStacking.preferencesKey] = stacking.json
@@ -1415,6 +1428,8 @@ final class Workbench: NSObject, NSApplicationDelegate, NSTableViewDataSource, N
         guard !terminationPending else { return .terminateLater }
         terminationPending = true
         terminating = true
+        // Read while AppKit still handles the quit event.
+        let endingSession = systemIsEndingSession()
         // Preparation closes editor session state. Preserve open owner IDs first.
         let updateWindows = liveController?.snapshotUpdateWindows() ?? []
         // Where Preferences and each editor sit now among the user's windows,
@@ -1481,6 +1496,12 @@ final class Workbench: NSObject, NSApplicationDelegate, NSTableViewDataSource, N
                     return
                 }
                 let quit = { [self] in
+                    // The user's Quit installs a downloaded update after
+                    // Captures exits; logout, restart and shutdown only quit,
+                    // so the system never cuts a replacement short.
+                    if self.options.previewChannel && !self.installUpdateRequested && !endingSession {
+                        self.options.nativeUpdateChecks?.installOnQuit()
+                    }
                     // A vetoed Quit must leave startup monitoring usable. Once
                     // accepted, cancel before AppKit exits (run() need not return).
                     self.updateHealth?.cancel()

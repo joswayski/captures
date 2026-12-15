@@ -188,12 +188,30 @@ struct InstallRequest {
     preferences_stacking: Option<super::WindowStacking>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     capture_stacking: BTreeMap<String, super::WindowStacking>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    window_frames: BTreeMap<String, super::WindowFrame>,
     #[serde(default)]
     recovery: Option<recovery::InstallationCheck>,
     /// The installed version a verified `patch` in the request folder starts
     /// from; without it, `artifact` holds the full download.
     #[serde(default)]
     patch: Option<String>,
+    /// Installed as Captures quit: replace the package without reopening it.
+    /// The previous package stays (listed in [`QUIT_INSTALL`]) until the new
+    /// version's next launch starts healthy.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    on_quit: bool,
+}
+
+/// A quit install's record: the version it installed and the previous
+/// package files to remove once that version has started healthy.
+const QUIT_INSTALL: &str = "quit-install.json";
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct QuitInstall {
+    version: String,
+    previous: Vec<PathBuf>,
 }
 
 pub fn artifact_name(target: Target, version: &str) -> String {
@@ -228,7 +246,7 @@ impl Client {
         Ok(client)
     }
 
-    fn new(
+    pub(super) fn new(
         endpoints: &[&str],
         key: &str,
         renderer: Renderer,
@@ -566,8 +584,10 @@ impl Pending {
                 capture_windows: Vec::new(),
                 preferences_stacking: None,
                 capture_stacking: BTreeMap::new(),
+                window_frames: BTreeMap::new(),
                 recovery: None,
                 patch,
+                on_quit: false,
             },
         };
         Ok((download, file))
@@ -649,14 +669,26 @@ impl Download {
     /// The copied helper waits for the host-lifetime package lock to release, so
     /// even an early spawn can never replace a still-running native application.
     pub fn launch(mut self, restart: super::RestartIntent) -> Result<(), Error> {
-        if !self.request.installation.installable() {
-            return Err(Error::Installation("this package uses manual updates"));
-        }
         self.request.preferences_visible = restart.restore_preferences;
         self.request.preview_artifact_ids = restart.preview_artifact_ids;
         self.request.capture_windows = restart.capture_windows;
         self.request.preferences_stacking = restart.preferences_stacking;
         self.request.capture_stacking = restart.capture_stacking;
+        self.request.window_frames = restart.window_frames;
+        self.spawn_helper()
+    }
+
+    /// [`Download::launch`] for an ordinary Quit: the helper installs once
+    /// Captures has exited and does not reopen it.
+    pub fn launch_on_quit(mut self) -> Result<(), Error> {
+        self.request.on_quit = true;
+        self.spawn_helper()
+    }
+
+    fn spawn_helper(self) -> Result<(), Error> {
+        if !self.request.installation.installable() {
+            return Err(Error::Installation("this package uses manual updates"));
+        }
         let bytes = serde_json::to_vec(&self.request).map_err(|_| Error::Manifest)?;
         if bytes.len() > 256 * 1024 {
             return Err(Error::MetadataTooLarge);
@@ -990,6 +1022,8 @@ fn install_with_mldsa(
     if let Some(recovery) = &request.recovery {
         recovery.begin(&request.installation, &request.version)?;
     }
+    // A quit install's previous package, kept until the new version starts.
+    let mut previous = Vec::new();
     match &request.installation {
         InstallTarget::Windows { executable } => {
             if request.target != Target::WindowsX64
@@ -1008,10 +1042,18 @@ fn install_with_mldsa(
                 file.write_all(payload)?;
                 file.sync_all()?;
                 drop(file);
-                // NSIS owns the installed path and update/relaunch registry identity.
-                // Release the cooperative lock before /R launches the new process.
-                drop(lock);
-                launch_and_confirm(&installer, directory, &request, true)?;
+                if request.on_quit {
+                    // Held through the install, so a launch meanwhile waits
+                    // instead of racing the installer.
+                    install_quietly(&installer)?;
+                    drop(lock);
+                } else {
+                    // NSIS owns the installed path and update/relaunch registry
+                    // identity. Release the cooperative lock before /R launches
+                    // the new process.
+                    drop(lock);
+                    launch_and_confirm(&installer, directory, &request, true)?;
+                }
             } else {
                 // Patch: rebuild beside the installed files, swap them in and
                 // start the new executable, without the installer.
@@ -1023,9 +1065,12 @@ fn install_with_mldsa(
                 let replaced = replace_files(folder, &package)?;
                 set_display_version(&request.version);
                 drop(lock);
-                launch_and_confirm(executable, directory, &request, false)?;
-                for (_, previous) in replaced.into_iter() {
-                    if let Some(previous) = previous {
+                let replaced = replaced.into_iter().filter_map(|(_, previous)| previous);
+                if request.on_quit {
+                    previous.extend(replaced);
+                } else {
+                    launch_and_confirm(executable, directory, &request, false)?;
+                    for previous in replaced {
                         let _ = fs::remove_file(previous);
                     }
                 }
@@ -1066,8 +1111,12 @@ fn install_with_mldsa(
                 return Err(Error::Io(error.error));
             }
             drop(lock);
-            launch_and_confirm(path, directory, &request, false)?;
-            fs::remove_file(backup)?;
+            if request.on_quit {
+                previous.push(backup);
+            } else {
+                launch_and_confirm(path, directory, &request, false)?;
+                fs::remove_file(backup)?;
+            }
         }
         InstallTarget::Mac { app } => {
             if !matches!(request.target, Target::MacArm64 | Target::MacX64)
@@ -1123,14 +1172,18 @@ fn install_with_mldsa(
                 return Err(error.into());
             }
             drop(lock);
-            launch_and_confirm(
-                &app.join("Contents/MacOS")
-                    .join(crate::preview_channel::EXECUTABLE),
-                directory,
-                &request,
-                false,
-            )?;
-            fs::remove_dir_all(backup)?;
+            if request.on_quit {
+                previous.push(backup);
+            } else {
+                launch_and_confirm(
+                    &app.join("Contents/MacOS")
+                        .join(crate::preview_channel::EXECUTABLE),
+                    directory,
+                    &request,
+                    false,
+                )?;
+                fs::remove_dir_all(backup)?;
+            }
         }
         InstallTarget::Manual => {
             return Err(Error::Installation(
@@ -1138,7 +1191,19 @@ fn install_with_mldsa(
             ));
         }
     }
-    fs::write(directory.join("completed"), b"installed\n")?;
+    if request.on_quit {
+        // The new version's startup watcher removes `previous` and completes
+        // this folder once that version has started healthy.
+        write_new_json(
+            &directory.join(QUIT_INSTALL),
+            &QuitInstall {
+                version: request.version.clone(),
+                previous,
+            },
+        )?;
+    } else {
+        fs::write(directory.join("completed"), b"installed\n")?;
+    }
     // The copied helper/log may still be open (not removable on Windows).
     // Remove the large payloads now; the next ordinary startup prunes the rest.
     for name in ["artifact", "verified-setup.exe", "patch"] {
@@ -1359,6 +1424,7 @@ fn launch_and_confirm(
             capture_windows: request.capture_windows.clone(),
             preferences_stacking: request.preferences_stacking,
             capture_stacking: request.capture_stacking.clone(),
+            window_frames: request.window_frames.clone(),
         },
     )?;
     let windows = installer;
@@ -1439,6 +1505,91 @@ fn launch_and_confirm(
             }));
         }
         std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// A quit install of the verified NSIS installer: silent, and without `/R`
+/// it does not start Captures.
+#[cfg(windows)]
+fn install_quietly(installer: &Path) -> Result<(), Error> {
+    use std::os::windows::process::CommandExt;
+    let status = Command::new(installer)
+        .raw_arg("/S /UPDATE")
+        .stdin(Stdio::null())
+        .status()?;
+    if !status.success() {
+        return Err(Error::Installation("the Windows installer failed"));
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn install_quietly(_: &Path) -> Result<(), Error> {
+    Err(Error::Target)
+}
+
+fn write_new_json(path: &Path, value: &impl Serialize) -> Result<(), Error> {
+    let mut file = fs::File::options()
+        .write(true)
+        .create_new(true)
+        .open(path)?;
+    serde_json::to_writer(&mut file, value).map_err(|_| Error::Manifest)?;
+    file.sync_all()?;
+    Ok(())
+}
+
+/// The running `version` started healthy: remove the previous package each
+/// quit install of it kept, and complete its folder so startup prunes it.
+/// Records of other versions stay, as evidence of an install that did not
+/// take.
+pub(super) fn finish_quit_installs(updates: &Path, version: &str) {
+    let Ok(entries) = fs::read_dir(updates) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let record = entry.path().join(QUIT_INSTALL);
+        if !entry
+            .file_name()
+            .to_string_lossy()
+            .starts_with("captures-preview-")
+            || entry.path().join("completed").exists()
+            || !fs::symlink_metadata(&record).is_ok_and(|m| m.is_file() && m.len() <= 64 * 1024)
+        {
+            continue;
+        }
+        let Ok(install) = fs::read(&record)
+            .map_err(|_| ())
+            .and_then(|bytes| serde_json::from_slice::<QuitInstall>(&bytes).map_err(|_| ()))
+        else {
+            continue;
+        };
+        if Version::parse(&install.version).ok() != Version::parse(version).ok() {
+            continue;
+        }
+        for previous in install.previous {
+            // Only what the helper moved aside: `.captures-previous` files
+            // and `.Captures-previous-*` packages, never through a link.
+            let name = previous
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            if !previous.is_absolute()
+                || !(name.ends_with(".captures-previous")
+                    || name.starts_with(".Captures-previous-"))
+            {
+                continue;
+            }
+            match fs::symlink_metadata(&previous) {
+                Ok(metadata) if metadata.is_dir() => {
+                    let _ = fs::remove_dir_all(&previous);
+                }
+                Ok(_) => {
+                    let _ = fs::remove_file(&previous);
+                }
+                Err(_) => {}
+            }
+        }
+        let _ = fs::write(entry.path().join("completed"), b"installed on quit\n");
     }
 }
 
@@ -1652,6 +1803,94 @@ mod tests {
             }
             assert_eq!(server.join().unwrap(), ["/latest.json", "/package"]);
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_quit_install_replaces_without_reopening_and_keeps_the_old_package_until_it_starts() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().unwrap();
+        let installed = root.path().join("Captures.AppImage");
+        fs::write(&installed, b"previous version").unwrap();
+        fs::set_permissions(&installed, fs::Permissions::from_mode(0o755)).unwrap();
+        // Starting it would leave this file behind.
+        let launched = root.path().join("launched");
+        let payload = format!("#!/bin/sh\ntouch '{}'\n", launched.display()).into_bytes();
+        let pair = minisign::KeyPair::generate_unencrypted_keypair().unwrap();
+        let key = PublicKey::decode(&pair.pk.to_box().unwrap().to_string()).unwrap();
+        let signature = minisign::sign(
+            None,
+            &pair.sk,
+            Cursor::new(&payload),
+            Some("timestamp:1\tfile:Captures-2026.10.1101-x86_64-unknown-linux-gnu.AppImage"),
+            None,
+        )
+        .unwrap();
+        let updates = root.path().join("updates");
+        let directory = updates.join("captures-preview-quit");
+        fs::create_dir_all(&directory).unwrap();
+        fs::write(directory.join("artifact"), &payload).unwrap();
+        let request = InstallRequest {
+            version: "2026.10.1101".into(),
+            target: Target::LinuxX64,
+            signature: crate::editor_layers::base64(signature.into_string().as_bytes()),
+            mldsa65_signature: None,
+            installation: InstallTarget::AppImage {
+                path: installed.clone(),
+            },
+            executable: installed.clone(),
+            preferences_visible: false,
+            preview_artifact_ids: Vec::new(),
+            capture_windows: Vec::new(),
+            preferences_stacking: None,
+            capture_stacking: BTreeMap::new(),
+            window_frames: BTreeMap::new(),
+            recovery: None,
+            patch: None,
+            on_quit: true,
+        };
+        let request_path = directory.join("install.json");
+        fs::write(&request_path, serde_json::to_vec(&request).unwrap()).unwrap();
+        let lock = root.path().join("package.lock");
+        install_with(&request_path, "2026.10.1001", &key, || {
+            Ok(fs::File::options()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(&lock)?)
+        })
+        .unwrap();
+        assert_eq!(fs::read(&installed).unwrap(), payload);
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(!launched.exists(), "a quit install never reopens Captures");
+        let backups = || -> Vec<PathBuf> {
+            fs::read_dir(root.path())
+                .unwrap()
+                .flatten()
+                .map(|entry| entry.path())
+                .filter(|path| {
+                    path.file_name()
+                        .unwrap()
+                        .to_string_lossy()
+                        .starts_with(".Captures-previous-")
+                })
+                .collect()
+        };
+        assert_eq!(backups().len(), 1);
+        assert_eq!(fs::read(&backups()[0]).unwrap(), b"previous version");
+        assert!(!directory.join("completed").exists());
+        assert!(!directory.join("artifact").exists());
+
+        // Another version starting proves nothing about this install.
+        finish_quit_installs(&updates, "2026.10.1001");
+        assert_eq!(backups().len(), 1);
+        assert!(!directory.join("completed").exists());
+        // The installed version started healthy: the old package goes.
+        finish_quit_installs(&updates, "2026.10.1101");
+        assert!(backups().is_empty());
+        assert!(directory.join("completed").is_file());
+        assert_eq!(fs::read(&installed).unwrap(), payload);
     }
 
     #[test]

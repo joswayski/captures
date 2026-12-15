@@ -19,7 +19,7 @@ use captures_app::shortcuts::CaptureShortcuts;
 use captures_app::tray_notice;
 use captures_app::updater::checks::{CheckStatus, CheckWorker};
 use captures_app::updater::{
-    HealthAcknowledgement, RestartCaptureWindow, RestartIntent, WindowStacking,
+    HealthAcknowledgement, RestartCaptureWindow, RestartIntent, WindowFrame, WindowStacking,
 };
 use captures_history::HistoryEntry;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
@@ -702,6 +702,27 @@ thread_local! {
     /// While an update restart reopens a window that sat behind another
     /// window, the window it goes back behind.
     static REOPEN_BEHIND: Cell<Option<HWND>> = const { Cell::new(None) };
+    /// While an update restart reopens a window, where it sat on screen.
+    static REOPEN_FRAME: Cell<Option<WindowFrame>> = const { Cell::new(None) };
+}
+
+/// Where `hwnd` sits on screen, unless it is minimized or maximized (which
+/// reopen at their usual place).
+fn window_frame(hwnd: HWND) -> Option<WindowFrame> {
+    use windows::Win32::UI::WindowsAndMessaging::{GetWindowRect, IsIconic, IsZoomed};
+    unsafe {
+        if IsIconic(hwnd).as_bool() || IsZoomed(hwnd).as_bool() {
+            return None;
+        }
+        let mut rect = windows::Win32::Foundation::RECT::default();
+        GetWindowRect(hwnd, &mut rect).ok()?;
+        Some(WindowFrame {
+            x: rect.left,
+            y: rect.top,
+            width: rect.right - rect.left,
+            height: rect.bottom - rect.top,
+        })
+    }
 }
 
 /// Show a new Preferences or editor window in front, or, while an update
@@ -712,6 +733,36 @@ pub fn show_opened(hwnd: HWND) {
         HWND_BOTTOM, IsWindow, SW_SHOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW,
         SetWindowPos, ShowWindow,
     };
+    // Back where it sat, at the same size, while a display still shows it.
+    if let Some(frame) = REOPEN_FRAME.get() {
+        use windows::Win32::{
+            Foundation::RECT,
+            Graphics::Gdi::{MONITOR_DEFAULTTONULL, MonitorFromRect},
+            UI::WindowsAndMessaging::{SWP_NOZORDER, SetWindowPos},
+        };
+        let rect = RECT {
+            left: frame.x,
+            top: frame.y,
+            right: frame.x + frame.width,
+            bottom: frame.y + frame.height,
+        };
+        unsafe {
+            if frame.width > 0
+                && frame.height > 0
+                && !MonitorFromRect(&rect, MONITOR_DEFAULTTONULL).is_invalid()
+            {
+                let _ = SetWindowPos(
+                    hwnd,
+                    None,
+                    frame.x,
+                    frame.y,
+                    frame.width,
+                    frame.height,
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+            }
+        }
+    }
     let Some(above) = REOPEN_BEHIND.get() else {
         unsafe {
             let _ = ShowWindow(hwnd, SW_SHOW);
@@ -827,6 +878,14 @@ fn restore(options: &Options, restart: &RestartIntent) {
                 .unwrap_or(HWND(below as usize as *mut _))
         });
         REOPEN_BEHIND.set(behind);
+        let key = match window {
+            Some(
+                RestartCaptureWindow::ScreenshotEditor { artifact_id, .. }
+                | RestartCaptureWindow::RecordingEditor { artifact_id },
+            ) => artifact_id.as_str(),
+            None => "preferences",
+        };
+        REOPEN_FRAME.set(restart.window_frames.get(key).copied());
         let opened = match window {
             Some(RestartCaptureWindow::ScreenshotEditor { artifact_id, .. }) => {
                 crate::editor::open(options, artifact_id).map(|()| {
@@ -848,6 +907,7 @@ fn restore(options: &Options, restart: &RestartIntent) {
             }
         };
         REOPEN_BEHIND.set(None);
+        REOPEN_FRAME.set(None);
         match opened {
             Ok(Some((_, hwnd))) => {
                 if let Some(stacking) = stacking {
@@ -1071,6 +1131,13 @@ fn install_update() {
         .collect();
     let mut found = stacking(&ours);
     restart.preferences_stacking = preferences.and_then(|hwnd| found.remove(&(hwnd.0 as isize)));
+    // And where each sits on screen, to reopen there at the same size.
+    restart.window_frames = preferences
+        .map(|hwnd| ("preferences".to_owned(), hwnd))
+        .into_iter()
+        .chain(editors.iter().cloned())
+        .filter_map(|(key, hwnd)| Some((key, window_frame(hwnd)?)))
+        .collect();
     restart.capture_stacking = editors
         .into_iter()
         .filter_map(|(id, hwnd)| Some((id, found.remove(&(hwnd.0 as isize))?)))
@@ -1174,7 +1241,16 @@ fn run(options: &Options, action: Action) {
                 show_error(&format!("Could not open the save location: {error}"));
             }
         }
-        Action::Quit => unsafe { PostQuitMessage(0) },
+        Action::Quit => {
+            // A downloaded update installs once Captures has exited, so the
+            // next launch is already the new version.
+            RESIDENT.with(|r| {
+                if let Some(worker) = r.borrow_mut().as_mut().and_then(|r| r.updates.as_mut()) {
+                    worker.install_on_quit();
+                }
+            });
+            unsafe { PostQuitMessage(0) }
+        }
         Action::NewCapture => new_capture(options, capture_error::Action::NewCapture, true),
         Action::CaptureRegion => new_capture(options, Screenshot(Target::Region), true),
         Action::CaptureWindow => new_capture(options, Screenshot(Target::Window), true),

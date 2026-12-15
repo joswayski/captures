@@ -36,6 +36,22 @@ pub struct RestartIntent {
     pub preferences_stacking: Option<WindowStacking>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub capture_stacking: BTreeMap<String, WindowStacking>,
+    /// Where Preferences (`preferences`) and each editor (by artifact ID)
+    /// sat on screen, so they reopen there at the same size.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub window_frames: BTreeMap<String, WindowFrame>,
+}
+
+/// A reopened window's frame when the update began, in its host's screen
+/// coordinates: AppKit points from the bottom left of the main screen,
+/// Windows pixels from the top left. GTK, which cannot place windows on
+/// Wayland, keeps only the size. Hosts ignore a frame no display shows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct WindowFrame {
+    pub x: i32,
+    pub y: i32,
+    pub width: i32,
+    pub height: i32,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
