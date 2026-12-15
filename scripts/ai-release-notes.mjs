@@ -320,7 +320,6 @@ async function askClaude(source, env, fetch, deadlineMs) {
 }
 
 const DEFAULT_OPENROUTER_MODELS = [
-  "particle-ai/particle-1:free",
   "nvidia/nemotron-3.5-super-vl:free",
   "baidu/ernie-5.5-flash-preview:free",
   "openrouter/free",
