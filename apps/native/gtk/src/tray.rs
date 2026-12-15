@@ -431,7 +431,10 @@ pub fn run(host: &Rc<Host>, action: Action) {
                 host.show_error(&format!("Could not open the save location: {error}"));
             }
         }
-        Action::Quit => host.app.quit(),
+        Action::Quit => {
+            crate::updates::install_on_quit();
+            host.app.quit()
+        }
         Action::RecordRegion => host.capture_action(Route::Record(Target::Region)),
         Action::RecordWindow => host.capture_action(Route::Record(Target::Window)),
         Action::RecordDisplay => host.capture_action(Route::Record(Target::Display)),

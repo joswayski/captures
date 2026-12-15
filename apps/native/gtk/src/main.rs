@@ -491,6 +491,7 @@ impl Host {
             glib::Propagation::Proceed
         });
         *self.preferences.borrow_mut() = Some(window.clone());
+        updates::size_reopened(&window);
         window.present();
         window
     }
@@ -910,6 +911,7 @@ impl Host {
             .borrow_mut()
             .push((artifact_id.to_owned(), editor.clone()));
         self.sync_preview_editing();
+        updates::size_reopened(&editor.window);
         editor.present();
         editor
     }
@@ -992,6 +994,7 @@ impl Host {
             .borrow_mut()
             .push((artifact_id.to_owned(), editor.clone()));
         self.sync_preview_editing();
+        updates::size_reopened(&editor.window);
         editor.present();
         editor
     }

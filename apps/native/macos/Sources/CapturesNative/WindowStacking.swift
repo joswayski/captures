@@ -73,7 +73,10 @@ final class UpdateReopen {
 
     /// The key for Preferences; editors use their artifact ID.
     static let preferences = "preferences"
+    /// The restart intent's key for each window's frame (`window_frames`).
+    static let framesKey = "window_frames"
     private let stacking: [String: WindowStacking]
+    private let frames: [String: NSRect]
     private var reopened: [String: WeakWindow] = [:]
     var anchorOnScreen: (Int) -> Bool = WindowStacking.isOnScreen
     var activate: () -> Void = { NSApp.activate(ignoringOtherApps: true) }
@@ -85,6 +88,24 @@ final class UpdateReopen {
             stacking[id] = WindowStacking(value)
         }
         self.stacking = stacking
+        var frames: [String: NSRect] = [:]
+        for (key, value) in restart[Self.framesKey] as? [String: Any] ?? [:] {
+            guard let frame = value as? [String: Any],
+                  let x = (frame["x"] as? NSNumber)?.intValue, let y = (frame["y"] as? NSNumber)?.intValue,
+                  let width = (frame["width"] as? NSNumber)?.intValue,
+                  let height = (frame["height"] as? NSNumber)?.intValue,
+                  width > 0, height > 0 else { continue }
+            frames[key] = NSRect(x: x, y: y, width: width, height: height)
+        }
+        self.frames = frames
+    }
+
+    /// `window`'s frame for the restart intent, unless it is minimized,
+    /// zoomed or full screen (which reopen at their usual place).
+    static func frame(_ window: NSWindow) -> [String: Int]? {
+        guard !window.isMiniaturized, !window.isZoomed, !window.styleMask.contains(.fullScreen) else { return nil }
+        let frame = window.frame.integral
+        return ["x": Int(frame.minX), "y": Int(frame.minY), "width": Int(frame.width), "height": Int(frame.height)]
     }
 
     /// Whether `key`'s window reopens in front.
@@ -96,6 +117,10 @@ final class UpdateReopen {
     /// Show `window`, reopened for `key`.
     func show(_ window: NSWindow, for key: String) {
         reopened[key] = WeakWindow(window)
+        // Where it sat, at the same size, while a display still shows it.
+        if let frame = frames[key], NSScreen.screens.contains(where: { $0.visibleFrame.intersects(frame) }) {
+            window.setFrame(frame, display: false)
+        }
         if opensInFront(key) {
             window.makeKeyAndOrderFront(nil)
             // Activation can raise every Captures window once it lands:

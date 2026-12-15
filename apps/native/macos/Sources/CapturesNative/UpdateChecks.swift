@@ -170,6 +170,14 @@ final class UpdateCheckModel {
         return status
     }
 
+    /// The user quit with a downloaded update: the helper installs it once
+    /// Captures exits, without reopening it, so the next launch is the new
+    /// version. Without one, Quit just quits.
+    func installOnQuit() {
+        guard !closed else { return }
+        _ = try? transport.request(["operation": "install_on_quit"])
+    }
+
     func launchPreviewInstall(restart: [String: Any]) throws {
         let reply = try transport.request(["operation": "install_preview", "restart": restart])
         guard reply["accepted"] as? Bool == true else {

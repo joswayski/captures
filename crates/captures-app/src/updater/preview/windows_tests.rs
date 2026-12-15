@@ -110,8 +110,19 @@ SectionEnd
         ],
         preferences_stacking: None,
         capture_stacking: BTreeMap::new(),
+        window_frames: [(
+            "preferences".to_owned(),
+            super::super::WindowFrame {
+                x: -1280,
+                y: 40,
+                width: 760,
+                height: 540,
+            },
+        )]
+        .into(),
         recovery: None,
         patch: None,
+        on_quit: false,
     };
     let request_path = directory.join("install.json");
     fs::write(&request_path, serde_json::to_vec(&request).unwrap()).unwrap();
@@ -134,6 +145,7 @@ SectionEnd
     assert!(observed.restore_preferences);
     assert_eq!(observed.preview_artifact_ids, ["second", "first"]);
     assert_eq!(observed.capture_windows, request.capture_windows);
+    assert_eq!(observed.window_frames, request.window_frames);
     assert!(matches!(
         receive.recv_timeout(Duration::from_millis(500)),
         Err(mpsc::RecvTimeoutError::Timeout)
@@ -152,6 +164,38 @@ SectionEnd
     );
     assert!(!directory.join("artifact").exists());
     assert!(!directory.join("ready.restart.json").exists());
+
+    // On quit the same signed installer runs silently without /R, so it
+    // never starts Captures; the new version's first start completes it.
+    let quit = root.path().join("quit session");
+    fs::create_dir(&quit).unwrap();
+    fs::copy(directory.join("probe.exe"), quit.join("probe.exe")).unwrap();
+    fs::write(quit.join("artifact"), &payload).unwrap();
+    let quit_request = InstallRequest {
+        on_quit: true,
+        ..serde_json::from_slice(&serde_json::to_vec(&request).unwrap()).unwrap()
+    };
+    fs::write(
+        quit.join("install.json"),
+        serde_json::to_vec(&quit_request).unwrap(),
+    )
+    .unwrap();
+    let key = PublicKey::decode(&pair.pk.to_box().unwrap().to_string()).unwrap();
+    install_with(&quit.join("install.json"), "2026.10.1001", &key, || {
+        Ok(tempfile::tempfile().unwrap())
+    })
+    .unwrap();
+    std::thread::sleep(Duration::from_secs(2));
+    assert!(
+        !quit.join("observed").exists(),
+        "a quit install never reopens Captures"
+    );
+    assert!(!quit.join("ready").exists());
+    assert!(!quit.join("completed").exists());
+    assert!(quit.join(QUIT_INSTALL).is_file());
+    finish_quit_installs(root.path(), "2026.10.1101");
+    // Only `captures-preview-*` folders are update sessions.
+    assert!(!quit.join("completed").exists());
 
     // Reject a command that NSIS would truncate before launching it. Four
     // legal components add 480 UTF-16 units to each of the two command paths;

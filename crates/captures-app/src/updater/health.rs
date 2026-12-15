@@ -165,6 +165,17 @@ mod tests {
                 },
             )]
             .into(),
+            // Negative coordinates: a display left of or above the main one.
+            window_frames: [(
+                "preferences".to_owned(),
+                super::super::WindowFrame {
+                    x: -1280,
+                    y: 40,
+                    width: 760,
+                    height: 540,
+                },
+            )]
+            .into(),
         };
         write_restart_intent(&ready, &intent).unwrap();
         assert_eq!(take_restart_intent(&ready).unwrap(), Some(intent));

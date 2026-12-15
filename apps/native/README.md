@@ -87,7 +87,10 @@ fallback. `--native-update-base-archive /absolute/retained-full-archive` remains
 diagnostic override that patches from that archive instead of the running package;
 construction does not read it.
 
-Normal Quit cancels update work and waits for cleanup without joining pending HTTP
+In installed release builds, the user's Quit first hands a prepared (background
+downloaded and verified) update to the copied helper, which installs it after
+Captures exits without relaunching; logout and signals do not. Normal Quit then
+cancels update work and waits for cleanup without joining pending HTTP
 on the UI thread. AppKit waits off-main. wgpu retires its native windows and keeps
 the event loop running until the worker finishes. Both retain profile election and
 the current crash marker until owned temporary storage is cleaned up, then finish shutdown.
