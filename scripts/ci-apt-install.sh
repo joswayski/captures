@@ -8,6 +8,10 @@
 # actions/cache step to restore on the next run. Same approach as ci.yml.
 set -euo pipefail
 
+# Every package comes from Ubuntu. The runner image's Microsoft source can
+# answer 403, which fails `apt-get update` on every attempt, so drop it.
+grep -rlZ packages.microsoft.com /etc/apt/sources.list.d 2>/dev/null | xargs -0 -r sudo rm -f || true
+
 archives="$HOME/apt-archives"
 if compgen -G "$archives/*.deb" > /dev/null; then
   sudo cp "$archives"/*.deb /var/cache/apt/archives/
