@@ -39,26 +39,15 @@ jobs:
           tags: captures-api:test
           cache-from: ${{ runner.environment == 'github-hosted' && 'type=gha,scope=captures-api' || '' }}
           cache-to: ${{ runner.environment == 'github-hosted' && 'type=gha,scope=captures-api,mode=max' || '' }}
-      - name: Verify image, startup migrations, and protected API
+      - name: Verify image and API endpoints
         shell: bash
         run: |
           set -euo pipefail
           test "$(docker image inspect captures-api:test --format '{{.Architecture}}')" = arm64
           test "$(docker image inspect captures-api:test --format '{{.Os}}')" = linux
           test "$(docker run --rm --entrypoint id captures-api:test -u)" != 0
-          trap 'docker rm -f captures-api-test captures-db-test >/dev/null 2>&1 || true' EXIT
-          docker run -d --name captures-db-test --network host \
-            -e POSTGRES_USER=captures_test -e POSTGRES_DB=captures_test \
-            -e POSTGRES_HOST_AUTH_METHOD=trust postgres:17
-          for _ in {1..30}; do
-            if docker exec captures-db-test pg_isready -h 127.0.0.1 -U captures_test; then break; fi
-            sleep 1
-          done
-          docker exec captures-db-test pg_isready -h 127.0.0.1 -U captures_test
-          docker run -d --name captures-api-test --network host \
-            -e DATABASE_URL='postgres://captures_test@127.0.0.1:5432/captures_test?application_name=runtime' \
-            -e MIGRATION_DATABASE_URL='postgres://captures_test@127.0.0.1:5432/captures_test?application_name=migration' \
-            captures-api:test
+          trap 'docker rm -f captures-api-test >/dev/null 2>&1 || true' EXIT
+          docker run -d --name captures-api-test --network host captures-api:test
           for attempt in first restart; do
             if [[ "$attempt" == restart ]]; then docker restart captures-api-test; fi
             ready=false
@@ -68,13 +57,9 @@ jobs:
             done
             if [[ "$ready" != true ]]; then docker logs captures-api-test; exit 1; fi
             test "$(curl -fsS http://127.0.0.1:3001/health)" = '{"status":"ok"}'
-            test "$(curl -sS -o /dev/null -w '%{http_code}' http://127.0.0.1:3001/api/account/me)" = 503
-            test "$(docker exec captures-db-test psql -U captures_test -Atc \
-              'SELECT count(*) FROM _sqlx_migrations WHERE success')" -gt 0
-            test "$(docker exec captures-db-test psql -U captures_test -Atc \
-              'SELECT count(*) FROM users')" = 0
-            test "$(docker exec captures-db-test psql -U captures_test -Atc \
-              "SELECT count(*) FROM pg_stat_activity WHERE application_name='migration'")" = 0
+            test "$(curl -fsS http://127.0.0.1:3001/api/health)" = '{"status":"ok"}'
+            test "$(curl -sS -o /dev/null -w '%{http_code}' -X POST -H 'content-type: application/json' -d '{"message":"   "}' http://127.0.0.1:3001/api/feedback)" = 400
+            test "$(curl -sS -o /dev/null -w '%{http_code}' -X POST -H 'content-type: application/json' -d '{"message":"Smoke test"}' http://127.0.0.1:3001/api/feedback)" = 503
           done
       - name: Export verified API image
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'

@@ -149,20 +149,9 @@ across macOS, Windows, and Linux. Do not use Cache Everything on `/`.
 After a deploy, hashed filenames change, so visitors pick up new JS/CSS without
 a purge. Purge `/` only if a stale homepage HTML response is stuck at the edge.
 
-## Optional accounts
+## API boundary
 
-`/account` is an unavailable notice, not a requirement for downloading or using
-Captures. Sign-in, account creation, uploads, and sharing are not implemented.
-The web app has no authentication provider, session middleware, login callback,
-or account-related environment variables. `/api/account/me`, `/api/feedback`,
-and `/api/updates/preview` are served by the separate Rust API service in
-[`../api`](../api/README.md) (`api.captur.es/api/*`); `captur.es` serves
-`captures-web` (`@captures/web`).
-
-The Node process receives neither `DATABASE_URL` nor `MIGRATION_DATABASE_URL`,
-and the website does not call the Rust API.
-
-Account HTML and API responses remain `no-store`. The feedback and updater
-routes are unchanged. `npm run check` runs the web and release script tests
-against the current codebase alongside the production build and typecheck. No
-authentication service or email delivery is used.
+`/api/health`, `/api/feedback`, and `/api/updates/preview` are served by the
+separate Rust API service in [`../api`](../api/README.md) (`api.captur.es/api/*`);
+`captur.es` serves `captures-web` (`@captures/web`). `npm run check` runs the
+web and release script tests alongside the production build and typecheck.

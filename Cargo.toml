@@ -2,7 +2,6 @@
 members = [
     "apps/api",
     "crates/captures-app",
-    "crates/captures-account",
     "crates/captures-capture",
     "crates/captures-feedback",
     "crates/captures-history",

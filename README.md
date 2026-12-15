@@ -72,10 +72,6 @@ Captures runs on macOS, Windows, and Linux:
 - **Mini previews & 30-day history:** Copy, save, or drag recent captures straight into other apps, drag a preview up or down (or out and back onto the stack) to reorder it, collapse previews into a movable corner stack, and browse, copy, or drag directly from 30-day history filtered by screenshots, video, or GIF. Copying a video or GIF from History copies the file, as Finder or Explorer would. A screenshot's preview follows its open editor as you draw, and dragging it or its History card out carries your unsaved edits. In Preferences, choose what a preview's spot shows while you drag it out: Dock gap (the default), Frosted imprint, or Quiet well.
 - **Customizable & private:** Light, dark, or system appearance, accent colors, customizable shortcuts, searchable Preferences (`Cmd`/`Ctrl`+`F`), optional launch on login, and optional in-app feedback (never includes your captures). After an unexpected quit, Captures may send a redacted crash diagnostic (app version, OS, and crash summary; never captures or home-directory paths).
 
-## Optional cloud accounts (in development)
-
-Screenshots, GIFs, and recordings work completely offline and never require an account. Accounts, hosted uploads, and link sharing are not available yet.
-
 ## Wishlist
 
 - Scrolling capture for content larger than the screen

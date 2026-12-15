@@ -1102,7 +1102,6 @@ final class Workbench: NSObject, NSApplicationDelegate, NSTableViewDataSource, N
     private var table: NSTableView?
     private var preferencesController: PreferencesController?
     private var feedbackController: FeedbackController?
-    private var sharingController: SharingController?
     private var liveController: LiveCaptureController?
     private var pendingOpenImages: [String] = []
     private var miniPreviews: MiniPreviewController?
@@ -1473,16 +1472,11 @@ final class Workbench: NSObject, NSApplicationDelegate, NSTableViewDataSource, N
                     self.updateHealth?.cancel()
                     StartupRecovery.finish()
                     self.nativeInstance?.stopAccepting()
-                    var remaining = 2
                     let drained = { [weak self] in
-                        remaining -= 1
-                        guard remaining == 0 else { return }
                         guard let self else { return }
                         self.finishTermination(); self.terminationPending = false
                         sender.reply(toApplicationShouldTerminate: true)
                     }
-                    if let sharing = self.sharingController { sharing.model.shutdown(completion: drained) }
-                    else { drained() }
                     if let checks = self.options.nativeUpdateChecks { checks.shutdown(completion: drained) }
                     else { drained() }
                 }
@@ -1577,7 +1571,6 @@ final class Workbench: NSObject, NSApplicationDelegate, NSTableViewDataSource, N
         if scene == "onboarding" { render(); return }
         preferencesController?.restyle()
         feedbackController?.restyle(tokens)
-        sharingController?.restyle(tokens)
         updateNotice?.restyle(tokens)
         miniPreviews?.restyle(tokens)
         liveController?.restyleEditors(tokens)
@@ -1855,19 +1848,6 @@ final class Workbench: NSObject, NSApplicationDelegate, NSTableViewDataSource, N
     private func relaunch(failed: @escaping (String) -> Void) {
         // Permission restarts are ordinary exits, never an installation request.
         installUpdateRequested = false
-        if let sharing = sharingController {
-            // Never release profile ownership while accepted sharing can write.
-            terminating = true
-            sharing.model.shutdown { [weak self] in
-                guard let self else { return }
-                self.sharingController = nil
-                // A Quit arriving during this drain must not spawn a new host.
-                guard !self.terminationPending else { return }
-                self.terminating = false
-                self.relaunch(failed: failed)
-            }
-            return
-        }
         preferencesController?.flush()
         LiveCaptureController.flush()
         do { try crashDiagnostics?.markClean() }
@@ -1938,17 +1918,6 @@ final class Workbench: NSObject, NSApplicationDelegate, NSTableViewDataSource, N
             renderSetup()
             Metrics.emit("scene-construction", milliseconds: (CACurrentMediaTime() - started) * 1000,
                 detail: scene)
-            return
-        }
-        if scene == "sharing" {
-            if sharingController == nil {
-                window.styleMask.insert(.resizable)
-                window.setContentSize(NSSize(width: 480, height: 720))
-                sharingController = SharingController(tokens: tokens, fixtureWindow: window)
-            }
-            sharingController?.restyle(tokens)
-            content = sharingController?.root
-            Metrics.emit("scene-construction", milliseconds: (CACurrentMediaTime() - started) * 1000, detail: scene)
             return
         }
         content = Surface(frame: NSRect(origin: .zero,
@@ -2087,7 +2056,6 @@ final class Workbench: NSObject, NSApplicationDelegate, NSTableViewDataSource, N
                     self.resolvedTokens = self.makeTokens()
                     self.liveStyleRevision += 1
                     self.feedbackController?.restyle(self.tokens)
-                    self.sharingController?.restyle(self.tokens)
                     self.updateNotice?.restyle(self.tokens)
                     self.miniPreviews?.restyle(self.tokens)
                     self.liveController?.restyleEditors(self.tokens)
@@ -2190,9 +2158,7 @@ final class Workbench: NSObject, NSApplicationDelegate, NSTableViewDataSource, N
     /// The live document windows (and their sheets) whose key state matters
     /// to capture shortcuts.
     private func isDocumentWindow(_ candidate: NSWindow) -> Bool {
-        if let sharingWindow = sharingController?.window,
-           candidate === sharingWindow || candidate.sheetParent === sharingWindow { return true }
-        return candidate === window || candidate.sheetParent === window || appWindows.kind(of: candidate) != nil
+        candidate === window || candidate.sheetParent === window || appWindows.kind(of: candidate) != nil
     }
 
     static func sceneTitle(_ name: String) -> String {

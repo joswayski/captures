@@ -92,7 +92,7 @@ Push and deploy:
   them: `CI` and the image builds would silently not run, leaving no image to
   deploy for that SHA.
 - Every push to `main` runs:
-  - `CI`: about 10 minutes, covering frontend, account API, Rust on
+  - `CI`: about 10 minutes, covering frontend, API, Rust on
     macOS/Windows/Linux, Native GTK4 checks, and Native Windows checks.
     The newest waiting push replaces older waiting ones.
   - `AWS image` (web) and `AWS API image`: about 2 minutes each, no path

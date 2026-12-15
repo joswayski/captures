@@ -19,7 +19,6 @@ mod recording_recovery;
 mod recording_timeline;
 mod region;
 mod selection;
-mod sharing;
 mod shortcuts;
 mod startup_recovery;
 mod tray_notice;
