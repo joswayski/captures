@@ -884,9 +884,14 @@ mod tests {
     fn fixture() -> (Recording, PathBuf) {
         use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
         unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).ok().unwrap() };
+        // Tests run in parallel and can read the same clock tick, so a
+        // counter keeps each profile its own (one test's cleanup otherwise
+        // removes another's).
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let profile = std::env::temp_dir().join(format!(
-            "captures-playback-size-{}-{}",
+            "captures-playback-size-{}-{}-{}",
             std::process::id(),
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap()
