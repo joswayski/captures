@@ -386,4 +386,58 @@ mod tests {
         transform.rgb_into(&frame, &mut reused);
         assert_eq!(reused, rgb);
     }
+
+    #[test]
+    fn rgba_mut_borrows_unscaled_and_resizes_scaled_frames() {
+        let rect = FrameRect {
+            x: 16,
+            y: 10,
+            width: 80,
+            height: 60,
+        };
+        let frame1 = RgbaImage::from_fn(120, 90, |x, y| {
+            Rgba([(x * 2) as u8, (y * 3) as u8, 120, 255])
+        });
+        let frame2 = RgbaImage::from_fn(120, 90, |x, y| {
+            Rgba([(x * 2 + 1) as u8, (y * 3 + 1) as u8, 200, 255])
+        });
+        let mut unscaled =
+            FrameTransform::new(rect, MaxResolution::Original, 120, 90).expect("unscaled");
+        let mut last = None;
+        let mut recycled = 0usize;
+        {
+            let (raw, stride) = unscaled
+                .rgba_mut(&mut last, Some(frame1.clone()), |_| recycled += 1)
+                .expect("first unscaled view");
+            assert_eq!(stride, 120 * 4);
+            assert_eq!(&raw[..4], &frame1.get_pixel(rect.x, rect.y).0);
+        }
+        assert_eq!(recycled, 0);
+        {
+            let (raw, stride) = unscaled
+                .rgba_mut(&mut last, Some(frame2.clone()), |_| recycled += 1)
+                .expect("second unscaled view");
+            assert_eq!(stride, 120 * 4);
+            assert_eq!(&raw[..4], &frame2.get_pixel(rect.x, rect.y).0);
+        }
+        assert_eq!(recycled, 1);
+
+        let mut scaled =
+            FrameTransform::new(rect, MaxResolution::Original, 120, 90).expect("scaled");
+        scaled.output_width = 40;
+        scaled.output_height = 30;
+        let mut scaled_last = None;
+        let mut scaled_recycled = 0usize;
+        let expected = scaled.rgb(&frame1);
+        let (raw, stride) = scaled
+            .rgba_mut(&mut scaled_last, Some(frame1), |_| scaled_recycled += 1)
+            .expect("scaled view");
+        assert_eq!(stride, 40 * 4);
+        assert_eq!(scaled_recycled, 1);
+        let actual_rgb: Vec<u8> = raw
+            .chunks_exact(4)
+            .flat_map(|px| [px[0], px[1], px[2]])
+            .collect();
+        assert_eq!(actual_rgb, expected);
+    }
 }

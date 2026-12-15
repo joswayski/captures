@@ -170,12 +170,6 @@ impl Placer {
         ))
     }
 
-    /// The pointer on the desktop in logical pixels. A carried window moves
-    /// under the pointer, so widget coordinates cannot track the carry.
-    pub fn pointer(&self, surface: &X11Surface) -> Option<(f64, f64)> {
-        self.pointer_and_bounds(surface).map(|(pointer, _)| pointer)
-    }
-
     /// Move the window to its corner of the work area, or to a carried
     /// `origin`, keeping the anchored edge put for the window's current
     /// height. A newly shown or carried stack follows the pointer's monitor;
