@@ -225,3 +225,34 @@ test("rejects updater manifests that still use draft untagged download URLs", ()
   );
   assert.throws(() => validateAndWriteChecksums(directory, "2026.7.1901"), /untagged/u);
 });
+
+test("validates and rewrites patch URLs and optional linux-x86_64-deb entry", () => {
+  const directory = fixture();
+  writeFileSync(join(directory, "Captures-patch.capturespatch"), "patch");
+  const latest = JSON.parse(readFileSync(join(directory, "latest.json"), "utf8"));
+  latest.platforms["linux-x86_64"].patches = [
+    {
+      from: "2026.7.1801",
+      url: "https://api.github.com/repos/joswayski/captures/releases/assets/99",
+      signature: "patch-sig",
+    },
+  ];
+  latest.platforms["linux-x86_64-deb"] = {
+    url: "https://github.com/joswayski/captures/releases/download/v2026.07.19.1/Captures.deb",
+    signature: "deb-sig",
+  };
+  const rewritten = rewriteGithubApiAssetUrls(
+    latest,
+    [{ id: 99, name: "Captures-patch.capturespatch" }],
+    { repository: "joswayski/captures", tag: "v2026.07.19.1" },
+  );
+  assert.equal(rewritten, 1);
+  assert.equal(
+    latest.platforms["linux-x86_64"].patches[0].url,
+    "https://github.com/joswayski/captures/releases/download/v2026.07.19.1/Captures-patch.capturespatch",
+  );
+  writeFileSync(join(directory, "latest.json"), JSON.stringify(latest));
+  validateAndWriteChecksums(directory, "2026.7.1901");
+  const updated = JSON.parse(readFileSync(join(directory, "latest.json"), "utf8"));
+  assert.equal(updated.platforms["linux-x86_64-deb"].size, "Captures.deb".length);
+});

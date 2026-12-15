@@ -506,24 +506,28 @@ impl Pending {
         use std::io::{Seek, SeekFrom};
 
         check_cancel(cancel)?;
+        let expected_comment = format!("file:{signed_filename}");
+        let parsed_signature = decode_envelope(signature)
+            .ok()
+            .and_then(|decoded| {
+                let text = std::str::from_utf8(&decoded).ok()?;
+                let parsed = Signature::decode(text).ok()?;
+                parsed
+                    .trusted_comment()
+                    .split('\t')
+                    .any(|field| field == expected_comment)
+                    .then_some(parsed)
+            })
+            .ok_or(Error::Signature)?;
+        let mut verifier = self
+            .key
+            .verify_stream(&parsed_signature)
+            .map_err(|_| Error::Signature)?;
         let mut response = successful(self.http.get(url.clone()).send()?)?;
         if response.content_length().is_some_and(|size| size > limit) {
             return Err(Error::Size);
         }
         let total = response.content_length().unwrap_or(expected);
-        let expected_comment = format!("file:{signed_filename}");
-        let parsed_signature = decode_envelope(signature).ok().and_then(|decoded| {
-            let text = std::str::from_utf8(&decoded).ok()?;
-            let parsed = Signature::decode(text).ok()?;
-            parsed
-                .trusted_comment()
-                .split('\t')
-                .any(|field| field == expected_comment)
-                .then_some(parsed)
-        });
-        let mut verifier = parsed_signature
-            .as_ref()
-            .and_then(|parsed| self.key.verify_stream(parsed).ok());
         let tempdir = tempfile::Builder::new()
             .prefix("captures-preview-")
             .tempdir_in(directory)?;
@@ -548,9 +552,7 @@ impl Pending {
             let chunk = &buffer[..count];
             file.write_all(chunk)?;
             hasher.update(chunk);
-            if let Some(stream_verifier) = verifier.as_mut() {
-                stream_verifier.update(chunk);
-            }
+            verifier.update(chunk);
             progress(written, total);
         }
         if exact_size && written != expected {
@@ -559,9 +561,6 @@ impl Pending {
         if let Some(verifying) = verifying.take() {
             verifying();
         }
-        let Some(mut verifier) = verifier else {
-            return Err(Error::Signature);
-        };
         verifier.finalize().map_err(|_| Error::Signature)?;
         let sha256 = format!("{:x}", hasher.finalize());
         let mldsa65_signature =
@@ -1702,12 +1701,13 @@ mod tests {
         // Independent filename contract shared with the release bundler, not
         // derived from artifact_name (which is the implementation under test).
         let comment = "timestamp:1\tfile:Captures-2026.10.1101-x86_64-unknown-linux-gnu.AppImage";
-        for (version, platform, downloaded, signed_comment, valid) in [
+        for (version, platform, downloaded, signed_comment, valid, fetches_package) in [
             (
                 "2026.10.1101",
                 Target::LinuxX64,
                 payload.as_slice(),
                 comment,
+                true,
                 true,
             ),
             (
@@ -1716,12 +1716,14 @@ mod tests {
                 payload.as_slice(),
                 comment,
                 false,
+                false,
             ),
             (
                 "2026.10.1101",
                 Target::WindowsX64,
                 payload.as_slice(),
                 comment,
+                false,
                 false,
             ),
             (
@@ -1730,12 +1732,14 @@ mod tests {
                 b"tampered bytes".as_slice(),
                 comment,
                 false,
+                true,
             ),
             (
                 "2026.10.1101",
                 Target::LinuxX64,
                 payload.as_slice(),
                 "timestamp:1\tfile:Captures-2026.10.1101-x86_64-unknown-linux-gnu.deb",
+                false,
                 false,
             ),
         ] {
@@ -1758,10 +1762,12 @@ mod tests {
                 }
             }))
             .unwrap();
-            let server = super::super::tests::serve(
-                listener,
-                vec![(200, metadata), (200, downloaded.to_vec())],
-            );
+            let responses = if fetches_package {
+                vec![(200, metadata), (200, downloaded.to_vec())]
+            } else {
+                vec![(200, metadata)]
+            };
+            let server = super::super::tests::serve(listener, responses);
             let client = Client::new(
                 &[&format!("{url}/latest.json")],
                 &key,
@@ -1774,8 +1780,9 @@ mod tests {
             let cancel = CancelToken::default();
             let pending = client.check(&cancel).unwrap().unwrap();
             let directory = tempfile::tempdir().unwrap();
-            // Verifying follows the last byte, once, whether or not the
-            // package then passes.
+            // Verifying follows the last byte, once, whenever the download runs;
+            // invalid or mismatched signature envelopes are rejected before any
+            // package bytes are fetched.
             let events = std::cell::RefCell::new(Vec::new());
             let result = pending.download_verifying(
                 directory.path(),
@@ -1784,13 +1791,17 @@ mod tests {
                 || events.borrow_mut().push(None),
             );
             let events = events.into_inner();
-            assert_eq!(events.last(), Some(&None), "{events:?}");
-            assert_eq!(events.iter().filter(|event| event.is_none()).count(), 1);
-            assert_eq!(
-                events[events.len() - 2],
-                Some(downloaded.len() as u64),
-                "{events:?}"
-            );
+            if fetches_package {
+                assert_eq!(events.last(), Some(&None), "{events:?}");
+                assert_eq!(events.iter().filter(|event| event.is_none()).count(), 1);
+                assert_eq!(
+                    events[events.len() - 2],
+                    Some(downloaded.len() as u64),
+                    "{events:?}"
+                );
+            } else {
+                assert!(events.is_empty(), "{events:?}");
+            }
             if valid {
                 let downloaded = result.unwrap();
                 assert_eq!(
@@ -1801,7 +1812,12 @@ mod tests {
                 assert!(matches!(result, Err(Error::Signature)));
                 assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 0);
             }
-            assert_eq!(server.join().unwrap(), ["/latest.json", "/package"]);
+            let expected_requests: &[&str] = if fetches_package {
+                &["/latest.json", "/package"]
+            } else {
+                &["/latest.json"]
+            };
+            assert_eq!(server.join().unwrap(), expected_requests);
         }
     }
 
@@ -2006,9 +2022,12 @@ mod tests {
                 if scenario == "changed install" {
                     fs::write(&license, b"same license, edited").unwrap();
                 }
-                let mut responses = vec![(200, metadata), (200, patch.clone())];
-                if scenario != "patch" {
-                    responses.push((200, full.clone()));
+                let mut responses = vec![(200, metadata)];
+                if scenario != "wrong names" {
+                    responses.push((200, patch.clone()));
+                    if scenario != "patch" {
+                        responses.push((200, full.clone()));
+                    }
                 }
                 let server = super::super::tests::serve(listener, responses);
                 let client = Client::new(
@@ -2031,11 +2050,18 @@ mod tests {
                     |_, total| events.borrow_mut().push(Some(total)),
                     || events.borrow_mut().push(None),
                 );
-                // Verifying comes once, last, also after a failed patch.
+                // Verifying comes once, last, whenever a download runs; a
+                // signature bound to the wrong filename is rejected before
+                // downloading either the patch or the full package.
                 let events = events.into_inner();
-                assert_eq!(events.iter().filter(|e| e.is_none()).count(), 1);
-                assert_eq!(events.last(), Some(&None), "{platform} {scenario}");
-                let mut expected = vec!["/latest.json", "/patch"];
+                let mut expected = vec!["/latest.json"];
+                if scenario != "wrong names" {
+                    assert_eq!(events.iter().filter(|e| e.is_none()).count(), 1);
+                    assert_eq!(events.last(), Some(&None), "{platform} {scenario}");
+                    expected.push("/patch");
+                } else {
+                    assert!(events.is_empty(), "{platform} {scenario}: {events:?}");
+                }
                 match scenario {
                     "patch" => {
                         let download = result.unwrap();
@@ -2059,7 +2085,6 @@ mod tests {
                     _ => {
                         assert!(matches!(result, Err(Error::Signature)), "{platform}");
                         assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 0);
-                        expected.push("/full");
                     }
                 }
                 assert_eq!(server.join().unwrap(), expected, "{platform} {scenario}");

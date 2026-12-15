@@ -164,7 +164,7 @@ fn run_pipewire_loop(
     control: pw::channel::Receiver<()>,
     ready: &ReadySignal,
 ) -> XcapRecordingResult<()> {
-    pw::init();
+    crate::init_pipewire();
     let main_loop = pw::main_loop::MainLoopRc::new(None).map_err(audio_error)?;
     let context = pw::context::ContextRc::new(&main_loop, None).map_err(audio_error)?;
     let core = context.connect_rc(None).map_err(audio_error)?;

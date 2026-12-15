@@ -281,6 +281,12 @@ pub fn flatten_cached(path: &'static str) -> CachedPolylines {
         .clone()
 }
 
+/// Indices of paths in [`paths`] that should be filled rather than stroked
+/// (for example, `.capture-icon-spark` in `"capture"`).
+pub fn filled_paths(name: &str) -> &'static [usize] {
+    if name == "capture" { &[1] } else { &[] }
+}
+
 /// The side of the viewBox a named icon's [`paths`] use: 16 for the shipping
 /// SVGs drawn on a 16-unit grid, otherwise 24.
 pub fn view_box(name: &str) -> f32 {
@@ -756,5 +762,7 @@ mod tests {
             }
         }
         assert!(polylines("unknown").is_none());
+        assert_eq!(super::filled_paths("capture"), &[1]);
+        assert!(super::filled_paths("close").is_empty());
     }
 }

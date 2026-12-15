@@ -79,8 +79,8 @@ Preferences Updates card (Update now downloads and verifies, then starts the
 copied helper and quits), and shows the floating update notice for new versions
 and failed installs. Win32 opens
 plain path and `file:` URI arguments, so Open With and file associations reach
-the editors, and forwards them to a running instance. None of this has had a
-physical Windows, real NSIS install or real update run. The GTK host does the
+the editors, and forwards them to a running instance (staging OTA updates passed
+on the maintainer's Windows PC, as noted above). The GTK host does the
 same: it starts the companion, acknowledges readiness (settings, a GDK display,
 the packaged FFmpeg/FFprobe) for the companion and the helper's relaunch, checks
 at launch and every five minutes, and installs an AppImage from Preferences

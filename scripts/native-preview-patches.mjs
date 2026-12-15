@@ -44,7 +44,7 @@ export const RECENT = 8;
 const NATIVE_MARKER = "captures-native.json";
 const PUBLIC_TAG = /^v\d{4}\.\d{2}\.\d{2}\.[1-9]\d?$/u;
 const STAGING_TAG = /^native-staging-\d+\.\d+\.\d+$/u;
-const PATCH = /\.capturespatch(\.sig)?$/u;
+const PATCH = /\.capturespatch(\.(mldsa65\.)?sig)?$/u;
 
 function compareVersions(left, right) {
   const a = left.split(".").map(Number);

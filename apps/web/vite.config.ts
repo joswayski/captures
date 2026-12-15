@@ -141,6 +141,13 @@ export default defineConfig(async ({ command }) => {
       imagetools(),
       nitro({
         routeRules: {
+          "/**": {
+            headers: {
+              "x-content-type-options": "nosniff",
+              "referrer-policy": "strict-origin-when-cross-origin",
+              "x-frame-options": "DENY",
+            },
+          },
           "/assets/**": {
             headers: {
               "cache-control": "public, max-age=31536000, immutable",

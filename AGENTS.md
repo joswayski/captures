@@ -23,7 +23,7 @@
 - Assume other agents may be working in this repository concurrently. Do new work in a dedicated Git worktree, and never stash, switch, or overwrite another agent's checkout.
 - Reuse established patterns in the repository before introducing a new abstraction or dependency.
 - Treat macOS, Windows, and Linux parity as the default. Prefer shared UI and logic that works on every supported platform; when a fix or feature must be platform-specific, implement or stub the equivalent path on the others (or explicitly gate with `cfg` / runtime checks), and document any unavoidable limitation in the commit message and README if user-facing. Do not assume “works on my Mac” is enough—call out what was and was not verified on other platforms.
-- Native hosts are AppKit (macOS), Win32 + DirectComposition/Direct2D/DirectWrite/UI Automation (Windows, Rust `windows` crate, `apps/native/windows`) and GTK4 (Linux, `apps/native/gtk`), each with Captures' token-drawn controls rather than stock widgets. The egui/wgpu workbench gets only fixes that keep CI green; no new UI polish. A platform switches only after feature, Tauri screenshot, real-hardware performance (at least the egui host) and accessibility parity, and never reaches production without the owner's approval.
+- Native hosts are AppKit (macOS), Win32 + DirectComposition/Direct2D/DirectWrite/UI Automation (Windows, Rust `windows` crate, `apps/native/windows`) and GTK4 (Linux, `apps/native/gtk`), each with Captures' token-drawn controls rather than stock widgets. The egui/wgpu workbench gets only fixes that keep CI green; no new UI polish.
 - Deliver the native rewrite in cross-platform feature slices, not a complete macOS app followed by ports. Follow `docs/native-rewrite.md`; record macOS, Windows, X11, and Wayland implementation/verification status in each slice's commit messages. Stubs and unverified hosts do not complete a parity gate.
 - Keep this file concise and update it when a recurring repository convention or correction should persist across future work.
 - Use the AWS CLI for AWS work, never the AWS MCP server: it doesn't work in Amp. Orbs have no AWS credentials, so run the CLI from an Amp thread on one of the owner's runners, which have it configured: the Mac (`Joses-MacBook-Pro-2.local`) or the Windows PC (`desktop`). Start that thread with `create_thread` and `executor: runner`.
@@ -50,17 +50,17 @@
 
 ## Validation
 
-- Run `npm run check` for the default repository gate. It includes release-version tests, desktop typechecking/lint/tests, and the production web build.
-- For Rust changes, also run `cargo fmt --all -- --check`, `cargo test --workspace`, and `cargo clippy --workspace --all-targets -- -D warnings`.
+- Run `npm run check` for the default repository gate. It includes JS/TS/CSS lint and formatting, Python ruff/unit tests, release-version/script tests, web tests, and the production web build + typecheck.
+- For Rust changes, also run `cargo fmt --all -- --check`, `cargo test --workspace`, and `cargo clippy --workspace --all-targets -- -D warnings`, plus the same three checks with `--manifest-path apps/native/windows/Cargo.toml` (on Windows) and `--manifest-path apps/native/gtk/Cargo.toml` (on Linux) when touching those hosts.
 - For performance work, report absolute costs as well as percentages. A small absolute slowdown can be acceptable for a much larger gain elsewhere; disclose the tradeoff for review instead of treating every timing regression as a blocker. Preserve behavior and output.
 - For Docker changes, build the image when Docker is available. If it is unavailable, validate the affected build stages directly and report that limitation.
 - Report exactly which checks ran and any checks that could not run.
 
 ## Shipping
 
-`main` automatically deploys the web/API and publishes experimental desktop
-archives when desktop changes are unpublished. The public desktop channel stays
-on its approved tag. Ship small, watch it land, and fix forward.
+`main` automatically deploys the web/API and publishes signed native desktop
+releases when native or shared desktop files have unpublished changes. Ship
+small, watch it land, and fix forward.
 
 Before you push:
 
@@ -93,16 +93,16 @@ Push and deploy:
   deploy for that SHA.
 - Every push to `main` runs:
   - `CI`: about 10 minutes, covering frontend, account API, Rust on
-    macOS/Windows/Linux and native wgpu checks. The newest waiting push
-    replaces older waiting ones.
+    macOS/Windows/Linux, Native GTK4 checks, Native Windows checks, and fast
+    native wgpu checks. The newest waiting push replaces older waiting ones.
   - `AWS image` (web) and `AWS API image`: about 2 minutes each, no path
     filters.
   - `Native Windows shortcut ownership`, when `shortcuts.rs` changes.
 
-  `Native wgpu workbench`, `Native macOS workbench` and CI's unsigned installer
-  builds run nightly and on demand. Dispatch them
-  (`gh workflow run <file> --repo joswayski/captures --ref main`) only when a
-  native GUI or platform change needs that check before the nightly run.
+  `Native macOS workbench` and CI's unsigned installer builds run nightly and on
+  demand; `Native wgpu workbench` runs on demand (`workflow_dispatch`). Dispatch
+  them (`gh workflow run <file> --repo joswayski/captures --ref main`) only when
+  a native GUI or platform change needs that check before the nightly run.
 - Each image run then dispatches `Ship` in `joswayski/infrastructure`. Ship
   rolls production forward to the newest published images on `main`:
   - in order: API, then web;

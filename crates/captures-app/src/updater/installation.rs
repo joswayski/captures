@@ -243,6 +243,7 @@ struct Receipt {
 
 struct Paths {
     package: PathBuf,
+    name: String,
     transaction: PathBuf,
     lock: PathBuf,
 }
@@ -293,21 +294,28 @@ impl Paths {
         } else {
             package
         };
-        let name = package.file_name().unwrap().to_str().unwrap();
-        let parent = package.parent().unwrap();
+        let name = package
+            .file_name()
+            .and_then(|name| name.to_str())
+            .ok_or(Error::Configuration("invalid replacement destination"))?
+            .to_owned();
+        let parent = package
+            .parent()
+            .ok_or(Error::Configuration("invalid replacement destination"))?;
         let id = format!("{:x}", Sha256::digest(name.as_bytes()));
         let stem = format!(".captures-native-install-{id}");
         let transaction = parent.join(&stem);
         let lock = parent.join(format!("{stem}.lock"));
         Ok(Self {
             package,
+            name,
             transaction,
             lock,
         })
     }
 
     fn name(&self) -> &str {
-        self.package.file_name().unwrap().to_str().unwrap()
+        &self.name
     }
 
     fn previous(&self) -> PathBuf {

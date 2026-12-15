@@ -22,11 +22,30 @@ impl Drop for Connection {
 }
 
 #[cfg(unix)]
+const MAX_UNIX_IPC_DIR_BYTES: usize = 56;
+
+#[cfg(unix)]
+fn unix_runtime_candidate(uid: u32) -> Option<PathBuf> {
+    let runtime = std::env::var_os("XDG_RUNTIME_DIR")?;
+    let runtime = PathBuf::from(runtime);
+    if !runtime.is_absolute() {
+        return None;
+    }
+    verify_unix_directory(&runtime, uid).ok()?;
+    let candidate = runtime.join("captures-native");
+    if candidate.as_os_str().len() > MAX_UNIX_IPC_DIR_BYTES {
+        return None;
+    }
+    Some(candidate)
+}
+
+#[cfg(unix)]
 pub(super) fn directory() -> io::Result<PathBuf> {
     use std::os::unix::fs::DirBuilderExt;
 
     let uid = rustix::process::geteuid().as_raw();
-    let path = PathBuf::from(format!("/tmp/captures-native-{uid}"));
+    let path = unix_runtime_candidate(uid)
+        .unwrap_or_else(|| PathBuf::from(format!("/tmp/captures-native-{uid}")));
     let mut builder = std::fs::DirBuilder::new();
     builder.mode(0o700);
     match builder.create(&path) {

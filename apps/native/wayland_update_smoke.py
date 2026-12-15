@@ -500,7 +500,12 @@ def acquisition(args, root, env, bus, pointer, fixture, evidence, host_class=Hos
                 assert app.poll() is None and marker.is_file(), "Quit released profile before pending I/O drain"
                 assert retained(profile) == saved
                 import fcntl
-                ipc = Path(f"/tmp/captures-native-{os.getuid()}")
+                runtime_dir = env.get("XDG_RUNTIME_DIR") or os.environ.get("XDG_RUNTIME_DIR")
+                runtime_ipc = Path(runtime_dir) / "captures-native" if runtime_dir else None
+                if runtime_ipc and len(os.fsencode(runtime_ipc)) <= 56 and runtime_ipc.is_dir():
+                    ipc = runtime_ipc
+                else:
+                    ipc = Path(f"/tmp/captures-native-{os.getuid()}")
                 key = hashlib.sha256(os.fsencode(ipc) + b"\0" + os.fsencode((profile / "history").resolve())).hexdigest()[:32]
                 with (ipc / f"{key}.lock").open("rb") as lock:
                     try:

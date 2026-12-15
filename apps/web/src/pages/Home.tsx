@@ -283,7 +283,7 @@ function LinuxDownloadPicker() {
         type="button"
         className="download-button"
         aria-expanded={open}
-        aria-controls="linux-downloads"
+        aria-controls={open ? "linux-downloads" : undefined}
         onClick={() => setOpen((value) => !value)}
       >
         <LinuxIcon className="h-[1.15rem] w-[1.15rem] shrink-0" />

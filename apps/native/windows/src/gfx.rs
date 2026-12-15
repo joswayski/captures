@@ -2238,8 +2238,9 @@ pub fn text_blur_shadow(
     blurred().or_else(|_| text_shadow(dc, layout, x, y, blur, alpha))
 }
 
-/// A shipping 24-unit icon at `side` DIPs: every path is stroked except those
-/// listed in `filled`, which are filled (`.capture-icon-spark`).
+/// A shipping icon at `side` DIPs (scaled from its declared viewBox): every
+/// path is stroked except those listed in `filled`, which are filled
+/// (`.capture-icon-spark`).
 pub fn icon(
     dc: &ID2D1DeviceContext,
     factory: &ID2D1Factory1,
@@ -2252,7 +2253,7 @@ pub fn icon(
     let Some(paths) = captures_app::icons::paths(name) else {
         return Ok(());
     };
-    let scale = side / 24.;
+    let scale = side / captures_app::icons::view_box(name);
     for (index, d) in paths.iter().enumerate() {
         let fill = filled.contains(&index);
         path(dc, factory, d, fill, (x, y, scale), stroke * scale, color)?;
@@ -2281,15 +2282,15 @@ pub fn trailing_icon(
     (x, mid): (f32, f32),
     color: D2D1_COLOR_F,
 ) -> Result<()> {
-    let grow = 24. / captures_app::icons::view_box(name);
+    let view_box = captures_app::icons::view_box(name);
     let top = mid - TRAILING_ICON / 2.;
     icon(
         dc,
         factory,
         name,
         &[],
-        (x, top, TRAILING_ICON * grow),
-        1.7 / grow,
+        (x, top, TRAILING_ICON),
+        1.7 * (view_box / 24.),
         color,
     )
 }

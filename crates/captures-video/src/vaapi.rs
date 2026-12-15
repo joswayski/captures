@@ -85,6 +85,24 @@ pub struct FfmpegH264Writer {
     completed: bool,
 }
 
+/// How many previous-frame repeats and new-frame writes `slot` needs when
+/// `frames` constant-rate slots have already been emitted. When a frame arrives
+/// after missed slots (`slot > frames`) and a prior frame already exists
+/// (`frames > 0`), hold the prior frame across the missed slots so visual
+/// transitions stay aligned with their capture timestamps instead of shifting
+/// earlier. If the very first frame arrives at `slot > 0`, fill `0..=slot`
+/// with it because there is no prior frame to hold.
+fn plan_frame_writes(frames: u64, slot: u64) -> Option<(u64, u64)> {
+    if slot < frames {
+        return None;
+    }
+    if frames == 0 {
+        Some((0, slot + 1))
+    } else {
+        Some((slot - frames, 1))
+    }
+}
+
 impl FfmpegH264Writer {
     /// The VA-API writer when the system FFmpeg encoded a test clip of this
     /// size on a render node. The probe result is cached per size and rate.
@@ -266,9 +284,9 @@ impl FfmpegH264Writer {
             return Err(H264Mp4Error::InvalidFrame);
         }
         let slot = self.slot(timestamp_ms);
-        if slot < self.frames {
+        let Some((repeat_previous, write_new)) = plan_frame_writes(self.frames, slot) else {
             return Ok(false);
-        }
+        };
         let mut frame = self
             .recycled
             .try_recv()
@@ -283,7 +301,10 @@ impl FfmpegH264Writer {
                 rgb_to_nv12(rgb, self.width, y, chroma);
             }
         }
-        self.send(PipeWrite::Frame(frame, slot + 1 - self.frames))?;
+        if repeat_previous > 0 {
+            self.send(PipeWrite::Repeat(repeat_previous))?;
+        }
+        self.send(PipeWrite::Frame(frame, write_new))?;
         self.frames = slot + 1;
         Ok(true)
     }
@@ -311,9 +332,9 @@ impl FfmpegH264Writer {
             return Err(H264Mp4Error::InvalidFrame);
         }
         let slot = self.slot(timestamp_ms);
-        if slot < self.frames {
+        let Some((repeat_previous, write_new)) = plan_frame_writes(self.frames, slot) else {
             return Ok(false);
-        }
+        };
         let mut frame = self
             .recycled
             .try_recv()
@@ -328,7 +349,10 @@ impl FfmpegH264Writer {
                 rgba_to_nv12_strided(rgba, self.width, height, stride, y, chroma);
             }
         }
-        self.send(PipeWrite::Frame(frame, slot + 1 - self.frames))?;
+        if repeat_previous > 0 {
+            self.send(PipeWrite::Repeat(repeat_previous))?;
+        }
+        self.send(PipeWrite::Frame(frame, write_new))?;
         self.frames = slot + 1;
         Ok(true)
     }
@@ -691,17 +715,42 @@ mod tests {
         assert_eq!(ffprobe(&path, "stream=nb_read_frames").trim(), "12");
         assert_eq!(ffprobe(&path, "stream=color_range").trim(), "tv");
 
-        // Frame 1 is the late blue frame filling the missed slot, not red.
-        let pixel = Command::new("ffmpeg")
-            .args(["-v", "error", "-i"])
-            .arg(&path)
-            .args(["-vf", "select=eq(n\\,1)", "-frames:v", "1"])
-            .args(["-f", "rawvideo", "-pix_fmt", "rgb24", "-"])
-            .output()
-            .unwrap()
-            .stdout;
-        let center = (24 * 64 + 32) * 3;
-        let [r, _, b] = [pixel[center], pixel[center + 1], pixel[center + 2]];
-        assert!(b > 200 && r < 50, "frame 1 was not blue: {r} {b}");
+        // Frame 1 holds the previous red frame across missed slots 1..=4, and
+        // frame 5 transitions to the late blue frame at its timestamp.
+        let sample_pixel = |frame_index: usize| {
+            let pixel = Command::new("ffmpeg")
+                .args(["-v", "error", "-i"])
+                .arg(&path)
+                .args([
+                    "-vf",
+                    &format!("select=eq(n\\,{frame_index})"),
+                    "-frames:v",
+                    "1",
+                ])
+                .args(["-f", "rawvideo", "-pix_fmt", "rgb24", "-"])
+                .output()
+                .unwrap()
+                .stdout;
+            let center = (24 * 64 + 32) * 3;
+            [pixel[center], pixel[center + 1], pixel[center + 2]]
+        };
+        let [r1, _, b1] = sample_pixel(1);
+        assert!(r1 > 200 && b1 < 50, "frame 1 did not hold red: {r1} {b1}");
+        let [r5, _, b5] = sample_pixel(5);
+        assert!(b5 > 200 && r5 < 50, "frame 5 was not blue: {r5} {b5}");
+    }
+
+    #[test]
+    fn plan_frame_writes_holds_previous_frame_across_missed_slots() {
+        // First frame at slot 0 writes once with no prior repeat.
+        assert_eq!(super::plan_frame_writes(0, 0), Some((0, 1)));
+        // Late first frame at slot 3 fills 0..=3 with itself.
+        assert_eq!(super::plan_frame_writes(0, 3), Some((0, 4)));
+        // Contiguous next frame writes once with no extra repeat.
+        assert_eq!(super::plan_frame_writes(1, 1), Some((0, 1)));
+        // Late frame at slot 5 after 1 emitted frame holds previous for 1..=4, writes new at 5.
+        assert_eq!(super::plan_frame_writes(1, 5), Some((4, 1)));
+        // Duplicate/older slot is skipped.
+        assert_eq!(super::plan_frame_writes(6, 5), None);
     }
 }

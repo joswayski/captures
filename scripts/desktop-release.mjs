@@ -246,19 +246,37 @@ export function releaseNotes(commits) {
 
 /** Nearest published public Preview on main's history, never an unmarked native or draft tag. */
 export function previousPreviewTag(head, releases) {
-  const tags = releases
-    .filter((release) => !release.draft && isPublicPreview(release))
-    .map((release) => release.tag_name);
-  if (tags.length === 0) return "";
+  const validTags = new Set(
+    releases
+      .filter((release) => !release.draft && isPublicPreview(release))
+      .map((release) => release.tag_name),
+  );
+  if (validTags.size === 0) return "";
   try {
-    return git([
-      "describe",
-      "--tags",
-      "--abbrev=0",
+    // Walk first-parent decorated commits instead of passing every historical
+    // tag as `--match` arguments, which would eventually hit ARG_MAX (E2BIG).
+    const output = git([
+      "log",
       "--first-parent",
-      ...tags.flatMap((tag) => ["--match", tag]),
+      "--simplify-by-decoration",
+      "--decorate=full",
+      "--format=%D",
       head,
     ]);
+    for (const line of output.split(/\r?\n/u)) {
+      if (!line.trim()) continue;
+      const matches = [];
+      for (const ref of line.split(", ")) {
+        if (!ref.startsWith("tag: refs/tags/")) continue;
+        const name = ref.slice("tag: refs/tags/".length).trim();
+        if (validTags.has(name)) matches.push(name);
+      }
+      if (matches.length > 0) {
+        matches.sort((a, b) => b.localeCompare(a, "en", { numeric: true }));
+        return matches[0];
+      }
+    }
+    return "";
   } catch {
     return "";
   }

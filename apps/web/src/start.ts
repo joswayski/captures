@@ -2,7 +2,8 @@ import { createCsrfMiddleware, createMiddleware, createStart } from "@tanstack/r
 
 const accountResponses = createMiddleware().server(async ({ request, next }) => {
   const result = await next();
-  if (new URL(request.url).pathname === "/account") {
+  const { pathname } = new URL(request.url);
+  if (pathname === "/account" || pathname === "/account/") {
     result.response.headers.set("Cache-Control", "no-store");
   }
   return result;

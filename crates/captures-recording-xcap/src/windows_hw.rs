@@ -34,7 +34,7 @@ use image::RgbaImage;
 use mp4::{
     AvcConfig, FourCC, MediaConfig, Mp4Config, Mp4Sample, Mp4Writer, TrackConfig, TrackType,
 };
-use windows::Win32::Foundation::RECT;
+use windows::Win32::Foundation::{E_FAIL, RECT};
 use windows::Win32::Graphics::Direct3D11::{
     D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_BOX, D3D11_CPU_ACCESS_READ,
     D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE, D3D11_TEX2D_VPIV, D3D11_TEX2D_VPOV,
@@ -557,7 +557,10 @@ impl Gpu {
             let input_view = input_view(
                 &video_device,
                 &texture,
-                &convert.as_ref().ok_or_else(Error::empty)?.0,
+                &convert
+                    .as_ref()
+                    .ok_or_else(|| Error::new(E_FAIL, "missing NV12 converter for overlay canvas"))?
+                    .0,
             )?;
             Some(Canvas {
                 texture,
@@ -593,7 +596,10 @@ impl Gpu {
 
     fn convert(&self, slot: usize) -> Result<()> {
         let _lock = self.lock();
-        let source = self.source_view.as_ref().ok_or_else(Error::empty)?;
+        let source = self
+            .source_view
+            .as_ref()
+            .ok_or_else(|| Error::new(E_FAIL, "hardware encoder source view not initialized"))?;
         blt(
             &self.video_context,
             &self.scale.1,
@@ -616,8 +622,13 @@ impl Gpu {
         canvas.region_spans.clear();
         let texture = {
             let _lock = self.lock();
-            let source = self.source_view.as_ref().ok_or_else(Error::empty)?;
-            let target = self.canvas.as_ref().ok_or_else(Error::empty)?;
+            let source = self.source_view.as_ref().ok_or_else(|| {
+                Error::new(E_FAIL, "hardware encoder source view not initialized")
+            })?;
+            let target = self
+                .canvas
+                .as_ref()
+                .ok_or_else(|| Error::new(E_FAIL, "hardware encoder overlay canvas missing"))?;
             blt(
                 &self.video_context,
                 &self.scale.1,
@@ -637,8 +648,14 @@ impl Gpu {
                     self.read_region(&texture, bounds, &mut canvas.rgb[offset..offset + len])?;
                 }
             } else {
-                let (_, convert) = self.convert.as_ref().ok_or_else(Error::empty)?;
-                let target = self.canvas.as_ref().ok_or_else(Error::empty)?;
+                let (_, convert) = self
+                    .convert
+                    .as_ref()
+                    .ok_or_else(|| Error::new(E_FAIL, "hardware encoder NV12 converter missing"))?;
+                let target = self
+                    .canvas
+                    .as_ref()
+                    .ok_or_else(|| Error::new(E_FAIL, "hardware encoder overlay canvas missing"))?;
                 blt(
                     &self.video_context,
                     convert,
@@ -1308,7 +1325,8 @@ impl Mux {
                 // Access unit delimiters carry nothing an MP4 sample needs.
                 9 => {}
                 _ => {
-                    let nal_len = u32::try_from(nal.len()).map_err(|_| Error::empty())?;
+                    let nal_len = u32::try_from(nal.len())
+                        .map_err(|_| Error::new(E_FAIL, "encoded H.264 NAL exceeds 4 GiB"))?;
                     bytes.extend_from_slice(&nal_len.to_be_bytes());
                     bytes.extend_from_slice(nal);
                 }
@@ -1328,9 +1346,15 @@ impl Mux {
                 }
             }
             let (Some(sps), Some(pps)) = (sps, pps) else {
-                return Err(Error::empty());
+                return Err(Error::new(
+                    E_FAIL,
+                    "hardware H.264 encoder omitted SPS/PPS sequence headers",
+                ));
             };
-            self.writer = Some(self.create(sps, pps).map_err(|_| Error::empty())?);
+            self.writer = Some(
+                self.create(sps, pps)
+                    .map_err(|msg| Error::new(E_FAIL, msg))?,
+            );
         }
         let start_ticks = time_100ns * u64::from(MP4_TIMESCALE) / 10_000_000;
         if let Some(pending) = self.pending.take() {
@@ -1404,9 +1428,9 @@ impl Mux {
         };
         self.writer
             .as_mut()
-            .ok_or_else(Error::empty)?
+            .ok_or_else(|| Error::new(E_FAIL, "MP4 writer closed before sample write"))?
             .write_sample(1, &sample)
-            .map_err(|_| Error::empty())
+            .map_err(|e| Error::new(E_FAIL, format!("MP4 sample write failed: {e}")))
     }
 
     fn finish(&mut self, end_ms: u64) -> Result<()> {
@@ -1419,9 +1443,17 @@ impl Mux {
             end_ms.saturating_mul(u64::from(MP4_TIMESCALE)) / 1_000,
             u64::from(MP4_TIMESCALE) / u64::from(self.frame_rate.max(1)),
         )?;
-        let mut writer = self.writer.take().ok_or_else(Error::empty)?;
-        writer.write_end().map_err(|_| Error::empty())?;
-        writer.into_writer().flush().map_err(|_| Error::empty())
+        let mut writer = self
+            .writer
+            .take()
+            .ok_or_else(|| Error::new(E_FAIL, "MP4 writer closed before finish"))?;
+        writer
+            .write_end()
+            .map_err(|e| Error::new(E_FAIL, format!("MP4 trailer write failed: {e}")))?;
+        writer
+            .into_writer()
+            .flush()
+            .map_err(|e| Error::new(E_FAIL, format!("MP4 flush failed: {e}")))
     }
 }
 

@@ -575,45 +575,11 @@ final class CaptureButton: NSButton, TokenRestyling {
             // Shipping `CaptureIcon`: rounded corner brackets and a filled spark.
             ShippingIcons.stroke("capture", in: rect, width: iconStrokeWidth)
         case .window:
-            let path = NSBezierPath(roundedRect: rect.insetBy(dx: 1, dy: 2), xRadius: 2, yRadius: 2)
-            path.lineWidth = 1.4; path.stroke()
-            let divider = NSBezierPath(); divider.move(to: NSPoint(x: rect.minX + 1, y: rect.minY + 5))
-            divider.line(to: NSPoint(x: rect.maxX - 1, y: rect.minY + 5)); divider.stroke()
+            ShippingIcons.stroke("target-window", in: rect, width: iconStrokeWidth)
         case .display:
-            let screen = NSBezierPath(roundedRect: NSRect(x: rect.minX, y: rect.minY + 3,
-                width: rect.width, height: 10), xRadius: 2, yRadius: 2)
-            screen.lineWidth = 1.4; screen.stroke()
-            let stand = NSBezierPath(); stand.move(to: NSPoint(x: rect.midX, y: rect.minY + 3))
-            stand.line(to: NSPoint(x: rect.midX, y: rect.minY))
-            stand.move(to: NSPoint(x: rect.midX - 3, y: rect.minY))
-            stand.line(to: NSPoint(x: rect.midX + 3, y: rect.minY)); stand.stroke()
+            ShippingIcons.stroke("target-display", in: rect, width: iconStrokeWidth)
         case .microphone(let muted):
-            // The geometry below is bottom-up; NSButton draws in flipped coordinates.
-            NSGraphicsContext.saveGraphicsState()
-            defer { NSGraphicsContext.restoreGraphicsState() }
-            if isFlipped {
-                let transform = NSAffineTransform()
-                transform.translateX(by: 0, yBy: rect.minY + rect.maxY)
-                transform.scaleX(by: 1, yBy: -1)
-                transform.concat()
-            }
-            let capsule = NSBezierPath(roundedRect: NSRect(x: rect.midX - 2.5, y: rect.minY + 5,
-                width: 5, height: 8), xRadius: 2.5, yRadius: 2.5)
-            capsule.lineWidth = 1.4; capsule.stroke()
-            let stand = NSBezierPath(); stand.lineWidth = 1.4
-            stand.move(to: NSPoint(x: rect.minX + 2, y: rect.minY + 8))
-            stand.curve(to: NSPoint(x: rect.maxX - 2, y: rect.minY + 8),
-                controlPoint1: NSPoint(x: rect.minX + 2, y: rect.minY + 1),
-                controlPoint2: NSPoint(x: rect.maxX - 2, y: rect.minY + 1))
-            stand.move(to: NSPoint(x: rect.midX, y: rect.minY + 3))
-            stand.line(to: NSPoint(x: rect.midX, y: rect.minY))
-            stand.move(to: NSPoint(x: rect.midX - 3, y: rect.minY))
-            stand.line(to: NSPoint(x: rect.midX + 3, y: rect.minY)); stand.stroke()
-            if muted {
-                let slash = NSBezierPath(); slash.lineWidth = 1.6
-                slash.move(to: NSPoint(x: rect.minX, y: rect.maxY))
-                slash.line(to: NSPoint(x: rect.maxX, y: rect.minY)); slash.stroke()
-            }
+            ShippingIcons.stroke(muted ? "microphone-muted" : "microphone", in: rect, width: iconStrokeWidth)
         }
     }
 }

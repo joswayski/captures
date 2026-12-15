@@ -639,7 +639,7 @@ fn video_loop(
     dropped: Arc<AtomicU64>,
     region: Arc<Mutex<Option<SelectedRegion>>>,
 ) -> Result<(), String> {
-    pw::init();
+    crate::init_pipewire();
     let main_loop = pw::main_loop::MainLoopRc::new(None).map_err(error)?;
     let context = pw::context::ContextRc::new(&main_loop, None).map_err(error)?;
     let core = context.connect_fd_rc(fd, None).map_err(error)?;

@@ -83,6 +83,23 @@ export function rewriteGithubApiAssetUrls(latest, assets, options = {}) {
       entry.url = next;
       rewritten += 1;
     }
+    if (Array.isArray(entry.patches)) {
+      for (const patch of entry.patches) {
+        let patchAssetName;
+        try {
+          patchAssetName = updaterAssetName(patch?.url, assetsById);
+        } catch (error) {
+          const detail = error instanceof Error ? error.message : String(error);
+          throw new Error(`${detail} for ${platform} patch`);
+        }
+        if (!patchAssetName) continue;
+        const nextPatchUrl = publicGithubReleaseDownloadUrl(repository, tag, patchAssetName);
+        if (patch.url !== nextPatchUrl) {
+          patch.url = nextPatchUrl;
+          rewritten += 1;
+        }
+      }
+    }
   }
   return rewritten;
 }
@@ -143,7 +160,11 @@ export function validateAndWriteChecksums(directory, appVersion) {
   if (typeof latest.notes !== "string" || latest.notes.trim() === "") {
     throw new Error("latest.json is missing release notes");
   }
-  for (const platform of PLATFORM_KEYS) {
+  const platformsToValidate = [...PLATFORM_KEYS];
+  if (latest.platforms?.["linux-x86_64-deb"]) {
+    platformsToValidate.push("linux-x86_64-deb");
+  }
+  for (const platform of platformsToValidate) {
     const entry = latest.platforms?.[platform];
     if (!entry?.url || !entry?.signature) {
       throw new Error(`latest.json is missing a complete ${platform} entry`);
@@ -163,6 +184,27 @@ export function validateAndWriteChecksums(directory, appVersion) {
       throw new Error(`latest.json ${platform} does not identify a staged updater asset`);
     }
     entry.size = statSync(join(root, assetName)).size;
+    if (Array.isArray(entry.patches)) {
+      for (const patch of entry.patches) {
+        if (!patch?.url || !patch?.signature) {
+          throw new Error(`latest.json ${platform} has an incomplete patch entry`);
+        }
+        if (isGitHubApiAssetUrl(patch.url)) {
+          throw new Error(
+            `latest.json ${platform} patch still points at the GitHub API (${patch.url})`,
+          );
+        }
+        if (isGitHubUntaggedDownloadUrl(patch.url)) {
+          throw new Error(
+            `latest.json ${platform} patch still points at a draft untagged download (${patch.url})`,
+          );
+        }
+        const patchAssetName = updaterAssetName(patch.url, new Map());
+        if (!patchAssetName || !names.includes(patchAssetName)) {
+          throw new Error(`latest.json ${platform} patch does not identify a staged updater asset`);
+        }
+      }
+    }
   }
   writeFileSync(join(root, "latest.json"), `${JSON.stringify(latest, null, 2)}\n`);
 

@@ -301,7 +301,7 @@ impl Hud {
                 &g.factory,
                 "external-link",
                 &[],
-                (ix, r.top + LINK_PAD.1, 15.),
+                (ix, r.top + LINK_PAD.1, 10.),
                 1.6,
                 icon,
             )?;

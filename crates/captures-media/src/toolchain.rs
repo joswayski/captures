@@ -821,7 +821,8 @@ impl MediaToolchain {
         let result = (|| {
             let mut concat = fs::File::create(&concat_path)?;
             for segment in segments {
-                writeln!(concat, "file '{}'", escape_concat_path(segment))?;
+                let escaped = escape_concat_path(segment)?;
+                writeln!(concat, "file '{escaped}'")?;
             }
             concat.sync_all()?;
             let mut command = media_command(&self.ffmpeg);
@@ -2520,6 +2521,16 @@ impl MediaToolchain {
             return Err(MediaToolError::Cancelled);
         }
         let (width, height) = mp4_attempt_dimensions(attempt);
+        let frame_size = usize::try_from(width)
+            .ok()
+            .and_then(|width| {
+                usize::try_from(height)
+                    .ok()
+                    .and_then(|height| width.checked_mul(height))
+            })
+            .and_then(|pixels| pixels.checked_mul(3))
+            .map(|size| size / 2)
+            .ok_or(MediaToolError::IncompleteMetadata)?;
         let mut writer = H264Mp4Writer::create(
             output,
             width,
@@ -2576,16 +2587,6 @@ impl MediaToolchain {
         let mut stderr_reader = Some(thread::spawn(move || {
             read_bounded_diagnostics(&mut stderr, PLAYBACK_MAX_DIAGNOSTIC_BYTES)
         }));
-        let frame_size = usize::try_from(width)
-            .ok()
-            .and_then(|width| {
-                usize::try_from(height)
-                    .ok()
-                    .and_then(|height| width.checked_mul(height))
-            })
-            .and_then(|pixels| pixels.checked_mul(3))
-            .map(|size| size / 2)
-            .ok_or(MediaToolError::IncompleteMetadata)?;
         let (frame_tx, frame_rx) =
             std::sync::mpsc::sync_channel::<Result<Vec<u8>, MediaToolError>>(2);
         let (recycle_tx, recycle_rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(2);
@@ -4165,8 +4166,14 @@ fn temporary_output_path(destination: &Path, suffix: &str) -> PathBuf {
     ))
 }
 
-fn escape_concat_path(path: &Path) -> String {
-    path.to_string_lossy().replace('\'', "'\\''")
+fn escape_concat_path(path: &Path) -> Result<String, MediaToolError> {
+    let text = path.to_string_lossy();
+    if text.contains(['\r', '\n', '\0']) {
+        return Err(MediaToolError::Process(
+            "recording segment path contains an unsupported control character".to_owned(),
+        ));
+    }
+    Ok(text.replace('\'', "'\\''"))
 }
 
 fn seconds(milliseconds: u64) -> String {
@@ -5009,9 +5016,11 @@ mod tests {
         assert_eq!(fit_even(1_919, 1_079, 720), (1_280, 720));
         assert_eq!(seconds(61_042), "61.042");
         assert_eq!(
-            escape_concat_path(std::path::Path::new("a'b.mp4")),
+            escape_concat_path(std::path::Path::new("a'b.mp4")).unwrap(),
             "a'\\''b.mp4"
         );
+        assert!(escape_concat_path(std::path::Path::new("a\nfile '/etc/passwd'")).is_err());
+        assert!(escape_concat_path(std::path::Path::new("a\rb.mp4")).is_err());
         assert_eq!(
             gif_filter(15, 800),
             "fps=15,scale='min(800,iw)':-2:flags=lanczos"

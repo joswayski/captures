@@ -411,7 +411,7 @@ impl Setup {
                     &g.factory,
                     "setup-check",
                     &[],
-                    (right - check, ry + (line - check) / 2., check * 1.5),
+                    (right - check, ry + (line - check) / 2., check),
                     2.,
                     color,
                 )?;

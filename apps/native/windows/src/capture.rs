@@ -2338,7 +2338,7 @@ impl Menu {
                 &g.factory,
                 "external-link",
                 &[],
-                (*icon_x, y, 15.),
+                (*icon_x, y, 10.),
                 1.6,
                 icon,
             )?;

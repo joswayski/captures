@@ -7,6 +7,22 @@ import { pipeline } from "node:stream/promises";
 import { pathToFileURL } from "node:url";
 
 const API_VERSION = "2022-11-28";
+const DEFAULT_TIMEOUT_MS = 30_000;
+const TRANSFER_TIMEOUT_MS = 300_000;
+const MAX_ATTEMPTS = 4;
+const RETRYABLE_STATUS = new Set([408, 429, 500, 502, 503, 504]);
+
+function retryDelayMs(attempt, retryAfterHeader) {
+  const retryAfter = Number(retryAfterHeader);
+  if (Number.isFinite(retryAfter) && retryAfter > 0) {
+    return Math.min(retryAfter * 1_000, 30_000);
+  }
+  return Math.min(1_000 * 2 ** attempt, 10_000);
+}
+
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
 
 function configuration() {
   const repository = process.env.GITHUB_REPOSITORY;
@@ -20,20 +36,48 @@ function configuration() {
 
 export async function githubRequest(url, options = {}) {
   const { token } = configuration();
-  const response = await fetch(url, {
-    ...options,
-    headers: {
-      Accept: "application/vnd.github+json",
-      Authorization: `Bearer ${token}`,
-      "X-GitHub-Api-Version": API_VERSION,
-      ...options.headers,
-    },
-  });
-  if (!response.ok) {
-    const detail = (await response.text()).trim();
-    throw new Error(`GitHub request failed (${response.status}): ${detail || response.statusText}`);
+  const { timeoutMs = DEFAULT_TIMEOUT_MS, createBody, ...fetchOptions } = options;
+  const canRetry = !fetchOptions.body || typeof createBody === "function";
+  let lastError;
+  for (let attempt = 0; attempt < (canRetry ? MAX_ATTEMPTS : 1); attempt += 1) {
+    const body = typeof createBody === "function" ? createBody() : fetchOptions.body;
+    try {
+      const response = await fetch(url, {
+        ...fetchOptions,
+        body,
+        signal: fetchOptions.signal ?? AbortSignal.timeout(timeoutMs),
+        headers: {
+          Accept: "application/vnd.github+json",
+          Authorization: `Bearer ${token}`,
+          "X-GitHub-Api-Version": API_VERSION,
+          ...fetchOptions.headers,
+        },
+      });
+      if (response.ok) return response;
+      const detail = (await response.text()).trim();
+      const error = new Error(
+        `GitHub request failed (${response.status}): ${detail || response.statusText}`,
+      );
+      if (canRetry && RETRYABLE_STATUS.has(response.status) && attempt + 1 < MAX_ATTEMPTS) {
+        lastError = error;
+        await sleep(retryDelayMs(attempt, response.headers.get("retry-after")));
+        continue;
+      }
+      throw error;
+    } catch (error) {
+      if (
+        canRetry &&
+        attempt + 1 < MAX_ATTEMPTS &&
+        !(error instanceof Error && error.message.startsWith("GitHub request failed ("))
+      ) {
+        lastError = error;
+        await sleep(retryDelayMs(attempt, null));
+        continue;
+      }
+      throw error;
+    }
   }
-  return response;
+  throw lastError;
 }
 
 export function apiUrl(path) {
@@ -116,14 +160,14 @@ export async function uploadReleaseAssets(releaseId, paths) {
     for (const asset of existing) await deleteAsset(asset.id);
     existingByName.delete(name);
 
-    const body = createReadStream(path);
     await githubRequest(`${uploadUrl}?name=${encodeURIComponent(name)}`, {
       method: "POST",
+      timeoutMs: TRANSFER_TIMEOUT_MS,
       headers: {
         "Content-Length": String(metadata.size),
         "Content-Type": "application/octet-stream",
       },
-      body,
+      createBody: () => createReadStream(path),
       duplex: "half",
     });
     process.stdout.write(`Uploaded ${name} to release ${releaseId}.\n`);
@@ -146,6 +190,7 @@ export async function downloadReleaseAssets(releaseId, directory) {
   }
   await runBounded(assets, TRANSFER_CONCURRENCY, async (asset) => {
     const response = await githubRequest(apiUrl(`releases/assets/${asset.id}`), {
+      timeoutMs: TRANSFER_TIMEOUT_MS,
       headers: { Accept: "application/octet-stream" },
     });
     if (!response.body) throw new Error(`release asset ${asset.name} returned no body`);

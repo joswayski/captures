@@ -3,7 +3,7 @@ import { createFileRoute } from "@tanstack/react-router";
 export const Route = createFileRoute("/health")({
   server: {
     handlers: {
-      GET: () => Response.json({ status: "ok" }),
+      GET: () => Response.json({ status: "ok" }, { headers: { "Cache-Control": "no-store" } }),
     },
   },
 });

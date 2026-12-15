@@ -113,6 +113,8 @@ jobs:
         uses: aws-actions/configure-aws-credentials@v6.2.3
         with:
           role-to-assume: arn:aws:iam::395451633568:role/production-captures-release-signer
+          role-session-name: captures-staging-${{ github.run_id }}
+          allowed-account-ids: "395451633568"
           aws-region: us-east-1
       - name: Load the Developer ID certificate and App Store Connect key
         if: runner.os == 'macOS'

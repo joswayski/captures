@@ -353,7 +353,7 @@ jobs:
             "repos/${GITHUB_REPOSITORY}/releases/${release_id}" \
             -f body="$(cat "$notes_file")" \
             --silent
-          delimiter="captures-release-notes-${GITHUB_RUN_ID}"
+          delimiter="captures-release-notes-$(openssl rand -hex 8)"
           {
             echo "release_id=$release_id"
             echo "release_notes<<$delimiter"
@@ -483,6 +483,8 @@ jobs:
         uses: aws-actions/configure-aws-credentials@v6.2.3
         with:
           role-to-assume: arn:aws:iam::395451633568:role/production-captures-release-signer
+          role-session-name: captures-release-${{ github.run_id }}
+          allowed-account-ids: "395451633568"
           aws-region: us-east-1
       - name: Load optional ML-DSA-65 updater key
         shell: bash

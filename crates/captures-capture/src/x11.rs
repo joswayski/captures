@@ -445,8 +445,32 @@ fn image_reply_header(packet: &[u8]) -> Option<(u8, usize)> {
 
 fn image_reply_rgba(mut packet: Vec<u8>, data_len: usize, lsb_first: bool) -> Vec<u8> {
     let pixel_count = data_len / 4;
+    let src_end = IMAGE_REPLY_HEADER + pixel_count * 4;
     if lsb_first {
-        for i in 0..pixel_count {
+        // Process 2 pixels (8 bytes) per iteration via SWAR on slices; dst is
+        // always 32 bytes behind src so copying forward never aliases.
+        let mut i = 0;
+        let pair_limit = pixel_count & !1;
+        while i < pair_limit {
+            let src = IMAGE_REPLY_HEADER + i * 4;
+            let dst = i * 4;
+            let pair = u64::from_le_bytes([
+                packet[src],
+                packet[src + 1],
+                packet[src + 2],
+                packet[src + 3],
+                packet[src + 4],
+                packet[src + 5],
+                packet[src + 6],
+                packet[src + 7],
+            ]);
+            let rb =
+                ((pair & 0x00ff_0000_00ff_0000) >> 16) | ((pair & 0x0000_00ff_0000_00ff) << 16);
+            let swizzled = rb | (pair & 0x0000_ff00_0000_ff00) | 0xff00_0000_ff00_0000;
+            packet[dst..dst + 8].copy_from_slice(&swizzled.to_le_bytes());
+            i += 2;
+        }
+        if i < pixel_count {
             let src = IMAGE_REPLY_HEADER + i * 4;
             let dst = i * 4;
             let px = u32::from_le_bytes([
@@ -459,13 +483,9 @@ fn image_reply_rgba(mut packet: Vec<u8>, data_len: usize, lsb_first: bool) -> Ve
             packet[dst..dst + 4].copy_from_slice(&swizzled.to_le_bytes());
         }
     } else {
-        for i in 0..pixel_count {
-            let src = IMAGE_REPLY_HEADER + i * 4;
-            let dst = i * 4;
-            packet[dst] = packet[src];
-            packet[dst + 1] = packet[src + 1];
-            packet[dst + 2] = packet[src + 2];
-            packet[dst + 3] = 255;
+        packet.copy_within(IMAGE_REPLY_HEADER..src_end, 0);
+        for px in packet[..pixel_count * 4].chunks_exact_mut(4) {
+            px[3] = 255;
         }
     }
     packet.truncate(data_len);
@@ -512,5 +532,19 @@ mod tests {
             None
         );
         assert_eq!(image_reply_pixels(packet[..31].to_vec()), None);
+    }
+
+    #[test]
+    fn image_reply_rgba_swizzles_even_and_odd_pixel_counts() {
+        // 3 pixels (tests both the 2-pixel u64 SWAR loop and the 1-pixel tail).
+        let bgra: [u8; 12] = [10, 20, 30, 0, 40, 50, 60, 128, 70, 80, 90, 1];
+        let mut packet = vec![0_u8; super::IMAGE_REPLY_HEADER];
+        packet.extend_from_slice(&bgra);
+
+        let lsb = super::image_reply_rgba(packet.clone(), bgra.len(), true);
+        assert_eq!(lsb, vec![30, 20, 10, 255, 60, 50, 40, 255, 90, 80, 70, 255]);
+
+        let msb = super::image_reply_rgba(packet, bgra.len(), false);
+        assert_eq!(msb, vec![10, 20, 30, 255, 40, 50, 60, 255, 70, 80, 90, 255]);
     }
 }

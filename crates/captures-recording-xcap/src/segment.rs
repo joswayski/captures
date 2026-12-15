@@ -730,11 +730,14 @@ impl XcapRecordingSegment {
     pub fn stop(mut self) -> XcapRecordingResult<RecordingSegmentInfo> {
         self.stop_requested.store(true, Ordering::Release);
         self.wake_encoder();
-        let recorder_result = self.recorder.take().map(CaptureRecorder::stop).transpose();
         let system_audio_result = self.system_audio.take().map(AudioSegment::stop).transpose();
         let microphone_result = self.microphone.take().map(AudioSegment::stop).transpose();
+        // Join workers before closing the capture recorder so Windows' hardware
+        // encoder finishes draining on the shared WinRT/D3D11 device before
+        // `WgcRecorder::stop` closes it.
         let capture_result = self.join_capture_worker();
         let encoder_result = self.join_encoder_worker();
+        let recorder_result = self.recorder.take().map(CaptureRecorder::stop).transpose();
         capture_result?;
         let outcome = encoder_result?;
         let source_dropped = recorder_result?.unwrap_or_default();
@@ -769,9 +772,6 @@ impl XcapRecordingSegment {
     fn abort(&mut self) {
         self.stop_requested.store(true, Ordering::Release);
         self.wake_encoder();
-        if let Some(recorder) = self.recorder.take() {
-            let _ = recorder.stop();
-        }
         if let Some(system_audio) = self.system_audio.take() {
             let _ = system_audio.discard();
         }
@@ -780,6 +780,9 @@ impl XcapRecordingSegment {
         }
         let _ = self.capture_worker.take().map(thread::JoinHandle::join);
         let _ = self.encoder_worker.take().map(thread::JoinHandle::join);
+        if let Some(recorder) = self.recorder.take() {
+            let _ = recorder.stop();
+        }
     }
 
     pub fn warning(&self) -> Option<String> {

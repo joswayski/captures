@@ -10,8 +10,8 @@ use std::{
     io::{self, Read},
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex,
-        atomic::{AtomicU64, Ordering},
+        Arc,
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -55,7 +55,7 @@ impl DiagnosticPreview {
 pub struct CrashSession {
     directory: PathBuf,
     running_marker: String,
-    panic_enabled: Arc<Mutex<bool>>,
+    panic_enabled: Arc<AtomicBool>,
 }
 
 impl CrashSession {
@@ -82,7 +82,7 @@ impl CrashSession {
         Ok(Self {
             directory,
             running_marker,
-            panic_enabled: Arc::new(Mutex::new(true)),
+            panic_enabled: Arc::new(AtomicBool::new(true)),
         })
     }
 
@@ -112,11 +112,7 @@ impl CrashSession {
     /// Call while still holding the profile's instance lock, after accepted
     /// work drains. Late cleanup by an old host cannot erase its replacement.
     pub fn mark_clean_exit(&self) -> io::Result<()> {
-        let mut enabled = self
-            .panic_enabled
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        *enabled = false;
+        self.panic_enabled.store(false, Ordering::Release);
         if !self.owns_marker()? {
             return Ok(());
         }
@@ -128,10 +124,6 @@ impl CrashSession {
     /// after cleanup. Unlike `start`, this never rotates retained evidence or
     /// installs another panic hook, and preserves the session's original time.
     pub fn resume_after_cancelled_exit(&self) -> io::Result<()> {
-        let mut enabled = self
-            .panic_enabled
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
         if self.directory.join(CURRENT).exists() && !self.owns_marker()? {
             return Err(io::Error::new(
                 io::ErrorKind::AlreadyExists,
@@ -139,7 +131,7 @@ impl CrashSession {
             ));
         }
         fs::write(self.directory.join(CURRENT), &self.running_marker)?;
-        *enabled = true;
+        self.panic_enabled.store(true, Ordering::Release);
         Ok(())
     }
 
@@ -169,9 +161,7 @@ impl CrashSession {
         let enabled = self.panic_enabled.clone();
         let previous = std::panic::take_hook();
         std::panic::set_hook(Box::new(move |info| {
-            let writing = enabled.lock().unwrap_or_else(|error| error.into_inner());
-            if !*writing {
-                drop(writing);
+            if !enabled.load(Ordering::Acquire) {
                 previous(info);
                 return;
             }
@@ -187,7 +177,6 @@ impl CrashSession {
                 truncate_lines(trace.trim(), MAX_BACKTRACE_LINES)
             );
             let _ = fs::write(&path, sanitize_with_homes(&body, &homes));
-            drop(writing);
             previous(info);
         }));
     }
@@ -473,7 +462,6 @@ fn sanitize_with_homes(value: &str, homes: &[PathBuf]) -> String {
         value = redact_prefix(&value, prefix, '/');
     }
     value = redact_prefix(&value, "\\Users\\", '\\');
-    value = redact_prefix(&value, "/Users/", '/');
     truncate_chars(&value, MAX_SUMMARY_CHARS)
 }
 
@@ -490,9 +478,26 @@ fn redact_prefix(value: &str, prefix: &str, separator: char) -> String {
         }
         out.push('~');
         let after = &rest[start + prefix.len()..];
-        rest = after
-            .find(|ch: char| ch == separator || ch.is_whitespace() || ch == '"' || ch == '\'')
-            .map_or("", |i| &after[i..]);
+        // A Windows or macOS username may contain spaces (e.g. `C:\Users\John Doe\AppData\...`).
+        // When a path separator appears before the end of the line or quote, redact the full
+        // username up to that separator; otherwise stop at the first delimiter.
+        let line_or_quote = after.find(['\n', '\r', '"', '\'']).unwrap_or(after.len());
+        let segment = &after[..line_or_quote];
+        let next = if let Some(sep_index) = segment.find(separator) {
+            // Only bridge spaces when the text before the separator looks like a
+            // short single path component (no punctuation like `:` or `=` or `(`).
+            let username = &segment[..sep_index];
+            if !username.contains([':', '=', '(', ')', '[', ']', ',', ';']) {
+                Some(sep_index)
+            } else {
+                after.find(|ch: char| {
+                    ch == separator || ch.is_whitespace() || ch == '"' || ch == '\''
+                })
+            }
+        } else {
+            after.find(|ch: char| ch == separator || ch.is_whitespace() || ch == '"' || ch == '\'')
+        };
+        rest = next.map_or("", |i| &after[i..]);
     }
     out.push_str(rest);
     out
@@ -782,5 +787,19 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(summary.contains("c0000005"));
+    }
+
+    #[test]
+    fn sanitize_redacts_usernames_containing_spaces() {
+        let win =
+            sanitize(r"failed opening C:\Users\John Doe\AppData\Local\Captures\settings.json");
+        assert_eq!(
+            win,
+            r"failed opening ~\AppData\Local\Captures\settings.json"
+        );
+        let mac = sanitize("panic in /Users/Jane Smith/Library/Logs/Captures.log");
+        assert_eq!(mac, "panic in ~/Library/Logs/Captures.log");
+        let bare = sanitize(r"home is C:\Users\alice while exiting");
+        assert_eq!(bare, "home is ~ while exiting");
     }
 }

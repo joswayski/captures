@@ -184,6 +184,25 @@ export default function ProductLightbox({
     return () => viewportEl.removeEventListener("wheel", onWheel);
   }, [open, picture]);
 
+  useEffect(() => {
+    if (!open) return;
+    function onKeyDown(event: KeyboardEvent) {
+      if (event.metaKey || event.ctrlKey || event.altKey) return;
+      if (event.key === "+" || event.key === "=") {
+        event.preventDefault();
+        zoomBy(ZOOM_BUTTON_FACTOR);
+      } else if (event.key === "-" || event.key === "_") {
+        event.preventDefault();
+        zoomBy(1 / ZOOM_BUTTON_FACTOR);
+      } else if (event.key === "0") {
+        event.preventDefault();
+        commit(FIT_TRANSFORM, true);
+      }
+    }
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [open, picture]);
+
   function handlePointerDown(event: ReactPointerEvent<HTMLDivElement>) {
     if (event.pointerType === "mouse" && event.button !== 0) return;
     try {
@@ -286,7 +305,11 @@ export default function ProductLightbox({
       onClose();
       return;
     }
-    if (moved || !onImage) return;
+    if (moved) return;
+    if (!onImage) {
+      if (!isZoomed(zoomRef.current.scale)) onClose();
+      return;
+    }
 
     commit(
       toggleZoom(

@@ -1,12 +1,9 @@
 name: Native wgpu workbench
 
-# Nightly and manual only, so pushes to main never wait on these Windows/Linux
-# GUI smokes and packages (30+ minutes of jobs, often hours behind runner queues).
-# CI runs the fast native wgpu checks on every push. Use "Run workflow" to
-# check a change sooner or to test a branch.
+# Manual only for the maintenance-only wgpu workbench: pushes to main run the
+# fast native wgpu checks in ci.yml, and shipping Linux/Windows hosts are tested
+# in ci.yml and release.yml. Use "Run workflow" when needed.
 on:
-  schedule:
-    - cron: '15 7 * * *'
   workflow_dispatch:
 
 permissions:

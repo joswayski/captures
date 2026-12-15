@@ -26,6 +26,7 @@ const FEEDBACK_COOLDOWN: Duration = Duration::from_secs(60);
 #[derive(Clone)]
 pub struct ApiState {
     client: reqwest::Client,
+    webhook_client: reqwest::Client,
     webhook: Option<String>,
     manifest_url: Arc<str>,
     manifest: Arc<RwLock<ManifestCache>>,
@@ -56,8 +57,14 @@ impl ApiState {
             .connect_timeout(Duration::from_secs(5))
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
+        let webhook_client = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(5))
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap_or_else(|_| client.clone());
         Self {
             client,
+            webhook_client,
             webhook,
             manifest_url: Arc::from(manifest_url),
             manifest: Arc::new(RwLock::new(ManifestCache::default())),
@@ -126,11 +133,7 @@ pub async fn preview(State(state): State<ApiState>) -> Response {
                         .is_some_and(|v| !v.trim().is_empty())
                     && value.get("platforms").is_some_and(Value::is_object)
                 {
-                    let payload = if std::str::from_utf8(&bytes).is_ok() {
-                        Bytes::from(bytes)
-                    } else {
-                        Bytes::from(String::from_utf8_lossy(&bytes).into_owned())
-                    };
+                    let payload = Bytes::from(bytes);
                     let now = Instant::now();
                     if let Ok(mut cache) = state.manifest.write() {
                         cache.current = Some(CachedManifest {
@@ -291,7 +294,7 @@ pub async fn feedback(State(state): State<ApiState>, headers: HeaderMap, body: B
     }
     let client_tag = client_fingerprint(&client);
     let result = state
-        .client
+        .webhook_client
         .post(webhook)
         .timeout(Duration::from_secs(10))
         .json(&discord_payload(&feedback, &client_tag))
@@ -482,8 +485,9 @@ fn description(f: &Feedback) -> String {
         return truncate(&f.message, 4000);
     };
     let detail = detail.trim().replace("```", "'''");
-    let intro = truncate(intro.trim(), 3991);
-    let budget = 4000usize.saturating_sub(intro.chars().count() + 9);
+    // The wrapper `"\n\n```\n...\n```"` adds 10 characters around `detail`.
+    let intro = truncate(intro.trim(), 3990);
+    let budget = 4000usize.saturating_sub(intro.chars().count() + 10);
     if budget == 0 {
         return intro;
     }
@@ -518,5 +522,32 @@ fn add_cors(headers: &mut HeaderMap, origin: Option<&str>) {
             header::ACCESS_CONTROL_ALLOW_ORIGIN,
             HeaderValue::from_str(v).expect("allowed origin"),
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Feedback, description};
+
+    #[test]
+    fn crash_description_stays_within_discord_4000_char_limit() {
+        for intro_len in [3985, 3989, 3990, 3991, 4050] {
+            let feedback = Feedback {
+                category: "crash".to_owned(),
+                message: format!("{}\n\n{}", "a".repeat(intro_len), "b".repeat(500)),
+                contact: None,
+                source: "desktop".to_owned(),
+                app: None,
+                os: None,
+                os_version: None,
+                arch: None,
+            };
+            let rendered = description(&feedback);
+            assert!(
+                rendered.chars().count() <= 4000,
+                "intro_len={intro_len} produced {} chars",
+                rendered.chars().count()
+            );
+        }
     }
 }

@@ -5,6 +5,12 @@ mod overlay;
 #[cfg(any(target_os = "windows", target_os = "linux"))]
 mod pointer;
 #[cfg(target_os = "linux")]
+pub(crate) fn init_pipewire() {
+    static INIT: std::sync::Once = std::sync::Once::new();
+    INIT.call_once(pipewire::init);
+}
+
+#[cfg(target_os = "linux")]
 mod portal;
 #[cfg(target_os = "linux")]
 mod system_audio_linux;

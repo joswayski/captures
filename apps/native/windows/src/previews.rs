@@ -2389,12 +2389,10 @@ impl Stack {
             "glass-border"
         };
         gfx::border(dc, r, t.n("r-md"), 1., t.color(edge))?;
-        // `close` is a 24-unit icon at 16 px; `preview-stack` a 16-unit one,
-        // so 24 here draws it at 16 px too.
-        let (icon, side, swap) = if hit == Hit::ClearAll {
-            ("close", 16., 0.)
+        let (icon, stroke, swap) = if hit == Hit::ClearAll {
+            ("close", 1.8, 0.)
         } else {
-            ("preview-stack", 24., self.minimize_look()[1])
+            ("preview-stack", 1.4, self.minimize_look()[1])
         };
         // `--thumbnail-minimize-slide`: away from the pile's screen edge.
         let slide = if self.right { -1. } else { 1. };
@@ -2420,8 +2418,8 @@ impl Stack {
                     &g.factory,
                     icon,
                     &[],
-                    (cx - 8., cy - 8., side),
-                    if side > 16. { 1.4 * 1.5 } else { 1.8 },
+                    (cx - 8., cy - 8., 16.),
+                    stroke,
                     t.color("glass-text"),
                 )
             });
@@ -2532,8 +2530,8 @@ impl Stack {
                     &g.factory,
                     icon,
                     &[],
-                    (cx - 8., cy - 8., 24.),
-                    2. * 1.5,
+                    (cx - 8., cy - 8., 16.),
+                    2.,
                     t.color("glass-text"),
                 )
             });
@@ -4929,7 +4927,7 @@ impl Previews {
         }
     }
 
-    fn sync_visibility(&self) {
+    fn sync_visibility(&mut self) {
         let settings = captures_settings::load(&self.options.settings_file).unwrap_or_default();
         let visible = preview::stack_should_be_visible(
             self.stack.cards.len(),
@@ -4937,8 +4935,17 @@ impl Previews {
             settings.show_mini_previews,
             settings.include_mini_previews_in_captures,
         );
+        if !visible {
+            self.set_passthrough(false);
+            unsafe {
+                let _ = KillTimer(Some(self.hwnd), PRESENCE_TIMER);
+            }
+        }
         unsafe {
             let _ = ShowWindow(self.hwnd, if visible { SW_SHOWNOACTIVATE } else { SW_HIDE });
+        }
+        if visible {
+            self.sync_presence();
         }
     }
 

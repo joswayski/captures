@@ -289,10 +289,12 @@ fn save_entry_inner(
         } else {
             None
         };
-        fs::write(
-            temporary.join(HISTORY_METADATA_FILE),
-            serde_json::to_vec_pretty(entry)?,
-        )?;
+        {
+            let metadata_path = temporary.join(HISTORY_METADATA_FILE);
+            let mut file = fs::File::create(&metadata_path)?;
+            std::io::Write::write_all(&mut file, &serde_json::to_vec_pretty(entry)?)?;
+            file.sync_all()?;
+        }
         if destination.exists() {
             fs::rename(&destination, &backup)?;
             if let Err(error) = fs::rename(&temporary, &destination) {
@@ -341,24 +343,41 @@ pub fn load(root: &Path, now: DateTime<Utc>) -> Result<Vec<HistoryEntry>, Error>
         Err(e) => return Err(e.into()),
     };
     let cutoff = now - Duration::days(HISTORY_RETENTION_DAYS);
+    let stale_temp_cutoff =
+        std::time::SystemTime::now().checked_sub(std::time::Duration::from_secs(60 * 60));
     let mut history = vec![];
     for item in entries.flatten() {
         let name = item.file_name().to_string_lossy().into_owned();
-        if name.starts_with('.') {
-            continue;
-        }
         let path = item.path();
         let is_dir = item
             .file_type()
             .map(|kind| kind.is_dir() || (kind.is_symlink() && path.is_dir()))
             .unwrap_or_else(|_| path.is_dir());
+        if name.starts_with('.') {
+            if is_dir
+                && (name.ends_with(".tmp") || name.ends_with(".bak"))
+                && let Some(stale_before) = stale_temp_cutoff
+                && path
+                    .metadata()
+                    .and_then(|meta| meta.modified())
+                    .is_ok_and(|modified| modified < stale_before)
+            {
+                let _ = fs::remove_dir_all(&path);
+            }
+            continue;
+        }
         if !is_dir {
             continue;
         }
-        match valid_entry(&path, &name, cutoff) {
-            Some(valid) => history.push(valid),
-            None => {
+        match classify_entry(&path, &name, cutoff) {
+            EntryCheck::Valid(valid) => history.push(valid),
+            EntryCheck::Expired | EntryCheck::Invalid => {
                 let _ = fs::remove_dir_all(path);
+            }
+            EntryCheck::TransientIo => {
+                // Keep directories whose metadata could not be read due to a
+                // transient OS/IO error (e.g. permission or file lock) instead
+                // of permanently deleting the user's capture.
             }
         }
     }
@@ -379,24 +398,40 @@ pub fn load_entry(
         return Ok(None);
     }
     let cutoff = now - Duration::days(HISTORY_RETENTION_DAYS);
-    Ok(valid_entry(&path, id, cutoff).map(|(_, entry)| entry))
+    Ok(match classify_entry(&path, id, cutoff) {
+        EntryCheck::Valid((_, entry)) => Some(entry),
+        EntryCheck::Expired | EntryCheck::Invalid | EntryCheck::TransientIo => None,
+    })
 }
 
-/// The entry stored in directory `path` (named `name`), with its creation
-/// time, when it is complete, matches its directory and is within retention.
-fn valid_entry(
-    path: &Path,
-    name: &str,
-    cutoff: DateTime<Utc>,
-) -> Option<(DateTime<Utc>, HistoryEntry)> {
-    let entry = fs::read(path.join(HISTORY_METADATA_FILE))
-        .ok()
-        .and_then(|b| serde_json::from_slice::<HistoryEntry>(&b).ok())?;
-    let created = DateTime::parse_from_rfc3339(&entry.created_at)
-        .ok()?
-        .with_timezone(&Utc);
-    if entry.id != name || Uuid::parse_str(&entry.id).is_err() || created < cutoff {
-        return None;
+enum EntryCheck {
+    Valid((DateTime<Utc>, HistoryEntry)),
+    Expired,
+    Invalid,
+    TransientIo,
+}
+
+/// Classifies the entry stored in directory `path` (named `name`), separating
+/// genuine expiry/corruption from transient I/O errors so `load` never deletes
+/// captures that are merely unreadable at the moment.
+fn classify_entry(path: &Path, name: &str, cutoff: DateTime<Utc>) -> EntryCheck {
+    let bytes = match fs::read(path.join(HISTORY_METADATA_FILE)) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return EntryCheck::Invalid,
+        Err(_) => return EntryCheck::TransientIo,
+    };
+    let Ok(entry) = serde_json::from_slice::<HistoryEntry>(&bytes) else {
+        return EntryCheck::Invalid;
+    };
+    let Ok(created) = DateTime::parse_from_rfc3339(&entry.created_at) else {
+        return EntryCheck::Invalid;
+    };
+    let created = created.with_timezone(&Utc);
+    if entry.id != name || Uuid::parse_str(&entry.id).is_err() {
+        return EntryCheck::Invalid;
+    }
+    if created < cutoff {
+        return EntryCheck::Expired;
     }
     let valid = path.join(HISTORY_PREVIEW_FILE).is_file()
         && match entry.kind {
@@ -410,7 +445,11 @@ fn valid_entry(
                     && (find_recording_media(path).is_some() || entry.saved_path.is_some())
             }
         };
-    valid.then_some((created, entry))
+    if valid {
+        EntryCheck::Valid((created, entry))
+    } else {
+        EntryCheck::Invalid
+    }
 }
 
 pub fn read_images(root: &Path, id: &str) -> Result<(Vec<u8>, Vec<u8>), Error> {
@@ -1041,6 +1080,31 @@ mod tests {
         assert_eq!(
             *from_capture.get_pixel(284, 160),
             image::Rgba([200, 100, 50, 255])
+        );
+    }
+
+    #[test]
+    fn load_preserves_unreadable_entries_and_recent_temp_dirs() {
+        let root = tempfile::TempDir::new().unwrap();
+        // A directory whose metadata.json is actually a directory triggers a
+        // non-NotFound I/O error (IsADirectory / PermissionDenied) and must not
+        // be permanently deleted by load().
+        let unreadable = root.path().join(Uuid::new_v4().to_string());
+        fs::create_dir_all(unreadable.join(HISTORY_METADATA_FILE)).unwrap();
+
+        // A freshly created .tmp dir from an in-flight save must be left alone.
+        let active_tmp = root.path().join(".in-flight.tmp");
+        fs::create_dir_all(&active_tmp).unwrap();
+
+        let entries = load(root.path(), Utc::now()).unwrap();
+        assert!(entries.is_empty());
+        assert!(
+            unreadable.is_dir(),
+            "load must not delete an entry on a transient metadata I/O error"
+        );
+        assert!(
+            active_tmp.is_dir(),
+            "load must not delete a recently created .tmp directory"
         );
     }
 }

@@ -113,8 +113,12 @@ pub fn register_fonts() {
     for (id, bytes) in fonts {
         let path = directory.join(format!("{id}.ttf"));
         let current = std::fs::metadata(&path).is_ok_and(|m| m.len() == bytes.len() as u64);
-        if !current && std::fs::write(&path, bytes).is_err() {
-            continue;
+        if !current {
+            let tmp = directory.join(format!(".{id}.{}.tmp", std::process::id()));
+            if std::fs::write(&tmp, bytes).is_err() || std::fs::rename(&tmp, &path).is_err() {
+                let _ = std::fs::remove_file(&tmp);
+                continue;
+            }
         }
         let Ok(file) = std::ffi::CString::new(path.to_string_lossy().as_bytes()) else {
             continue;

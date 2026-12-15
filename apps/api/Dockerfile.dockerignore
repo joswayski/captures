@@ -10,3 +10,5 @@
 **/.dev.vars*
 docs
 scripts
+apps/web
+apps/native
