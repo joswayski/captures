@@ -4,7 +4,7 @@ import CCapturesSettings
 /// Bounded shared development-profile validation/publication, with no updater
 /// handle, network request or package execution. Publish only after host drain.
 @discardableResult func updateShutdownIntent(_ object: [String: Any]) throws -> Bool {
-    let data = try JSONSerialization.data(withJSONObject: object)
+    let data = try SafeJSON.data(withJSONObject: object)
     let pointer = String(decoding: data, as: UTF8.self).withCString {
         captures_update_shutdown_intent_v1($0)
     }
@@ -30,7 +30,7 @@ final class NativeUpdateCheckTransport: UpdateCheckTransport {
     private var shutdownWaiters: [() -> Void] = []
 
     init(configuration: [String: Any]) throws {
-        let data = try JSONSerialization.data(withJSONObject: configuration)
+        let data = try SafeJSON.data(withJSONObject: configuration)
         handle = String(decoding: data, as: UTF8.self).withCString {
             captures_update_checks_create_v1($0)
         }
@@ -42,7 +42,7 @@ final class NativeUpdateCheckTransport: UpdateCheckTransport {
     func request(_ object: [String: Any]) throws -> [String: Any] {
         precondition(Thread.isMainThread)
         guard let handle else { throw AppBridgeError.backend("Update checker is closed.") }
-        let data = try JSONSerialization.data(withJSONObject: object)
+        let data = try SafeJSON.data(withJSONObject: object)
         let pointer = String(decoding: data, as: UTF8.self).withCString {
             captures_update_checks_request_v1(handle, $0)
         }

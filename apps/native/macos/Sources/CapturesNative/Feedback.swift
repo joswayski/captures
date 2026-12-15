@@ -6,7 +6,7 @@ enum FeedbackBridge {
 
     /// One synchronous round trip through `captures_feedback_request_v1`.
     static func call(_ object: [String: Any]) throws -> [String: Any] {
-        let data = try JSONSerialization.data(withJSONObject: object)
+        let data = try SafeJSON.data(withJSONObject: object)
         let pointer = String(decoding: data, as: UTF8.self).withCString { captures_feedback_request_v1($0) }
         guard let pointer else { throw AppBridgeError.invalidResponse }
         defer { captures_settings_free_v1(pointer) }

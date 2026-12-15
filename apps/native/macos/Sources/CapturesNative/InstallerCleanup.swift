@@ -120,7 +120,7 @@ enum InstallerCleanup {
     private static func relaunch(_ app: URL) throws {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/bin/sh")
-        process.arguments = ["-c", #"while /bin/kill -0 "$1" 2>/dev/null; do /bin/sleep 0.2; done; exec /usr/bin/open "$2""#,
+        process.arguments = ["-c", #"i=0; while /bin/kill -0 "$1" 2>/dev/null && [ "$i" -lt 300 ]; do /bin/sleep 0.2; i=$((i + 1)); done; exec /usr/bin/open "$2""#,
                              "sh", String(getpid()), app.path]
         try process.run()
     }

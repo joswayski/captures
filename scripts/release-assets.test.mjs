@@ -256,3 +256,37 @@ test("validates and rewrites patch URLs and optional linux-x86_64-deb entry", ()
   const updated = JSON.parse(readFileSync(join(directory, "latest.json"), "utf8"));
   assert.equal(updated.platforms["linux-x86_64-deb"].size, "Captures.deb".length);
 });
+
+test("requires complete ML-DSA-65 signature sidecars across platforms and patches when present", () => {
+  const directory = fixture();
+  writeFileSync(join(directory, "Captures-patch.capturespatch"), "patch");
+  const latest = JSON.parse(readFileSync(join(directory, "latest.json"), "utf8"));
+  latest.platforms["linux-x86_64"].patches = [
+    {
+      from: "2026.7.1801",
+      url: "https://github.com/joswayski/captures/releases/download/v2026.07.19.1/Captures-patch.capturespatch",
+      signature: "patch-sig",
+    },
+  ];
+  writeFileSync(join(directory, "latest.json"), JSON.stringify(latest));
+
+  // Partial ML-DSA-65 sidecars must fail validation instead of publishing 404s.
+  writeFileSync(join(directory, "Captures.app.tar.gz.mldsa65.sig"), "mldsa-mac");
+  assert.throws(
+    () => validateAndWriteChecksums(directory, "2026.7.1901"),
+    /missing ML-DSA-65 signature sidecar for windows-x86_64/u,
+  );
+
+  // Add remaining platform sidecars; missing patch sidecar still fails.
+  writeFileSync(join(directory, "Captures-setup.exe.mldsa65.sig"), "mldsa-win");
+  writeFileSync(join(directory, "Captures.AppImage.mldsa65.sig"), "mldsa-linux");
+  assert.throws(
+    () => validateAndWriteChecksums(directory, "2026.7.1901"),
+    /missing ML-DSA-65 signature sidecar for linux-x86_64 patch/u,
+  );
+
+  // Complete sidecars pass and are included in SHA256SUMS.
+  writeFileSync(join(directory, "Captures-patch.capturespatch.mldsa65.sig"), "mldsa-patch");
+  const result = validateAndWriteChecksums(directory, "2026.7.1901");
+  assert.ok(result.names.includes("Captures-patch.capturespatch.mldsa65.sig"));
+});

@@ -629,7 +629,7 @@ final class NativeRecordingEditorSession {
                      tools: NativeMediaTools) throws -> (NativeRecordingEditorSession, RecordingEditorPresentation) {
         let request: [String: Any] = ["history_root": historyRoot, "artifact_id": artifactID,
                                       "ffmpeg": tools.ffmpeg, "ffprobe": tools.ffprobe]
-        let data = try JSONSerialization.data(withJSONObject: request, options: [.sortedKeys])
+        let data = try SafeJSON.data(withJSONObject: request, options: [.sortedKeys])
         var response: UnsafeMutablePointer<CChar>?
         let handle = String(decoding: data, as: UTF8.self).withCString {
             captures_recording_editor_open_v1($0, &response)
@@ -678,7 +678,7 @@ final class NativeRecordingEditorSession {
     }
 
     func request(_ object: [String: Any]) throws -> RecordingEditorPresentation {
-        let data = try JSONSerialization.data(withJSONObject: object, options: [.sortedKeys])
+        let data = try SafeJSON.data(withJSONObject: object, options: [.sortedKeys])
         let response = String(decoding: data, as: UTF8.self).withCString {
             captures_recording_editor_request_v2(handle, $0)
         }
@@ -859,7 +859,7 @@ final class NativeRecordingEditorSession {
 
     func save(destination: String, export: [String: Any], cancel: NativeRecordingEditorCancel,
               progress: @escaping (RecordingEditorProgress) -> Void) throws -> RecordingEditorSaveResult {
-        let data = try JSONSerialization.data(withJSONObject: ["destination": destination,
+        let data = try SafeJSON.data(withJSONObject: ["destination": destination,
                                                                  "export": export], options: [.sortedKeys])
         let sink = RecordingEditorProgressSink(progress)
         let response = withExtendedLifetime(sink) {
@@ -1343,7 +1343,7 @@ enum RecordingEditorCopy {
     }
 
     static func request(_ object: [String: Any]) -> [String: Any]? {
-        guard let data = try? JSONSerialization.data(withJSONObject: object) else { return nil }
+        guard let data = try? SafeJSON.data(withJSONObject: object) else { return nil }
         let pointer: UnsafeMutablePointer<CChar>? = String(decoding: data, as: UTF8.self).withCString {
             captures_recording_editor_ui_v1($0)
         }

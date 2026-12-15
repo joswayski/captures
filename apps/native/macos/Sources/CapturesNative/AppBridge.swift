@@ -195,7 +195,7 @@ func nativeRecordingOptions(preferences: RecordingPreferences, target: [String: 
 final class AppBridge: AppTransport {
     static func flow(_ object: [String: Any]) throws -> [String: Any] {
         precondition(Thread.isMainThread)
-        let data = try JSONSerialization.data(withJSONObject: object)
+        let data = try SafeJSON.data(withJSONObject: object)
         let pointer = String(decoding: data, as: UTF8.self).withCString { captures_flow_request_v1($0) }
         guard let pointer else { throw AppBridgeError.invalidResponse }
         defer { captures_settings_free_v1(pointer) }
@@ -203,7 +203,7 @@ final class AppBridge: AppTransport {
     }
 
     func request(_ object: [String: Any]) throws -> [String: Any] {
-        let data = try JSONSerialization.data(withJSONObject: object)
+        let data = try SafeJSON.data(withJSONObject: object)
         let pointer: UnsafeMutablePointer<CChar>? = String(decoding: data, as: UTF8.self).withCString {
             captures_app_request_v1($0)
         }
@@ -355,7 +355,7 @@ final class NativeWindowSession {
         ]]
         case .window(_, let id): targetValue = ["kind": "window", "id": id]
         }
-        let data = try JSONSerialization.data(withJSONObject: targetValue, options: [.sortedKeys])
+        let data = try SafeJSON.data(withJSONObject: targetValue, options: [.sortedKeys])
         let targetJSON = String(decoding: data, as: UTF8.self)
         let response = root.withCString { rootPointer in
             targetJSON.withCString { targetPointer in

@@ -596,7 +596,7 @@ Create a GitHub environment named `release`, restrict its deployment branches to
 | `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` | Password for that updater key       |
 
 The Apple Developer ID certificate and App Store Connect key are not GitHub
-secrets. Like caper and dbm, the macOS package job assumes the
+secrets. Like caper and anybase, the macOS package job assumes the
 `production-captures-release-signer` AWS role (trusted for this repository's
 `release` environment) and reads the `apple` section of the
 `production/signing/release` secret in AWS Secrets Manager:
@@ -616,7 +616,7 @@ on the protected environment.
 
 ## macOS signing and notarization
 
-Direct distribution outside the Mac App Store requires a Developer ID Application signature and Apple notarization. A Developer ID Installer certificate is not needed for the DMG; it is used for signed `.pkg` installers. The same Developer ID Application identity can sign Captures and DBM, although each repository must independently protect its release environment and validate its output.
+Direct distribution outside the Mac App Store requires a Developer ID Application signature and Apple notarization. A Developer ID Installer certificate is not needed for the DMG; it is used for signed `.pkg` installers. The same Developer ID Application identity can sign Captures and Anybase, although each repository must independently protect its release environment and validate its output.
 
 1. Create a certificate signing request in Keychain Access.
 2. Create a **Developer ID Application** certificate in the Apple Developer portal, install it in the login keychain, and export the identity and private key as a password-protected `.p12`.
@@ -640,7 +640,7 @@ xcrun stapler validate Captures.dmg
 
 Use a publicly trusted code-signing service before production publishing. The preferred CI route is **Microsoft Artifact Signing Public Trust** because its private signing keys remain in Microsoft's managed service instead of being exported into GitHub.
 
-The same Artifact Signing account, validated identity, and Public Trust certificate profile can serve Captures and DBM.
+The same Artifact Signing account, validated identity, and Public Trust certificate profile can serve Captures and Anybase.
 
 ### Account setup
 

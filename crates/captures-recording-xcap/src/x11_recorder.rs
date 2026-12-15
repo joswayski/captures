@@ -69,7 +69,7 @@ pub(crate) struct X11Recorder {
     stop: Arc<AtomicBool>,
     /// The encoder's start and the time between its frames, once it starts.
     encoder: Arc<OnceLock<(Instant, Duration)>>,
-    thread: JoinHandle<()>,
+    thread: Option<JoinHandle<()>>,
 }
 
 impl X11Recorder {
@@ -103,23 +103,27 @@ impl X11Recorder {
             Self {
                 stop,
                 encoder,
-                thread,
+                thread: Some(thread),
             },
             receiver,
         ))
     }
 
-    /// Ends the grab loop without waiting for it; it closes its connection
-    /// on the way out.
+    /// Signals the grab loop to exit and wakes it from any park wait.
     fn stop(&self) {
         self.stop.store(true, Ordering::Release);
-        self.thread.thread().unpark();
+        if let Some(thread) = &self.thread {
+            thread.thread().unpark();
+        }
     }
 }
 
 impl Drop for X11Recorder {
     fn drop(&mut self) {
         self.stop();
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
     }
 }
 

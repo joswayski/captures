@@ -96,7 +96,7 @@ pub(super) fn base(installation: &InstallTarget) -> Result<PathBuf, Error> {
 /// Rebuild the package a verified patch describes from `base` into `root`
 /// (which must not exist). Returns the package folder and its executables.
 pub(super) fn rebuild(
-    patch_file: &mut fs::File,
+    patch_file: &mut (impl std::io::Read + std::io::Seek),
     target: Target,
     from: &Version,
     version: &str,

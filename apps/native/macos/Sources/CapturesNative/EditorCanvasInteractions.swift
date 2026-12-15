@@ -118,7 +118,7 @@ enum NativeEditorCanvas {
     }
 
     private static func query(documentJSON: String, _ request: [String: Any]) throws -> [String: Any] {
-        let data = try JSONSerialization.data(withJSONObject: request, options: [.sortedKeys])
+        let data = try SafeJSON.data(withJSONObject: request, options: [.sortedKeys])
         let response = documentJSON.withCString { document in
             String(decoding: data, as: UTF8.self).withCString { request in
                 captures_editor_canvas_query_v1(document, request)

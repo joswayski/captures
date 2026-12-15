@@ -591,7 +591,7 @@ struct NativeEditorSnapshot: Equatable {
                                      thumbnail: id.flatMap { thumbnails[$0] })
         }
         guard layers.count == elements.count else { return nil }
-        guard let documentData = try? JSONSerialization.data(withJSONObject: document, options: [.sortedKeys]) else {
+        guard let documentData = try? SafeJSON.data(withJSONObject: document, options: [.sortedKeys]) else {
             return nil
         }
         let originalExportPath: String?
@@ -683,7 +683,7 @@ struct NativeEditorSnapshot: Equatable {
         self.layers = Array(layers.reversed())
         self.documentJSON = String(decoding: documentData, as: UTF8.self)
         if let bounds = value["text_bounds"] {
-            guard let data = try? JSONSerialization.data(withJSONObject: bounds, options: [.sortedKeys]) else { return nil }
+            guard let data = try? SafeJSON.data(withJSONObject: bounds, options: [.sortedKeys]) else { return nil }
             textBoundsJSON = String(decoding: data, as: UTF8.self)
         } else {
             textBoundsJSON = nil // Compatibility with older snapshot producers.
@@ -961,7 +961,7 @@ struct NativeExportBar {
     }
 
     static func present(_ request: [String: Any]) throws -> NativeExportBar {
-        let data = try JSONSerialization.data(withJSONObject: request, options: [.sortedKeys])
+        let data = try SafeJSON.data(withJSONObject: request, options: [.sortedKeys])
         let response = String(decoding: data, as: UTF8.self).withCString {
             captures_editor_export_bar_v1($0)
         }
@@ -1024,7 +1024,7 @@ final class NativeEditorFrame {
 
     /// Encode exactly as Save would, off the session queue. No I/O.
     func estimate(_ request: [String: Any]) throws -> EditorEstimate {
-        let data = try JSONSerialization.data(withJSONObject: request, options: [.sortedKeys])
+        let data = try SafeJSON.data(withJSONObject: request, options: [.sortedKeys])
         let response = String(decoding: data, as: UTF8.self).withCString {
             captures_editor_estimate_v1(handle, $0)
         }
@@ -1041,7 +1041,7 @@ final class NativeEditorFrame {
     /// The automatic before/after comparison's After side: this frame encoded
     /// exactly as Save would, off the session queue. No I/O.
     func compare(_ options: [String: Any]) throws -> EditorOutputPresentation {
-        let data = try JSONSerialization.data(withJSONObject: options, options: [.sortedKeys])
+        let data = try SafeJSON.data(withJSONObject: options, options: [.sortedKeys])
         var response: UnsafeMutablePointer<CChar>?
         let exported = String(decoding: data, as: UTF8.self).withCString {
             captures_editor_frame_encode_v1(handle, $0, &response)
@@ -1073,7 +1073,7 @@ private final class NativeEditorSession {
             "artifact_id": artifactID,
         ]
         request["source_artifact_id"] = sourceArtifactID
-        let data = try JSONSerialization.data(withJSONObject: request, options: [.sortedKeys])
+        let data = try SafeJSON.data(withJSONObject: request, options: [.sortedKeys])
         var response: UnsafeMutablePointer<CChar>?
         let handle = String(decoding: data, as: UTF8.self).withCString {
             captures_editor_open_v1($0, &response)
@@ -1093,7 +1093,7 @@ private final class NativeEditorSession {
     }
 
     func request(_ object: [String: Any]) throws -> NativeEditorSnapshot {
-        let data = try JSONSerialization.data(withJSONObject: object, options: [.sortedKeys])
+        let data = try SafeJSON.data(withJSONObject: object, options: [.sortedKeys])
         let response = String(decoding: data, as: UTF8.self).withCString {
             captures_editor_request_v1(handle, $0)
         }
@@ -1109,7 +1109,7 @@ private final class NativeEditorSession {
     }
 
     func pasteLayer(_ clipboard: NativeEditorLayerClipboard, request: [String: Any]) throws -> NativeEditorSnapshot {
-        let data = try JSONSerialization.data(withJSONObject: request, options: [.sortedKeys])
+        let data = try SafeJSON.data(withJSONObject: request, options: [.sortedKeys])
         let response = String(decoding: data, as: UTF8.self).withCString {
             captures_editor_paste_layer_v1(handle, clipboard.handle, $0)
         }
@@ -1146,7 +1146,7 @@ private final class NativeEditorSession {
     }
 
     func previewDrawing(_ object: [String: Any]) throws -> EditorDrawingPreview {
-        let data = try JSONSerialization.data(withJSONObject: object, options: [.sortedKeys])
+        let data = try SafeJSON.data(withJSONObject: object, options: [.sortedKeys])
         var response: UnsafeMutablePointer<CChar>?
         let handle = String(decoding: data, as: UTF8.self).withCString {
             captures_editor_preview_drawing_v1(self.handle, $0, &response)
@@ -1170,7 +1170,7 @@ private final class NativeEditorSession {
     }
 
     func encode(_ options: [String: Any]) throws -> Data {
-        let data = try JSONSerialization.data(withJSONObject: options, options: [.sortedKeys])
+        let data = try SafeJSON.data(withJSONObject: options, options: [.sortedKeys])
         var response: UnsafeMutablePointer<CChar>?
         let exported = String(decoding: data, as: UTF8.self).withCString {
             captures_editor_encode_v1(handle, $0, &response)
@@ -1186,7 +1186,7 @@ private final class NativeEditorSession {
 
     /// Publish exactly as an export-bar plan says (overwrite or new file).
     func saveExport(_ request: [String: Any]) throws -> EditorExportSaved {
-        let data = try JSONSerialization.data(withJSONObject: request, options: [.sortedKeys])
+        let data = try SafeJSON.data(withJSONObject: request, options: [.sortedKeys])
         let response = String(decoding: data, as: UTF8.self).withCString {
             captures_editor_save_v1(handle, $0)
         }
@@ -1226,7 +1226,7 @@ private final class NativeEditorSession {
     private func save(_ request: [String: Any],
                       operation: (OpaquePointer, UnsafePointer<CChar>) -> UnsafeMutablePointer<CChar>?) throws
         -> EditorSavePresentation {
-        let data = try JSONSerialization.data(withJSONObject: request, options: [.sortedKeys])
+        let data = try SafeJSON.data(withJSONObject: request, options: [.sortedKeys])
         let response = String(decoding: data, as: UTF8.self).withCString {
             operation(handle, $0)
         }
@@ -1260,7 +1260,7 @@ private final class NativeEditorSession {
         if let selectedID { request["selected_id"] = selectedID }
         // A drop sample places the image where the drop guide showed.
         if let point { request["point"] = ["x": Double(point.x), "y": Double(point.y)] }
-        let requestData = try JSONSerialization.data(withJSONObject: request, options: [.sortedKeys])
+        let requestData = try SafeJSON.data(withJSONObject: request, options: [.sortedKeys])
         // Immutable NSData keeps every pointer valid for the synchronous batch
         // call, without nesting one withUnsafeBytes closure per clipboard item.
         let buffers = images.map { $0.data as NSData }

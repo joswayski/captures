@@ -25,7 +25,7 @@ final class NativeSharingTransport: SharingTransport {
             handle = root.withCString { captures_sharing_create_v1($0) }
         }
         guard let handle else { throw AppBridgeError.backend("Sharing worker could not start.") }
-        let data = try JSONSerialization.data(withJSONObject: object)
+        let data = try SafeJSON.data(withJSONObject: object)
         let pointer = String(decoding: data, as: UTF8.self).withCString {
             captures_sharing_request_v1(handle, $0)
         }

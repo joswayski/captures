@@ -323,7 +323,7 @@ pub(super) enum Node {
 /// Rebuild the package described by `patch` from `base` under `root` (which
 /// must not exist) and return the package folder and its executable files.
 pub(super) fn rebuild(
-    patch: &mut File,
+    patch: &mut (impl Read + Seek),
     expected: &Expected,
     base: &Path,
     root: PathBuf,
@@ -337,7 +337,10 @@ pub(super) fn rebuild(
     {
         return Err(Error::Manifest);
     }
-    let data_length = patch.metadata()?.len() - data_start;
+    let data_length = patch
+        .seek(SeekFrom::End(0))?
+        .checked_sub(data_start)
+        .ok_or(Error::Archive)?;
     // Validate everything before writing: the same path, entry-count and size
     // rules as full extraction, plus base paths and data ranges.
     if header.root.contains('/') {
@@ -474,7 +477,7 @@ pub(super) fn rebuild(
 /// folders its paths imply. Checks the expected release and every path.
 #[cfg(target_os = "linux")]
 pub(super) fn entries(
-    patch: &mut File,
+    patch: &mut (impl Read + Seek),
     expected: &Expected,
 ) -> Result<(String, BTreeMap<String, Node>), Error> {
     let (header, _) = read_header(patch)?;
@@ -531,7 +534,7 @@ fn write_file(
     source: &FileSource,
     size: u64,
     base: &Path,
-    patch: &mut File,
+    patch: &mut (impl Read + Seek),
     data_start: u64,
     cancel: &CancelToken,
 ) -> Result<(u64, [u8; 32]), Error> {
@@ -599,7 +602,7 @@ fn write_file(
     Ok((output.written, output.hasher.finalize().into()))
 }
 
-fn read_header(patch: &mut File) -> Result<(Header, u64), Error> {
+fn read_header(patch: &mut (impl Read + Seek)) -> Result<(Header, u64), Error> {
     patch.seek(SeekFrom::Start(0))?;
     let mut magic = [0; MAGIC.len()];
     patch.read_exact(&mut magic).map_err(|_| Error::Archive)?;
@@ -621,7 +624,12 @@ fn read_header(patch: &mut File) -> Result<(Header, u64), Error> {
     Ok((header, (MAGIC.len() + 4) as u64 + u64::from(length)))
 }
 
-fn read_data(patch: &mut File, start: u64, offset: u64, length: u64) -> Result<Vec<u8>, Error> {
+fn read_data(
+    patch: &mut (impl Read + Seek),
+    start: u64,
+    offset: u64,
+    length: u64,
+) -> Result<Vec<u8>, Error> {
     patch.seek(SeekFrom::Start(start + offset))?;
     let mut bytes = vec![0; length as usize];
     patch.read_exact(&mut bytes).map_err(|_| Error::Archive)?;

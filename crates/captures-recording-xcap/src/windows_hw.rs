@@ -405,6 +405,7 @@ pub(crate) fn record_frames(
     stop_requested: &AtomicBool,
 ) -> XcapRecordingResult<WorkerOutcome> {
     let failed = |error: Error| XcapRecordingError::Worker(error.to_string());
+    let _high_res_timer = crate::segment::HighResTimerGuard::new();
     let frame_interval = Duration::from_secs_f64(1.0 / f64::from(frame_rate));
     let pointer_source = pointer_overlay.as_ref().map(|_| PointerSource::new());
     let mut skipped_ticks = 0_u64;
@@ -689,8 +690,14 @@ impl Gpu {
         for &(bounds, start, end) in &canvas.upload_spans {
             self.upload_region(&texture, bounds, &canvas.upload[start..end]);
         }
-        let (_, convert) = self.convert.as_ref().ok_or_else(Error::empty)?;
-        let target = self.canvas.as_ref().ok_or_else(Error::empty)?;
+        let (_, convert) = self
+            .convert
+            .as_ref()
+            .ok_or_else(|| Error::new(E_FAIL, "hardware encoder NV12 converter missing"))?;
+        let target = self
+            .canvas
+            .as_ref()
+            .ok_or_else(|| Error::new(E_FAIL, "hardware encoder overlay canvas missing"))?;
         blt(
             &self.video_context,
             convert,

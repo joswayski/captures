@@ -26,7 +26,7 @@ protocol CrashDiagnosticsTransport {
 final class CrashDiagnosticsBridge: CrashDiagnosticsTransport {
     func request(_ object: [String: Any]) throws -> [String: Any] {
         precondition(Thread.isMainThread)
-        let data = try JSONSerialization.data(withJSONObject: object)
+        let data = try SafeJSON.data(withJSONObject: object)
         let pointer = String(decoding: data, as: UTF8.self).withCString { captures_crash_request_v1($0) }
         guard let pointer else { throw AppBridgeError.invalidResponse }
         defer { captures_settings_free_v1(pointer) }

@@ -911,6 +911,7 @@ fn record_frames(
         mut pointer_overlay,
     } = context;
     let frame_interval = Duration::from_secs_f64(1.0 / f64::from(frame_rate));
+    let _high_res_timer = HighResTimerGuard::new();
     let first_image = latest_frame
         .lock()
         .take()
@@ -989,6 +990,48 @@ fn record_frames(
 
 /// Waits toward the frame due at `due`; the caller loops until it is due.
 /// Stopping unparks the encoder, so a stop takes effect within `PARK_SLACK`.
+/// Requests 1 ms timer resolution on Windows for the lifetime of an active
+/// recording so 1 ms encoder waits and 60–240 FPS frame pacing do not stall on
+/// the default 15.6 ms system clock tick.
+#[cfg(target_os = "windows")]
+pub(crate) struct HighResTimerGuard {
+    active: bool,
+}
+
+#[cfg(target_os = "windows")]
+impl HighResTimerGuard {
+    pub(crate) fn new() -> Self {
+        use windows_sys::Win32::Media::{TIMERR_NOERROR, timeBeginPeriod};
+        // SAFETY: `timeBeginPeriod(1)` is thread-safe and paired with
+        // `timeEndPeriod(1)` in `Drop` when it returns `TIMERR_NOERROR`.
+        let active = unsafe { timeBeginPeriod(1) } == TIMERR_NOERROR;
+        Self { active }
+    }
+}
+
+#[cfg(target_os = "windows")]
+impl Drop for HighResTimerGuard {
+    fn drop(&mut self) {
+        if self.active {
+            use windows_sys::Win32::Media::timeEndPeriod;
+            // SAFETY: Paired with the matching `timeBeginPeriod(1)` in `new`.
+            unsafe {
+                timeEndPeriod(1);
+            }
+        }
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+pub(crate) struct HighResTimerGuard;
+
+#[cfg(not(target_os = "windows"))]
+impl HighResTimerGuard {
+    pub(crate) fn new() -> Self {
+        Self
+    }
+}
+
 pub(crate) fn wait_for_frame(due: Instant) {
     let left = due.saturating_duration_since(Instant::now());
     if left > PARK_SLACK {

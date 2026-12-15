@@ -5144,7 +5144,7 @@ final class RecordingEditorController: NSObject, NSWindowDelegate, NSTextFieldDe
     }
 
     private func canonical(_ value: [String: Any]?) -> Data? {
-        value.flatMap { try? JSONSerialization.data(withJSONObject: $0, options: [.sortedKeys]) }
+        value.flatMap { try? SafeJSON.data(withJSONObject: $0, options: [.sortedKeys]) }
     }
 
     private func canonicalEdit(_ value: [String: Any]?) -> Data? {

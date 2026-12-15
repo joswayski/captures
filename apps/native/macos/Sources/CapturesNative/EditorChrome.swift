@@ -22,7 +22,7 @@ enum EditorChrome {
 
     /// The `result` of one request, or nil for an error envelope.
     static func request(_ object: [String: Any]) -> Any? {
-        guard let data = try? JSONSerialization.data(withJSONObject: object) else { return nil }
+        guard let data = try? SafeJSON.data(withJSONObject: object) else { return nil }
         let response = String(decoding: data, as: UTF8.self).withCString {
             captures_editor_chrome_v1($0)
         }

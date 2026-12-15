@@ -76,7 +76,7 @@ enum CaptureMenuPolicy {
     }
 
     static func request(_ object: [String: Any]) throws -> [String: Any] {
-        let data = try JSONSerialization.data(withJSONObject: object)
+        let data = try SafeJSON.data(withJSONObject: object)
         let response = String(decoding: data, as: UTF8.self).withCString {
             captures_capture_menu_v1($0)
         }

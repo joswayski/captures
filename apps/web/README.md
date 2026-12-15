@@ -163,7 +163,6 @@ The Node process receives neither `DATABASE_URL` nor `MIGRATION_DATABASE_URL`,
 and the website does not call the Rust API.
 
 Account HTML and API responses remain `no-store`. The feedback and updater
-routes are unchanged. `npm run test:accounts --workspace @captures/web` verifies
-the unavailable page, rejected credential-bearing requests, removed login
-routes, and public website against the production build (included in
-`npm run check`). No authentication service or email delivery is used.
+routes are unchanged. `npm run check` runs the web and release script tests
+against the current codebase alongside the production build and typecheck. No
+authentication service or email delivery is used.

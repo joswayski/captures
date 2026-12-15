@@ -156,7 +156,7 @@ private func recordingIsCurrent(_ context: UnsafeMutableRawPointer?,
 
 struct NativeRecordingInfo {
     static func request(_ object: [String: Any]) throws -> [String: Any] {
-        let data = try JSONSerialization.data(withJSONObject: object)
+        let data = try SafeJSON.data(withJSONObject: object)
         let response = String(decoding: data, as: UTF8.self).withCString {
             captures_recording_info_v1($0)
         }
@@ -246,7 +246,7 @@ protocol RecordingRecoveryWorking: AnyObject {
 final class RecordingRecoveryWorker: RecordingRecoveryWorking {
     private static func request(_ object: [String: Any],
                                 call: (UnsafePointer<CChar>) -> UnsafeMutablePointer<CChar>?) throws -> [String: Any] {
-        let data = try JSONSerialization.data(withJSONObject: object)
+        let data = try SafeJSON.data(withJSONObject: object)
         let response = String(decoding: data, as: UTF8.self).withCString(call)
         guard let response else { throw AppBridgeError.invalidResponse }
         defer { captures_settings_free_v1(response) }
@@ -314,7 +314,7 @@ final class NativeRecordingSession {
 
     static func prepare(recoveryRoot: String, options: [String: Any],
                         display: [String: Any]) throws -> (NativeRecordingSession, NativeRecordingSnapshot) {
-        let data = try JSONSerialization.data(withJSONObject: [
+        let data = try SafeJSON.data(withJSONObject: [
             "recovery_root": recoveryRoot, "options": options, "display": display,
         ])
         var response: UnsafeMutablePointer<CChar>?
@@ -401,7 +401,7 @@ final class NativeRecordingSession {
     private func request(_ object: [String: Any],
                          callback: CapturesRecordingIsCurrent? = nil,
                          context: UnsafeMutableRawPointer? = nil) throws -> [String: Any] {
-        let data = try JSONSerialization.data(withJSONObject: object)
+        let data = try SafeJSON.data(withJSONObject: object)
         let response = String(decoding: data, as: UTF8.self).withCString {
             captures_recording_request_v1(handle, $0, callback, context)
         }

@@ -24,7 +24,7 @@ enum StartupRecovery {
 
     private static func request(_ object: [String: Any]) throws -> [String: Any] {
         precondition(Thread.isMainThread)
-        let data = try JSONSerialization.data(withJSONObject: object)
+        let data = try SafeJSON.data(withJSONObject: object)
         let pointer = String(decoding: data, as: UTF8.self).withCString {
             captures_preview_recovery_request_v1($0)
         }

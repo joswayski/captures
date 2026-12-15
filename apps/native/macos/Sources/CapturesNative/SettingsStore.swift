@@ -19,7 +19,7 @@ protocol SettingsTransport {
 
 final class SettingsBridge: SettingsTransport {
     func request(_ object: [String: Any]) throws -> [String: Any] {
-        let data = try JSONSerialization.data(withJSONObject: object)
+        let data = try SafeJSON.data(withJSONObject: object)
         let result: UnsafeMutablePointer<CChar>? = String(decoding: data, as: UTF8.self).withCString {
             captures_settings_request_v1($0)
         }

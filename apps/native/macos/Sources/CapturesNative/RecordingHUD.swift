@@ -38,7 +38,7 @@ enum RecordingHUDPolicy {
     }
 
     static func request(_ object: [String: Any]) -> [String: Any]? {
-        guard let data = try? JSONSerialization.data(withJSONObject: object) else { return nil }
+        guard let data = try? SafeJSON.data(withJSONObject: object) else { return nil }
         let pointer = String(decoding: data, as: UTF8.self).withCString {
             captures_recording_hud_request_v1($0)
         }

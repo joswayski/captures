@@ -15,22 +15,34 @@ struct Tokens: Decodable {
     }()
 
     func color(_ name: String) -> NSColor {
-        guard let c = colors[name], c.count == 4 else { preconditionFailure("Missing color \(name)") }
+        guard let c = colors[name], c.count == 4 else {
+            assertionFailure("Missing color \(name)")
+            return .clear
+        }
         return NSColor(srgbRed: c[0], green: c[1], blue: c[2], alpha: c[3])
     }
 
     func number(_ name: String) -> CGFloat {
-        guard let n = numbers[name] else { preconditionFailure("Missing number \(name)") }
+        guard let n = numbers[name] else {
+            assertionFailure("Missing number \(name)")
+            return 0
+        }
         return CGFloat(n)
     }
 
     func easing(_ name: String) -> [Double] {
-        guard let points = easings?[name], points.count == 4 else { preconditionFailure("Missing easing \(name)") }
+        guard let points = easings?[name], points.count == 4 else {
+            assertionFailure("Missing easing \(name)")
+            return [0, 0, 1, 1]
+        }
         return points
     }
 
     func shadow(_ name: String) -> [BoxShadowLayer] {
-        guard let layers = shadows?[name] else { preconditionFailure("Missing shadow \(name)") }
+        guard let layers = shadows?[name] else {
+            assertionFailure("Missing shadow \(name)")
+            return []
+        }
         return layers
     }
 

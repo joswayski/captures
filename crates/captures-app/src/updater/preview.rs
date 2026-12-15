@@ -985,14 +985,15 @@ fn install_with_mldsa(
                     .ok_or(Error::Signature)?;
                 verify_mldsa_named(mldsa_key, mldsa_sig, &bytes, &filename)?;
             }
-            (None, Some(from))
+            (None, Some((from, bytes)))
         }
     };
     let rebuild = |root: PathBuf, base: &Path| {
+        let (from, patch_bytes) = patch.as_ref().ok_or(Error::Package)?;
         delta::rebuild(
-            &mut fs::File::open(directory.join("patch"))?,
+            &mut io::Cursor::new(patch_bytes.as_slice()),
             request.target,
-            patch.as_ref().ok_or(Error::Package)?,
+            from,
             &request.version,
             base,
             root,
@@ -1064,13 +1065,18 @@ fn install_with_mldsa(
                 let replaced = replace_files(folder, &package)?;
                 set_display_version(&request.version);
                 drop(lock);
-                let replaced = replaced.into_iter().filter_map(|(_, previous)| previous);
                 if request.on_quit {
-                    previous.extend(replaced);
+                    previous.extend(replaced.into_iter().filter_map(|(_, previous)| previous));
                 } else {
-                    launch_and_confirm(executable, directory, &request, false)?;
-                    for previous in replaced {
-                        let _ = fs::remove_file(previous);
+                    if let Err(error) = launch_and_confirm(executable, directory, &request, false) {
+                        restore_replaced_files(&replaced);
+                        set_display_version(current);
+                        return Err(error);
+                    }
+                    for (_, previous) in replaced {
+                        if let Some(previous) = previous {
+                            let _ = fs::remove_file(previous);
+                        }
                     }
                 }
             }
@@ -1086,7 +1092,7 @@ fn install_with_mldsa(
             let payload = match payload {
                 Some(payload) => payload,
                 // The app rebuilt the AppDir from its own mount; pack it,
-                // rechecking every file against the signed patch.
+                // rechecking every file against the verified in-memory patch.
                 None => appimage_from_stage(directory, &request, patch.as_ref())?,
             };
             let mut replacement = tempfile::NamedTempFile::new_in(parent)?;
@@ -1213,18 +1219,19 @@ fn install_with_mldsa(
 }
 
 /// The AppImage for a patch install: the app's rebuilt stage packed with the
-/// runtime it carries, every file rechecked against the signed patch.
+/// runtime it carries, every file rechecked against the verified patch bytes.
 #[cfg(target_os = "linux")]
 fn appimage_from_stage(
     directory: &Path,
     request: &InstallRequest,
-    from: Option<&Version>,
+    patch: Option<&(Version, Vec<u8>)>,
 ) -> Result<Vec<u8>, Error> {
+    let (from, patch_bytes) = patch.ok_or(Error::Package)?;
     let (root, entries) = super::patch::entries(
-        &mut fs::File::open(directory.join("patch"))?,
+        &mut io::Cursor::new(patch_bytes.as_slice()),
         &super::patch::Expected {
             target: request.target,
-            base_version: from.ok_or(Error::Package)?,
+            base_version: from,
             version: &request.version,
         },
     )?;
@@ -1239,7 +1246,7 @@ fn appimage_from_stage(
 fn appimage_from_stage(
     _: &Path,
     _: &InstallRequest,
-    _: Option<&Version>,
+    _: Option<&(Version, Vec<u8>)>,
 ) -> Result<Vec<u8>, Error> {
     Err(Error::Target)
 }
@@ -1319,15 +1326,19 @@ fn replace_files(
         Ok(())
     })();
     if let Err(error) = result {
-        for (target, previous) in replaced.iter().rev() {
-            let _ = fs::remove_file(target);
-            if let Some(previous) = previous {
-                let _ = fs::rename(previous, target);
-            }
-        }
+        restore_replaced_files(&replaced);
         return Err(error);
     }
     Ok(replaced)
+}
+
+fn restore_replaced_files(replaced: &[(PathBuf, Option<PathBuf>)]) {
+    for (target, previous) in replaced.iter().rev() {
+        let _ = fs::remove_file(target);
+        if let Some(previous) = previous {
+            let _ = fs::rename(previous, target);
+        }
+    }
 }
 
 /// Windows may hold a just-closed executable or scanner-opened file briefly.

@@ -703,7 +703,9 @@ impl Controls {
             }
             return;
         };
-        let (_, button, _) = self.buttons.iter().find(|(c, _, _)| *c == control).unwrap();
+        let Some((_, button, _)) = self.buttons.iter().find(|(c, _, _)| *c == control) else {
+            return;
+        };
         let Some(anchor) = button.compute_bounds(&self.tooltip_layer) else {
             return;
         };

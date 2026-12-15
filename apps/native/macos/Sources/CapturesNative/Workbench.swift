@@ -11,7 +11,7 @@ enum Metrics {
         row["schema"] = 1
         row["pid"] = ProcessInfo.processInfo.processIdentifier
         row["uptime"] = ProcessInfo.processInfo.systemUptime
-        if let data = try? JSONSerialization.data(withJSONObject: row, options: [.sortedKeys]) {
+        if let data = try? SafeJSON.data(withJSONObject: row, options: [.sortedKeys]) {
             FileHandle.standardOutput.write(data + Data([10]))
         }
     }

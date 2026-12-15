@@ -836,7 +836,7 @@ private final class TokenSelectAccessibilityOption: NSAccessibilityElement {
 /// Shipping `NumberInput` behaviour from `captures_app::controls::number`.
 enum ControlsBridge {
     static func request(_ object: [String: Any]) throws -> [String: Any] {
-        let data = try JSONSerialization.data(withJSONObject: object)
+        let data = try SafeJSON.data(withJSONObject: object)
         let response = String(decoding: data, as: UTF8.self).withCString {
             captures_controls_v1($0)
         }

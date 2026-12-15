@@ -997,6 +997,9 @@ impl UpdateNotice {
         if let Some(source) = self.dust_timer.borrow_mut().take() {
             source.remove();
         }
+        if let Some(source) = self.live.borrow_mut().pulse.take() {
+            source.remove();
+        }
         crate::emit("update-notice-dismissed", serde_json::json!({}));
         self.window.close();
     }

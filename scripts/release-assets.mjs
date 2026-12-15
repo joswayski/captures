@@ -164,6 +164,14 @@ export function validateAndWriteChecksums(directory, appVersion) {
   if (latest.platforms?.["linux-x86_64-deb"]) {
     platformsToValidate.push("linux-x86_64-deb");
   }
+  const hasMldsaSidecars = names.some((name) => name.endsWith(".mldsa65.sig"));
+  const requireMldsaSidecar = (assetName, label) => {
+    if (!hasMldsaSidecars) return;
+    const sidecar = `${assetName}.mldsa65.sig`;
+    if (!names.includes(sidecar) || statSync(join(root, sidecar)).size === 0) {
+      throw new Error(`release is missing ML-DSA-65 signature sidecar for ${label} (${sidecar})`);
+    }
+  };
   for (const platform of platformsToValidate) {
     const entry = latest.platforms?.[platform];
     if (!entry?.url || !entry?.signature) {
@@ -183,6 +191,7 @@ export function validateAndWriteChecksums(directory, appVersion) {
     if (!assetName || !names.includes(assetName)) {
       throw new Error(`latest.json ${platform} does not identify a staged updater asset`);
     }
+    requireMldsaSidecar(assetName, platform);
     entry.size = statSync(join(root, assetName)).size;
     if (Array.isArray(entry.patches)) {
       for (const patch of entry.patches) {
@@ -203,6 +212,7 @@ export function validateAndWriteChecksums(directory, appVersion) {
         if (!patchAssetName || !names.includes(patchAssetName)) {
           throw new Error(`latest.json ${platform} patch does not identify a staged updater asset`);
         }
+        requireMldsaSidecar(patchAssetName, `${platform} patch`);
       }
     }
   }

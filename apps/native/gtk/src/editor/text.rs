@@ -120,7 +120,8 @@ pub fn register_fonts() {
                 continue;
             }
         }
-        let Ok(file) = std::ffi::CString::new(path.to_string_lossy().as_bytes()) else {
+        use std::os::unix::ffi::OsStrExt;
+        let Ok(file) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
             continue;
         };
         // SAFETY: a null config is fontconfig's current configuration, and

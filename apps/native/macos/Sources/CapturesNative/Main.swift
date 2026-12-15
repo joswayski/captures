@@ -206,7 +206,7 @@ final class CapturesApplication: NSApplication {
             if CommandLine.arguments.dropFirst().elementsEqual(["--preview-build-info"]) {
                 var info = try AppBridge().request(["operation": "preview_build_info"])
                 info["renderer"] = "appkit"
-                print(String(decoding: try JSONSerialization.data(withJSONObject: info), as: UTF8.self))
+                print(String(decoding: try SafeJSON.data(withJSONObject: info), as: UTF8.self))
                 return
             }
             if CommandLine.arguments.dropFirst().elementsEqual(["--font-license"]) {

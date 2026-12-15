@@ -109,13 +109,43 @@ jobs:
       - run: npm ci
       - uses: ./.github/actions/prepare-media
       - name: Use the release signing role
-        if: runner.os == 'macOS'
         uses: aws-actions/configure-aws-credentials@v6.2.3
         with:
           role-to-assume: arn:aws:iam::395451633568:role/production-captures-release-signer
           role-session-name: captures-staging-${{ github.run_id }}
           allowed-account-ids: "395451633568"
           aws-region: us-east-1
+      - name: Load optional ML-DSA-65 updater key
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          secret="$RUNNER_TEMP/captures-signing.json"
+          if ! aws secretsmanager get-secret-value --secret-id production/signing/release \
+            --query SecretString --output text > "$secret"; then
+            rm -f "$secret"
+            exit 1
+          fi
+          mldsa_public_key="$(jq -r '.captures_update.mldsa65_public_key // ""' "$secret" | tr -d '\r\n')"
+          mldsa_seed="$(jq -r '.captures_update.mldsa65_seed // ""' "$secret" | tr -d '\r\n')"
+          rm -f "$secret"
+          if [[ -n "$mldsa_public_key" ]]; then
+            [[ -n "$mldsa_seed" ]] || { echo "Stored captures_update ML-DSA-65 key is missing its seed." >&2; exit 1; }
+            echo "::add-mask::$mldsa_seed"
+            mldsa_len="$(printf '%s' "$mldsa_public_key" | openssl base64 -d -A 2>/dev/null | wc -c | tr -d ' \t\r\n')"
+            [[ "$mldsa_len" -eq 1952 ]] || { echo "Stored captures_update ML-DSA-65 public key is malformed." >&2; exit 1; }
+            seed_file="$RUNNER_TEMP/captures-update-mldsa65.seed"
+            printf '%s' "$mldsa_seed" > "$seed_file"
+            seed_file_cli="$seed_file"
+            if command -v cygpath >/dev/null 2>&1; then
+              seed_file_cli="$(cygpath -m "$seed_file")"
+            fi
+            {
+              echo "CAPTURES_NATIVE_PREVIEW_MLDSA_PUBLIC_KEY=$mldsa_public_key"
+              echo "CAPTURES_UPDATE_MLDSA_SEED_FILE=$seed_file_cli"
+            } >> "$GITHUB_ENV"
+          fi
+          unset mldsa_seed
       - name: Load the Developer ID certificate and App Store Connect key
         if: runner.os == 'macOS'
         shell: bash
@@ -198,6 +228,10 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: node scripts/native-preview-patches.mjs generate "${{ matrix.target }}" "$VERSION" staging-assets --staging
+      - name: Remove ML-DSA signing material
+        if: always()
+        shell: bash
+        run: rm -f "$RUNNER_TEMP/captures-update-mldsa65.seed" "$RUNNER_TEMP/captures-signing.json"
       - uses: actions/upload-artifact@v4
         with:
           name: staging-${{ matrix.target }}

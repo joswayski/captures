@@ -9,7 +9,7 @@ protocol UpdateNoticeTransport {
 
 struct UpdateNoticeBridge: UpdateNoticeTransport {
     func request(_ object: [String: Any]) throws -> [String: Any] {
-        let data = try JSONSerialization.data(withJSONObject: object)
+        let data = try SafeJSON.data(withJSONObject: object)
         let pointer = String(decoding: data, as: UTF8.self).withCString { captures_update_notice_request_v1($0) }
         guard let pointer else { throw AppBridgeError.invalidResponse }
         defer { captures_settings_free_v1(pointer) }
@@ -1398,7 +1398,7 @@ final class UpdateNoticeController {
         guard let reply = try? UpdateNoticeBridge().request(["operation": "restart_dust",
                   "card_width": size.width, "card_height": size.height, "origin_x": origin.x,
                   "origin_y": origin.y, "reduced_motion": false]),
-              let raw = reply["particles"], let data = try? JSONSerialization.data(withJSONObject: raw),
+              let raw = reply["particles"], let data = try? SafeJSON.data(withJSONObject: raw),
               let particles = try? JSONDecoder().decode([ThumbnailDustParticle].self, from: data),
               let chips = try? textures.prepare(source: source, particles: particles, scale: scale,
                                                 reference: false, darken: false),

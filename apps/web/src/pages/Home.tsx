@@ -137,6 +137,22 @@ export default function Home({
                   )}
                   <GitHubSourceButton />
                 </div>
+                <p className="mt-3 text-xs text-ink-soft">
+                  {detectedDownload.family === "macos"
+                    ? "macOS 13+ (Apple silicon)"
+                    : detectedDownload.family === "windows"
+                      ? "Windows 11 (x64)"
+                      : "Linux (x64)"}
+                  {" · "}
+                  <a
+                    href={`${REPO_URL}/releases`}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="text-ink-muted underline decoration-white/25 underline-offset-2 transition-colors duration-200 ease-out hover:text-ink hover:decoration-white/50"
+                  >
+                    Other platforms
+                  </a>
+                </p>
                 <FeedbackList appMenu={detectedDownload.family === "macos" ? "menu bar" : "tray"} />
               </>
             ) : (
