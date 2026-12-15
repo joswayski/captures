@@ -716,8 +716,10 @@ impl Host {
         ));
         let host = Rc::downgrade(self);
         history.window.connect_close_request(move |_| {
-            if let Some(host) = host.upgrade() {
-                host.history.borrow_mut().take();
+            if let Some(host) = host.upgrade()
+                && let Some(history) = host.history.borrow_mut().take()
+            {
+                history.remember();
             }
             glib::Propagation::Proceed
         });
@@ -1189,10 +1191,12 @@ fn main() -> glib::ExitCode {
         if let Some(instance) = instance.borrow_mut().take() {
             // The last session's exports of edited screenshots for drags.
             let drags = host.history_root.clone();
+            // Then History's listing loads, so its first open shows cards at once.
             std::thread::spawn(move || {
                 if let Err(error) = captures_app::preview_drag::clear_previous_exports(&drags) {
                     eprintln!("couldn't clear old drag exports: {error}");
                 }
+                let _ = captures_app::history_view::load_listing(&drags);
             });
             if let Some(script) = &options.update_script {
                 updates::use_script(script);

@@ -2,10 +2,14 @@
 //! and `HistoryCard` in `apps/desktop/ui/src/App.tsx` and the `.history-*` rules
 //! in `apps/desktop/ui/src/styles/windows.css`. Native hosts render these strings,
 //! card actions and grid metrics instead of re-deriving copy, formatting or layout.
-//! Nothing here performs I/O except [`media_missing`], which hosts call off the
-//! UI thread.
+//! Nothing here performs I/O except [`media_missing`] and [`load_listing`],
+//! which hosts call off the UI thread.
 
-use std::{ops::Range, path::Path};
+use std::{
+    ops::Range,
+    path::{Path, PathBuf},
+    sync::Mutex,
+};
 
 use captures_history::{ArtifactKind, HistoryEntry};
 use chrono::{DateTime, Local, TimeZone};
@@ -488,6 +492,44 @@ pub fn media_missing(root: &Path, entry: &HistoryEntry) -> bool {
         && entry
             .recording_media_path(root)
             .is_none_or(|path| !path.is_file())
+}
+
+/// History's entries with whether each one's media is missing.
+pub type Listing = Vec<(HistoryEntry, bool)>;
+
+/// The last listing this process read or a History window closed with, so a
+/// reopened window shows its cards at once while it reads the folder again.
+static LISTING: Mutex<Option<(PathBuf, Listing)>> = Mutex::new(None);
+
+/// Load History newest first with [`media_missing`] for each entry, and
+/// remember the result for [`cached_listing`]. Performs I/O, including
+/// `captures_history::load`'s cleanup of expired entries.
+pub fn load_listing(root: &Path) -> Result<Listing, captures_history::Error> {
+    let listing: Listing = captures_history::load(root, chrono::Utc::now())?
+        .into_iter()
+        .map(|entry| {
+            let missing = media_missing(root, &entry);
+            (entry, missing)
+        })
+        .collect();
+    remember_listing(root, listing.clone());
+    Ok(listing)
+}
+
+/// Remember what a History window last showed, such as after a delete.
+pub fn remember_listing(root: &Path, listing: Listing) {
+    if let Ok(mut cached) = LISTING.lock() {
+        *cached = Some((root.to_owned(), listing));
+    }
+}
+
+/// The remembered listing for `root`, possibly stale; hosts show it and reload.
+pub fn cached_listing(root: &Path) -> Option<Listing> {
+    let cached = LISTING.lock().ok()?;
+    cached
+        .as_ref()
+        .filter(|(cached_root, _)| cached_root == root)
+        .map(|(_, listing)| listing.clone())
 }
 
 /// Auto-fill card grid for one content width.

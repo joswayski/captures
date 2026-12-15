@@ -199,8 +199,12 @@ pub fn start(options: &Options, instance: Instance) {
         }
     };
     let tray_missing = tray.is_none();
-    // Drag exports from the last session are disposable (`crate::drag`).
-    std::thread::spawn(move || crate::drag::clear_previous_exports(&root));
+    // Drag exports from the last session are disposable (`crate::drag`). Then
+    // History's listing loads, so even its first open shows cards at once.
+    std::thread::spawn(move || {
+        crate::drag::clear_previous_exports(&root);
+        let _ = captures_app::history_view::load_listing(&root);
+    });
     // An installed Preview checks for updates at launch and every five
     // minutes after, as shipping; development builds make no request.
     // `ReleaseInfo` keeps `Renderer::Wgpu` (see docs/native-rewrite.md).
