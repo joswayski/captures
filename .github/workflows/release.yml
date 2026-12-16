@@ -590,7 +590,7 @@ jobs:
         shell: bash
         run: |
           node apps/native/prepare.mjs --output apps/native/windows/resources
-          cargo +1.95.0 test --manifest-path apps/native/windows/Cargo.toml --locked -- --test-threads=1
+          cargo +1.95.0 test --manifest-path apps/native/windows/Cargo.toml --locked
       # The Tauri CLI only bundles installers; existing Tauri installs update
       # to it through the same identity, signing key and latest.json format.
       # Rebuilding a commit from before the switch is unsupported.

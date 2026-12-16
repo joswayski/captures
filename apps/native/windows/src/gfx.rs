@@ -711,6 +711,22 @@ fn load_ui_fonts(dwrite: &IDWriteFactory) -> Result<IDWriteFontCollection> {
     }
 }
 
+/// Reuse one D3D11 device across offscreen unit tests so the headless
+/// Windows WARP driver does not deadlock tearing down dozens of back-to-back
+/// devices in one process. Stored in a process-lifetime static rather than a
+/// thread-local so teardown never runs in a TLS destructor.
+#[cfg(test)]
+fn test_d3d() -> Result<ID3D11Device> {
+    static TEST_D3D: Mutex<Option<SendDevice>> = Mutex::new(None);
+    let mut slot = TEST_D3D.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(device) = slot.as_ref() {
+        return Ok(device.0.clone());
+    }
+    let device = unsafe { create_d3d(HARDWARE_FIRST)? };
+    *slot = Some(SendDevice(device.clone()));
+    Ok(device)
+}
+
 impl Gfx {
     /// The UI thread's one composition renderer, shared by every window.
     /// A device carries about 54 NVIDIA driver threads once a surface is
@@ -853,7 +869,11 @@ impl Gfx {
 
     /// `composition` is false for the offscreen `--screenshot` renderer.
     pub fn new(tokens: &Tokens, composition: bool) -> Result<Self> {
-        Self::create(tokens, composition, None)
+        #[cfg(test)]
+        let d3d = (!composition).then(test_d3d).transpose()?;
+        #[cfg(not(test))]
+        let d3d = None;
+        Self::create(tokens, composition, d3d)
     }
 
     fn create(tokens: &Tokens, composition: bool, d3d: Option<ID3D11Device>) -> Result<Self> {
@@ -863,8 +883,12 @@ impl Gfx {
                 None => create_d3d(HARDWARE_FIRST)?,
             };
             let dxgi: IDXGIDevice = d3d.cast()?;
-            let factory: ID2D1Factory1 =
-                D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
+            let factory_type = if cfg!(test) {
+                D2D1_FACTORY_TYPE_MULTI_THREADED
+            } else {
+                D2D1_FACTORY_TYPE_SINGLE_THREADED
+            };
+            let factory: ID2D1Factory1 = D2D1CreateFactory(factory_type, None)?;
             let d2d = factory.CreateDevice(&dxgi)?;
             let dc = d2d.CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE)?;
             let dcomp = if composition {

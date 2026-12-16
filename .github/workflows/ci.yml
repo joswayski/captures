@@ -188,7 +188,7 @@ jobs:
           cache-save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: node apps/native/prepare.mjs --output apps/native/windows/resources
       - run: cargo +1.95.0 fmt --manifest-path apps/native/windows/Cargo.toml --all -- --check
-      - run: cargo +1.95.0 test --manifest-path apps/native/windows/Cargo.toml --locked -- --test-threads=1
+      - run: cargo +1.95.0 test --manifest-path apps/native/windows/Cargo.toml --locked
       - run: cargo +1.95.0 clippy --manifest-path apps/native/windows/Cargo.toml --locked --all-targets -- -D warnings
       - name: Render Preferences offscreen in both appearances
         run: |
