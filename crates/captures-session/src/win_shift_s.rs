@@ -54,6 +54,9 @@ pub fn set_handler(handler: Option<WinShiftSCallback>) {
 
 pub fn set_enabled(enabled: bool) {
     ENABLED.store(enabled, Ordering::Release);
+    if !enabled && !SWALLOWED_S.load(Ordering::Acquire) {
+        uninstall_hook();
+    }
 }
 
 pub fn ensure_hook() -> Result<(), String> {
@@ -63,8 +66,8 @@ pub fn ensure_hook() -> Result<(), String> {
     if !HOOK.load(Ordering::Acquire).is_null() {
         return Ok(());
     }
-    // SAFETY: WH_KEYBOARD_LL callbacks run in this process. The procedure lives
-    // for the process lifetime; we unhook on a best-effort Drop via disable.
+    // SAFETY: WH_KEYBOARD_LL callbacks run in this process. Unhooked when
+    // disabled (after any in-flight swallowed key-up is consumed).
     let installed =
         unsafe { SetWindowsHookExW(WH_KEYBOARD_LL, Some(win_shift_s_proc), ptr::null_mut(), 0) };
     if installed.is_null() {
@@ -74,11 +77,13 @@ pub fn ensure_hook() -> Result<(), String> {
     Ok(())
 }
 
-#[allow(dead_code)]
 pub fn uninstall_hook() {
     let Ok(_install) = INSTALL.lock() else {
         return;
     };
+    if ENABLED.load(Ordering::Acquire) || SWALLOWED_S.load(Ordering::Acquire) {
+        return;
+    }
     let hook = HOOK.swap(ptr::null_mut(), Ordering::AcqRel);
     if !hook.is_null() {
         unsafe { UnhookWindowsHookEx(hook) };
@@ -129,6 +134,8 @@ fn should_swallow(wparam: WPARAM, lparam: LPARAM) -> bool {
     if SWALLOWED_S.swap(false, Ordering::AcqRel) {
         if ENABLED.load(Ordering::Acquire) {
             dispatch(WinShiftSPhase::Released);
+        } else {
+            uninstall_hook();
         }
         return true;
     }

@@ -1808,6 +1808,9 @@ impl Recording {
             return;
         }
         self.released = true;
+        // Stop any tooltip fade timer so a minimized or covered editor does
+        // not wake the host loop at 60 Hz while `service` returns early.
+        self.sync_fade_timer(false);
         // Stop active video/GIF decoding while minimized or covered so FFmpeg
         // does not burn CPU decoding frames nobody can see.
         if self.preview.playing {
@@ -2569,6 +2572,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 return LRESULT(0);
             }
             WM_DESTROY => {
+                crate::occlusion::take(hwnd);
                 let _ = UiaReturnRawElementProvider(hwnd, WPARAM(0), LPARAM(0), None);
                 let closed = WINDOWS.with(|windows| {
                     let mut windows = windows.try_borrow_mut().ok()?;

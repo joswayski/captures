@@ -19,8 +19,8 @@ use std::{
 };
 
 use crate::{
-    H264Mp4Error, H264Mp4Info, MAX_FRAME_RATE, rgb_to_i420, rgb_to_nv12, rgba_to_i420_strided,
-    rgba_to_nv12_strided,
+    H264Mp4Error, H264Mp4Info, MAX_FRAME_RATE, build_i420_pool, rgb_to_i420, rgb_to_nv12,
+    rgba_to_i420_strided, rgba_to_nv12_strided,
 };
 
 /// Raw pixel layout written to FFmpeg's stdin pipe.
@@ -81,6 +81,8 @@ pub struct FfmpegH264Writer {
     pixel_format: InputPixelFormat,
     /// Bytes in one contiguous YUV 4:2:0 frame (I420 or NV12).
     frame_len: usize,
+    /// Recording-scoped Rayon pool for YUV conversion; dropped when stopped.
+    pool: Option<rayon::ThreadPool>,
     frames: u64,
     completed: bool,
 }
@@ -273,6 +275,7 @@ impl FfmpegH264Writer {
             frame_rate,
             pixel_format,
             frame_len: pixels + pixels / 2,
+            pool: build_i420_pool(),
             frames: 0,
             completed: false,
         })
@@ -295,10 +298,10 @@ impl FfmpegH264Writer {
         match self.pixel_format {
             InputPixelFormat::I420 => {
                 let (u, v) = chroma.split_at_mut(pixels / 4);
-                rgb_to_i420(rgb, self.width, y, u, v);
+                rgb_to_i420(rgb, self.width, y, u, v, self.pool.as_ref());
             }
             InputPixelFormat::Nv12 => {
-                rgb_to_nv12(rgb, self.width, y, chroma);
+                rgb_to_nv12(rgb, self.width, y, chroma, self.pool.as_ref());
             }
         }
         if repeat_previous > 0 {
@@ -343,10 +346,27 @@ impl FfmpegH264Writer {
         match self.pixel_format {
             InputPixelFormat::I420 => {
                 let (u, v) = chroma.split_at_mut(pixels / 4);
-                rgba_to_i420_strided(rgba, self.width, height, stride, y, u, v);
+                rgba_to_i420_strided(
+                    rgba,
+                    self.width,
+                    height,
+                    stride,
+                    y,
+                    u,
+                    v,
+                    self.pool.as_ref(),
+                );
             }
             InputPixelFormat::Nv12 => {
-                rgba_to_nv12_strided(rgba, self.width, height, stride, y, chroma);
+                rgba_to_nv12_strided(
+                    rgba,
+                    self.width,
+                    height,
+                    stride,
+                    y,
+                    chroma,
+                    self.pool.as_ref(),
+                );
             }
         }
         if repeat_previous > 0 {

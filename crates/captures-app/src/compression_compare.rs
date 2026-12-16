@@ -163,8 +163,9 @@ pub fn encode_arc(
     image: &std::sync::Arc<RgbaImage>,
     options: ExportOptions,
 ) -> Result<Vec<u8>, String> {
-    let (bytes, _) = editor_export::encode_with_baseline(image, options)?;
-    editor_export::store_export(image, options, bytes.clone());
+    let epoch = editor_export::encode_epoch();
+    let (bytes, _) = editor_export::encode_with_baseline_for_epoch(image, options, epoch)?;
+    editor_export::store_export_for_epoch(image, options, bytes.clone(), epoch);
     Ok(bytes)
 }
 
@@ -184,7 +185,8 @@ pub fn encode_after_and_estimate(
     image: &std::sync::Arc<RgbaImage>,
     options: ExportOptions,
 ) -> Result<(RgbaImage, editor_export::ExportEstimate), String> {
-    let (bytes, baseline) = editor_export::encode_with_baseline(image, options)?;
+    let epoch = editor_export::encode_epoch();
+    let (bytes, baseline) = editor_export::encode_with_baseline_for_epoch(image, options, epoch)?;
     let after = image::load_from_memory(&bytes)
         .map_err(|error| error.to_string())?
         .into_rgba8();
@@ -193,7 +195,7 @@ pub fn encode_after_and_estimate(
         baseline_bytes: Some(baseline),
     };
     // Save and Copy of this frame write these bytes.
-    editor_export::store_export(image, options, bytes);
+    editor_export::store_export_for_epoch(image, options, bytes, epoch);
     Ok((after, estimate))
 }
 

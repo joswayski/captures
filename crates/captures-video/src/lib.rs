@@ -71,6 +71,8 @@ pub struct H264Mp4Writer {
     encoder: Encoder,
     /// I420 planes, lazily allocated and reused when encoding RGB frames.
     yuv: Option<[Vec<u8>; 3]>,
+    /// Recording-scoped Rayon pool for YUV conversion; dropped when stopped.
+    pool: Option<rayon::ThreadPool>,
     /// Buffered: at stop, mp4 writes the sample tables one integer at a
     /// time, about three syscalls per frame on an unbuffered file.
     writer: Option<Mp4Writer<BufWriter<File>>>,
@@ -138,6 +140,7 @@ impl H264Mp4Writer {
             frame_rate,
             encoder,
             yuv: None,
+            pool: build_i420_pool(),
             writer: None,
             pending: None,
             encoded_frames: 0,
@@ -164,7 +167,7 @@ impl H264Mp4Writer {
         let [y, u, v] = self
             .yuv
             .get_or_insert_with(|| [vec![0; pixels], vec![0; pixels / 4], vec![0; pixels / 4]]);
-        rgb_to_i420(rgb, width, y, u, v);
+        rgb_to_i420(rgb, width, y, u, v, self.pool.as_ref());
         let yuv = YUVSlices::new((y, u, v), (width, height), (width, width / 2, width / 2));
         let bitstream = self
             .encoder
@@ -199,7 +202,7 @@ impl H264Mp4Writer {
         let [y, u, v] = self
             .yuv
             .get_or_insert_with(|| [vec![0; pixels], vec![0; pixels / 4], vec![0; pixels / 4]]);
-        rgba_to_i420_strided(rgba, width, height, stride, y, u, v);
+        rgba_to_i420_strided(rgba, width, height, stride, y, u, v, self.pool.as_ref());
         let yuv = YUVSlices::new((y, u, v), (width, height), (width, width / 2, width / 2));
         let bitstream = self
             .encoder
@@ -450,9 +453,24 @@ fn create_mp4_writer(
 /// byte-identical to openh264 0.9.7's `YUVBuffer::read_rgb8` (its scalar
 /// `write_yuv_scalar`), in row-pair bands across up to four threads. That
 /// conversion took about 17 ms per 4K frame, more than half the encode.
-fn rgb_to_i420(rgb: &[u8], width: usize, y: &mut [u8], u: &mut [u8], v: &mut [u8]) {
+fn rgb_to_i420(
+    rgb: &[u8],
+    width: usize,
+    y: &mut [u8],
+    u: &mut [u8],
+    v: &mut [u8],
+    pool: Option<&rayon::ThreadPool>,
+) {
     let pairs = y.len() / width.max(1) / 2;
-    i420_bands(rgb, width, worker_threads().min(pairs / 32).max(1), y, u, v);
+    i420_bands(
+        rgb,
+        width,
+        worker_threads().min(pairs / 32).max(1),
+        y,
+        u,
+        v,
+        pool,
+    );
 }
 
 /// Up to four, read once: on Linux each `available_parallelism` call reads
@@ -464,22 +482,28 @@ fn worker_threads() -> usize {
     })
 }
 
-fn i420_pool() -> Option<&'static rayon::ThreadPool> {
-    static POOL: std::sync::OnceLock<Option<rayon::ThreadPool>> = std::sync::OnceLock::new();
-    POOL.get_or_init(|| {
-        let threads = worker_threads();
-        (threads > 1).then(|| {
+pub(crate) fn build_i420_pool() -> Option<rayon::ThreadPool> {
+    let threads = worker_threads();
+    (threads > 1)
+        .then(|| {
             rayon::ThreadPoolBuilder::new()
                 .num_threads(threads)
                 .thread_name(|index| format!("captures-i420-{index}"))
                 .build()
                 .ok()
-        })?
-    })
-    .as_ref()
+        })
+        .flatten()
 }
 
-fn i420_bands(rgb: &[u8], width: usize, bands: usize, y: &mut [u8], u: &mut [u8], v: &mut [u8]) {
+fn i420_bands(
+    rgb: &[u8],
+    width: usize,
+    bands: usize,
+    y: &mut [u8],
+    u: &mut [u8],
+    v: &mut [u8],
+    pool: Option<&rayon::ThreadPool>,
+) {
     use rayon::prelude::*;
 
     if bands <= 1 {
@@ -490,7 +514,7 @@ fn i420_bands(rgb: &[u8], width: usize, bands: usize, y: &mut [u8], u: &mut [u8]
     let per_band = pairs.div_ceil(bands).max(1);
     let half = width / 2;
     if bands > 1
-        && let Some(pool) = i420_pool()
+        && let Some(pool) = pool
     {
         pool.install(|| {
             rgb.par_chunks(per_band * width * 6)
@@ -551,13 +575,33 @@ fn i420_rows(rgb: &[u8], width: usize, y: &mut [u8], u: &mut [u8], v: &mut [u8])
 /// chroma so VA-API FFmpeg can `hwupload` directly without a CPU `format=nv12`
 /// pass.
 #[cfg(any(target_os = "linux", test))]
-pub(crate) fn rgb_to_nv12(rgb: &[u8], width: usize, y: &mut [u8], uv: &mut [u8]) {
+pub(crate) fn rgb_to_nv12(
+    rgb: &[u8],
+    width: usize,
+    y: &mut [u8],
+    uv: &mut [u8],
+    pool: Option<&rayon::ThreadPool>,
+) {
     let pairs = y.len() / width.max(1) / 2;
-    nv12_bands(rgb, width, worker_threads().min(pairs / 32).max(1), y, uv);
+    nv12_bands(
+        rgb,
+        width,
+        worker_threads().min(pairs / 32).max(1),
+        y,
+        uv,
+        pool,
+    );
 }
 
 #[cfg(any(target_os = "linux", test))]
-fn nv12_bands(rgb: &[u8], width: usize, bands: usize, y: &mut [u8], uv: &mut [u8]) {
+fn nv12_bands(
+    rgb: &[u8],
+    width: usize,
+    bands: usize,
+    y: &mut [u8],
+    uv: &mut [u8],
+    pool: Option<&rayon::ThreadPool>,
+) {
     use rayon::prelude::*;
 
     if bands <= 1 {
@@ -567,7 +611,7 @@ fn nv12_bands(rgb: &[u8], width: usize, bands: usize, y: &mut [u8], uv: &mut [u8
     let pairs = y.len() / width.max(1) / 2;
     let per_band = pairs.div_ceil(bands).max(1);
     if bands > 1
-        && let Some(pool) = i420_pool()
+        && let Some(pool) = pool
     {
         pool.install(|| {
             rgb.par_chunks(per_band * width * 6)
@@ -624,6 +668,7 @@ fn i420_luma(row: &[u8], y: &mut [u8]) {
 /// BT.601 limited-range I420 directly from strided RGBA with even dimensions,
 /// byte-identical to [`rgb_to_i420`] while keeping 4-byte pixel alignment and
 /// skipping any intermediate RGBA-to-RGB24 packing pass.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn rgba_to_i420_strided(
     rgba: &[u8],
     width: usize,
@@ -632,6 +677,7 @@ pub(crate) fn rgba_to_i420_strided(
     y: &mut [u8],
     u: &mut [u8],
     v: &mut [u8],
+    pool: Option<&rayon::ThreadPool>,
 ) {
     let pairs = height / 2;
     rgba_i420_bands(
@@ -642,9 +688,11 @@ pub(crate) fn rgba_to_i420_strided(
         y,
         u,
         v,
+        pool,
     );
 }
 
+#[allow(clippy::too_many_arguments)]
 fn rgba_i420_bands(
     rgba: &[u8],
     width: usize,
@@ -653,6 +701,7 @@ fn rgba_i420_bands(
     y: &mut [u8],
     u: &mut [u8],
     v: &mut [u8],
+    pool: Option<&rayon::ThreadPool>,
 ) {
     use rayon::prelude::*;
 
@@ -663,7 +712,7 @@ fn rgba_i420_bands(
     let pairs = y.len() / width.max(1) / 2;
     let per_band = pairs.div_ceil(bands).max(1);
     let half = width / 2;
-    if let Some(pool) = i420_pool() {
+    if let Some(pool) = pool {
         pool.install(|| {
             y.par_chunks_mut(per_band * width * 2)
                 .zip(u.par_chunks_mut(per_band * half))
@@ -746,6 +795,7 @@ pub(crate) fn rgba_to_nv12_strided(
     stride: usize,
     y: &mut [u8],
     uv: &mut [u8],
+    pool: Option<&rayon::ThreadPool>,
 ) {
     let pairs = height / 2;
     rgba_nv12_bands(
@@ -755,6 +805,7 @@ pub(crate) fn rgba_to_nv12_strided(
         worker_threads().min(pairs / 32).max(1),
         y,
         uv,
+        pool,
     );
 }
 
@@ -766,6 +817,7 @@ fn rgba_nv12_bands(
     bands: usize,
     y: &mut [u8],
     uv: &mut [u8],
+    pool: Option<&rayon::ThreadPool>,
 ) {
     use rayon::prelude::*;
 
@@ -775,7 +827,7 @@ fn rgba_nv12_bands(
     }
     let pairs = y.len() / width.max(1) / 2;
     let per_band = pairs.div_ceil(bands).max(1);
-    if let Some(pool) = i420_pool() {
+    if let Some(pool) = pool {
         pool.install(|| {
             y.par_chunks_mut(per_band * width * 2)
                 .zip(uv.par_chunks_mut(per_band * width))
@@ -880,11 +932,12 @@ mod tests {
         let pixels = width * height;
         let (mut y_i420, mut u, mut v) =
             (vec![0; pixels], vec![0; pixels / 4], vec![0; pixels / 4]);
-        super::rgb_to_i420(&rgb, width, &mut y_i420, &mut u, &mut v);
+        let pool = super::build_i420_pool();
+        super::rgb_to_i420(&rgb, width, &mut y_i420, &mut u, &mut v, pool.as_ref());
 
         for bands in [1, 2, 4] {
             let (mut y_nv12, mut uv) = (vec![0; pixels], vec![0; pixels / 2]);
-            super::nv12_bands(&rgb, width, bands, &mut y_nv12, &mut uv);
+            super::nv12_bands(&rgb, width, bands, &mut y_nv12, &mut uv, pool.as_ref());
             assert_eq!(y_nv12, y_i420, "luma mismatch at {bands} bands");
             for (index, pair) in uv.chunks_exact(2).enumerate() {
                 assert_eq!(
@@ -911,10 +964,11 @@ mod tests {
             .collect();
         let mut expected = YUVBuffer::new(width, height);
         expected.read_rgb8(RgbSliceU8::new(&rgb, (width, height)));
+        let pool = super::build_i420_pool();
         for bands in [1, 2, 4, 13] {
             let pixels = width * height;
             let (mut y, mut u, mut v) = (vec![0; pixels], vec![0; pixels / 4], vec![0; pixels / 4]);
-            super::i420_bands(&rgb, width, bands, &mut y, &mut u, &mut v);
+            super::i420_bands(&rgb, width, bands, &mut y, &mut u, &mut v, pool.as_ref());
             assert_eq!(y, expected.y(), "Y with {bands} bands");
             assert_eq!(u, expected.u(), "U with {bands} bands");
             assert_eq!(v, expected.v(), "V with {bands} bands");
@@ -942,23 +996,42 @@ mod tests {
         let pixels = width * height;
         let (mut expected_y, mut expected_u, mut expected_v) =
             (vec![0; pixels], vec![0; pixels / 4], vec![0; pixels / 4]);
+        let pool = super::build_i420_pool();
         super::rgb_to_i420(
             &rgb,
             width,
             &mut expected_y,
             &mut expected_u,
             &mut expected_v,
+            pool.as_ref(),
         );
 
         for bands in [1, 2, 4, 13] {
             let (mut y, mut u, mut v) = (vec![0; pixels], vec![0; pixels / 4], vec![0; pixels / 4]);
-            super::rgba_i420_bands(&rgba, width, stride, bands, &mut y, &mut u, &mut v);
+            super::rgba_i420_bands(
+                &rgba,
+                width,
+                stride,
+                bands,
+                &mut y,
+                &mut u,
+                &mut v,
+                pool.as_ref(),
+            );
             assert_eq!(y, expected_y, "RGBA I420 Y with {bands} bands");
             assert_eq!(u, expected_u, "RGBA I420 U with {bands} bands");
             assert_eq!(v, expected_v, "RGBA I420 V with {bands} bands");
 
             let (mut nv_y, mut nv_uv) = (vec![0; pixels], vec![0; pixels / 2]);
-            super::rgba_nv12_bands(&rgba, width, stride, bands, &mut nv_y, &mut nv_uv);
+            super::rgba_nv12_bands(
+                &rgba,
+                width,
+                stride,
+                bands,
+                &mut nv_y,
+                &mut nv_uv,
+                pool.as_ref(),
+            );
             assert_eq!(nv_y, expected_y, "RGBA NV12 Y with {bands} bands");
             for (i, pair) in nv_uv.chunks_exact(2).enumerate() {
                 assert_eq!(
@@ -980,6 +1053,7 @@ mod tests {
             stride,
             &mut direct_nv_y,
             &mut direct_nv_uv,
+            pool.as_ref(),
         );
         assert_eq!(direct_nv_y, expected_y);
         for (i, pair) in direct_nv_uv.chunks_exact(2).enumerate() {
@@ -988,7 +1062,7 @@ mod tests {
         }
 
         let (mut rgb_nv_y, mut rgb_nv_uv) = (vec![0; pixels], vec![0; pixels / 2]);
-        super::rgb_to_nv12(&rgb, width, &mut rgb_nv_y, &mut rgb_nv_uv);
+        super::rgb_to_nv12(&rgb, width, &mut rgb_nv_y, &mut rgb_nv_uv, pool.as_ref());
         assert_eq!(rgb_nv_y, expected_y);
         for (i, pair) in rgb_nv_uv.chunks_exact(2).enumerate() {
             assert_eq!(pair[0], expected_u[i]);
@@ -1119,7 +1193,7 @@ mod tests {
             }
             let (y, uv) = yuv.split_at_mut(64 * 64);
             let (u, v) = uv.split_at_mut(64 * 64 / 4);
-            crate::rgb_to_i420(&rgb, 64, y, u, v);
+            crate::rgb_to_i420(&rgb, 64, y, u, v, None);
             rgb_writer
                 .encode_rgb(&rgb, frame_index * 33)
                 .expect("rgb frame encodes");

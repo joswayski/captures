@@ -1716,7 +1716,9 @@ pub fn run(options: Options, resident: Option<captures_app::instance::Instance>)
                 // An unused device times the wait out to be released, and
                 // open editors to be checked for being covered.
                 crate::previews::close_if_empty();
-                let timeout = crate::gfx::release_idle().min(crate::occlusion::service());
+                let timeout = crate::gfx::release_idle()
+                    .min(crate::occlusion::service())
+                    .min(crate::live::next_timeout_ms());
                 let _ =
                     MsgWaitForMultipleObjectsEx(None, timeout, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
             }

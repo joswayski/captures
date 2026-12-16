@@ -1,3 +1,4 @@
+import Accelerate
 import AppKit
 import QuartzCore
 import CCapturesSettings
@@ -186,8 +187,8 @@ final class MiniPreviewDragDemoView: NSView {
     private let metrics = captures_preview_drag_style_metrics_v1()
     private var cards: [CALayer] = []
     private var media = CALayer()
+    private var blurredMedia = CALayer()
     private var lastBlur: Double = 0
-    private var hasBlurFilter = false
     private let overlay: MiniPreviewDragOverlay
     private let ghost = CALayer()
     private var timer: Timer?
@@ -197,6 +198,9 @@ final class MiniPreviewDragDemoView: NSView {
     /// Every tile loops in step.
     private static let epoch = CACurrentMediaTime()
     private static let cachedScreenshots: [NSImage] = screenshots()
+    /// CPU-blurred copy of the middle card's demo screenshot (via vImage), so
+    /// Preferences never initializes a ~66–80 MB Core Image / Metal context.
+    private static let cachedBlurredScreenshot: NSImage? = blurScreenshot(cachedScreenshots[1], radius: 8, scale: 2)
     var animates = true { didSet { updateTimer() } }
 
     init(frame: NSRect, style: UInt32, tokens: Tokens) {
@@ -205,7 +209,6 @@ final class MiniPreviewDragDemoView: NSView {
         overlay = MiniPreviewDragOverlay(tokens: tokens, bounds: card, radius: 4)
         super.init(frame: frame)
         wantsLayer = true
-        layerUsesCoreImageFilters = true
         layer?.masksToBounds = true
         let shots = Self.cachedScreenshots
         for index in 0..<3 {
@@ -218,6 +221,11 @@ final class MiniPreviewDragDemoView: NSView {
             content.frame = card; content.contents = shots[index]; content.contentsGravity = .resize
             if index == 1 {
                 media = content
+                blurredMedia.frame = card
+                blurredMedia.contents = Self.cachedBlurredScreenshot
+                blurredMedia.contentsGravity = .resize
+                blurredMedia.opacity = 0
+                content.addSublayer(blurredMedia)
             }
             layer.addSublayer(content)
             if index == 1 { layer.addSublayer(overlay) }
@@ -335,18 +343,7 @@ final class MiniPreviewDragDemoView: NSView {
         media.opacity = Float(p.media_opacity)
         media.transform = CATransform3DMakeScale(CGFloat(p.media_scale), CGFloat(p.media_scale), 1)
         if p.media_blur != lastBlur {
-            if p.media_blur <= 0 {
-                if hasBlurFilter {
-                    media.filters = nil
-                    hasBlurFilter = false
-                }
-            } else if !hasBlurFilter, let blur = CIFilter(name: "CIGaussianBlur") {
-                blur.setDefaults(); blur.setValue(p.media_blur, forKey: kCIInputRadiusKey); blur.name = "blur"
-                media.filters = [blur]
-                hasBlurFilter = true
-            } else if hasBlurFilter {
-                media.setValue(p.media_blur, forKeyPath: "filters.blur.inputRadius")
-            }
+            blurredMedia.opacity = Float(min(1, max(0, p.media_blur / 10.0)))
             lastBlur = p.media_blur
         }
         overlay.apply(p)
@@ -387,6 +384,40 @@ final class MiniPreviewDragDemoView: NSView {
                 return true
             }
         }
+    }
+
+    private static func blurScreenshot(_ image: NSImage, radius: CGFloat, scale: CGFloat) -> NSImage? {
+        let width = Int(ceil(image.size.width * scale))
+        let height = Int(ceil(image.size.height * scale))
+        guard width > 0, height > 0,
+              let space = CGColorSpace(name: CGColorSpace.sRGB),
+              let context = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8,
+                                      bytesPerRow: width * 4, space: space,
+                                      bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
+        else { return nil }
+        context.scaleBy(x: scale, y: scale)
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = NSGraphicsContext(cgContext: context, flipped: false)
+        NSGraphicsContext.current?.imageInterpolation = .high
+        image.draw(in: NSRect(origin: .zero, size: image.size), from: .zero, operation: .copy, fraction: 1)
+        NSGraphicsContext.restoreGraphicsState()
+        guard let data = context.data else { return nil }
+        let sigma = radius * scale
+        let box = UInt32(max(1, Int((4 * sigma * sigma + 1).squareRoot().rounded()) | 1))
+        var source = vImage_Buffer(data: data, height: vImagePixelCount(height), width: vImagePixelCount(width),
+                                   rowBytes: width * 4)
+        guard let scratch = malloc(width * height * 4) else { return nil }
+        defer { free(scratch) }
+        var other = vImage_Buffer(data: scratch, height: source.height, width: source.width, rowBytes: width * 4)
+        for pass in 0..<3 {
+            let error = pass % 2 == 0
+                ? vImageBoxConvolve_ARGB8888(&source, &other, nil, 0, 0, box, box, nil, vImage_Flags(kvImageEdgeExtend))
+                : vImageBoxConvolve_ARGB8888(&other, &source, nil, 0, 0, box, box, nil, vImage_Flags(kvImageEdgeExtend))
+            guard error == kvImageNoError else { return nil }
+        }
+        memcpy(data, scratch, width * height * 4)
+        guard let output = context.makeImage() else { return nil }
+        return NSImage(cgImage: output, size: image.size)
     }
 }
 

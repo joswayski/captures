@@ -3960,6 +3960,16 @@ fn load(root: &std::path::Path) -> std::result::Result<history_view::Listing, St
     history_view::load_listing(root).map_err(|e| e.to_string())
 }
 
+struct ComGuard(bool);
+
+impl Drop for ComGuard {
+    fn drop(&mut self) {
+        if self.0 {
+            unsafe { CoUninitialize() };
+        }
+    }
+}
+
 /// Shipping `reveal_recording_artifact`: select the file in Explorer.
 pub(crate) fn reveal(path: &str) -> std::result::Result<(), String> {
     use windows::Win32::UI::Shell::{ILFree, SHOpenFolderAndSelectItems, SHParseDisplayName};
@@ -3967,7 +3977,7 @@ pub(crate) fn reveal(path: &str) -> std::result::Result<(), String> {
         return Err(captures_app::Error::Missing.to_string());
     }
     unsafe {
-        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let _com = ComGuard(CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok());
         let mut pidl = std::ptr::null_mut();
         SHParseDisplayName(&HSTRING::from(path), None, &mut pidl, 0, None)
             .map_err(|e| e.message())?;
@@ -4040,10 +4050,10 @@ fn thumb_worker(
     results: Sender<ThumbResult>,
     hwnd: isize,
 ) {
-    let wic: Option<IWICImagingFactory> = unsafe {
-        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-        CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()
-    };
+    let _com = ComGuard(unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).is_ok() });
+    // Declared after `_com` so the WIC factory drops before `CoUninitialize`.
+    let wic: Option<IWICImagingFactory> =
+        unsafe { CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok() };
     for (serial, id, gray, size) in queue {
         let still = wanted.lock().is_ok_and(|w| w.get(&serial) == Some(&size));
         let result = if !still {

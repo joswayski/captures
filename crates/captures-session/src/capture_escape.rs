@@ -181,8 +181,8 @@ mod windows_hook {
     use windows_sys::Win32::{
         Foundation::{LPARAM, LRESULT, WPARAM},
         UI::WindowsAndMessaging::{
-            CallNextHookEx, KBDLLHOOKSTRUCT, LLKHF_INJECTED, SetWindowsHookExW, WH_KEYBOARD_LL,
-            WM_KEYDOWN, WM_KEYUP, WM_SYSKEYDOWN, WM_SYSKEYUP,
+            CallNextHookEx, KBDLLHOOKSTRUCT, LLKHF_INJECTED, SetWindowsHookExW,
+            UnhookWindowsHookEx, WH_KEYBOARD_LL, WM_KEYDOWN, WM_KEYUP, WM_SYSKEYDOWN, WM_SYSKEYUP,
         },
     };
 
@@ -206,6 +206,22 @@ mod windows_hook {
 
     pub fn set_enabled(enabled: bool) {
         KEYS.set_enabled(enabled);
+        if !enabled && !KEYS.pressed.load(Ordering::Acquire) {
+            uninstall_hook();
+        }
+    }
+
+    fn uninstall_hook() {
+        let Ok(_install) = INSTALL.lock() else {
+            return;
+        };
+        if KEYS.enabled.load(Ordering::Acquire) || KEYS.pressed.load(Ordering::Acquire) {
+            return;
+        }
+        let hook = HOOK.swap(ptr::null_mut(), Ordering::AcqRel);
+        if !hook.is_null() {
+            unsafe { UnhookWindowsHookEx(hook) };
+        }
     }
 
     pub fn ensure_hook() -> Result<(), String> {
@@ -253,7 +269,15 @@ mod windows_hook {
         }
         match KEYS.key_event(is_down) {
             EscapeKeyAction::PassThrough => false,
-            EscapeKeyAction::Swallow => true,
+            EscapeKeyAction::Swallow => {
+                if is_up
+                    && !KEYS.enabled.load(Ordering::Acquire)
+                    && !KEYS.pressed.load(Ordering::Acquire)
+                {
+                    uninstall_hook();
+                }
+                true
+            }
             EscapeKeyAction::Cancel => {
                 // Never hold a mutex across host cancellation, or wait for a
                 // handler update inside the system-wide keyboard hook.
@@ -263,6 +287,9 @@ mod windows_hook {
                     true
                 } else {
                     let _ = KEYS.key_event(false);
+                    if !KEYS.enabled.load(Ordering::Acquire) {
+                        uninstall_hook();
+                    }
                     false
                 }
             }

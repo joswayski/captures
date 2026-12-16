@@ -4391,6 +4391,9 @@ struct Previews {
     /// `live::copies()` when a card's capture was copied, so a later copy
     /// from an editor or History ends its "Copied to clipboard".
     copy: u64,
+    /// Whether `AddClipboardFormatListener` is currently registered on `hwnd`
+    /// (only while at least one card shows "Copied to clipboard").
+    clipboard_listening: bool,
     /// Show mini previews is off: the stack stays hidden, keeping its cards
     /// for when previews come back, without a surface or timers.
     off: bool,
@@ -4411,14 +4414,30 @@ const CARRY_THRESHOLD: f64 = 8.;
 
 thread_local! {
     static PREVIEWS: RefCell<Option<Previews>> = const { RefCell::new(None) };
+    /// Lightweight card entries kept when "Show mini previews" is toggled off,
+    /// so the HWND, D3D/D2D renderer reference, card bitmaps, and clipboard
+    /// listener are released immediately while still restoring on re-enable.
+    static STASHED: RefCell<Option<(crate::Options, Vec<HistoryEntry>)>> =
+        const { RefCell::new(None) };
 }
 
 /// The cards' History artifacts in stack order, for an update restart.
 pub fn ids() -> Vec<String> {
-    PREVIEWS.with(|p| {
+    let active = PREVIEWS.with(|p| {
         p.try_borrow()
             .ok()
             .and_then(|p| p.as_ref().map(|p| p.stack.stack.ids().to_vec()))
+    });
+    if let Some(ids) = active {
+        return ids;
+    }
+    STASHED.with(|s| {
+        s.try_borrow()
+            .ok()
+            .and_then(|s| {
+                s.as_ref()
+                    .map(|(_, entries)| entries.iter().map(|e| e.id.clone()).collect())
+            })
             .unwrap_or_default()
     })
 }
@@ -4431,7 +4450,9 @@ pub fn close() {
         PRESENCE_WINDOW.set(0);
         unsafe {
             let _ = UiaReturnRawElementProvider(previews.hwnd, WPARAM(0), LPARAM(0), None);
-            let _ = RemoveClipboardFormatListener(previews.hwnd);
+            if previews.clipboard_listening {
+                let _ = RemoveClipboardFormatListener(previews.hwnd);
+            }
             crate::drag::revoke_target(previews.hwnd);
             let _ = DestroyWindow(previews.hwnd);
         }
@@ -4685,6 +4706,51 @@ pub fn refresh_drag(id: &str) {
 /// cards stay for when previews come back, but the hidden stack gives up its
 /// surface and stops its pointer poll and frame clock.
 pub fn settings_changed(settings: &captures_settings::AppSettings) {
+    if !settings.show_mini_previews {
+        let stashed = PREVIEWS.with(|p| {
+            let Ok(p) = p.try_borrow() else {
+                return None;
+            };
+            let previews = p.as_ref()?;
+            let entries: Vec<HistoryEntry> = previews
+                .stack
+                .stack
+                .ids()
+                .iter()
+                .filter_map(|id| {
+                    previews
+                        .stack
+                        .cards
+                        .iter()
+                        .find(|c| c.entry.id == *id)
+                        .map(|c| c.entry.clone())
+                })
+                .collect();
+            Some((previews.options.clone(), entries))
+        });
+        if let Some((options, entries)) = stashed {
+            STASHED.with(|s| {
+                *s.borrow_mut() = (!entries.is_empty()).then_some((options, entries));
+            });
+            close();
+        }
+        return;
+    }
+    let has_window = PREVIEWS.with(|p| p.try_borrow().ok().is_some_and(|p| p.is_some()));
+    if !has_window {
+        if let Some((options, entries)) = STASHED.with(|s| s.borrow_mut().take()) {
+            let root = options
+                .history_root
+                .clone()
+                .unwrap_or_else(captures_app::default_history_root);
+            for entry in &entries {
+                if root.join(&entry.id).exists() {
+                    restore(&options, entry);
+                }
+            }
+        }
+        return;
+    }
     PREVIEWS.with(|p| {
         let Ok(mut p) = p.try_borrow_mut() else {
             return;
@@ -4693,15 +4759,10 @@ pub fn settings_changed(settings: &captures_settings::AppSettings) {
         previews.drag_style = settings.mini_preview_drag_style;
         previews.tokens =
             crate::appearance::tokens(previews.options.appearance.as_deref(), settings);
-        let off = !settings.show_mini_previews;
-        let toggled = off != previews.off;
+        let toggled = previews.off;
         if toggled {
-            previews.off = off;
-            if off {
-                previews.set_passthrough(false);
-                previews.clock.stop();
-                previews.target = None;
-            } else if !previews.stack.cards.is_empty()
+            previews.off = false;
+            if !previews.stack.cards.is_empty()
                 && let Err(error) = previews.place_window()
             {
                 eprintln!("Could not show the mini previews again: {error}");
@@ -4724,8 +4785,6 @@ impl Previews {
         let g = Gfx::shared(&tokens)?;
         let hwnd = unsafe { window()? };
         crate::drag::register_target(hwnd, drag_over);
-        // Another app's copy ends "Copied to clipboard".
-        let _ = unsafe { AddClipboardFormatListener(hwnd) };
         PRESENCE_WINDOW.set(hwnd.0 as isize);
         let (sender, results) = channel();
         Ok(Self {
@@ -4770,15 +4829,31 @@ impl Previews {
             dragging: None,
             drag_ready: None,
             copy: 0,
+            clipboard_listening: false,
             off: !settings.show_mini_previews,
         })
     }
 
+    fn set_clipboard_listening(&mut self, active: bool) {
+        if active == self.clipboard_listening {
+            return;
+        }
+        if active {
+            self.clipboard_listening = unsafe { AddClipboardFormatListener(self.hwnd) }.is_ok();
+        } else {
+            let _ = unsafe { RemoveClipboardFormatListener(self.hwnd) };
+            self.clipboard_listening = false;
+        }
+    }
+
     fn set_clipboard(&mut self, id: &str) {
         self.copy = crate::live::copies();
+        let mut any = false;
         for card in &mut self.stack.cards {
             card.clipboard = card.entry.id == id;
+            any |= card.clipboard;
         }
+        self.set_clipboard_listening(any);
     }
 
     /// Move the stack to the display under the pointer, where the capture
@@ -5214,6 +5289,7 @@ impl Previews {
             let _ = KillTimer(Some(self.hwnd), PRESENCE_TIMER);
         }
         if self.stack.cards.is_empty() {
+            self.set_clipboard_listening(false);
             return;
         }
         self.stack.reduced = crate::appearance::reduced_motion();
@@ -5231,6 +5307,7 @@ impl Previews {
             }
             changed = true;
         }
+        self.set_clipboard_listening(self.stack.cards.iter().any(|card| card.clipboard));
         // Wake once the next leave or linger ends; ask the clipboard again
         // shortly when the resident app was busy.
         let retry =

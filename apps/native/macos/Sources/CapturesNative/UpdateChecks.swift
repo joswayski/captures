@@ -93,6 +93,7 @@ final class UpdateCheckModel {
     /// The host accepted an install and is quitting to run it.
     private(set) var installing = false
     private(set) var busy = false
+    private var consecutiveRefreshFailures = 0
     var didChange: (() -> Void)?
     var requestInstallation: (() -> Bool)?
 
@@ -200,7 +201,9 @@ final class UpdateCheckModel {
             presentation["status"] = error.localizedDescription; presentation["failed"] = true; didChange?()
         }
         if !closed && busy && timer == nil {
-            let timer = Timer(timeInterval: 0.1, repeats: true) { [weak self] _ in self?.poll() }
+            let interval: TimeInterval = automatic ? 0.25 : 0.1
+            let timer = Timer(timeInterval: interval, repeats: true) { [weak self] _ in self?.poll() }
+            timer.tolerance = 0.05
             self.timer = timer
             RunLoop.main.add(timer, forMode: .common)
         }
@@ -242,6 +245,11 @@ final class UpdateCheckModel {
             try apply(transport.request(["operation": "poll", "show_changelog": showChangelog,
                                          "open_captures": openCaptures, "installing": installRequested]))
         } catch {
+            consecutiveRefreshFailures += 1
+            if consecutiveRefreshFailures >= 3 {
+                busy = false
+                timer?.invalidate(); timer = nil
+            }
             let message = error.localizedDescription
             let changed = (presentation["status"] as? String) != message || (presentation["failed"] as? Bool) != true
             presentation["status"] = message; presentation["failed"] = true
@@ -253,6 +261,7 @@ final class UpdateCheckModel {
         guard let checking = reply["checking"] as? Bool,
               let copy = reply["presentation"] as? [String: Any],
               copy["status"] is String, copy["enabled"] is Bool else { throw AppBridgeError.invalidResponse }
+        consecutiveRefreshFailures = 0
         let nextNotice = reply["notice"] as? [String: Any]
         let nextGeneration = reply["generation"] as? Int ?? 0
         let changed = !NSDictionary(dictionary: presentation).isEqual(to: copy)

@@ -328,6 +328,14 @@ pub(crate) fn store_lossless_png_bytes(image: &std::sync::Arc<RgbaImage>, bytes:
 type LosslessPng = (std::sync::Weak<RgbaImage>, std::sync::Arc<[u8]>);
 
 static LAST_LOSSLESS_PNG: std::sync::Mutex<Option<LosslessPng>> = std::sync::Mutex::new(None);
+/// Incremented whenever an editor closes (`release_encodes`), so an in-flight
+/// background estimate or compression comparison cannot repopulate the cache
+/// after the editor has already dropped its frame.
+static RELEASE_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub(crate) fn encode_epoch() -> u64 {
+    RELEASE_EPOCH.load(std::sync::atomic::Ordering::Acquire)
+}
 
 /// Record `png`, `image`'s `captures_history::encode_png` bytes: its length
 /// for later estimates and the bytes for autosave, Save, and PNG re-encodes.
@@ -335,14 +343,25 @@ pub(crate) fn store_lossless_png(
     image: &std::sync::Arc<RgbaImage>,
     png: Vec<u8>,
 ) -> std::sync::Arc<[u8]> {
+    store_lossless_png_for_epoch(image, png, encode_epoch())
+}
+
+fn store_lossless_png_for_epoch(
+    image: &std::sync::Arc<RgbaImage>,
+    png: Vec<u8>,
+    epoch: u64,
+) -> std::sync::Arc<[u8]> {
     store_lossless_png_bytes(image, png.len() as u64);
     let png: std::sync::Arc<[u8]> = png.into();
-    *LAST_LOSSLESS_PNG
+    let mut slot = LAST_LOSSLESS_PNG
         .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((
-        std::sync::Arc::downgrade(image),
-        std::sync::Arc::clone(&png),
-    ));
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if RELEASE_EPOCH.load(std::sync::atomic::Ordering::Acquire) == epoch {
+        *slot = Some((
+            std::sync::Arc::downgrade(image),
+            std::sync::Arc::clone(&png),
+        ));
+    }
     png
 }
 
@@ -370,15 +389,18 @@ type EncodedExport = (
 
 static LAST_EXPORT: std::sync::Mutex<Option<EncodedExport>> = std::sync::Mutex::new(None);
 
-pub(crate) fn store_export(
+pub(crate) fn store_export_for_epoch(
     image: &std::sync::Arc<RgbaImage>,
     options: ExportOptions,
     bytes: impl Into<std::sync::Arc<[u8]>>,
+    epoch: u64,
 ) {
-    *LAST_EXPORT
+    let mut slot = LAST_EXPORT
         .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner) =
-        Some((std::sync::Arc::downgrade(image), options, bytes.into()));
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if RELEASE_EPOCH.load(std::sync::atomic::Ordering::Acquire) == epoch {
+        *slot = Some((std::sync::Arc::downgrade(image), options, bytes.into()));
+    }
 }
 
 /// The bytes `captures_image::encode_export(image, options)` returns, when an
@@ -411,6 +433,7 @@ pub(crate) fn export_bytes(image: &RgbaImage, options: ExportOptions) -> Result<
 
 /// Drop the encodes kept for Save, Copy and the autosave, as an editor closes.
 pub(crate) fn release_encodes() {
+    RELEASE_EPOCH.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
     LAST_LOSSLESS_PNG
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -463,13 +486,14 @@ pub fn estimate_export_arc(
     original_bytes: Option<u64>,
 ) -> Result<ExportEstimate, String> {
     validate_options(options, image.width(), image.height())?;
+    let epoch = encode_epoch();
     if options.quality != ExportQuality::Preserve {
-        let (bytes, baseline) = encode_with_baseline(image, options)?;
+        let (bytes, baseline) = encode_with_baseline_for_epoch(image, options, epoch)?;
         let estimate = ExportEstimate {
             bytes: bytes.len() as u64,
             baseline_bytes: Some(baseline),
         };
-        store_export(image, options, bytes);
+        store_export_for_epoch(image, options, bytes, epoch);
         return Ok(estimate);
     }
     // Preserve PNG at full size is exactly `captures_history::encode_png`.
@@ -482,14 +506,14 @@ pub fn estimate_export_arc(
             None => {
                 let png = captures_history::encode_png(image).map_err(|error| error.to_string())?;
                 let bytes = png.len() as u64;
-                store_lossless_png(image, png);
+                store_lossless_png_for_epoch(image, png, epoch);
                 bytes
             }
         }
     } else {
         let bytes = export_bytes(image, options)?;
         let len = bytes.len() as u64;
-        store_export(image, options, bytes);
+        store_export_for_epoch(image, options, bytes, epoch);
         len
     };
     Ok(ExportEstimate {
@@ -506,9 +530,10 @@ fn at_full_size(image: &RgbaImage, options: ExportOptions) -> bool {
 /// compression modes compare with. Each is encoded once per frame: the size
 /// estimate and the comparison share the export, PNG exports at full size
 /// compare with the lossless PNG, and the draft autosave writes it.
-pub(crate) fn encode_with_baseline(
+pub(crate) fn encode_with_baseline_for_epoch(
     image: &std::sync::Arc<RgbaImage>,
     options: ExportOptions,
+    epoch: u64,
 ) -> Result<(Vec<u8>, u64), String> {
     validate_options(options, image.width(), image.height())?;
     if let Some(baseline) = cached_lossless_png_bytes(image) {
@@ -530,7 +555,7 @@ pub(crate) fn encode_with_baseline(
         let lossless = captures_history::encode_png(image).map_err(|error| error.to_string())?;
         let bytes = captures_image::encode_export_with_lossless_png(image, options, &lossless)?;
         let baseline = lossless.len() as u64;
-        store_lossless_png(image, lossless);
+        store_lossless_png_for_epoch(image, lossless, epoch);
         return Ok((bytes, baseline));
     }
     // Other exports never use the lossless PNG; encode it alongside.
@@ -546,7 +571,7 @@ pub(crate) fn encode_with_baseline(
     let bytes = bytes?;
     let lossless = lossless.map_err(|error| error.to_string())?;
     let baseline = lossless.len() as u64;
-    store_lossless_png(image, lossless);
+    store_lossless_png_for_epoch(image, lossless, epoch);
     Ok((bytes, baseline))
 }
 

@@ -1699,6 +1699,8 @@ final class Workbench: NSObject, NSApplicationDelegate, NSTableViewDataSource, N
         // their editors, and a scheduled Restart & Retry capture runs without
         // showing either.
         appWindows.close(.setup)
+        onboardingController = nil
+        onboardingView = nil
         window.orderOut(nil)
         liveController?.releaseHistoryResources()
         let launchAction = interactiveLaunch(onboardingComplete: true,
@@ -1916,8 +1918,10 @@ final class Workbench: NSObject, NSApplicationDelegate, NSTableViewDataSource, N
             return
         }
         if options.live, scene == "onboarding" {
-            // First-run setup has its own window; History stays untouched.
-            renderSetup()
+            // Defer creating the setup window until onboarding actually needs attention.
+            if onboardingWasPresented || appWindows.window(.setup) != nil {
+                renderSetup()
+            }
             Metrics.emit("scene-construction", milliseconds: (CACurrentMediaTime() - started) * 1000,
                 detail: scene)
             return

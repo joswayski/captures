@@ -89,9 +89,10 @@ fn payload(draft: FeedbackDraft, context: FeedbackContext) -> Result<Payload, St
 }
 
 /// Keep one client for the app's lifetime so concurrent submit actions share
-/// their cooldown. Failed requests may be retried immediately.
+/// their cooldown. Failed requests may be retried immediately. The blocking
+/// HTTP client is built per submission so its internal Tokio runtime thread
+/// and TLS pool do not stay alive while idle.
 pub struct FeedbackClient {
-    client: Client,
     endpoint: reqwest::Url,
     last_success: Mutex<Option<Instant>>,
 }
@@ -115,14 +116,7 @@ impl FeedbackClient {
             return Err("Feedback requires HTTPS (HTTP is allowed only on loopback).".into());
         }
         ensure_tls_provider();
-        let client = Client::builder()
-            .timeout(Duration::from_secs(20))
-            .redirect(Policy::none())
-            .user_agent(concat!("Captures-Native/", env!("CARGO_PKG_VERSION")))
-            .build()
-            .map_err(|_| "Could not prepare the feedback request.")?;
         Ok(Self {
-            client,
             endpoint,
             last_success: Mutex::new(None),
         })
@@ -141,8 +135,13 @@ impl FeedbackClient {
         {
             return Err("Please wait a minute before sending more feedback.".into());
         }
-        let response = self
-            .client
+        let client = Client::builder()
+            .timeout(Duration::from_secs(20))
+            .redirect(Policy::none())
+            .user_agent(concat!("Captures-Native/", env!("CARGO_PKG_VERSION")))
+            .build()
+            .map_err(|_| "Could not prepare the feedback request.")?;
+        let response = client
             .post(self.endpoint.clone())
             .json(&payload)
             .send()

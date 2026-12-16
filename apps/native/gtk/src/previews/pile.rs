@@ -1526,6 +1526,7 @@ impl Pile {
             keep
         });
         imp.arrivals.borrow_mut().remove(id);
+        imp.origins.borrow_mut().remove(id);
         imp.dust.borrow_mut().remove(id);
         imp.drags.borrow_mut().retain(|drag| drag.id != id);
         self.abandon_reorder();

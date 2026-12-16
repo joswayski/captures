@@ -42,6 +42,9 @@ pub struct Actions {
     pub changed: Box<dyn Fn()>,
     /// Whether an editor window is open on this artifact.
     pub editing: Box<dyn Fn(&str) -> bool>,
+    /// The stack emptied and all exit animations finished, so the host can
+    /// destroy the hidden preview window and release its renderer surface.
+    pub empty: Rc<dyn Fn()>,
 }
 
 pub struct Previews {
@@ -793,9 +796,14 @@ impl State {
         drag.connect_dnd_finished(move |drag| {
             if !ended.replace(true) {
                 drag.drop_done(true);
-                if let (Some(state), Some(card)) = (weak.upgrade(), weak_card.upgrade()) {
+                let state = weak.upgrade();
+                if let Some(state) = &state {
                     state.handed_off.borrow_mut().take();
+                }
+                if let (Some(state), Some(card)) = (state, weak_card.upgrade()) {
                     state.file_drag_ended(&card, true);
+                } else {
+                    crate::live::file_drag(false);
                 }
             }
         });
@@ -803,9 +811,14 @@ impl State {
         drag.connect_cancel(move |drag, _| {
             if !done.replace(true) {
                 drag.drop_done(false);
-                if let (Some(state), Some(card)) = (weak.upgrade(), weak_card.upgrade()) {
+                let state = weak.upgrade();
+                if let Some(state) = &state {
                     state.handed_off.borrow_mut().take();
+                }
+                if let (Some(state), Some(card)) = (state, weak_card.upgrade()) {
                     state.file_drag_ended(&card, false);
+                } else {
+                    crate::live::file_drag(false);
                 }
             }
         });
@@ -1126,6 +1139,8 @@ impl State {
             if self.pile.is_empty() {
                 self.window.set_visible(false);
                 self.forget_carry();
+                let empty = self.actions.empty.clone();
+                glib::idle_add_local_once(move || empty());
             }
             return;
         }

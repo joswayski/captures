@@ -152,7 +152,6 @@ struct Asset {
 
 pub struct Pending {
     pub info: ReleaseInfo,
-    http: reqwest::blocking::Client,
     url: Url,
     signature: String,
     key: PublicKey,
@@ -357,7 +356,6 @@ impl Client {
                     size: patch.as_ref().map_or(size, |patch| patch.size),
                     changelog: stacked_changelog(manifest.changelog, &self.current, &version),
                 },
-                http,
                 url,
                 signature: asset.signature.clone(),
                 key: self.key.clone(),
@@ -393,9 +391,17 @@ impl Pending {
         mut progress: impl FnMut(u64, u64),
         verifying: impl FnOnce(),
     ) -> Result<Download, Error> {
+        let http = Client::http()?;
         let mut verifying = Some(verifying);
         if let Some(patch) = &self.patch {
-            match self.patched(patch, directory, cancel, &mut progress, &mut verifying) {
+            match self.patched(
+                &http,
+                patch,
+                directory,
+                cancel,
+                &mut progress,
+                &mut verifying,
+            ) {
                 Ok(download) => return Ok(download),
                 Err(Error::Cancelled) => return Err(Error::Cancelled),
                 // Any other patch failure falls back to the full artifact.
@@ -403,6 +409,7 @@ impl Pending {
             }
         }
         let (download, _file) = self.fetch_verified(
+            &http,
             directory,
             "artifact",
             self.url.clone(),
@@ -425,6 +432,7 @@ impl Pending {
     /// stage, rechecking every file (AppImage, whose mount ends with the app).
     fn patched(
         &self,
+        http: &reqwest::blocking::Client,
         patch: &delta::Offer,
         directory: &Path,
         cancel: &CancelToken,
@@ -436,6 +444,7 @@ impl Pending {
         let patch_name = delta::patch_name(self.info.target, &self.info.version, &from);
         let mut no_early_verifying: Option<fn()> = None;
         let (download, mut file) = self.fetch_verified(
+            http,
             directory,
             "patch",
             patch.url()?,
@@ -472,6 +481,7 @@ impl Pending {
 
     fn verify_mldsa_sidecar_digest(
         &self,
+        http: &reqwest::blocking::Client,
         artifact_url: &Url,
         digest: &str,
         filename: &str,
@@ -481,7 +491,7 @@ impl Pending {
             return Ok(None);
         };
         let sidecar = sidecar_url(artifact_url, ".mldsa65.sig")?;
-        let raw = fetch_metadata(&self.http, &sidecar, MAX_SIGNATURE_BYTES, cancel)?;
+        let raw = fetch_metadata(http, &sidecar, MAX_SIGNATURE_BYTES, cancel)?;
         let signature = String::from_utf8(raw).map_err(|_| Error::Signature)?;
         verify_mldsa_digest(mldsa_key, &signature, digest, filename)?;
         Ok(Some(signature.trim().to_owned()))
@@ -490,6 +500,7 @@ impl Pending {
     #[allow(clippy::too_many_arguments)]
     fn fetch_verified(
         &self,
+        http: &reqwest::blocking::Client,
         directory: &Path,
         file_name: &str,
         url: Url,
@@ -523,7 +534,7 @@ impl Pending {
             .key
             .verify_stream(&parsed_signature)
             .map_err(|_| Error::Signature)?;
-        let mut response = successful(self.http.get(url.clone()).send()?)?;
+        let mut response = successful(http.get(url.clone()).send()?)?;
         if response.content_length().is_some_and(|size| size > limit) {
             return Err(Error::Size);
         }
@@ -564,7 +575,7 @@ impl Pending {
         verifier.finalize().map_err(|_| Error::Signature)?;
         let sha256 = format!("{:x}", hasher.finalize());
         let mldsa65_signature =
-            self.verify_mldsa_sidecar_digest(&url, &sha256, signed_filename, cancel)?;
+            self.verify_mldsa_sidecar_digest(http, &url, &sha256, signed_filename, cancel)?;
         file.sync_all()?;
         file.seek(SeekFrom::Start(0))?;
         check_cancel(cancel)?;

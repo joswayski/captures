@@ -130,7 +130,7 @@ final class AppWindows: NSObject, NSWindowDelegate {
 
     static func makeWindow(_ kind: AppWindowKind) -> NSWindow {
         let made = NSWindow(contentRect: NSRect(origin: .zero, size: kind.size),
-                            styleMask: AppWindowKind.styleMask, backing: .buffered, defer: false)
+                            styleMask: AppWindowKind.styleMask, backing: .buffered, defer: true)
         made.title = kind.title
         made.contentMinSize = kind.minimumSize
         made.isReleasedWhenClosed = false
@@ -172,7 +172,12 @@ final class AppWindows: NSObject, NSWindowDelegate {
 
     /// Close a window programmatically (no `shouldClose` check).
     func close(_ kind: AppWindowKind) {
-        openWindows[kind]?.close()
+        guard let window = openWindows[kind] else { return }
+        window.close()
+        if !adopted.contains(kind), openWindows[kind] === window {
+            openWindows[kind] = nil
+            didClose?(kind)
+        }
     }
 
     func windowShouldClose(_ sender: NSWindow) -> Bool {

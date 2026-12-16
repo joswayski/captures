@@ -439,6 +439,9 @@ struct Host {
     recorder: RefCell<Option<Rc<recording_controls::Controls>>>,
     /// True once `live::stop()` begins shutting down windows on quit.
     stopping: Cell<bool>,
+    /// Debounced glibc heap trim scheduled after heavy windows close.
+    #[cfg(target_env = "gnu")]
+    idle_trim: RefCell<Option<glib::SourceId>>,
 }
 
 impl Host {
@@ -487,6 +490,7 @@ impl Host {
         window.connect_close_request(move |_| {
             if let Some(host) = host.upgrade() {
                 host.preferences.borrow_mut().take();
+                host.schedule_idle_trim();
             }
             glib::Propagation::Proceed
         });
@@ -512,6 +516,7 @@ impl Host {
         window.connect_close_request(move |_| {
             if let Some(host) = host.upgrade() {
                 host.feedback.borrow_mut().take();
+                host.schedule_idle_trim();
             }
             glib::Propagation::Proceed
         });
@@ -727,6 +732,7 @@ impl Host {
                 && let Some(history) = host.history.borrow_mut().take()
             {
                 history.remember();
+                host.schedule_idle_trim();
             }
             glib::Propagation::Proceed
         });
@@ -763,6 +769,7 @@ impl Host {
             let edit = Rc::downgrade(self);
             let changed = Rc::downgrade(self);
             let editing = Rc::downgrade(self);
+            let empty = Rc::downgrade(self);
             let placement = captures_settings::load(&self.settings_file)
                 .unwrap_or_default()
                 .mini_preview_placement;
@@ -794,11 +801,78 @@ impl Host {
                                 || host.recordings.borrow().iter().any(|(open, _)| open == id)
                         })
                     }),
+                    empty: Rc::new(move || {
+                        if let Some(host) = empty.upgrade() {
+                            host.destroy_empty_previews();
+                        }
+                    }),
                 },
             ));
             *self.previews.borrow_mut() = Some(previews.clone());
             previews
         })
+    }
+
+    fn has_other_windows(&self) -> bool {
+        self.preferences.borrow().is_some()
+            || self.history.borrow().is_some()
+            || !self.editors.borrow().is_empty()
+            || !self.recordings.borrow().is_empty()
+            || self.feedback.borrow().is_some()
+            || self.setup.borrow().is_some()
+            || self.selector.borrow().is_some()
+            || self.recorder.borrow().is_some()
+            || self.startup_notice.borrow().is_some()
+            || self.recording_ready.borrow().is_some()
+    }
+
+    /// Release the hidden preview stack window (and its GSK renderer surface
+    /// and X11 placer FD) once every card has finished leaving. Keeps a lone
+    /// non-resident `--scene preview` window alive for fixture inspection.
+    fn destroy_empty_previews(self: &Rc<Self>) {
+        if self.resident.borrow().is_none() && !self.has_other_windows() {
+            return;
+        }
+        let destroy = self
+            .previews
+            .borrow()
+            .as_ref()
+            .is_some_and(|p| p.ids().is_empty() && !p.window.is_visible());
+        if destroy && let Some(previews) = self.previews.borrow_mut().take() {
+            previews.window.destroy();
+            self.schedule_idle_trim();
+        }
+    }
+
+    /// Return freed sub-1 MiB glibc heap pages to the OS shortly after the
+    /// last window closes, without touching arenas while windows are open.
+    fn schedule_idle_trim(self: &Rc<Self>) {
+        #[cfg(target_env = "gnu")]
+        {
+            if let Some(id) = self.idle_trim.borrow_mut().take() {
+                id.remove();
+            }
+            let weak = Rc::downgrade(self);
+            let id = glib::timeout_add_local_once(std::time::Duration::from_secs(2), move || {
+                let Some(host) = weak.upgrade() else { return };
+                host.idle_trim.borrow_mut().take();
+                let previews_visible = host
+                    .previews
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|p| p.window.is_visible());
+                if !host.has_other_windows() && !previews_visible {
+                    unsafe extern "C" {
+                        fn malloc_trim(pad: usize) -> i32;
+                    }
+                    // SAFETY: thread-safe glibc heap trim; releases unused arena pages.
+                    unsafe {
+                        malloc_trim(0);
+                    }
+                }
+            });
+            *self.idle_trim.borrow_mut() = Some(id);
+        }
     }
 
     fn sync_preview_editing(&self) {
@@ -927,6 +1001,7 @@ impl Host {
                 host.recordings.borrow_mut().retain(|(open, _)| *open != id);
                 host.sync_preview_editing();
                 host.show_recording_ready(&id);
+                host.schedule_idle_trim();
             }
             glib::Propagation::Proceed
         });
@@ -1010,6 +1085,7 @@ impl Host {
             if let Some(host) = host.upgrade() {
                 host.editors.borrow_mut().retain(|(open, _)| *open != id);
                 host.sync_preview_editing();
+                host.schedule_idle_trim();
             }
             glib::Propagation::Proceed
         });
@@ -1201,6 +1277,8 @@ fn main() -> glib::ExitCode {
             selector: RefCell::default(),
             recorder: RefCell::default(),
             stopping: Cell::new(false),
+            #[cfg(target_env = "gnu")]
+            idle_trim: RefCell::default(),
         });
         hosts.borrow_mut().push(host.clone());
         let weak = Rc::downgrade(&host);

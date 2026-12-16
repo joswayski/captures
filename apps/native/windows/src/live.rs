@@ -221,16 +221,6 @@ pub fn start(options: &Options, instance: Instance) {
             }
         }
     });
-    if updates.is_some() {
-        // Wakes the loop for the next automatic check; ends with the process.
-        let wake = wake_on(thread);
-        std::thread::spawn(move || {
-            loop {
-                std::thread::sleep(UPDATE_INTERVAL);
-                wake();
-            }
-        });
-    }
     let health = options.health.clone().map(|acknowledgement| {
         let (sender, tools) = channel();
         let wake = wake_on(thread);
@@ -408,6 +398,27 @@ unsafe extern "system" fn recheck_settings(_: HWND, _: u32, timer: usize, _: u32
             r.settings_recheck = false;
         }
     });
+}
+
+/// Milliseconds until the resident app's next scheduled update check or
+/// restart-quit deadline, for `MsgWaitForMultipleObjectsEx` (avoids keeping a
+/// dedicated OS sleeper thread alive while idle).
+pub fn next_timeout_ms() -> u32 {
+    use windows::Win32::System::Threading::INFINITE;
+    let due = RESIDENT.with(|r| {
+        let r = r.try_borrow().ok()?;
+        let r = r.as_ref()?;
+        if let Some(at) = r.restart_quit_at {
+            return Some(at);
+        }
+        r.updates.as_ref().map(|_| r.next_update_check)
+    });
+    let Some(due) = due else {
+        return INFINITE;
+    };
+    let wait = due.saturating_duration_since(Instant::now());
+    u32::try_from(wait.as_millis())
+        .map_or(INFINITE - 1, |ms| ms.saturating_add(1).min(INFINITE - 1))
 }
 
 /// Handle tray events, forwarded launches and saved-shortcut changes. Call
@@ -1168,20 +1179,16 @@ fn install_update() {
         // exits and releases the package lock the helper waits for.
         Ok(()) => {
             let hold = crate::update_notice::restart_hold();
-            let wake = RESIDENT.with(|r| {
+            let scheduled = RESIDENT.with(|r| {
                 let mut r = r.borrow_mut();
-                let r = r.as_mut()?;
+                let Some(r) = r.as_mut() else {
+                    return false;
+                };
                 r.restart_quit_at = Some(Instant::now() + hold);
-                Some(wake_on(r.thread))
+                true
             });
-            match wake {
-                Some(wake) => {
-                    std::thread::spawn(move || {
-                        std::thread::sleep(hold);
-                        wake();
-                    });
-                }
-                None => unsafe { PostQuitMessage(0) },
+            if !scheduled {
+                unsafe { PostQuitMessage(0) };
             }
         }
         // The worker now reports Update failed with the reason.
@@ -1537,9 +1544,16 @@ fn captured(options: &Options, artifact: captures_app::Artifact) {
     );
 }
 
+struct ClipboardOffer {
+    png: Arc<Vec<u8>>,
+    png_rendered: bool,
+    dib_rendered: bool,
+}
+
 /// The PNG behind this app's clipboard formats while it owns the clipboard.
-/// The clipboard window's thread renders them from it.
-static CLIPBOARD_PNG: std::sync::Mutex<Option<Arc<Vec<u8>>>> = std::sync::Mutex::new(None);
+/// The clipboard window's thread renders them from it, and drops the bytes
+/// once both offered formats (`PNG` and `CF_DIB`) have been handed to Windows.
+static CLIPBOARD_PNG: std::sync::Mutex<Option<ClipboardOffer>> = std::sync::Mutex::new(None);
 
 /// The message-only window that owns the clipboard for [`copy_png`], on a
 /// thread of its own: rendering `CF_DIB` decodes the PNG, 50–75 ms for a 4K
@@ -1641,7 +1655,11 @@ pub fn copy_png_bytes(png: Vec<u8>) -> std::result::Result<(), String> {
         }
         let png_format = RegisterClipboardFormatW(w!("PNG"));
         let result = EmptyClipboard().map(|()| {
-            *CLIPBOARD_PNG.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(png));
+            *CLIPBOARD_PNG.lock().unwrap_or_else(|e| e.into_inner()) = Some(ClipboardOffer {
+                png: Arc::new(png),
+                png_rendered: false,
+                dib_rendered: false,
+            });
             // A delayed format returns a NULL handle even when it is
             // offered, which windows-rs reports as an error, so check that
             // both formats are on the clipboard instead.
@@ -1693,21 +1711,24 @@ fn render_clipboard(format: u32) {
     let Some(png) = CLIPBOARD_PNG
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .clone()
+        .as_ref()
+        .map(|offer| Arc::clone(&offer.png))
     else {
         return;
     };
-    let bytes = if format == CF_DIB {
+    let png_format = unsafe { RegisterClipboardFormatW(w!("PNG")) };
+    let is_dib = format == CF_DIB;
+    let bytes = if is_dib {
         match image::load_from_memory(&png) {
             Ok(image) => crate::editor::dib(&image.into_rgba8()),
             Err(_) => return,
         }
-    } else if format == unsafe { RegisterClipboardFormatW(w!("PNG")) } {
+    } else if format == png_format {
         png.to_vec()
     } else {
         return;
     };
-    unsafe {
+    let placed = unsafe {
         let Ok(memory) = GlobalAlloc(GMEM_MOVEABLE, bytes.len()) else {
             return;
         };
@@ -1720,6 +1741,24 @@ fn render_clipboard(format: u32) {
         let _ = GlobalUnlock(memory);
         if SetClipboardData(format, Some(HANDLE(memory.0))).is_err() {
             let _ = GlobalFree(Some(memory));
+            false
+        } else {
+            true
+        }
+    };
+    if placed {
+        let mut slot = CLIPBOARD_PNG.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(offer) = slot.as_mut()
+            && Arc::ptr_eq(&offer.png, &png)
+        {
+            if is_dib {
+                offer.dib_rendered = true;
+            } else {
+                offer.png_rendered = true;
+            }
+            if offer.png_rendered && offer.dib_rendered {
+                *slot = None;
+            }
         }
     }
 }

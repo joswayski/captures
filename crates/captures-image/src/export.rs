@@ -172,12 +172,20 @@ fn build_lanczos3_kernel(src_len: usize, dst_len: usize) -> AxisKernel {
     }
 }
 
-/// Two-pass separable opaque sRGB Lanczos3 resizer directly from `&[u8]` into
-/// `RgbaImage`. Parallelizes both passes with Rayon and flips the vertical pass
-/// so every tap streams sequentially over contiguous row memory.
-fn resize_opaque_lanczos3(image: &RgbaImage, dst_w: u32, dst_h: u32) -> RgbaImage {
-    use rayon::prelude::*;
+fn resize_workers(rows: usize) -> usize {
+    let cpus = std::thread::available_parallelism().map_or(1, |n| n.get().min(8));
+    if rows < 64 || cpus <= 1 {
+        1
+    } else {
+        cpus.min(rows / 32).max(1)
+    }
+}
 
+/// Two-pass separable opaque sRGB Lanczos3 resizer directly from `&[u8]` into
+/// `RgbaImage`. Parallelizes both passes with scoped OS threads (avoiding
+/// Rayon's permanent global thread pool) and flips the vertical pass so every
+/// tap streams sequentially over contiguous row memory.
+fn resize_opaque_lanczos3(image: &RgbaImage, dst_w: u32, dst_h: u32) -> RgbaImage {
     let src_w = image.width() as usize;
     let src_h = image.height() as usize;
     let dst_w_u = dst_w as usize;
@@ -188,10 +196,11 @@ fn resize_opaque_lanczos3(image: &RgbaImage, dst_w: u32, dst_h: u32) -> RgbaImag
     let src_stride = src_w * 4;
 
     let mut horiz = vec![[0.0_f32; 3]; src_h * dst_w_u];
-    horiz
-        .par_chunks_exact_mut(dst_w_u)
-        .enumerate()
-        .for_each(|(y, out_row)| {
+    let h_workers = resize_workers(src_h);
+    let h_rows_per_band = src_h.div_ceil(h_workers).max(1);
+    let horiz_band = |start_y: usize, out_band: &mut [[f32; 3]]| {
+        for (offset, out_row) in out_band.chunks_exact_mut(dst_w_u).enumerate() {
+            let y = start_y + offset;
             let src_row = &src_raw[y * src_stride..(y + 1) * src_stride];
             for (x, out_px) in out_row.iter_mut().enumerate() {
                 let start = h_kernel.starts[x];
@@ -207,24 +216,37 @@ fn resize_opaque_lanczos3(image: &RgbaImage, dst_w: u32, dst_h: u32) -> RgbaImag
                 }
                 *out_px = [r, g, b];
             }
+        }
+    };
+    if h_workers <= 1 {
+        horiz_band(0, &mut horiz);
+    } else {
+        std::thread::scope(|scope| {
+            for (band_idx, out_band) in horiz.chunks_mut(h_rows_per_band * dst_w_u).enumerate() {
+                let start_y = band_idx * h_rows_per_band;
+                scope.spawn(move || horiz_band(start_y, out_band));
+            }
         });
+    }
 
     let mut output = vec![0_u8; dst_w_u * dst_h_u * 4];
     let dst_stride = dst_w_u * 4;
     const TILE: usize = 64;
-    output
-        .par_chunks_exact_mut(dst_stride)
-        .enumerate()
-        .for_each(|(y, out_row)| {
+    let v_workers = resize_workers(dst_h_u);
+    let v_rows_per_band = dst_h_u.div_ceil(v_workers).max(1);
+    let horiz_ref = &horiz;
+    let vert_band = |start_y: usize, out_band: &mut [u8]| {
+        let mut acc = [[0.0_f32; 3]; TILE];
+        for (offset, out_row) in out_band.chunks_exact_mut(dst_stride).enumerate() {
+            let y = start_y + offset;
             let start = v_kernel.starts[y];
             let ws = &v_kernel.weights[v_kernel.offsets[y]..v_kernel.offsets[y + 1]];
-            let mut acc = [[0.0_f32; 3]; TILE];
             let mut x0 = 0;
             while x0 < dst_w_u {
                 let len = (dst_w_u - x0).min(TILE);
                 acc[..len].fill([0.0; 3]);
                 for (i, &w) in ws.iter().enumerate() {
-                    let row_slice = &horiz[(start + i) * dst_w_u + x0..][..len];
+                    let row_slice = &horiz_ref[(start + i) * dst_w_u + x0..][..len];
                     for (a, px) in acc[..len].iter_mut().zip(row_slice) {
                         a[0] += px[0] * w;
                         a[1] += px[1] * w;
@@ -240,7 +262,19 @@ fn resize_opaque_lanczos3(image: &RgbaImage, dst_w: u32, dst_h: u32) -> RgbaImag
                 }
                 x0 += len;
             }
+        }
+    };
+    if v_workers <= 1 {
+        vert_band(0, &mut output);
+    } else {
+        std::thread::scope(|scope| {
+            for (band_idx, out_band) in output.chunks_mut(v_rows_per_band * dst_stride).enumerate()
+            {
+                let start_y = band_idx * v_rows_per_band;
+                scope.spawn(move || vert_band(start_y, out_band));
+            }
         });
+    }
 
     RgbaImage::from_raw(dst_w, dst_h, output).expect("exact output dimensions")
 }
@@ -249,8 +283,6 @@ fn resize_opaque_lanczos3(image: &RgbaImage, dst_w: u32, dst_h: u32) -> RgbaImag
 /// into `RgbaImage`, avoiding the full-size input and output `Rgba32FImage`
 /// allocations (~260 MB saved at 4K) while running both passes across rows.
 fn resize_premultiplied_lanczos3(image: &RgbaImage, dst_w: u32, dst_h: u32) -> RgbaImage {
-    use rayon::prelude::*;
-
     let src_w = image.width() as usize;
     let src_h = image.height() as usize;
     let dst_w_u = dst_w as usize;
@@ -262,10 +294,11 @@ fn resize_premultiplied_lanczos3(image: &RgbaImage, dst_w: u32, dst_h: u32) -> R
     let inv_255 = 1.0_f32 / 255.0;
 
     let mut horiz = vec![[0.0_f32; 4]; src_h * dst_w_u];
-    horiz
-        .par_chunks_exact_mut(dst_w_u)
-        .enumerate()
-        .for_each(|(y, out_row)| {
+    let h_workers = resize_workers(src_h);
+    let h_rows_per_band = src_h.div_ceil(h_workers).max(1);
+    let horiz_band = |start_y: usize, out_band: &mut [[f32; 4]]| {
+        for (offset, out_row) in out_band.chunks_exact_mut(dst_w_u).enumerate() {
+            let y = start_y + offset;
             let src_row = &src_raw[y * src_stride..(y + 1) * src_stride];
             for (x, out_px) in out_row.iter_mut().enumerate() {
                 let start = h_kernel.starts[x];
@@ -285,24 +318,37 @@ fn resize_premultiplied_lanczos3(image: &RgbaImage, dst_w: u32, dst_h: u32) -> R
                 }
                 *out_px = [r, g, b, a];
             }
+        }
+    };
+    if h_workers <= 1 {
+        horiz_band(0, &mut horiz);
+    } else {
+        std::thread::scope(|scope| {
+            for (band_idx, out_band) in horiz.chunks_mut(h_rows_per_band * dst_w_u).enumerate() {
+                let start_y = band_idx * h_rows_per_band;
+                scope.spawn(move || horiz_band(start_y, out_band));
+            }
         });
+    }
 
     let mut output = vec![0_u8; dst_w_u * dst_h_u * 4];
     let dst_stride = dst_w_u * 4;
     const TILE: usize = 64;
-    output
-        .par_chunks_exact_mut(dst_stride)
-        .enumerate()
-        .for_each(|(y, out_row)| {
+    let v_workers = resize_workers(dst_h_u);
+    let v_rows_per_band = dst_h_u.div_ceil(v_workers).max(1);
+    let horiz_ref = &horiz;
+    let vert_band = |start_y: usize, out_band: &mut [u8]| {
+        let mut acc = [[0.0_f32; 4]; TILE];
+        for (offset, out_row) in out_band.chunks_exact_mut(dst_stride).enumerate() {
+            let y = start_y + offset;
             let start = v_kernel.starts[y];
             let ws = &v_kernel.weights[v_kernel.offsets[y]..v_kernel.offsets[y + 1]];
-            let mut acc = [[0.0_f32; 4]; TILE];
             let mut x0 = 0;
             while x0 < dst_w_u {
                 let len = (dst_w_u - x0).min(TILE);
                 acc[..len].fill([0.0; 4]);
                 for (i, &w) in ws.iter().enumerate() {
-                    let row_slice = &horiz[(start + i) * dst_w_u + x0..][..len];
+                    let row_slice = &horiz_ref[(start + i) * dst_w_u + x0..][..len];
                     for (sum, px) in acc[..len].iter_mut().zip(row_slice) {
                         sum[0] += px[0] * w;
                         sum[1] += px[1] * w;
@@ -326,7 +372,19 @@ fn resize_premultiplied_lanczos3(image: &RgbaImage, dst_w: u32, dst_h: u32) -> R
                 }
                 x0 += len;
             }
+        }
+    };
+    if v_workers <= 1 {
+        vert_band(0, &mut output);
+    } else {
+        std::thread::scope(|scope| {
+            for (band_idx, out_band) in output.chunks_mut(v_rows_per_band * dst_stride).enumerate()
+            {
+                let start_y = band_idx * v_rows_per_band;
+                scope.spawn(move || vert_band(start_y, out_band));
+            }
         });
+    }
 
     RgbaImage::from_raw(dst_w, dst_h, output).expect("exact output dimensions")
 }

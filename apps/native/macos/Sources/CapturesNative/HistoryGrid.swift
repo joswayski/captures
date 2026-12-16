@@ -1114,6 +1114,15 @@ final class HistoryGridView: NSView {
     }
     @objc private func clipChanged(_ notification: Notification) { tile(force: false) }
 
+    /// Artifact IDs intersecting the current (or initial) viewport without the
+    /// offscreen ±1 keyboard-focus prefetch rows.
+    var firstScreenArtifactIDs: Set<String> {
+        guard let scroll = enclosingScrollView, let layout = currentLayout() else { return [] }
+        let shown = visibleRect.isEmpty ? NSRect(origin: .zero, size: scroll.contentSize) : visibleRect
+        let extras = rowExtras(layout)
+        return Set(layout.visibleItems(items.count, in: shown, extras: extras).map { items[$0].id })
+    }
+
     /// Size the document to its rows and lay out only the visible cards.
     func tile(force: Bool) {
         guard let scroll = enclosingScrollView, let layout = currentLayout() else { return }

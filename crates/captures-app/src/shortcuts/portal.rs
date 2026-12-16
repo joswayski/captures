@@ -28,10 +28,12 @@ const REQUEST: &str = "org.freedesktop.portal.Request";
 const SESSION: &str = "org.freedesktop.portal.Session";
 const CALL: Duration = Duration::from_secs(1);
 const CONSENT: Duration = Duration::from_secs(120);
-/// How long the worker waits for D-Bus traffic before rechecking its flags.
-/// `Worker::nudge` ends the wait at once, so this only bounds a lost nudge.
-/// The worker lives as long as the app; a 50 ms wait woke it 20 times a second.
-const WAIT: Duration = Duration::from_secs(1);
+/// How long a pending portal request waits between deadline/cancel checks.
+const REQUEST_WAIT: Duration = Duration::from_secs(1);
+/// How long the idle worker waits for D-Bus traffic before rechecking its
+/// flags. `Worker::nudge` ends the wait at once via a directed wake signal, so
+/// idling sleeps for an hour instead of waking every second.
+const IDLE_WAIT: Duration = Duration::from_secs(3600);
 const WAKE_PATH: &str = "/org/captures/ShortcutsWake";
 const WAKE_INTERFACE: &str = "org.captures.ShortcutsWake";
 type Response = (String, Result<(u32, PropMap), String>);
@@ -251,7 +253,7 @@ fn run(
             }
             (dispatcher.wake)();
         }
-        session.connection.process(WAIT).map_err(error)?;
+        session.connection.process(IDLE_WAIT).map_err(error)?;
     }
     Ok(())
 }
@@ -464,7 +466,7 @@ impl Session {
                     }
                 }
                 self.connection
-                    .process(WAIT.min(deadline.saturating_duration_since(Instant::now())))
+                    .process(REQUEST_WAIT.min(deadline.saturating_duration_since(Instant::now())))
                     .map_err(error)?;
             }
         })();

@@ -386,6 +386,11 @@ enum EditorTextFaces {
         if italic { font = NSFontManager.shared.convert(font, toHaveTrait: .italicFontMask) }
         return font
     }
+
+    static func clear() {
+        cache.removeAll()
+        missing.removeAll()
+    }
 }
 
 /// Shipping `.screenshot-inline-text-frame`: the canvas text box drawn in

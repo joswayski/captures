@@ -458,6 +458,8 @@ pub fn renderer_recovered() {
     SHARED.with(|s| {
         let mut s = s.borrow_mut();
         if s.as_ref().is_some_and(Gfx::lost) {
+            clear_scratch_caches();
+            clear_factory_caches();
             *s = None;
             set_alive(None);
         }
@@ -603,6 +605,8 @@ pub fn release_idle() -> u32 {
             .is_some_and(|g| Rc::strong_count(&g.simulated_loss) == 1)
             && let Some(g) = w.take()
         {
+            clear_scratch_caches();
+            clear_factory_caches();
             g.flush();
         }
     });
@@ -651,8 +655,16 @@ pub fn release_idle() -> u32 {
         .unwrap_or_else(PoisonError::into_inner)
         .take();
     if let Some(g) = SHARED.with(|s| s.borrow_mut().take()) {
+        use windows::Win32::System::Memory::{GetProcessHeap, HEAP_FLAGS, HeapCompact};
         clear_scratch_caches();
+        clear_factory_caches();
         g.flush();
+        drop(g);
+        // After a full 60 s idle with zero windows and the device dropped,
+        // coalesce and decommit unused process heap segments.
+        if let Ok(heap) = unsafe { GetProcessHeap() } {
+            let _ = unsafe { HeapCompact(heap, HEAP_FLAGS(0)) };
+        }
     }
     set_alive(None);
     UNUSED_SINCE.set(None);
@@ -721,6 +733,10 @@ impl Gfx {
                 REPLACED_LOST.set(true);
             }
             let g = Self::create(tokens, true, take_prewarmed())?;
+            WARP_PREWARM
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take();
             *shared.borrow_mut() = Some(g.clone());
             set_alive(Some(&g));
             Ok(g)
@@ -788,6 +804,10 @@ impl Gfx {
             HARDWARE_FAILED.store(true, Ordering::Release);
             return None;
         };
+        WARP_PREWARM
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
         SHARED.with(|s| *s.borrow_mut() = Some(g.clone()));
         set_alive(Some(&g));
         Some(g)
@@ -1410,6 +1430,12 @@ thread_local! {
     /// keyed by their owning `ID2D1Device`. A pool (instead of a single slot)
     /// stays safe when a blurred draw calls `shadow_blur` re-entrantly.
     static SCRATCH_POOL: RefCell<Option<ScratchPool>> = const { RefCell::new(None) };
+    /// Unit-space `ID2D1PathGeometry1` by `(d, fill)` for the active factory:
+    /// icons repaint every animation frame, so caching the geometry avoids
+    /// per-frame `CreatePathGeometry`, `Vec<Vector2>`, and tessellation.
+    static GEOMETRIES: RefCell<Option<GeometryCache>> = const { RefCell::new(None) };
+    /// The round stroke style, which depends only on its factory.
+    static ROUND: RefCell<Option<(ID2D1Factory1, ID2D1StrokeStyle1)>> = const { RefCell::new(None) };
 }
 
 /// Drop device-bound thread-local D2D scratch caches so idle release and
@@ -1417,6 +1443,13 @@ thread_local! {
 pub fn clear_scratch_caches() {
     BRUSH_CACHE.with(|c| c.borrow_mut().take());
     SCRATCH_POOL.with(|c| c.borrow_mut().take());
+}
+
+/// Drop factory-bound D2D geometry and stroke-style caches when a renderer
+/// drops at idle or device loss (a recreated renderer always has a new factory).
+fn clear_factory_caches() {
+    GEOMETRIES.with(|c| c.borrow_mut().take());
+    ROUND.with(|c| c.borrow_mut().take());
 }
 
 /// Checked-out scratch `ID2D1DeviceContext` returned to `SCRATCH_POOL` on drop.
@@ -2308,15 +2341,6 @@ pub fn path(
 ) -> Result<()> {
     if scale.abs() <= 1e-6 {
         return Ok(());
-    }
-    thread_local! {
-        /// Unit-space `ID2D1PathGeometry1` by `(d, fill)` for the active factory:
-        /// icons repaint every animation frame, so caching the geometry avoids
-        /// per-frame `CreatePathGeometry`, `Vec<Vector2>`, and tessellation.
-        static GEOMETRIES: RefCell<Option<GeometryCache>> = const { RefCell::new(None) };
-        /// The round stroke style, which depends only on its factory.
-        static ROUND: RefCell<Option<(ID2D1Factory1, ID2D1StrokeStyle1)>> =
-            const { RefCell::new(None) };
     }
     let geometry = GEOMETRIES.with_borrow_mut(|slot| -> Result<ID2D1PathGeometry1> {
         let map = match slot {

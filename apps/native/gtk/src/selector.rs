@@ -885,6 +885,21 @@ fn overlay(
         glib::Propagation::Proceed
     });
     window.add_controller(keys);
+    {
+        let weak = Rc::downgrade(&overlay);
+        let host_ref = Rc::downgrade(host);
+        // External / WM closes (e.g. Alt+F4 when layer-shell is not active)
+        // must cancel the flow so the 50 ms watchdog timer stops and the
+        // frozen display image and texture drop immediately.
+        window.connect_close_request(move |_| {
+            if let (Some(overlay), Some(host)) = (weak.upgrade(), host_ref.upgrade())
+                && !overlay.done.get()
+            {
+                overlay.cancel(&host);
+            }
+            glib::Propagation::Proceed
+        });
+    }
     let weak = Rc::downgrade(&overlay);
     let host_ref = Rc::downgrade(host);
     glib::timeout_add_local(Duration::from_millis(50), move || {

@@ -89,6 +89,14 @@ mod imp {
             widget.add_controller(keys);
             widget.update_checked();
         }
+
+        fn dispose(&self) {
+            self.toggled.borrow_mut().take();
+            self.tokens.borrow_mut().take();
+            if let Some(id) = self.tween.borrow_mut().take() {
+                id.remove();
+            }
+        }
     }
 
     impl WidgetImpl for TokenSwitch {

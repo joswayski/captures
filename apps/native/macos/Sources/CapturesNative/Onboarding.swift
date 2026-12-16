@@ -187,6 +187,7 @@ final class OnboardingController {
 
     static func repeatingTimer(_ interval: TimeInterval, _ fire: @escaping () -> Void) -> OnboardingTimer {
         let timer = Timer(timeInterval: interval, repeats: true) { _ in fire() }
+        timer.tolerance = interval * 0.2
         RunLoop.main.add(timer, forMode: .common)
         return timer
     }

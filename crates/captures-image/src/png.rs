@@ -148,29 +148,70 @@ fn classify_alpha(image: &RgbaImage) -> AlphaKind {
     }
 }
 
+fn build_quantette_pool() -> Option<rayon::ThreadPool> {
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get().min(8));
+    (threads > 1)
+        .then(|| {
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(threads)
+                .thread_name(|index| format!("captures-png-{index}"))
+                .build()
+                .ok()
+        })
+        .flatten()
+}
+
 struct QuantettePrepared {
     oklab: ImageBuf<Oklab>,
     wu: WuF32x3<Oklab, 32, 16, 16>,
 }
 
 impl QuantettePrepared {
-    fn from_image(image: &RgbaImage) -> Result<Self, String> {
+    fn from_image(image: &RgbaImage, pool: Option<&rayon::ThreadPool>) -> Result<Self, String> {
         let rgb = prepare_quantette_rgb_image(image)?;
-        let oklab = rgb.as_ref().map_ref(srgb8_to_oklab_par);
+        let (oklab, wu) = match pool {
+            Some(pool) => pool.install(|| {
+                let oklab = rgb.as_ref().map_ref(srgb8_to_oklab_par);
+                let wu = WuF32x3::run_image_par(oklab.as_ref(), BinnerF32x3::oklab_from_srgb8());
+                (oklab, wu)
+            }),
+            None => {
+                let oklab = rgb.as_ref().map_ref(quantette::color_space::srgb8_to_oklab);
+                let wu = WuF32x3::run_image(oklab.as_ref(), BinnerF32x3::oklab_from_srgb8());
+                (oklab, wu)
+            }
+        };
         drop(rgb);
-        let wu = WuF32x3::run_image_par(oklab.as_ref(), BinnerF32x3::oklab_from_srgb8())
-            .ok_or_else(|| "PNG color quantization produced an empty palette".to_owned())?;
+        let wu = wu.ok_or_else(|| "PNG color quantization produced an empty palette".to_owned())?;
         Ok(Self { oklab, wu })
     }
 
-    fn quantize(&self, max_colors: u16, dither: bool) -> Result<(Vec<[u8; 4]>, Vec<u8>), String> {
+    fn quantize(
+        &self,
+        max_colors: u16,
+        dither: bool,
+        pool: Option<&rayon::ThreadPool>,
+    ) -> Result<(Vec<[u8; 4]>, Vec<u8>), String> {
         let k = PaletteSize::from_u16_clamped(max_colors.clamp(2, 256));
-        let color_map = self.wu.parallel_color_map(k);
-        let indexed = if dither {
-            let ditherer = FloydSteinberg::with_error_diffusion(1.0).unwrap_or_default();
-            ditherer.dither_image_to_indexed_par(self.oklab.as_ref(), color_map)
-        } else {
-            self.oklab.as_ref().map_to_indexed(color_map)
+        let indexed = match pool {
+            Some(pool) => pool.install(|| {
+                let color_map = self.wu.parallel_color_map(k);
+                if dither {
+                    let ditherer = FloydSteinberg::with_error_diffusion(1.0).unwrap_or_default();
+                    ditherer.dither_image_to_indexed_par(self.oklab.as_ref(), color_map)
+                } else {
+                    self.oklab.as_ref().map_to_indexed(color_map)
+                }
+            }),
+            None => {
+                let color_map = self.wu.color_map(k);
+                if dither {
+                    let ditherer = FloydSteinberg::with_error_diffusion(1.0).unwrap_or_default();
+                    ditherer.dither_image_to_indexed(self.oklab.as_ref(), color_map)
+                } else {
+                    self.oklab.as_ref().map_to_indexed(color_map)
+                }
+            }
         };
         let (oklab_palette, indices) = indexed.into_parts();
         if oklab_palette.is_empty() || indices.is_empty() {
@@ -188,9 +229,10 @@ impl QuantettePrepared {
         image: &RgbaImage,
         max_colors: u16,
         dither: bool,
+        pool: Option<&rayon::ThreadPool>,
     ) -> Result<(Vec<[u8; 4]>, Vec<u8>), String> {
         let budget = max_colors.saturating_sub(1).clamp(2, 255);
-        let (rgb_palette, mut indices) = self.quantize(budget, dither)?;
+        let (rgb_palette, mut indices) = self.quantize(budget, dither, pool)?;
         let mut palette = Vec::with_capacity(rgb_palette.len() + 1);
         palette.push([0, 0, 0, 0]);
         palette.extend(rgb_palette);
@@ -216,6 +258,10 @@ pub(crate) struct PngQuantizeCache<'a> {
     rgb_image: Option<ImageBuf<quantette::deps::palette::Srgb<u8>>>,
     quantette: Option<QuantettePrepared>,
     palettes: Option<Vec<Vec<[u8; 4]>>>,
+    /// Temporary Rayon pool scoped to one export call so quantette never
+    /// initializes Rayon's permanent global thread pool.
+    pool: Option<rayon::ThreadPool>,
+    pool_initialized: bool,
 }
 
 impl<'a> PngQuantizeCache<'a> {
@@ -227,7 +273,17 @@ impl<'a> PngQuantizeCache<'a> {
             rgb_image: None,
             quantette: None,
             palettes: None,
+            pool: None,
+            pool_initialized: false,
         }
+    }
+
+    fn ensure_pool(&mut self) -> Option<&rayon::ThreadPool> {
+        if !self.pool_initialized {
+            self.pool = build_quantette_pool();
+            self.pool_initialized = true;
+        }
+        self.pool.as_ref()
     }
 
     pub(crate) fn is_partial_alpha(&self) -> bool {
@@ -256,10 +312,11 @@ impl<'a> PngQuantizeCache<'a> {
                         .get_or_insert_with(|| median_cut_palettes(image, self.sizes));
                 }
                 AlphaKind::Opaque | AlphaKind::BinaryAlpha => {
-                    if self.quantette.is_none()
-                        && let Ok(prepared) = QuantettePrepared::from_image(image)
-                    {
-                        self.quantette = Some(prepared);
+                    if self.quantette.is_none() {
+                        let pool = self.ensure_pool();
+                        if let Ok(prepared) = QuantettePrepared::from_image(image, pool) {
+                            self.quantette = Some(prepared);
+                        }
                     }
                 }
             }
@@ -359,8 +416,9 @@ fn index_image(
             if cache.rgb_image.is_none() {
                 cache.rgb_image = Some(prepare_quantette_rgb_image(image)?);
             }
+            let _ = cache.ensure_pool();
             let rgb = cache.rgb_image.as_ref().expect("rgb image prepared");
-            quantette_rgb_indexed_from(rgb, max_colors, dither)
+            quantette_rgb_indexed_from(rgb, max_colors, dither, cache.pool.as_ref())
         }
         AlphaKind::PartialAlpha => {
             let palette = cache.palette_mut(image, max_colors);
@@ -370,8 +428,9 @@ fn index_image(
             if cache.rgb_image.is_none() {
                 cache.rgb_image = Some(prepare_quantette_rgb_image(image)?);
             }
+            let _ = cache.ensure_pool();
             let rgb = cache.rgb_image.as_ref().expect("rgb image prepared");
-            quantette_rgb_binary_alpha_from(image, rgb, max_colors, dither)
+            quantette_rgb_binary_alpha_from(image, rgb, max_colors, dither, cache.pool.as_ref())
         }
     }
 }
@@ -389,17 +448,18 @@ fn index_image_shared(
         return Ok(exact);
     }
 
+    let pool = cache.pool.as_ref();
     let alpha_kind = cache.alpha_kind.unwrap_or_else(|| classify_alpha(image));
     match alpha_kind {
         AlphaKind::Opaque => {
             if let Some(prepared) = &cache.quantette {
-                return prepared.quantize(max_colors, dither);
+                return prepared.quantize(max_colors, dither, pool);
             }
             match &cache.rgb_image {
-                Some(rgb) => quantette_rgb_indexed_from(rgb, max_colors, dither),
+                Some(rgb) => quantette_rgb_indexed_from(rgb, max_colors, dither, pool),
                 None => {
                     let rgb = prepare_quantette_rgb_image(image)?;
-                    quantette_rgb_indexed_from(&rgb, max_colors, dither)
+                    quantette_rgb_indexed_from(&rgb, max_colors, dither, pool)
                 }
             }
         }
@@ -409,13 +469,13 @@ fn index_image_shared(
         }
         AlphaKind::BinaryAlpha => {
             if let Some(prepared) = &cache.quantette {
-                return prepared.quantize_binary_alpha(image, max_colors, dither);
+                return prepared.quantize_binary_alpha(image, max_colors, dither, pool);
             }
             match &cache.rgb_image {
-                Some(rgb) => quantette_rgb_binary_alpha_from(image, rgb, max_colors, dither),
+                Some(rgb) => quantette_rgb_binary_alpha_from(image, rgb, max_colors, dither, pool),
                 None => {
                     let rgb = prepare_quantette_rgb_image(image)?;
-                    quantette_rgb_binary_alpha_from(image, &rgb, max_colors, dither)
+                    quantette_rgb_binary_alpha_from(image, &rgb, max_colors, dither, pool)
                 }
             }
         }
@@ -481,8 +541,9 @@ fn quantette_rgb_indexed_from(
     quant_image: &ImageBuf<quantette::deps::palette::Srgb<u8>>,
     max_colors: u16,
     dither: bool,
+    pool: Option<&rayon::ThreadPool>,
 ) -> Result<(Vec<[u8; 4]>, Vec<u8>), String> {
-    let indexed = quantette_rgb_from(quant_image, max_colors, dither)?;
+    let indexed = quantette_rgb_from(quant_image, max_colors, dither, pool)?;
     let (raw_palette, indices) = indexed.into_parts();
     let palette = raw_palette
         .into_iter()
@@ -496,9 +557,10 @@ fn quantette_rgb_binary_alpha_from(
     quant_image: &ImageBuf<quantette::deps::palette::Srgb<u8>>,
     max_colors: u16,
     dither: bool,
+    pool: Option<&rayon::ThreadPool>,
 ) -> Result<(Vec<[u8; 4]>, Vec<u8>), String> {
     let budget = max_colors.saturating_sub(1).clamp(2, 255);
-    let indexed = quantette_rgb_from(quant_image, budget, dither)?;
+    let indexed = quantette_rgb_from(quant_image, budget, dither, pool)?;
     let (raw_palette, mut indices) = indexed.into_parts();
     let mut palette = Vec::with_capacity(raw_palette.len() + 1);
     palette.push([0, 0, 0, 0]);
@@ -540,10 +602,11 @@ fn quantette_rgb_from(
     quant_image: &ImageBuf<quantette::deps::palette::Srgb<u8>>,
     max_colors: u16,
     dither: bool,
+    pool: Option<&rayon::ThreadPool>,
 ) -> Result<quantette::IndexedImage<quantette::deps::palette::Srgb<u8>>, String> {
     let pipeline = Pipeline::new()
         .palette_size(PaletteSize::from_u16_clamped(max_colors.clamp(2, 256)))
-        .parallel(true);
+        .parallel(pool.is_some());
     // Full error diffusion: optical mixing keeps hues closer to the original
     // while the leftover error reads as speckle / pixelation instead of a
     // global wash. Disable dedup — it fights dithering on busy screenshots.
@@ -553,9 +616,15 @@ fn quantette_rgb_from(
     } else {
         pipeline.ditherer(None)
     };
-    let indexed = pipeline
-        .input_image(quant_image.as_ref())
-        .output_srgb8_indexed_image();
+    let run = || {
+        pipeline
+            .input_image(quant_image.as_ref())
+            .output_srgb8_indexed_image()
+    };
+    let indexed = match pool {
+        Some(pool) => pool.install(run),
+        None => run(),
+    };
     if indexed.palette().is_empty() || indexed.indices().is_empty() {
         return Err("PNG color quantization produced an empty palette".to_owned());
     }

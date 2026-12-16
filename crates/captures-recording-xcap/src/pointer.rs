@@ -83,6 +83,13 @@ impl PointerSource {
     }
 }
 
+impl Drop for PointerSource {
+    fn drop(&mut self) {
+        #[cfg(target_os = "windows")]
+        captures_capture::forget_pointer_cursor_images();
+    }
+}
+
 pub fn pointer_features_available() -> bool {
     #[cfg(target_os = "windows")]
     {

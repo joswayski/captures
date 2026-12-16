@@ -1794,9 +1794,11 @@ fn custom_theme_editor(prefs: &Rc<Prefs>) -> gtk::Box {
             "{name} color picker"
         ))]);
         let sample = {
-            let entry = entry.clone();
+            let entry = entry.downgrade();
             SnapshotArea::new(move |snapshot, w, h| {
-                if let Some(color) = rgba(entry.text().as_str()) {
+                if let Some(entry) = entry.upgrade()
+                    && let Some(color) = rgba(entry.text().as_str())
+                {
                     let rect = graphene::Rect::new(0., 0., w, h);
                     let rounded = gtk::gsk::RoundedRect::from_rect(rect, 3.);
                     snapshot.push_rounded_clip(&rounded);
@@ -1817,9 +1819,11 @@ fn custom_theme_editor(prefs: &Rc<Prefs>) -> gtk::Box {
         fields.append(&field);
 
         let weak = Rc::downgrade(prefs);
-        let redraw = sample.clone();
+        let redraw = sample.downgrade();
         entry.connect_changed(move |entry| {
-            redraw.queue_draw();
+            if let Some(redraw) = redraw.upgrade() {
+                redraw.queue_draw();
+            }
             let Some(prefs) = weak.upgrade() else { return };
             if let Ok(hex) = captures_settings::theme::normalize_hex_color(entry.text().as_str()) {
                 prefs.set_debounced(path, Value::String(hex));
@@ -1837,12 +1841,14 @@ fn custom_theme_editor(prefs: &Rc<Prefs>) -> gtk::Box {
                 target.set_text(&hex.to_uppercase());
             }
         });
-        let entry = entry.clone();
+        let entry = entry.downgrade();
         let weak = Rc::downgrade(prefs);
         picker.connect_clicked(move |picker| {
-            let Some(prefs) = weak.upgrade() else { return };
+            let (Some(prefs), Some(entry)) = (weak.upgrade(), entry.upgrade()) else {
+                return;
+            };
             let tokens = crate::tokens::LiveTokens::new(prefs.tokens.borrow().clone());
-            let entry = entry.clone();
+            let target = entry.downgrade();
             // Theme colors stay opaque: no opacity track.
             crate::editor::color_picker::open(
                 picker,
@@ -1850,7 +1856,11 @@ fn custom_theme_editor(prefs: &Rc<Prefs>) -> gtk::Box {
                 name,
                 entry.text().as_str(),
                 false,
-                move |hex| entry.set_text(&hex.to_uppercase()),
+                move |hex| {
+                    if let Some(entry) = target.upgrade() {
+                        entry.set_text(&hex.to_uppercase());
+                    }
+                },
             );
         });
     }
@@ -2168,8 +2178,11 @@ fn shortcut_row(prefs: &Rc<Prefs>, title: &'static str, path: String) -> gtk::Bo
     row.append(&control);
 
     let show = {
-        let (keys, recorder) = (keys.clone(), recorder.clone());
+        let (keys, recorder) = (keys.downgrade(), recorder.downgrade());
         move |tokens: &[String]| {
+            let (Some(keys), Some(recorder)) = (keys.upgrade(), recorder.upgrade()) else {
+                return;
+            };
             while let Some(child) = keys.first_child() {
                 keys.remove(&child);
             }
@@ -2198,8 +2211,8 @@ fn shortcut_row(prefs: &Rc<Prefs>, title: &'static str, path: String) -> gtk::Bo
     let stop = Rc::new({
         let (recording, recorder, error, show, saved) = (
             recording.clone(),
-            recorder.clone(),
-            error.clone(),
+            recorder.downgrade(),
+            error.downgrade(),
             show.clone(),
             saved.clone(),
         );
@@ -2207,9 +2220,13 @@ fn shortcut_row(prefs: &Rc<Prefs>, title: &'static str, path: String) -> gtk::Bo
             if recording.replace(false) {
                 crate::live::suspend_shortcuts(false);
             }
-            recorder.remove_css_class("shortcut-recording");
-            pressed(&recorder, false);
-            error.set_visible(false);
+            if let Some(recorder) = recorder.upgrade() {
+                recorder.remove_css_class("shortcut-recording");
+                pressed(&recorder, false);
+            }
+            if let Some(error) = error.upgrade() {
+                error.set_visible(false);
+            }
             show(&saved());
         }
     });
@@ -2656,9 +2673,12 @@ fn login_item_row(prefs: &Rc<Prefs>, history_root: Option<PathBuf>) -> gtk::Box 
     let root = history_root.expect("checked above");
     let settings_file = prefs.settings_file.clone();
     let request = Rc::new({
-        let (switch, detail_label) = (switch.clone(), detail_label.clone());
+        let (switch, detail_label) = (switch.downgrade(), detail_label.downgrade());
         move |enabled: Option<bool>| {
-            switch.set_sensitive(false);
+            let Some(live_switch) = switch.upgrade() else {
+                return;
+            };
+            live_switch.set_sensitive(false);
             let (root, settings_file) = (root.clone(), settings_file.clone());
             let (switch, detail_label) = (switch.clone(), detail_label.clone());
             glib::spawn_future_local(async move {
@@ -2667,6 +2687,10 @@ fn login_item_row(prefs: &Rc<Prefs>, history_root: Option<PathBuf>) -> gtk::Box 
                 })
                 .await
                 .unwrap_or_else(|_| Err("Login item service stopped.".into()));
+                let (Some(switch), Some(detail_label)) = (switch.upgrade(), detail_label.upgrade())
+                else {
+                    return;
+                };
                 match result {
                     Ok(on) => {
                         if switch.is_on() != on {

@@ -10,7 +10,7 @@
 
 use std::{
     collections::{HashMap, HashSet},
-    sync::{Arc, OnceLock},
+    sync::Arc,
 };
 
 use cosmic_text::{
@@ -121,15 +121,6 @@ impl Fallback for SuppliedOnly {
     }
 }
 
-fn system_fonts() -> &'static fontdb::Database {
-    static SYSTEM: OnceLock<fontdb::Database> = OnceLock::new();
-    SYSTEM.get_or_init(|| {
-        let mut db = fontdb::Database::new();
-        db.load_system_fonts();
-        db
-    })
-}
-
 /// Family names embedded in one font file (every face of a collection).
 #[must_use]
 pub fn font_family_names(
@@ -212,19 +203,21 @@ impl TextRenderer {
     /// Supplied faces first (same order), then platform faces whose family
     /// names do not shadow a supplied family, with the platform's fallback lists.
     fn build_platform_fonts(&self) -> Option<FontSystem> {
-        let explicit;
-        let extra = match &self.platform {
+        let mut extra = fontdb::Database::new();
+        match &self.platform {
             PlatformFonts::None => return None,
-            PlatformFonts::System => system_fonts(),
-            PlatformFonts::Fonts(fonts) => {
-                let mut db = fontdb::Database::new();
-                for bytes in fonts {
-                    db.load_font_source(fontdb::Source::Binary(Arc::new(bytes.clone())));
-                }
-                explicit = db;
-                &explicit
+            PlatformFonts::System => {
+                // Load directly into a temporary database so it drops as soon as
+                // its faces are copied into `platform_fonts`, leaving nothing
+                // resident globally after the editor closes.
+                extra.load_system_fonts();
             }
-        };
+            PlatformFonts::Fonts(fonts) => {
+                for bytes in fonts {
+                    extra.load_font_source(fontdb::Source::Binary(Arc::new(bytes.clone())));
+                }
+            }
+        }
         let supplied = self.fonts.db();
         let names = supplied
             .faces()

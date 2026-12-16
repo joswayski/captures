@@ -7549,8 +7549,14 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 return DefWindowProcW(hwnd, msg, wp, lp);
             }
             WM_DESTROY => {
+                crate::occlusion::take(hwnd);
                 let _ = UiaReturnRawElementProvider(hwnd, WPARAM(0), LPARAM(0), None);
                 import::revoke_drop(hwnd);
+                WORKERS.with(|w| {
+                    if let Ok(mut w) = w.try_borrow_mut() {
+                        w.retain(|(_, worker)| !worker.is_finished());
+                    }
+                });
                 let closed = EDITORS.with(|e| {
                     let mut e = e.try_borrow_mut().ok()?;
                     let index = e.iter().position(|editor| editor.hwnd == hwnd)?;

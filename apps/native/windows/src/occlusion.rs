@@ -109,6 +109,7 @@ pub fn service() -> u32 {
     let editors: Vec<HWND> = crate::editor::windows()
         .into_iter()
         .chain(crate::recording::windows())
+        .filter(|&hwnd| unsafe { IsWindowVisible(hwnd).as_bool() && !IsIconic(hwnd).as_bool() })
         .collect();
     let Ok(mut state) = STATE.with(|cell| {
         cell.try_borrow_mut()
@@ -119,6 +120,7 @@ pub fn service() -> u32 {
     let now = Instant::now();
     if editors.is_empty() {
         state.covered.clear();
+        lock().clear();
         state.next_check = None;
     } else if state.next_check.is_none_or(|due| now >= due) {
         state.next_check = Some(now + CHECK_INTERVAL);

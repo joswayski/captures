@@ -3586,8 +3586,12 @@ final class MiniPreviewController {
     /// Show the stack as it now is: rebuilt, or closed when empty.
     private func finishView() {
         exitDeadlines.removeAll()
-        if stack.ids.isEmpty { panel?.close(); panel = nil; screenID = nil; stackOrigin = nil }
-        else { makePanel(); updateVisibility() }
+        if stack.ids.isEmpty || !settings.enabled {
+            panel?.close(); panel = nil; screenID = nil; stackOrigin = nil
+            refreshClipboardOwner()
+        } else {
+            makePanel(); updateVisibility()
+        }
     }
 
     /// The host's open screenshot editors changed: cards whose capture is in
@@ -3635,7 +3639,7 @@ final class MiniPreviewController {
             clipboardOwner = nil
         }
         panel?.previewView.setClipboardOwner(clipboardOwner?.artifactID, continuing: previous)
-        if clipboardOwner != nil, panel != nil {
+        if clipboardOwner != nil, panel?.isVisible == true {
             guard clipboardTimer == nil else { return }
             let timer = Timer(timeInterval: 1, repeats: true) { [weak self] _ in
                 self?.refreshClipboardOwner()
@@ -3743,11 +3747,16 @@ final class MiniPreviewController {
                     }
                     self.resources[artifact.id] = MiniPreviewResource(artifact: artifact, image: image, generation: decodeToken)
                     self.arrivals[artifact.id] = CACurrentMediaTime()
-                    self.makePanel(preservingExits: true, reusingCards: true)
-                    self.updateVisibility()
-                    self.panel?.previewView.playArrival(for: artifact.id)
-                    // A card appearing under a resting pointer waits for it to move.
-                    self.panel?.previewView.lockCardHover()
+                    if self.settings.enabled {
+                        self.makePanel(preservingExits: true, reusingCards: true)
+                        self.updateVisibility()
+                        self.panel?.previewView.playArrival(for: artifact.id)
+                        // A card appearing under a resting pointer waits for it to move.
+                        self.panel?.previewView.lockCardHover()
+                    } else {
+                        self.panel?.close(); self.panel = nil
+                        self.refreshClipboardOwner()
+                    }
                     self.prepareFileDrag(for: artifact)
                     completion(.shown)
                 case .failure(let error):
@@ -3769,7 +3778,7 @@ final class MiniPreviewController {
     func restyle(_ tokens: Tokens) {
         precondition(Thread.isMainThread)
         self.tokens = tokens
-        if !stack.ids.isEmpty { makePanel(); updateVisibility() }
+        if settings.enabled, !stack.ids.isEmpty { makePanel(); updateVisibility() }
     }
 
     func updateSettings(_ settings: MiniPreviewSettings) {
@@ -3779,7 +3788,12 @@ final class MiniPreviewController {
         let styleOnly = self.settings.dragStyle != settings.dragStyle && self.settings.sameStack(as: settings)
         self.settings = settings
         guard !styleOnly else { return }
-        if !settings.enabled, stack.isCollapsed { stack.setCollapsed(false) }
+        if !settings.enabled {
+            if stack.isCollapsed { stack.setCollapsed(false) }
+            panel?.close(); panel = nil
+            refreshClipboardOwner()
+            return
+        }
         if !stack.ids.isEmpty { makePanel() }
         updateVisibility()
     }
@@ -3800,7 +3814,10 @@ final class MiniPreviewController {
             _ = stack.remove(id); resources[id] = nil; preparedDrags[id] = nil
             cardGenerations[id] = nil
         }
-        if changed || !removed.isEmpty { makePanel(preservingExits: true); updateVisibility() }
+        if changed || !removed.isEmpty {
+            if settings.enabled { makePanel(preservingExits: true); updateVisibility() }
+            else { panel?.close(); panel = nil; refreshClipboardOwner() }
+        }
     }
 
     func setStatus(_ value: String, detail: String? = nil, for artifactID: String) {
@@ -4141,6 +4158,8 @@ final class MiniPreviewController {
         preparedDrags.removeAll(); cardGenerations.removeAll(); busyActions.removeAll()
         arrivals.removeAll(); copyFailures.removeAll(); exitDeadlines.removeAll()
         panel?.close(); panel = nil
+        editorPresenceWake?.cancel(); editorPresenceWake = nil
+        refreshClipboardOwner()
     }
 
     /// `reusingCards` (a new card arriving) moves the unchanged cards of a
@@ -4302,6 +4321,7 @@ final class MiniPreviewController {
         } else {
             panel.orderOut(nil)
         }
+        refreshClipboardOwner()
     }
 
     private func position(panel: NSPanel, on screen: NSScreen) {

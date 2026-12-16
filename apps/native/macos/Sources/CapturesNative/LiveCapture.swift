@@ -515,6 +515,7 @@ final class LiveCaptureController: NSObject {
         recordingScreenshotTimer?.invalidate()
         confirmDeleteTimer?.invalidate()
         confirmDeleteAllTimer?.invalidate()
+        idleThumbnailPurge?.cancel()
     }
 
     /// The History error card's message, when it is showing one.
@@ -1468,10 +1469,38 @@ final class LiveCaptureController: NSObject {
         }
     }
 
+    /// Deferred thumbnail purge after History stays closed for 30 s, so
+    /// immediate reopens draw on frame 1 while sustained idle holds 0 MB.
+    private var idleThumbnailPurge: DispatchWorkItem?
+    private static let idleThumbnailPurgeDelay: TimeInterval = 30
+
+    private func scheduleIdleThumbnailPurge() {
+        idleThumbnailPurge?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, self.grid?.suspended == true else { return }
+            self.idleThumbnailPurge = nil
+            for id in Array(self.thumbnails.keys) {
+                self.thumbnails[id] = nil; self.thumbnailKeys[id] = nil
+                self.grid?.clearThumbnail(for: id)
+            }
+        }
+        idleThumbnailPurge = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.idleThumbnailPurgeDelay, execute: work)
+    }
+
     /// Keep the tiled cards' thumbnails and the nearest rows around them, so
     /// scrolling back a little never reloads, and drop the farthest beyond the
     /// limit instead of all off-screen ones at once.
     private func evictThumbnails(keeping id: String) {
+        if let grid, grid.suspended {
+            let keep = grid.firstScreenArtifactIDs
+            for cached in Array(thumbnails.keys) where !keep.contains(cached) && cached != id {
+                thumbnails[cached] = nil; thumbnailKeys[cached] = nil
+                grid.clearThumbnail(for: cached)
+            }
+            scheduleIdleThumbnailPurge()
+            return
+        }
         guard thumbnails.count > Self.thumbnailCacheLimit else { return }
         let rows = Dictionary(historyRows.enumerated().map { (artifacts[$1].id, $0) },
                               uniquingKeysWith: { first, _ in first })
@@ -1489,19 +1518,25 @@ final class LiveCaptureController: NSObject {
     }
 
     /// The closed History window keeps no tiled cards, and only the decoded
-    /// thumbnails of the cards it showed, so reopening draws them at once.
+    /// thumbnails of the first viewport, so an immediate reopen draws them at
+    /// once, then drops them after 30 s of sustained idle.
     func releaseHistoryResources() {
         guard let grid, !grid.suspended else { return }
-        let shown = Set(grid.visibleCards.map(\.artifactID))
-        for id in thumbnails.keys where !shown.contains(id) {
+        let shown = grid.firstScreenArtifactIDs
+        for id in Array(thumbnails.keys) where !shown.contains(id) {
             thumbnails[id] = nil; thumbnailKeys[id] = nil
             grid.clearThumbnail(for: id)
         }
         grid.suspended = true
         refreshGrid(busy: historyBusy)
+        scheduleIdleThumbnailPurge()
     }
 
-    func historyDidShow() { grid?.suspended = false }
+    func historyDidShow() {
+        idleThumbnailPurge?.cancel()
+        idleThumbnailPurge = nil
+        grid?.suspended = false
+    }
 
     /// The host moved History's content into a fresh window (see
     /// `recycleHistoryWindow`).

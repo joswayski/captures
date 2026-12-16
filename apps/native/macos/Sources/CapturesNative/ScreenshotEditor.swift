@@ -2590,6 +2590,7 @@ final class ScreenshotEditorController: NSObject, NSWindowDelegate, NSTableViewD
             copyInFlight = false; pendingSaveAfterCopy = false; saveInFlight = false
             state.close(); editedImage = nil; invalidateOutput(); preview.image = nil
             EditorLayerThumbnails.clear()
+            EditorTextFaces.clear()
             estimateWork?.cancel(); estimateWork = nil; estimateGeneration += 1
             comparisonWork?.cancel(); comparisonWork = nil; comparisonGeneration += 1
             window.orderOut(nil); publishPresence(); return true
@@ -8306,6 +8307,7 @@ final class ScreenshotEditorController: NSObject, NSWindowDelegate, NSTableViewD
         copyInFlight = false; pendingSaveAfterCopy = false; saveInFlight = false
         state.close(); editedImage = nil; pendingCanvas = nil; invalidateOutput(); preview.image = nil
         EditorLayerThumbnails.clear()
+        EditorTextFaces.clear()
         estimateWork?.cancel(); estimateWork = nil; estimateGeneration += 1
         comparisonWork?.cancel(); comparisonWork = nil; comparisonGeneration += 1
         cancelViewportPan()

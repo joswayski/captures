@@ -11,7 +11,7 @@ use std::{
     fs::File,
     io::{Cursor, Read},
     path::Path,
-    sync::{Arc, OnceLock},
+    sync::Arc,
 };
 
 use image::{DynamicImage, ImageDecoder, ImageFormat, ImageReader, RgbaImage};
@@ -413,23 +413,16 @@ fn decode_svg(bytes: &[u8], not_loaded: &str) -> Result<RgbaImage, String> {
             &mut Vec::new(),
         )?;
     }
-    static FONTS: OnceLock<Arc<resvg::usvg::fontdb::Database>> = OnceLock::new();
+    let mut database = resvg::usvg::fontdb::Database::new();
+    for bytes in crate::editor_fonts::bundled().files.values() {
+        database.load_font_source(resvg::usvg::fontdb::Source::Binary(Arc::new(bytes.clone())));
+    }
+    database.set_sans_serif_family("Liberation Sans");
+    database.set_serif_family("Liberation Serif");
+    database.set_monospace_family("Liberation Mono");
     let mut options = resvg::usvg::Options {
         font_family: "Liberation Sans".into(),
-        fontdb: FONTS
-            .get_or_init(|| {
-                let mut database = resvg::usvg::fontdb::Database::new();
-                for bytes in crate::editor_fonts::bundled().files.values() {
-                    database.load_font_source(resvg::usvg::fontdb::Source::Binary(Arc::new(
-                        bytes.clone(),
-                    )));
-                }
-                database.set_sans_serif_family("Liberation Sans");
-                database.set_serif_family("Liberation Serif");
-                database.set_monospace_family("Liberation Mono");
-                Arc::new(database)
-            })
-            .clone(),
+        fontdb: Arc::new(database),
         ..Default::default()
     };
     // Neither resolver may inherit usvg's filesystem-reading defaults.

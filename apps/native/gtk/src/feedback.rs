@@ -567,8 +567,11 @@ fn resize_grip(message: &gtk::TextView) -> gtk::DrawingArea {
     };
     let drag = gtk::GestureDrag::new();
     let start = std::rc::Rc::new(std::cell::Cell::new((0, 0.)));
-    let (from, view, area) = (start.clone(), message.clone(), grip.clone());
+    let (from, view, area) = (start.clone(), message.downgrade(), grip.downgrade());
     drag.connect_drag_begin(move |gesture, x, y| {
+        let (Some(view), Some(area)) = (view.upgrade(), area.upgrade()) else {
+            return;
+        };
         gesture.set_state(gtk::EventSequenceState::Claimed);
         // `height()` is the content box; a size request sizes the border box.
         #[allow(deprecated)] // `GtkStyleContext` is the GTK 4.6 way to read it.
@@ -583,8 +586,11 @@ fn resize_grip(message: &gtk::TextView) -> gtk::DrawingArea {
         ));
         area.add_css_class("active");
     });
-    let (view, area) = (message.clone(), grip.clone());
+    let (view, area) = (message.downgrade(), grip.downgrade());
     drag.connect_drag_update(move |gesture, dx, dy| {
+        let (Some(view), Some(area)) = (view.upgrade(), area.upgrade()) else {
+            return;
+        };
         let Some((x, y)) = gesture.start_point() else {
             return;
         };

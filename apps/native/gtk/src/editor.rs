@@ -3011,10 +3011,12 @@ impl State {
         let keys = gtk::EventControllerKey::new();
         {
             let finish = finish.clone();
-            let entry = entry.clone();
+            let entry = entry.downgrade();
             keys.connect_key_pressed(move |_, key, _, _| {
                 if key == gdk::Key::Escape {
-                    finish(&entry, false);
+                    if let Some(entry) = entry.upgrade() {
+                        finish(&entry, false);
+                    }
                     glib::Propagation::Stop
                 } else {
                     glib::Propagation::Proceed
@@ -3024,8 +3026,12 @@ impl State {
         entry.add_controller(keys);
         let focus = gtk::EventControllerFocus::new();
         {
-            let entry = entry.clone();
-            focus.connect_leave(move |_| finish(&entry, true));
+            let entry = entry.downgrade();
+            focus.connect_leave(move |_| {
+                if let Some(entry) = entry.upgrade() {
+                    finish(&entry, true);
+                }
+            });
         }
         entry.add_controller(focus);
         glib::idle_add_local_once({
