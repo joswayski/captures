@@ -8,10 +8,7 @@
 
 mod platform;
 
-use interprocess::local_socket::{
-    Name,
-    tokio::{Listener, Stream, prelude::*},
-};
+use platform::{ClientStream, Endpoint, Listener, StopSignal};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -23,16 +20,11 @@ use std::{
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
-use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
-    runtime::{Builder, Runtime},
-    sync::oneshot,
-    time::timeout,
-};
 
 const MAX_PATHS: usize = 64;
 const MAX_BYTES: usize = 256 * 1024;
 const MAX_QUEUED: usize = 32;
+const CONNECT_TIMEOUT: Duration = Duration::from_millis(100);
 const IO_DEADLINE: Duration = Duration::from_secs(2);
 const STARTUP_DEADLINE: Duration = Duration::from_secs(3);
 
@@ -103,7 +95,7 @@ struct Inbox {
 /// stable-inode election lock. Explicit quit/crash does not promise durable opens.
 pub struct Instance {
     inbox: Arc<Mutex<Inbox>>,
-    stop: Option<oneshot::Sender<()>>,
+    stop: Option<StopSignal>,
     worker: Option<JoinHandle<()>>,
     _lock: File,
 }
@@ -122,8 +114,8 @@ impl Instance {
         hash.update([0]);
         hash.update(root.as_os_str().as_encoded_bytes());
         let key = format!("{:x}", hash.finalize());
-        let endpoint = directory.join(format!("{}.sock", &key[..32]));
-        let name = endpoint_name(&endpoint, &key)?;
+        let endpoint_path = directory.join(format!("{}.sock", &key[..32]));
+        let endpoint = Endpoint::new(&endpoint_path, &key);
         let lock_path = directory.join(format!("{}.lock", &key[..32]));
         if let Ok(metadata) = fs::symlink_metadata(&lock_path)
             && !metadata.file_type().is_file()
@@ -137,44 +129,40 @@ impl Instance {
             .create(true)
             .truncate(false)
             .open(lock_path)?;
-        let mut client_runtime = None;
         let started = Instant::now();
         loop {
             match lock.try_lock() {
-                Ok(()) => return Self::listen(lock, endpoint, name).map(Launch::Primary),
+                Ok(()) => return Self::listen(lock, endpoint_path, endpoint).map(Launch::Primary),
                 Err(TryLockError::WouldBlock) => {}
                 Err(TryLockError::Error(error)) => return Err(error),
             }
-            let runtime = match client_runtime.as_ref() {
-                Some(rt) => rt,
-                None => client_runtime.insert(runtime()?),
-            };
             // Retries are only before ANY request bytes are sent; no duplicate
             // opens on a lost acknowledgement or late primary shutdown.
-            if let Ok(Ok(stream)) = runtime.block_on(timeout_connect(name.clone())) {
-                let mut connection = platform::Connection(stream);
-                let stream = &mut connection.0;
-                runtime.block_on(async {
-                    timeout(IO_DEADLINE, async {
-                        stream.write_all(&payload).await?;
-                        match stream.read_u8().await? {
-                            1 => Ok(()),
-                            2 => Err(io::Error::new(
-                                io::ErrorKind::WouldBlock,
-                                "Native open queue is full; try again",
-                            )),
-                            _ => Err(invalid("Native instance rejected the open request")),
-                        }
-                    })
-                    .await
-                    .map_err(|_| {
-                        io::Error::new(
+            if let Ok(mut stream) = ClientStream::connect(&endpoint, CONNECT_TIMEOUT) {
+                let deadline = Instant::now() + IO_DEADLINE;
+                let exchange = (|| -> io::Result<()> {
+                    stream.write_all_until(&payload, deadline)?;
+                    let mut reply = [0_u8; 1];
+                    stream.read_exact_until(&mut reply, deadline)?;
+                    match reply[0] {
+                        1 => Ok(()),
+                        2 => Err(io::Error::new(
+                            io::ErrorKind::WouldBlock,
+                            "Native open queue is full; try again",
+                        )),
+                        _ => Err(invalid("Native instance rejected the open request")),
+                    }
+                })();
+                match exchange {
+                    Ok(()) => return Ok(Launch::Forwarded),
+                    Err(error) if error.kind() == io::ErrorKind::TimedOut => {
+                        return Err(io::Error::new(
                             io::ErrorKind::TimedOut,
                             "Native open acknowledgement timed out; delivery is unknown",
-                        )
-                    })?
-                })?;
-                return Ok(Launch::Forwarded);
+                        ));
+                    }
+                    Err(error) => return Err(error),
+                }
             }
             if started.elapsed() >= STARTUP_DEADLINE {
                 return Err(io::Error::new(
@@ -186,52 +174,41 @@ impl Instance {
         }
     }
 
-    fn listen(lock: File, endpoint: PathBuf, name: Name<'static>) -> io::Result<Self> {
+    fn listen(lock: File, endpoint_path: PathBuf, endpoint: Endpoint) -> io::Result<Self> {
         // Directory is private and election is held. Never replace arbitrary
         // filesystem content or an endpoint while a live owner holds its lock.
         #[cfg(unix)]
         {
             use std::os::unix::fs::FileTypeExt;
-            match fs::symlink_metadata(&endpoint) {
-                Ok(metadata) if metadata.file_type().is_socket() => fs::remove_file(&endpoint)?,
+            match fs::symlink_metadata(&endpoint_path) {
+                Ok(metadata) if metadata.file_type().is_socket() => {
+                    fs::remove_file(&endpoint_path)?
+                }
                 Ok(_) => return Err(invalid("Native IPC endpoint is not a socket")),
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {}
                 Err(error) => return Err(error),
             }
         }
         #[cfg(windows)]
-        let _ = endpoint;
+        let _ = endpoint_path;
         let inbox = Arc::new(Mutex::new(Inbox::default()));
         let shared = inbox.clone();
-        let (stop, mut stopped) = oneshot::channel();
+        let (stop, stop_rx) = platform::stop_channel()?;
         let (ready_tx, ready_rx) = mpsc::sync_channel(1);
         let worker = thread::Builder::new()
             .name("native-instance".into())
             .spawn(move || {
-                let result = runtime().and_then(|runtime| {
-                    runtime.block_on(async {
-                        let listener: Listener =
-                            platform::listener_options(name)?.create_tokio()?;
-                        let _ = ready_tx.send(Ok(()));
-                        loop {
-                            tokio::select! {
-                                biased;
-                                _ = &mut stopped => break,
-                                result = listener.accept() => {
-                                    let stream = result?;
-                                    // Serial exchanges preserve acceptance order; each slow
-                                    // peer holds the server for at most one total deadline.
-                                    tokio::select! {
-                                        biased;
-                                        _ = &mut stopped => break,
-                                        _ = timeout(IO_DEADLINE, receive(stream, &shared)) => {}
-                                    }
-                                }
-                            }
-                        }
-                        Ok(())
-                    })
-                });
+                let result = (|| -> io::Result<()> {
+                    let mut listener = Listener::bind(&endpoint, stop_rx)?;
+                    let _ = ready_tx.send(Ok(()));
+                    while let Some(mut conn) = listener.accept()? {
+                        // Serial exchanges preserve acceptance order; each slow
+                        // peer holds the server for at most one total deadline.
+                        let deadline = Instant::now() + IO_DEADLINE;
+                        let _ = receive(&mut conn, deadline, &shared);
+                    }
+                    Ok(())
+                })();
                 if let Err(error) = result {
                     let _ = ready_tx.try_send(Err(io::Error::new(error.kind(), error.to_string())));
                     let wake = {
@@ -292,7 +269,7 @@ impl Instance {
     /// the host drains its capture/export workers. A cancelled quit must not call this.
     pub fn stop_accepting(&mut self) {
         if let Some(stop) = self.stop.take() {
-            let _ = stop.send(());
+            stop.signal();
         }
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
@@ -305,16 +282,6 @@ impl Drop for Instance {
         self.stop_accepting();
         // _lock drops only after the listener (and all connected streams) above.
     }
-}
-
-fn runtime() -> io::Result<Runtime> {
-    Builder::new_current_thread().enable_all().build()
-}
-
-async fn timeout_connect(
-    name: Name<'static>,
-) -> Result<io::Result<Stream>, tokio::time::error::Elapsed> {
-    timeout(Duration::from_millis(100), Stream::connect(name)).await
 }
 
 fn encode(request: &OpenRequest) -> io::Result<Vec<u8>> {
@@ -331,15 +298,19 @@ fn encode(request: &OpenRequest) -> io::Result<Vec<u8>> {
     Ok(framed)
 }
 
-async fn receive(stream: Stream, shared: &Arc<Mutex<Inbox>>) -> io::Result<()> {
-    let mut connection = platform::Connection(stream);
-    let stream = &mut connection.0;
-    let size = stream.read_u32().await? as usize;
+fn receive(
+    conn: &mut platform::ServerConn<'_>,
+    deadline: Instant,
+    shared: &Arc<Mutex<Inbox>>,
+) -> io::Result<()> {
+    let mut header = [0_u8; 4];
+    conn.read_exact_until(&mut header, deadline)?;
+    let size = u32::from_be_bytes(header) as usize;
     if size == 0 || size > MAX_BYTES {
         return Err(invalid("Invalid native request size"));
     }
     let mut bytes = vec![0; size];
-    stream.read_exact(&mut bytes).await?;
+    conn.read_exact_until(&mut bytes, deadline)?;
     let envelope: Envelope = serde_json::from_slice(&bytes)?;
     if envelope.version != 1 {
         return Err(invalid("Unsupported native request version"));
@@ -359,29 +330,13 @@ async fn receive(stream: Stream, shared: &Arc<Mutex<Inbox>>) -> io::Result<()> {
     if let Some(wake) = wake {
         wake();
     }
-    stream.write_all(&[reply]).await?;
-    // Named-pipe close discards unread bytes. Keep the acknowledgement alive
-    // until the caller closes, still inside the exchange deadline/cancellation.
-    // The caller consumes the reply before closing its Connection synchronously.
-    #[cfg(windows)]
-    let _ = stream.read_u8().await;
+    conn.write_all_until(&[reply], deadline)?;
+    conn.finish_ack(deadline);
     Ok(())
 }
 
 fn invalid(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, message)
-}
-
-#[cfg(unix)]
-fn endpoint_name(path: &Path, _: &str) -> io::Result<Name<'static>> {
-    use interprocess::local_socket::{GenericFilePath, ToFsName};
-    path.to_owned().to_fs_name::<GenericFilePath>()
-}
-
-#[cfg(windows)]
-fn endpoint_name(_: &Path, key: &str) -> io::Result<Name<'static>> {
-    use interprocess::local_socket::{GenericNamespaced, ToNsName};
-    format!("captures-native-{key}").to_ns_name::<GenericNamespaced>()
 }
 
 #[cfg(test)]
@@ -404,15 +359,15 @@ mod tests {
         }
     }
 
-    fn isolated_listener() -> (tempfile::TempDir, Instance, Name<'static>) {
+    fn isolated_listener() -> (tempfile::TempDir, Instance, Endpoint) {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("test.sock");
         let key = format!("{:x}", Sha256::digest(path.as_os_str().as_encoded_bytes()));
-        let name = endpoint_name(&path, &key).unwrap();
+        let endpoint = Endpoint::new(&path, &key);
         let lock = File::create(dir.path().join("lock")).unwrap();
         lock.try_lock().unwrap();
-        let server = Instance::listen(lock, path, name.clone()).unwrap();
-        (dir, server, name)
+        let server = Instance::listen(lock, path, endpoint.clone()).unwrap();
+        (dir, server, endpoint)
     }
 
     #[test]
@@ -556,49 +511,48 @@ mod tests {
             })
             .is_err()
         );
-        let (_dir, server, name) = isolated_listener();
-        runtime().unwrap().block_on(async {
-            for frame in [vec![255; 4], vec![0; 4], b"\0\0\0\x02{}".to_vec()] {
-                let mut stream = Stream::connect(name.clone()).await.unwrap();
-                stream.write_all(&frame).await.unwrap();
-                assert!(
-                    timeout(IO_DEADLINE, stream.read_u8())
-                        .await
-                        .unwrap()
-                        .is_err()
-                );
-            }
-        });
+        let (_dir, server, endpoint) = isolated_listener();
+        for frame in [vec![255; 4], vec![0; 4], b"\0\0\0\x02{}".to_vec()] {
+            let mut stream = ClientStream::connect(&endpoint, CONNECT_TIMEOUT).unwrap();
+            let deadline = Instant::now() + IO_DEADLINE;
+            stream.write_all_until(&frame, deadline).unwrap();
+            let mut reply = [0_u8; 1];
+            assert!(stream.read_exact_until(&mut reply, deadline).is_err());
+        }
         assert_eq!(server.next_request().unwrap(), None);
     }
 
     #[test]
     fn partial_peer_deadline_and_shutdown_are_bounded() {
-        let (_dir, server, name) = isolated_listener();
-        let rt = runtime().unwrap();
-        rt.block_on(async {
-            let mut peer = Stream::connect(name.clone()).await.unwrap();
-            peer.write_all(&[0, 0]).await.unwrap(); // incomplete length header
+        let (_dir, server, endpoint) = isolated_listener();
+        {
+            let mut peer = ClientStream::connect(&endpoint, CONNECT_TIMEOUT).unwrap();
+            peer.write_all_until(&[0, 0], Instant::now() + IO_DEADLINE)
+                .unwrap(); // incomplete length header
             let started = Instant::now();
+            let mut reply = [0_u8; 1];
             assert!(
-                timeout(IO_DEADLINE + Duration::from_secs(2), peer.read_u8())
-                    .await
-                    .unwrap()
-                    .is_err()
+                peer.read_exact_until(
+                    &mut reply,
+                    Instant::now() + IO_DEADLINE + Duration::from_secs(2)
+                )
+                .is_err()
             );
             assert!(started.elapsed() >= IO_DEADLINE / 2);
-            let mut valid = Stream::connect(name.clone()).await.unwrap();
+            let mut valid = ClientStream::connect(&endpoint, IO_DEADLINE).unwrap();
+            let deadline = Instant::now() + IO_DEADLINE;
             valid
-                .write_all(&encode(&request(&["after-stall.png"])).unwrap())
-                .await
+                .write_all_until(&encode(&request(&["after-stall.png"])).unwrap(), deadline)
                 .unwrap();
-            assert_eq!(valid.read_u8().await.unwrap(), 1);
-        });
+            let mut ack = [0_u8; 1];
+            valid.read_exact_until(&mut ack, deadline).unwrap();
+            assert_eq!(ack[0], 1);
+        }
         assert_eq!(
             server.next_request().unwrap(),
             Some(request(&["after-stall.png"]))
         );
-        let _stalled = rt.block_on(Stream::connect(name)).unwrap();
+        let _stalled = ClientStream::connect(&endpoint, CONNECT_TIMEOUT).unwrap();
         let started = Instant::now();
         drop(server);
         assert!(
@@ -610,20 +564,17 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn unread_acknowledgement_cannot_retain_the_stopped_endpoint() {
-        use interprocess::local_socket::{Stream as SyncStream, traits::Stream as _};
-        use std::{
-            os::windows::io::{AsHandle, AsRawHandle},
-            ptr,
-        };
+        use std::ptr;
         use windows_sys::Win32::System::Pipes::PeekNamedPipe;
 
-        let (_dir, server, name) = isolated_listener();
-        let rt = runtime().unwrap();
-        // A synchronous peer does not eagerly drain the reply into Mio's buffer.
-        let mut peer = SyncStream::connect(name.clone()).unwrap();
-        std::io::Write::write_all(&mut peer, &encode(&request(&["accepted.png"])).unwrap())
-            .unwrap();
-        let SyncStream::NamedPipe(pipe) = &peer;
+        let (_dir, server, endpoint) = isolated_listener();
+        // A direct overlapped client does not eagerly drain the reply.
+        let mut peer = ClientStream::connect(&endpoint, IO_DEADLINE).unwrap();
+        peer.write_all_until(
+            &encode(&request(&["accepted.png"])).unwrap(),
+            Instant::now() + IO_DEADLINE,
+        )
+        .unwrap();
         let deadline = Instant::now() + IO_DEADLINE;
         loop {
             let mut available = 0;
@@ -632,7 +583,7 @@ mod tests {
             // server stream must not outlive shutdown in a background flusher.
             let result = unsafe {
                 PeekNamedPipe(
-                    pipe.as_handle().as_raw_handle(),
+                    peer.raw_handle(),
                     ptr::null_mut(),
                     0,
                     ptr::null_mut(),
@@ -654,8 +605,8 @@ mod tests {
         let started = Instant::now();
         drop(server);
         assert!(started.elapsed() < IO_DEADLINE / 2);
-        let replacement: Listener = rt
-            .block_on(async { platform::listener_options(name).unwrap().create_tokio() })
+        let (_stop, stop_rx) = platform::stop_channel().unwrap();
+        let replacement = Listener::bind(&endpoint, stop_rx)
             .expect("a stopped instance must release its endpoint even if a peer stalls");
         drop(replacement);
         drop(peer);
