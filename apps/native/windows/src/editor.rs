@@ -147,8 +147,10 @@ const TIMER_RELEASE: usize = 6;
 const TIMER_COPIED: usize = 7;
 /// Clears a saved notice.
 const TIMER_NOTICE: usize = 8;
-/// How long Copied and the saved notice stay, as shipping's 4 s success timer.
+/// How long the saved notice stays, as shipping's 4 s success timer.
 const CONFIRM_MS: u32 = 4000;
+/// How long Copy image shows Copied before it flips back.
+const COPIED_MS: u32 = 1500;
 /// The compositor lets go of released surfaces only after its next frames,
 /// so the device frees them only on a flush after that.
 pub(crate) const RELEASE_SETTLE_MS: u32 = 1000;
@@ -3051,10 +3053,16 @@ impl Editor {
         self.image_size = Some(size);
     }
 
-    /// Start (or restart) a `CONFIRM_MS` confirmation timer.
+    /// Start (or restart) a confirmation timer: `COPIED_MS` for Copied,
+    /// `CONFIRM_MS` otherwise.
     fn arm(&self, timer: usize) {
         if !self.hwnd.is_invalid() {
-            unsafe { SetTimer(Some(self.hwnd), timer, CONFIRM_MS, None) };
+            let ms = if timer == TIMER_COPIED {
+                COPIED_MS
+            } else {
+                CONFIRM_MS
+            };
+            unsafe { SetTimer(Some(self.hwnd), timer, ms, None) };
         }
     }
 

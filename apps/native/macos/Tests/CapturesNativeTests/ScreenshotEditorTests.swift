@@ -1491,7 +1491,7 @@ final class ScreenshotEditorTests: XCTestCase {
             worker.completePendingExportSave()
             XCTAssertTrue(copy.isEnabled); XCTAssertTrue(save.isEnabled)
             try render(controller.root, name: "screenshot-editor-export-bar-copied-\(appearance)")
-            waitUntil(timeout: ScreenshotEditorController.exportConfirmationDuration + 2) {
+            waitUntil(timeout: ScreenshotEditorController.copyConfirmationDuration + 2) {
                 copy.title == "Copy image"
             }
             // Shipping's Copy image keeps its copy icon once the confirmation ends.

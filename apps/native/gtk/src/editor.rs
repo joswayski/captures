@@ -58,8 +58,10 @@ const LAYER_CLIPBOARD_TYPE: &str = "application/x-captures-editor-layer";
 
 /// Shipping Fit: `(clientWidth - 56) / width`, so 28 px a side.
 const FIT_INSET: f64 = 28.;
-/// How long Copied and a saved notice stay, as shipping's 4 s success timer.
+/// How long a saved notice stays, as shipping's 4 s success timer.
 const CONFIRM: std::time::Duration = std::time::Duration::from_secs(4);
+/// How long Copy image shows Copied before it flips back.
+const COPIED: std::time::Duration = std::time::Duration::from_millis(1500);
 
 pub struct Options {
     pub history_root: PathBuf,
@@ -3463,7 +3465,7 @@ impl State {
                 timer.remove();
             }
             let weak = self.me.clone();
-            let timer = glib::timeout_add_local_once(CONFIRM, move || {
+            let timer = glib::timeout_add_local_once(COPIED, move || {
                 let Some(state) = weak.upgrade() else { return };
                 state.copied_timer.take();
                 state.show_copied(false);

@@ -2253,6 +2253,8 @@ final class ScreenshotEditorController: NSObject, NSWindowDelegate, NSTableViewD
     /// Shipping debounce before Est. size re-encodes, and confirmation duration.
     static let estimateDelay: TimeInterval = 0.22
     static let exportConfirmationDuration: TimeInterval = 4
+    /// Copy image flips back to its idle label sooner than a saved notice clears.
+    static let copyConfirmationDuration: TimeInterval = 1.5
     private let writeClipboard: (Data) -> Bool
     /// Test seam for the Add images panel: reports every chosen file, or none.
     private let imagePicker: ((NSWindow, @escaping ([URL]) -> Void) -> Void)?
@@ -5983,7 +5985,7 @@ final class ScreenshotEditorController: NSObject, NSWindowDelegate, NSTableViewD
         copyConfirmToken += 1
         let token = copyConfirmToken
         publishExportBar()
-        DispatchQueue.main.asyncAfter(deadline: .now() + Self.exportConfirmationDuration) { [weak self] in
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.copyConfirmationDuration) { [weak self] in
             guard let self, self.copyConfirmToken == token else { return }
             self.copyConfirmed = false
             self.publishExportBar()
