@@ -434,4 +434,29 @@ struct CaptureArtifact {
     }
 
     var isRecording: Bool { kind != "screenshot" }
+
+    /// The flattened PNG of an active editor draft when present, otherwise the
+    /// retained History capture image. Matches `captures_app::screenshot_media_path`.
+    func effectiveImagePath(historyRoot: String?) -> String {
+        guard !isRecording, let historyRoot, !historyRoot.isEmpty,
+              !id.isEmpty, id.count <= 80,
+              id.unicodeScalars.allSatisfy({
+                  ($0 >= "a" && $0 <= "z") || ($0 >= "A" && $0 <= "Z")
+                      || ($0 >= "0" && $0 <= "9") || $0 == "-" || $0 == "_"
+              })
+        else { return imagePath }
+        let draftDir = URL(fileURLWithPath: historyRoot)
+            .deletingLastPathComponent()
+            .appendingPathComponent("editor-drafts", isDirectory: true)
+            .appendingPathComponent(id, isDirectory: true)
+        let manifest = draftDir.appendingPathComponent("manifest.json").path
+        let render = draftDir.appendingPathComponent("render.png").path
+        var isDir: ObjCBool = false
+        let hasManifest = FileManager.default.fileExists(atPath: manifest, isDirectory: &isDir)
+            && !isDir.boolValue
+        isDir = false
+        let hasRender = FileManager.default.fileExists(atPath: render, isDirectory: &isDir)
+            && !isDir.boolValue
+        return hasManifest && hasRender ? render : imagePath
+    }
 }

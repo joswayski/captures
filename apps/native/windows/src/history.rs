@@ -1218,6 +1218,17 @@ impl History {
             return;
         }
         if action == CardAction::Restore {
+            let enabled = captures_settings::load(&self.settings_file)
+                .map(|s| s.show_mini_previews)
+                .unwrap_or(true);
+            if !enabled {
+                if let Some(item) = self.item_mut(serial) {
+                    item.error = Some("Mini previews are turned off in Preferences.".into());
+                }
+                self.restyle(serial);
+                self.need = true;
+                return;
+            }
             let Some(entry) = self.item(serial).map(|item| item.entry.clone()) else {
                 return;
             };
@@ -3930,9 +3941,9 @@ fn clipboard_image(
 ) -> std::result::Result<(Vec<u8>, Option<Vec<u8>>), String> {
     let png = captures_history::entry_directory(root, id)
         .and_then(|dir| {
-            Ok(std::fs::read(
-                dir.join(captures_history::HISTORY_IMAGE_FILE),
-            )?)
+            let fallback = dir.join(captures_history::HISTORY_IMAGE_FILE);
+            let path = captures_app::screenshot_media_path(root, id, &fallback);
+            Ok(std::fs::read(path)?)
         })
         .map_err(|error| format!("Couldn’t copy the image: {error}"))?;
     if !dib {

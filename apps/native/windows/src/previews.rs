@@ -5086,10 +5086,11 @@ impl Previews {
                 }
             }
             Hit::Copy(_) if !recording => {
-                let path = self
+                let fallback = self
                     .root
                     .join(&id)
                     .join(captures_history::HISTORY_IMAGE_FILE);
+                let path = captures_app::screenshot_media_path(&self.root, &id, &fallback);
                 match crate::live::copy_png(&path) {
                     Ok(()) => {
                         self.set_clipboard(&id);

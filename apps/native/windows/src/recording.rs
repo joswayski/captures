@@ -1919,7 +1919,22 @@ impl Recording {
             }
             return false;
         }
-        if alt || self.focus.is_some() || self.menu.is_some() {
+        let text_focus = self.focus.is_some_and(|t| {
+            matches!(
+                t,
+                Target::Filename
+                    | Target::Width
+                    | Target::Height
+                    | Target::GifWidth
+                    | Target::MaximumSize
+                    | Target::CropX
+                    | Target::CropY
+                    | Target::CropWidth
+                    | Target::CropHeight
+            )
+        });
+        if alt || self.menu.is_some() || text_focus || (self.focus.is_some() && self.focus_visible)
+        {
             return false;
         }
         let playhead = self.preview.position_ms;
@@ -1949,6 +1964,12 @@ impl Recording {
                         }
                     }
                 };
+                if matches!(key, VK_LEFT | VK_RIGHT) {
+                    if self.preview.playing {
+                        self.stop_preview();
+                    }
+                    self.timeline.resume = false;
+                }
                 self.seek_timeline_and_reveal(to);
             }
             VK_OEM_PLUS | VK_ADD if seekable => self.zoom_timeline_step(true),

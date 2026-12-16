@@ -1553,13 +1553,13 @@ final class LiveCaptureController: NSObject {
         case .restore:
             guard !artifact.isRecording, let miniPreviews else { return }
             cardBusy = (artifact.id, action); setCardDone(nil); updateActions()
-            restore(artifact, with: miniPreviews) { [weak self] outcome in
+            restore(artifact, with: miniPreviews, requireEnabled: true) { [weak self] outcome in
                 self?.finishRestore(artifact.id, outcome)
             }
         case .copy:
             guard !artifact.isRecording else { return }
             cardBusy = (artifact.id, action); setCardDone(nil); updateActions()
-            copyImage(at: artifact.imagePath, artifactID: artifact.id, fromHistory: true)
+            copyImage(at: artifact.effectiveImagePath(historyRoot: historyRoot), artifactID: artifact.id, fromHistory: true)
         case .copyFile:
             guard artifact.isRecording, cards[artifact.id]?.missing != true else { return }
             cardBusy = (artifact.id, action); setCardDone(nil); updateActions()
@@ -1611,6 +1611,7 @@ final class LiveCaptureController: NSObject {
     /// stack, with no clipboard copy. An empty stack opens on the selected display.
     /// Shared by Restore and Edit; `completion` runs on the main queue.
     private func restore(_ artifact: CaptureArtifact, with previews: MiniPreviewController,
+                         requireEnabled: Bool = false,
                          completion: @escaping (MiniPreviewRestoreOutcome) -> Void) {
         let index = selectedDisplayIndex
         let screenID = displays.indices.contains(index)
@@ -1619,6 +1620,13 @@ final class LiveCaptureController: NSObject {
             switch result {
             case .success(let preferences):
                 guard let previews else { completion(.cancelled); return }
+                if requireEnabled && !preferences.miniPreviewSettings.enabled {
+                    completion(.failed(NSError(
+                        domain: "Captures",
+                        code: 1,
+                        userInfo: [NSLocalizedDescriptionKey: "Mini previews are turned off in Preferences."])))
+                    return
+                }
                 previews.restore(artifact, on: screenID, settings: preferences.miniPreviewSettings,
                                  completion: completion)
             case .failure(let error):
@@ -2729,7 +2737,9 @@ final class LiveCaptureController: NSObject {
             }
             guard recordingScreenshotPanel == nil, recordingScreenshotWindowPanel == nil,
                   let remaining = state["remaining"] as? Int else { return }
-            recordingScreenshotCountdownPanel?.countdownContent.setRemaining(remaining)
+            if remaining > 0 {
+                recordingScreenshotCountdownPanel?.countdownContent.setRemaining(remaining)
+            }
             let regionSession = recordingScreenshotSession, regionRect = recordingScreenshotRect
             let windowSession = recordingScreenshotWindowSession
             let windowTarget = recordingScreenshotWindowTarget
@@ -2908,7 +2918,9 @@ final class LiveCaptureController: NSObject {
                 return
             }
             guard let remaining = state["remaining"] as? Int else { throw AppBridgeError.invalidResponse }
-            recordingScreenshotCountdownPanel?.countdownContent.setRemaining(remaining)
+            if remaining > 0 {
+                recordingScreenshotCountdownPanel?.countdownContent.setRemaining(remaining)
+            }
             guard remaining == 0, !recordingScreenshotSnapshotPending else { return }
             recordingScreenshotSnapshotPending = true
             recordingScreenshotCountdownPanel?.close()
@@ -3287,9 +3299,9 @@ final class LiveCaptureController: NSObject {
         alert.messageText = "Delete recording?"
         alert.informativeText = "This recording will be deleted permanently."
         alert.alertStyle = .warning
-        alert.addButton(withTitle: "Delete")
         alert.addButton(withTitle: "Cancel")
-        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        alert.addButton(withTitle: "Delete")
+        guard alert.runModal() == .alertSecondButtonReturn else { return }
         discardRecording()
     }
 
@@ -3305,9 +3317,9 @@ final class LiveCaptureController: NSObject {
         alert.informativeText =
             "The current recording will be deleted and a new countdown will begin."
         alert.alertStyle = .warning
-        alert.addButton(withTitle: "Restart")
         alert.addButton(withTitle: "Cancel")
-        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        alert.addButton(withTitle: "Restart")
+        guard alert.runModal() == .alertSecondButtonReturn else { return }
         restartRecording()
     }
 

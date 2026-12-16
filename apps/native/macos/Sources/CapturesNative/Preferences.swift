@@ -775,6 +775,7 @@ final class PreferencesController: NSObject, NSTextFieldDelegate {
     private var historyButton: CaptureButton?
     private var findBar: Surface?
     private var findField: NSTextField?
+    private weak var outputDirectoryField: NSTextField?
     private var findQuery = ""
     private var findCount: NSTextField?
     private var findPrevious: CaptureButton?
@@ -1657,6 +1658,7 @@ final class PreferencesController: NSObject, NSTextFieldDelegate {
         directory.identifier = NSUserInterfaceItemIdentifier("setting.output_directory")
         directory.setAccessibilityLabel(folder.title)
         directory.delegate = self; styleField(directory); card.addSubview(directory)
+        outputDirectoryField = directory
         _ = actionButton(choose, x: inset + contentWidth - chooseWidth, y: fieldY, width: chooseWidth,
             parent: card) { [weak self] in self?.chooseFolder() }
         y += folderHeight
@@ -2400,6 +2402,12 @@ final class PreferencesController: NSObject, NSTextFieldDelegate {
             case .success(let saved):
                 self.settings = saved; self.storedSettings = saved; self.settingsChanged(saved)
                 self.settingsPersisted(saved)
+                if let field = self.outputDirectoryField, field.currentEditor() == nil {
+                    let persisted = saved.string("output_directory")
+                    if !persisted.isEmpty && field.stringValue != persisted {
+                        field.stringValue = persisted
+                    }
+                }
             case .failure(let error):
                 self.saveFailed = true
                 self.setStatus(PreferencesPolicy.template("save_error_template", error: error.localizedDescription),

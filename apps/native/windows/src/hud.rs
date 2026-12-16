@@ -450,15 +450,24 @@ impl Hud {
                 )?;
             }
         }
-        // `.recording-hud-error` below the card.
+        // `.recording-hud-error` below the card, on a dark glass pill so it
+        // remains legible over any wallpaper.
         if let Some(error) = &self.error {
             let text = g.text(t, Style::Tiny, &hud::error_message(error), 10_000.)?;
-            g.ellipsis(&text, SIZE.0 - 20.)?;
+            g.ellipsis(&text, SIZE.0 - 24.)?;
+            let pill = rect(
+                CARD.left,
+                CARD.bottom + 3.,
+                (CARD.left + text.width + 14.).min(CARD.right),
+                (CARD.bottom + 3. + text.height + 4.).min(SIZE.1 - 1.),
+            );
+            gfx::fill_round(dc, pill, t.n("r-sm"), t.color("glass-strong"))?;
+            gfx::border(dc, pill, t.n("r-sm"), 1., t.color("glass-border"))?;
             gfx::text(
                 dc,
                 &text,
-                10.,
-                CARD.bottom + 5.,
+                pill.left + 7.,
+                pill.top + 2.,
                 t.color("theme-signal-text"),
             )?;
         }

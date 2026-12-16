@@ -188,12 +188,14 @@ impl LayerQuickBar {
         self.flip_horizontal.set_visible(image);
         self.flip_vertical.set_visible(image);
         let opacity = element.base().opacity;
-        if (self.opacity.value() - opacity).abs() > 0.5 {
+        if !self.opacity.has_focus() && (self.opacity.value() - opacity).abs() > 0.5 {
             self.syncing.set(true);
             self.opacity.set_value(opacity);
             self.syncing.set(false);
         }
-        self.readout.set_label(&format!("{}%", opacity.round()));
+        if !self.opacity.has_focus() {
+            self.readout.set_label(&format!("{}%", opacity.round()));
+        }
     }
 
     /// The bar's natural size, for placing it.

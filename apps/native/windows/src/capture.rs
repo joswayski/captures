@@ -613,6 +613,9 @@ pub struct Menu {
     pub recording_locked: bool,
     /// The open listbox and its highlighted row.
     pub open: Option<(Field, select::State)>,
+    /// Set when the current press dismissed an open listbox outside the bar,
+    /// so its matching release does not accidentally pick a window or start.
+    listbox_dismissed: bool,
     /// The Display select's options as `(id, label, description)` and the
     /// shown display's index.
     pub displays: Vec<(String, String, String)>,
@@ -738,6 +741,7 @@ impl Menu {
             record: RecordOptions::new(&captures_settings::AppSettings::default()),
             recording_locked: false,
             open: None,
+            listbox_dismissed: false,
             displays: vec![only],
             display_index: 0,
             switching: false,
@@ -2096,7 +2100,7 @@ impl Menu {
                 let desktop = match (self.hovered, self.picked) {
                     (Some(None), Some(Some(_))) => false,
                     (Some(None), _) => true,
-                    (None, Some(None)) => true,
+                    (_, Some(None)) => true,
                     _ => false,
                 };
                 if desktop {
@@ -2642,7 +2646,9 @@ impl Menu {
         let size = format!("{} × {}", bw.round() as i64, bh.round() as i64);
         let text = g.text_sized(t, &size, t.n("text-xs"), "weight-semibold", None)?;
         let (w, h) = (text.width + 18., text.height + 8.);
-        let x = ((r.left + r.right - w) / 2.).round();
+        let x = ((r.left + r.right - w) / 2.)
+            .round()
+            .clamp(4., (self.size.0 - w - 4.).max(4.));
         let y = if r.top < 30. {
             r.top + 1.5 + 6.
         } else {
@@ -2814,7 +2820,9 @@ impl Menu {
             self.focus = self.pressed;
             self.focus_visible = false;
         }
-        // A press anywhere else closes the listbox and still acts there.
+        // A press outside the open listbox closes it without destroying a drawn
+        // region or accidentally picking a window underneath.
+        self.listbox_dismissed = false;
         let mut closed = false;
         if let Some((field, _)) = self.open
             && self.pressed != Some(Hit::Select(field))
@@ -2841,7 +2849,8 @@ impl Menu {
             self.panel_at = Some((panel.left, panel.top));
             return true;
         }
-        if closed && self.pressed.is_none() && self.over_panel(x, y) {
+        if closed && self.pressed.is_none() {
+            self.listbox_dismissed = true;
             return true;
         }
         if self.pressed.is_none() && self.target == Target::Region && !self.over_panel(x, y) {
@@ -3384,7 +3393,7 @@ pub fn service() -> Option<Outcome> {
                 Ok(Ok(None)) => Some(Ok(None)),
                 Ok(Err(error)) => Some(Err(error)),
                 Err(TryRecvError::Empty) => None,
-                Err(TryRecvError::Disconnected) => Some(Err("The capture worker stopped".into())),
+                Err(TryRecvError::Disconnected) => Some(Err("Couldn’t finish the capture.".into())),
             },
             // Global Escape or a session lock cancelled the generation.
             Phase::Selecting(overlay, _) => {
@@ -3402,7 +3411,7 @@ pub fn service() -> Option<Outcome> {
             Phase::Capturing(results) => match results.try_recv() {
                 Ok(result) => Some(result),
                 Err(TryRecvError::Empty) => None,
-                Err(TryRecvError::Disconnected) => Some(Err("The capture worker stopped".into())),
+                Err(TryRecvError::Disconnected) => Some(Err("Couldn’t finish the capture.".into())),
             },
             Phase::Done(result) => Some(std::mem::replace(&mut **result, Ok(None))),
             Phase::Record(_) => None,
@@ -3480,7 +3489,7 @@ impl Capture {
         let prepared = match receiver.try_recv() {
             Err(TryRecvError::Empty) => return Ok(()),
             Ok(prepared) => prepared,
-            Err(TryRecvError::Disconnected) => Err("The capture worker stopped".into()),
+            Err(TryRecvError::Disconnected) => Err("Couldn’t finish the capture.".into()),
         };
         self.switching = None;
         match prepared {
@@ -3857,12 +3866,20 @@ impl Capture {
             WM_LBUTTONUP => {
                 let (x, y) = point(lp, overlay.scale);
                 let _ = unsafe { ReleaseCapture() };
-                // Releasing a dragged bar off the panel does not pick a window.
-                let outside = overlay.menu.pressed.is_none()
+                let dismissed = std::mem::take(&mut overlay.menu.listbox_dismissed);
+                // Releasing a dragged bar or a listbox-dismiss click off the
+                // panel does not pick a window or start capture.
+                let outside = !dismissed
+                    && overlay.menu.pressed.is_none()
                     && overlay.menu.panel_drag.is_none()
                     && !overlay.menu.over_panel(x, y);
                 action = if overlay.menu.target == Target::Window && outside {
                     overlay.menu.pick()
+                } else if overlay.menu.target == Target::Display
+                    && overlay.menu.auto_start
+                    && outside
+                {
+                    overlay.menu.can_start().then_some(Hit::Primary)
                 } else {
                     overlay.menu.released(x, y)
                 };

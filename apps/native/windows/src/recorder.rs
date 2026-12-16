@@ -965,7 +965,10 @@ impl Recorder {
                     exclude_captures_app: excluded,
                 });
             }
-            Control::Restart if !view.restart_confirms => {
+            Control::Restart
+                if !view.restart_confirms
+                    && self.snapshot.as_ref().is_none_or(|s| s.elapsed_ms == 0) =>
+            {
                 self.pending = Pending::Restart;
                 self.worker.send(Command::Restart { generation });
             }

@@ -165,22 +165,30 @@ pub(crate) fn open(
         gtk::accessible::Property::Description(&state.description()),
     ]);
     let changed = Rc::new(changed);
-    let publish = {
+    let redraw = {
         let state = state.clone();
         let area = area.downgrade();
-        move || {
+        Rc::new(move || {
             let Some(area) = area.upgrade() else { return };
             area.queue_draw();
             area.update_property(&[gtk::accessible::Property::Description(&state.description())]);
-            changed(state.color.get().hex(state.alpha));
-        }
+        })
     };
-    let publish = Rc::new(publish);
+    let publish = {
+        let state = state.clone();
+        let redraw = redraw.clone();
+        Rc::new(move || {
+            redraw();
+            changed(state.color.get().hex(state.alpha));
+        })
+    };
 
+    let drag_dirty = Rc::new(Cell::new(false));
     let drag = gtk::GestureDrag::new();
     {
         let state = state.clone();
-        let publish = publish.clone();
+        let redraw = redraw.clone();
+        let drag_dirty = drag_dirty.clone();
         drag.connect_drag_begin(move |gesture, x, y| {
             if let Some(widget) = gesture.widget() {
                 widget.grab_focus();
@@ -188,24 +196,32 @@ pub(crate) fn open(
             state.dragging.set(state.hit(x, y));
             state.show_focus.set(false);
             if state.pick(x, y) {
-                publish();
+                drag_dirty.set(true);
+                redraw();
+            }
+        });
+    }
+    {
+        let state = state.clone();
+        let drag_dirty = drag_dirty.clone();
+        drag.connect_drag_update(move |gesture, dx, dy| {
+            if let Some((x, y)) = gesture.start_point()
+                && state.pick(x + dx, y + dy)
+            {
+                drag_dirty.set(true);
+                redraw();
             }
         });
     }
     {
         let state = state.clone();
         let publish = publish.clone();
-        drag.connect_drag_update(move |gesture, dx, dy| {
-            if let Some((x, y)) = gesture.start_point()
-                && state.pick(x + dx, y + dy)
-            {
+        drag.connect_drag_end(move |_, _, _| {
+            state.dragging.set(None);
+            if drag_dirty.replace(false) {
                 publish();
             }
         });
-    }
-    {
-        let state = state.clone();
-        drag.connect_drag_end(move |_, _, _| state.dragging.set(None));
     }
     area.add_controller(drag);
 

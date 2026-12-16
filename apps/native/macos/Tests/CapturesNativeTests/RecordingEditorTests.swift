@@ -1129,9 +1129,9 @@ final class RecordingEditorTests: XCTestCase {
         controller.window.sendEvent(try key("i", 34))
         XCTAssertEqual(timeline.startMilliseconds, 400)
         XCTAssertEqual(timeline.endMilliseconds, 1_067)
-        worker.requestResult = .success(try presentation(start: 400, end: 1_067, position: 1_067, revision: 6))
+        worker.requestResult = .success(try presentation(start: 400, end: 1_067, position: 1_066, revision: 6))
         controller.window.sendEvent(try key("\u{f72b}", 119))
-        XCTAssertEqual(lastSeek(), 1_067, "End seeks to the trim end, not the clip end")
+        XCTAssertEqual(lastSeek(), 1_066, "End seeks to the last included frame before the trim end, not the clip end")
 
         // A focused field keeps its own keys; only ⌘S still applies there.
         let requests = worker.requests.count

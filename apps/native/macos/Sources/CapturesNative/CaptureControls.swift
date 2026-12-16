@@ -933,6 +933,7 @@ final class CaptureControlsView: NSView {
         record.icon = .record
         record.actionBlock = { [weak self] in self?.selectMode(.record, notify: true) }
         record.setAccessibilityRole(.radioButton); record.setAccessibilityLabel("Record video")
+        record.enterActionBlock = { [weak self] in self?.confirm() }
         modeTrack.frame = NSRect(x: modeTrackX, y: 10, width: record.frame.maxX + 4 - modeTrackX, height: 36)
 
         let dividerX = modeTrack.frame.maxX + 8
@@ -1185,6 +1186,7 @@ final class CaptureControlsView: NSView {
             guard let self, copy.resolutionValues.indices.contains(index) else { return }
             self.recordingState.maxResolution = copy.resolutionValues[index]
             self.recordingControlsChanged(self.recordingState)
+            self.stateChanged()
         }
         addSubview(resolutionMenu)
         for (index, toggle) in copy.toggles.enumerated() {
@@ -1279,7 +1281,7 @@ final class CaptureControlsView: NSView {
         inFlight = nil
         inlineError = message
         layoutPanel(keepingBottom: true)
-        refreshMenu(); updatePrimary()
+        refreshMenu(); updatePrimary(); updateSelectAvailability()
         NSAccessibility.post(element: errorBand, notification: .announcementRequested,
             userInfo: [.announcement: message, .priority: NSAccessibilityPriorityLevel.high.rawValue])
     }

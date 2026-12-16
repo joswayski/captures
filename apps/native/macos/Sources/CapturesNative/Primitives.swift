@@ -463,6 +463,7 @@ final class ClosurePopUpButton: NSPopUpButton {
             if event.window !== panel && !(event.window === self.window
                 && self.bounds.contains(self.convert(event.locationInWindow, from: nil))) {
                 self.closeListbox()
+                return nil
             }
             return event
         }

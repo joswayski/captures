@@ -4587,8 +4587,9 @@ final class MiniPreviewActions {
         let completion: (() -> Bool)? = boundToPreviews ? previews?.beginMainAction(for: artifact) : { true }
         guard let completion else { return }
         previews?.setStatus("", for: artifact.id)
+        let imagePath = artifact.effectiveImagePath(historyRoot: historyRoot)
         LiveCaptureController.queue.async { [weak self] in
-            let result = Result { try Data(contentsOf: URL(fileURLWithPath: artifact.imagePath)) }
+            let result = Result { try Data(contentsOf: URL(fileURLWithPath: imagePath)) }
             DispatchQueue.main.async {
                 guard let self else { return }
                 let current = completion()

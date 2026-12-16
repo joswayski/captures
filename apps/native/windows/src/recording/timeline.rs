@@ -299,6 +299,10 @@ impl Recording {
         } else {
             self.preview.position_ms.saturating_add(mag)
         };
+        if self.preview.playing {
+            self.stop_preview();
+        }
+        self.timeline.resume = false;
         self.seek_timeline_and_reveal(target);
     }
 

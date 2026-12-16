@@ -509,7 +509,9 @@ impl RecordingFields {
             settings.microphone_device_id = None;
         }
         let link: Rc<RefCell<std::rc::Weak<Self>>> = Rc::default();
+        let changed = Rc::new(changed);
         let fps_link = link.clone();
+        let fps_changed = changed.clone();
         let fps = Choice::new(
             None,
             capture_menu::FPS_ACCESSIBILITY_LABEL,
@@ -517,7 +519,7 @@ impl RecordingFields {
             move |value| {
                 if let Some(fields) = fps_link.borrow().upgrade() {
                     fields.settings.borrow_mut().video_fps = value.parse().expect("FPS option");
-                    changed();
+                    fps_changed();
                 }
             },
         );
@@ -531,6 +533,7 @@ impl RecordingFields {
         fps.set(&settings.video_fps.to_string());
         root.append(&Self::field(capture_menu::FIELD_FPS, &fps.root, 76));
         let resolution_link = link.clone();
+        let resolution_changed = changed.clone();
         let resolution = Choice::new(
             None,
             capture_menu::MAX_RESOLUTION_ACCESSIBILITY_LABEL,
@@ -542,6 +545,7 @@ impl RecordingFields {
                         "p720" => captures_recording::MaxResolution::P720,
                         _ => captures_recording::MaxResolution::Original,
                     };
+                    resolution_changed();
                 }
             },
         );

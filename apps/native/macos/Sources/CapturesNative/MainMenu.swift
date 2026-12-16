@@ -7,6 +7,17 @@ struct AppMainMenuActions {
     let find: Selector
     let findNext: Selector
     let findPrevious: Selector
+    let preferences: Selector?
+
+    init(target: AnyObject, quit: Selector, find: Selector, findNext: Selector,
+         findPrevious: Selector, preferences: Selector? = nil) {
+        self.target = target
+        self.quit = quit
+        self.find = find
+        self.findNext = findNext
+        self.findPrevious = findPrevious
+        self.preferences = preferences
+    }
 }
 
 /// The application menu bar. Shipping runs with the regular activation policy
@@ -35,6 +46,11 @@ struct AppMainMenu {
         let appMenu = NSMenu(title: appName)
         appMenu.addItem(withTitle: "About \(appName)",
                         action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)), keyEquivalent: "")
+        if let preferences = actions.preferences {
+            appMenu.addItem(.separator())
+            let item = appMenu.addItem(withTitle: "Preferences…", action: preferences, keyEquivalent: ",")
+            item.target = actions.target
+        }
         appMenu.addItem(.separator())
         let services = appMenu.addItem(withTitle: "Services", action: nil, keyEquivalent: "")
         services.submenu = servicesMenu

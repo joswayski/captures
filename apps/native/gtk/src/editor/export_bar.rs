@@ -548,6 +548,7 @@ impl ExportBar {
 
     pub(super) fn set_sensitive(&self, on: bool) {
         self.format.set_sensitive(on);
+        self.panel.set_sensitive(on);
     }
 
     pub(super) fn is_open(&self) -> bool {

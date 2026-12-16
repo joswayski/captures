@@ -448,8 +448,10 @@ impl Form {
 
     fn refresh(&self) {
         let selected = self.category.get();
+        let sending = self.sending.get();
         for (index, button) in self.categories.iter().enumerate() {
             checked(button, index == selected);
+            button.set_sensitive(!sending);
         }
         let message = self.text();
         let placeholder = copy::CATEGORIES[selected].placeholder;
@@ -457,7 +459,6 @@ impl Form {
         self.placeholder.set_visible(message.is_empty());
         self.message
             .update_property(&[gtk::accessible::Property::Placeholder(placeholder)]);
-        let sending = self.sending.get();
         self.message.set_sensitive(!sending);
         self.contact.set_sensitive(!sending);
         self.send

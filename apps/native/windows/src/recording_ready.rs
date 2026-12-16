@@ -281,6 +281,9 @@ impl Notice {
     }
 
     fn pose(&self) -> Pose {
+        if self.state.busy {
+            return Pose::REST;
+        }
         let (since, until) = self.clock();
         self.lifecycle.map_or(Pose::REST, |a| {
             a.lifecycle_pose(since, Some(until), crate::appearance::reduced_motion())
@@ -290,6 +293,12 @@ impl Notice {
     /// Paint frames while it arrives or leaves; sleep through the steady
     /// middle until the exit begins.
     fn schedule(&self) {
+        if self.state.busy {
+            unsafe {
+                let _ = KillTimer(Some(self.hwnd), FRAME_TIMER);
+            }
+            return;
+        }
         let Some(a) = self.lifecycle else { return };
         let (since, until) = self.clock();
         let reduced = crate::appearance::reduced_motion();
@@ -351,6 +360,10 @@ impl Notice {
         }
         self.state.busy = true;
         self.state.error = None;
+        unsafe {
+            let _ = KillTimer(Some(self.hwnd), HIDE_TIMER);
+            let _ = KillTimer(Some(self.hwnd), FRAME_TIMER);
+        }
         let (sender, hwnd) = (self.sender.clone(), self.hwnd.0 as isize);
         let saved = self.state.saved.clone();
         let request = captures_app::Request::SaveRecording {
@@ -402,7 +415,17 @@ impl Notice {
             }
         }
         if !close {
+            self.shown_at = Instant::now();
+            unsafe {
+                SetTimer(
+                    Some(self.hwnd),
+                    HIDE_TIMER,
+                    LIFETIME.as_millis() as u32,
+                    None,
+                );
+            }
             let _ = self.render();
+            self.schedule();
         }
         close
     }
@@ -658,7 +681,9 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 LRESULT(0)
             }
             WM_TIMER if wp.0 == HIDE_TIMER => {
-                hide();
+                if with_notice(|n| n.state.busy) != Some(true) {
+                    hide();
+                }
                 LRESULT(0)
             }
             WM_TIMER if wp.0 == ANNOUNCE_TIMER => {

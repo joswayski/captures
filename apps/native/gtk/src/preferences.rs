@@ -2675,7 +2675,13 @@ fn login_item_row(prefs: &Rc<Prefs>, history_root: Option<PathBuf>) -> gtk::Box 
                         detail_label.set_label(preferences::LOGIN_ITEM_DETAIL);
                         switch.set_sensitive(true);
                     }
-                    Err(error) => detail_label.set_label(&preferences::login_item_error(&error)),
+                    Err(error) => {
+                        if let Some(requested) = enabled {
+                            switch.activate_toggle_quietly(!requested);
+                        }
+                        detail_label.set_label(&preferences::login_item_error(&error));
+                        switch.set_sensitive(true);
+                    }
                 }
             });
         }

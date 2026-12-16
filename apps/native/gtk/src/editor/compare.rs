@@ -164,16 +164,28 @@ impl Compare {
         widget: &gtk::Widget,
         rect: &graphene::Rect,
     ) -> Option<gdk::Rectangle> {
-        self.image_width.set(f64::from(rect.width()));
+        self.position_with_image(widget, rect, rect)
+    }
+
+    /// Place chrome inside the visible viewport `visible` while computing the
+    /// split handle from the unclipped `image` rect so it stays aligned when
+    /// zoomed or panned.
+    pub(crate) fn position_with_image(
+        &self,
+        widget: &gtk::Widget,
+        visible: &graphene::Rect,
+        image: &graphene::Rect,
+    ) -> Option<gdk::Rectangle> {
+        self.image_width.set(f64::from(image.width()));
         let (_, natural) = widget.preferred_size();
         let (w, h) = (natural.width(), natural.height());
         let inset = 12;
-        let (left, top) = (rect.x() as i32, rect.y() as i32);
+        let (left, top) = (visible.x() as i32, visible.y() as i32);
         let (right, bottom) = (
-            (rect.x() + rect.width()) as i32,
-            (rect.y() + rect.height()) as i32,
+            (visible.x() + visible.width()) as i32,
+            (visible.y() + visible.height()) as i32,
         );
-        let divider = rect.x() + rect.width() * self.split.get() as f32;
+        let divider = image.x() + image.width() * self.split.get() as f32;
         let at = |x: i32, y: i32, w: i32, h: i32| Some(gdk::Rectangle::new(x, y, w, h));
         if widget == self.before.upcast_ref::<gtk::Widget>() {
             at(left + inset, bottom - inset - h, w, h)
@@ -185,7 +197,7 @@ impl Compare {
             let side = compare::HANDLE_SIZE as i32;
             at(
                 divider as i32 - side / 2,
-                (rect.y() + rect.height() / 2.) as i32 - side / 2,
+                (visible.y() + visible.height() / 2.) as i32 - side / 2,
                 side,
                 side,
             )

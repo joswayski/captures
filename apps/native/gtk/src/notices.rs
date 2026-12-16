@@ -598,8 +598,28 @@ pub fn recording_ready(
             window.close();
         }
     });
+    let close_timer: Rc<RefCell<Option<glib::SourceId>>> = Rc::new(RefCell::new(None));
+    let arm_close = {
+        let close_timer = close_timer.clone();
+        let weak = window.downgrade();
+        Rc::new(move || {
+            if let Some(id) = close_timer.borrow_mut().take() {
+                id.remove();
+            }
+            let close_timer_inner = close_timer.clone();
+            let weak = weak.clone();
+            let id = glib::timeout_add_local_once(RECORDING_READY_VISIBLE_FOR, move || {
+                close_timer_inner.borrow_mut().take();
+                if let Some(window) = weak.upgrade() {
+                    window.close();
+                }
+            });
+            *close_timer.borrow_mut() = Some(id);
+        })
+    };
     let id = entry.id.clone();
     let weak = window.downgrade();
+    let arm_close_action = arm_close.clone();
     action.connect_clicked(move |_| {
         if busy.get() {
             return;
@@ -612,6 +632,9 @@ pub fn recording_ready(
             }
             return;
         }
+        if let Some(timer) = close_timer.borrow_mut().take() {
+            timer.remove();
+        }
         busy.set(true);
         error.borrow_mut().take();
         render();
@@ -621,8 +644,13 @@ pub fn recording_ready(
             id: id.clone(),
             directory: PathBuf::from(settings.output_directory),
         };
-        let (saved, busy, error, render) =
-            (saved.clone(), busy.clone(), error.clone(), render.clone());
+        let (saved, busy, error, render, arm_close) = (
+            saved.clone(),
+            busy.clone(),
+            error.clone(),
+            render.clone(),
+            arm_close_action.clone(),
+        );
         glib::spawn_future_local(async move {
             let result = gio::spawn_blocking(move || match captures_app::execute(request) {
                 Ok(captures_app::Response::Saved { path, .. }) => Ok(path),
@@ -630,7 +658,7 @@ pub fn recording_ready(
                 Err(error) => Err(error.to_string()),
             })
             .await
-            .unwrap_or_else(|_| Err("the save worker stopped".into()));
+            .unwrap_or_else(|_| Err("couldn’t save the recording".into()));
             busy.set(false);
             match result {
                 Ok(path) => *saved.borrow_mut() = Some(path),
@@ -639,18 +667,14 @@ pub fn recording_ready(
                 }
             }
             render();
+            arm_close();
             crate::emit(
                 "recording-ready-saved",
                 serde_json::json!({"ok": saved.borrow().is_some()}),
             );
         });
     });
-    let weak = window.downgrade();
-    glib::timeout_add_local_once(RECORDING_READY_VISIBLE_FOR, move || {
-        if let Some(window) = weak.upgrade() {
-            window.close();
-        }
-    });
+    arm_close();
     window
 }
 

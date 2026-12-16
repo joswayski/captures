@@ -406,7 +406,9 @@ struct State {
     estimating: Cell<bool>,
     estimate_next: RefCell<Option<EstimateJob>>,
     /// The History entry's file size, the Preserve baseline.
-    original_bytes: Option<u64>,
+    original_bytes: Cell<Option<u64>>,
+    /// Deferred image copy waiting for inline text commit to render.
+    pending_copy: Cell<bool>,
     me: std::rc::Weak<State>,
     /// The image layer whose name is being edited in its row.
     renaming: RefCell<Option<String>>,
@@ -1281,7 +1283,8 @@ pub fn build(
         estimate_timer: RefCell::default(),
         estimating: Cell::default(),
         estimate_next: RefCell::default(),
-        original_bytes,
+        original_bytes: Cell::new(original_bytes),
+        pending_copy: Cell::default(),
         me: me.clone(),
         renaming: RefCell::default(),
         layer_drag: RefCell::default(),
@@ -1608,12 +1611,39 @@ fn thumbnail_area(texture: gdk::Texture, image: bool) -> SnapshotArea {
 
 impl State {
     fn submit(&self, request: Request) {
-        // Shipping drops a staged crop with Undo and Redo.
-        if matches!(request, Request::Undo | Request::Redo) {
+        // Drop a staged crop when canvas size or history changes.
+        if matches!(
+            request,
+            Request::Undo | Request::Redo | Request::TrimCanvas | Request::ResizeCanvas { .. }
+        ) {
             self.set_crop(None);
+        }
+        if matches!(
+            request,
+            Request::Undo
+                | Request::Redo
+                | Request::Layer {
+                    edit: LayerEdit::Delete | LayerEdit::Duplicate { .. },
+                    ..
+                }
+        ) {
+            self.cancel_gesture();
         }
         self.busy.set(true);
         let _ = self.jobs.send(Job::Apply(request));
+    }
+
+    fn cancel_gesture(&self) -> bool {
+        let gesture = self.gesture.borrow_mut().take();
+        self.settle_card();
+        if matches!(
+            gesture,
+            Some(Gesture::Layer { .. } | Gesture::Shape { .. } | Gesture::Freehand(_))
+        ) {
+            self.preview_dirty.set(false);
+            self.restore_frame();
+        }
+        gesture.is_some()
     }
 
     fn document_size(&self) -> Option<(f64, f64)> {
@@ -1765,6 +1795,7 @@ impl State {
         if self.text_active() {
             self.finish_text_for_tool();
         }
+        self.cancel_gesture();
         let shape = SHAPE_TOOLS.iter().find(|tool| tool.key == key);
         if let Some(shape) = shape {
             *self.last_shape.borrow_mut() = key.to_owned();
@@ -1841,7 +1872,7 @@ impl State {
             .any(|element| {
                 let base = element.base();
                 base.id == id
-                    && !base.locked
+                    && (!base.locked || text)
                     && base.visible
                     && matches!(element, Element::Text(_)) == text
             })
@@ -2523,6 +2554,17 @@ impl State {
                 match result {
                     Ok((plan, saved)) => {
                         let text = editor_export::saved_notice(&plan, &saved);
+                        let saved_path = match &saved {
+                            captures_app::editor_output::SavedExport::Saved { path, .. }
+                            | captures_app::editor_output::SavedExport::SavedWithoutHistory {
+                                path,
+                                ..
+                            } => path,
+                        };
+                        if let Ok(meta) = std::fs::metadata(saved_path) {
+                            self.original_bytes.set(Some(meta.len()));
+                            self.estimate_key.borrow_mut().take();
+                        }
                         if let Some(target) = self.target.borrow_mut().as_mut() {
                             target.record_saved(&saved);
                         }
@@ -3126,6 +3168,8 @@ impl State {
             self.estimate.get().pending,
         );
         w.export.set_sensitive(!self.saving.get());
+        w.filename.set_sensitive(!self.saving.get());
+        w.save_as_new.set_sensitive(!self.saving.get());
         w.change_folder.set_sensitive(!self.saving.get());
         let compresses = self.options.get().quality != ExportQuality::Preserve;
         w.export
@@ -3151,7 +3195,8 @@ impl State {
         show_status(&w.notice, &w.hint);
         w.save
             .set_sensitive(view.plan.is_some() && view.error.is_none() && !self.saving.get());
-        w.copy.set_sensitive(self.texture.borrow().is_some());
+        w.copy
+            .set_sensitive(self.texture.borrow().is_some() && !self.saving.get());
         if w.save_as_new.is_on() != view.saving_copy {
             w.save_as_new.activate_toggle_quietly(view.saving_copy);
         }
@@ -3226,7 +3271,7 @@ impl State {
             return;
         }
         self.estimating.set(true);
-        let (original, me) = (self.original_bytes, self.me.clone());
+        let (original, me) = (self.original_bytes.get(), self.me.clone());
         glib::spawn_future_local(async move {
             let result = gtk::gio::spawn_blocking(move || {
                 if !comparing {
@@ -3352,6 +3397,11 @@ impl State {
     }
 
     fn copy(&self) {
+        if self.text_active() {
+            self.pending_copy.set(true);
+            self.finish_text();
+            return;
+        }
         if let Some(texture) = self.texture.borrow().as_ref() {
             self.canvas.clipboard().set_texture(texture);
             self.show_copied(true);
@@ -3404,21 +3454,36 @@ impl State {
     }
 
     fn save(&self) {
+        let options = self.options.get();
+        let valid = self.presented.borrow().as_ref().is_some_and(|presented| {
+            editor_export::validate_options(
+                options,
+                presented.document.width.round() as u32,
+                presented.document.height.round() as u32,
+            )
+            .is_ok()
+        });
+        if !valid {
+            return;
+        }
         let plan = self
             .target
             .borrow()
             .as_ref()
-            .and_then(|target| target.plan(self.options.get().format).ok());
+            .and_then(|target| target.plan(options.format).ok());
         let Some(plan) = plan else { return };
         if self.saving.replace(true) {
             return;
+        }
+        if self.text_active() {
+            self.queue_text_commit();
         }
         self.busy.set(true);
         *self.notice.borrow_mut() = Some(("Saving…".into(), false));
         self.update_export();
         let _ = self.jobs.send(Job::Save {
             plan,
-            options: self.options.get(),
+            options,
             mode: self.mode,
         });
     }
@@ -3729,7 +3794,13 @@ impl State {
                     ((rect.x + rect.width) as f32).min(cw) - x,
                     ((rect.y + rect.height) as f32).min(ch) - y,
                 );
-                state.compare.position(child, &visible)
+                let full = graphene::Rect::new(
+                    rect.x as f32,
+                    rect.y as f32,
+                    rect.width as f32,
+                    rect.height as f32,
+                );
+                state.compare.position_with_image(child, &visible, &full)
             });
         // The comparison handle drags the divider with any tool. The drag
         // lives on the overlay, so its coordinates do not move with the handle.
@@ -4073,22 +4144,27 @@ impl State {
             .map(|n| n.to_string())
             .unwrap_or_default();
         let alt = modifiers.contains(gdk::ModifierType::ALT_MASK);
+        let super_key = modifiers.contains(gdk::ModifierType::SUPER_MASK);
         // Shipping's order: zoom and Save work from a field too; the rest
         // leaves a text field its own keys.
         match (control, name.as_str()) {
             (true, "plus" | "equal" | "KP_Add") => self.zoom_by(1.25),
             (true, "minus" | "underscore" | "KP_Subtract") => self.zoom_by(1. / 1.25),
             (true, "0" | "KP_0") => self.zoom_to(100., None),
-            (true, "s") if !alt && !shift => self.save(),
+            (true, "s") if !alt && !shift && !super_key => self.save(),
             _ if typing => return false,
-            (true, "c") if shift && !alt => self.copy(),
-            (true, "c") => return self.copy_layer(),
-            (true, "v") => self.paste(),
-            (true, "d") => return self.duplicate_selected(),
-            (true, "z") if shift => self.submit(Request::Redo),
-            (true, "z") => self.submit(Request::Undo),
-            (true, "y") if !shift => self.submit(Request::Redo),
-            _ if control => return false,
+            (true, "c") if shift && !alt && !super_key => self.copy(),
+            (true, "c") if !alt && !super_key => {
+                if !self.copy_layer() {
+                    self.copy();
+                }
+            }
+            (true, "v") if !alt && !super_key => self.paste(),
+            (true, "d") if !alt && !super_key => return self.duplicate_selected(),
+            (true, "z") if shift && !alt && !super_key => self.submit(Request::Redo),
+            (true, "z") if !alt && !super_key => self.submit(Request::Undo),
+            (true, "y") if !shift && !alt && !super_key => self.submit(Request::Redo),
+            _ if control || alt || super_key => return false,
             // Enter applies a staged crop, as Escape drops it. A focused
             // button keeps Enter, except the tool rail Crop was picked from.
             (_, "Return" | "KP_Enter") => {
@@ -4114,18 +4190,10 @@ impl State {
                 return self.nudge_selected(dx, dy);
             }
             (_, "Escape") => {
-                let gesture = self.gesture.borrow_mut().take();
-                self.settle_card();
-                if matches!(
-                    gesture,
-                    Some(Gesture::Layer { .. } | Gesture::Shape { .. } | Gesture::Freehand(_))
-                ) {
-                    self.preview_dirty.set(false);
-                    self.restore_frame();
-                }
+                let had_gesture = self.cancel_gesture();
                 if self.crop.get().is_some() {
                     self.set_crop(None);
-                } else if gesture.is_none() {
+                } else if !had_gesture {
                     self.selected.borrow_mut().take();
                     // Clear the Layers highlight and show the tool's defaults.
                     self.rebuild_selection();

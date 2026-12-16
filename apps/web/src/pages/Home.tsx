@@ -161,8 +161,16 @@ export default function Home({
                   Captures runs on macOS, Windows, and Linux. Open this page on your computer to
                   download it.
                 </p>
-                <div className="mt-8">
+                <div className="mt-8 flex flex-wrap items-center gap-4">
                   <GitHubSourceButton primary />
+                  <a
+                    href={`${REPO_URL}/releases`}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="text-sm text-ink-muted underline decoration-white/25 underline-offset-2 transition-colors duration-200 ease-out hover:text-ink hover:decoration-white/50"
+                  >
+                    All releases
+                  </a>
                 </div>
                 <FeedbackList />
               </>

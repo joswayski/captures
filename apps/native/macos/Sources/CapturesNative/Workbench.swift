@@ -1229,7 +1229,8 @@ final class Workbench: NSObject, NSApplicationDelegate, NSTableViewDataSource, N
                     quitTitle: options.live ? "Quit Captures" : "Quit Captures Native Workbench",
                     actions: AppMainMenuActions(target: self, quit: #selector(quitApplication),
                                                 find: #selector(showFind), findNext: #selector(findNext),
-                                                findPrevious: #selector(findPrevious)))
+                                                findPrevious: #selector(findPrevious),
+                                                preferences: options.live ? #selector(openPreferencesMenu) : nil))
             .install(in: NSApp)
         if options.live {
             // The shipping Capture History window; Preferences and setup open
@@ -1557,6 +1558,7 @@ final class Workbench: NSObject, NSApplicationDelegate, NSTableViewDataSource, N
     }
 
     @objc private func quitApplication() { requestApplicationTermination() }
+    @objc private func openPreferencesMenu() { showPreferences() }
 
     @objc private func showFind() {
         if scene == "preferences" || appWindows.window(.preferences)?.isKeyWindow == true {

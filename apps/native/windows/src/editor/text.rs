@@ -450,6 +450,36 @@ impl Editor {
         self.inline.as_ref().is_some_and(|i| i.field.composing())
     }
 
+    /// Commit an open label straight onto the FIFO worker queue before Save or
+    /// Copy, so the exported pixels always include the typed text.
+    pub(super) fn queue_text_commit(&mut self) {
+        if let Some(inline) = self.inline.as_ref()
+            && inline.field.composing()
+            && !self.hwnd.is_invalid()
+        {
+            textfield::ime_complete(self.hwnd);
+        }
+        let queued = self.inline.as_ref().and_then(|inline| {
+            (inline.started || inline.in_flight).then(|| {
+                let text = String::from_utf16_lossy(inline.field.units());
+                (inline.id.clone(), (text != inline.accepted).then_some(text))
+            })
+        });
+        if let Some((input_id, updated)) = queued {
+            if let Some(text) = updated {
+                let _ = self.jobs.send(Job::Apply(Request::UpdateTextInput {
+                    input_id: input_id.clone(),
+                    text,
+                }));
+            }
+            let _ = self.jobs.send(Job::Apply(Request::FinishTextInput {
+                input_id,
+                commit: true,
+            }));
+        }
+        self.close_text();
+    }
+
     /// Closing: queue the label's newest text and its commit behind any
     /// request in flight (jobs run in order), so the draft flush queued next
     /// includes it, as shipping and the AppKit host commit on close. A Begin
@@ -910,6 +940,14 @@ impl Editor {
                     .map_or(0, |i| i + 1)
             }
         };
+        if ctrl
+            && (matches!(
+                vk,
+                VK_OEM_PLUS | VK_ADD | VK_OEM_MINUS | VK_SUBTRACT | VK_0 | VK_NUMPAD0
+            ) || (!shift && vk == VK_S))
+        {
+            return false;
+        }
         match vk {
             VK_ESCAPE => self.finish_text(),
             VK_TAB => {

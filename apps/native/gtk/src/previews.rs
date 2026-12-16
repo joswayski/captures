@@ -569,9 +569,14 @@ fn file_content(path: &std::path::Path) -> gdk::ContentProvider {
 }
 
 impl Previews {
-    /// History's Restore: add `entry` as the newest card, or show it again.
+    /// History's Restore: add `entry` as the newest card and expand the stack.
     pub fn restore(&self, entry: HistoryEntry) {
-        self.state.restore(entry);
+        self.state.add(entry, true);
+    }
+
+    /// New capture: add `entry` without expanding a collapsed stack.
+    pub fn add(&self, entry: HistoryEntry) {
+        self.state.add(entry, false);
     }
 
     pub fn toggle_collapsed(&self) {
@@ -807,7 +812,7 @@ impl State {
         *self.handed_off.borrow_mut() = Some(drag);
     }
 
-    fn restore(self: &Rc<Self>, entry: HistoryEntry) {
+    fn add(self: &Rc<Self>, entry: HistoryEntry, expand: bool) {
         if self.stack.borrow_mut().insert(entry.id.clone()) {
             let card = self.card(entry);
             self.pile.add_card(PileCard {
@@ -820,8 +825,9 @@ impl State {
             self.cards.borrow_mut().push(card);
         }
         self.sync_editing();
-        // A restore always shows the whole stack.
-        self.stack.borrow_mut().set_collapsed(false);
+        if expand {
+            self.stack.borrow_mut().set_collapsed(false);
+        }
         self.relayout();
         // Shipping's stack is `focusable(false).focused(false)`: show it
         // without `present()`, which asks the window manager (or
@@ -1471,7 +1477,12 @@ impl State {
     }
 
     fn copy(self: &Rc<Self>, card: &Rc<Card>) {
-        let path = media_path(&self.history_root, &card.entry);
+        let fallback = media_path(&self.history_root, &card.entry);
+        let path = if card.entry.kind.is_recording() {
+            fallback
+        } else {
+            captures_app::screenshot_media_path(&self.history_root, &card.entry.id, &fallback)
+        };
         let (weak, id) = (Rc::downgrade(self), card.entry.id.clone());
         glib::spawn_future_local(async move {
             let result = crate::capture::copy_image(path).await;
@@ -1581,18 +1592,31 @@ impl State {
         });
     }
 
-    /// Delete removes the History entry (capture and recovery media);
-    /// exported copies elsewhere stay, as History's Delete.
+    /// Match macOS and Windows: unsaved captures only dismiss with dust; a
+    /// saved export goes to the OS Trash first while History stays intact.
     fn delete(self: &Rc<Self>, card: &Rc<Card>) {
-        let root = self.history_root.clone();
         let id = card.entry.id.clone();
+        let saved_path = card.saved_path.borrow().clone();
+        if saved_path.is_none() {
+            self.leave(&id, Some(ExitKind::Dust));
+            return;
+        }
+        let root = self.history_root.clone();
         let weak = Rc::downgrade(self);
         let weak_card = Rc::downgrade(card);
         glib::spawn_future_local(async move {
-            let target = id.clone();
-            let result = gio::spawn_blocking(move || captures_history::delete(&root, &target))
-                .await
-                .unwrap_or(Err(captures_history::Error::HistoryUnavailable));
+            let request = captures_app::Request::TrashPreview {
+                root,
+                id: id.clone(),
+                saved_path: saved_path.map(PathBuf::from),
+            };
+            let result = gio::spawn_blocking(move || {
+                captures_app::execute(request)
+                    .map(|_| ())
+                    .map_err(|error| error.to_string())
+            })
+            .await
+            .unwrap_or_else(|_| Err("couldn’t move the file to Trash".into()));
             let Some(state) = weak.upgrade() else { return };
             match result {
                 Ok(()) => {

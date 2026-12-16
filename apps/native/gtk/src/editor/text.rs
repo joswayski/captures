@@ -293,6 +293,30 @@ impl State {
         self.finish_text();
     }
 
+    /// Commit an open label straight onto the FIFO worker queue before Save,
+    /// so the exported pixels always include the typed text.
+    pub(super) fn queue_text_commit(&self) {
+        let queued = self.inline.borrow().as_ref().and_then(|inline| {
+            (inline.started || inline.in_flight).then(|| {
+                let text = self.text_field.text();
+                (inline.id.clone(), (text != inline.accepted).then_some(text))
+            })
+        });
+        if let Some((input_id, updated)) = queued {
+            if let Some(text) = updated {
+                let _ = self.jobs.send(Job::Apply(Request::UpdateTextInput {
+                    input_id: input_id.clone(),
+                    text,
+                }));
+            }
+            let _ = self.jobs.send(Job::Apply(Request::FinishTextInput {
+                input_id,
+                commit: true,
+            }));
+        }
+        self.close_text();
+    }
+
     /// Closing with the field open: commit its text on the locked session
     /// before the draft flush, which refuses to write while text input is
     /// active, so the open label reaches the draft as in shipping. A request
@@ -389,6 +413,9 @@ impl State {
                 if let Some(id) = committed {
                     self.select_committed_text(&id);
                 }
+                if self.pending_copy.replace(false) {
+                    self.copy();
+                }
             }
         }
     }
@@ -427,6 +454,7 @@ impl State {
             inline.started
         };
         if !started {
+            self.pending_copy.set(false);
             self.close_text();
         }
     }

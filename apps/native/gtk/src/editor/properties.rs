@@ -436,11 +436,12 @@ impl Properties {
         selection: Option<&captures_app::editor::Element>,
         fonts: &std::collections::BTreeMap<String, String>,
     ) {
-        // Shipping shows the selected layer's sections under any tool; only
-        // the heading prefers the tool name outside Select.
-        self.inspector.show(selection, fonts);
+        // Eraser and Crop own the Properties pane (matching Windows/macOS);
+        // other tools show the selected layer's sections when one is selected.
+        let inspector_selection = (!matches!(tool, "b" | "c")).then_some(selection).flatten();
+        self.inspector.show(inspector_selection, fonts);
         // Shipping: `!selected && tool !== crop/select/remove-bg`.
-        let drawing = selection.is_none() && !matches!(tool, "v" | "c" | "b");
+        let drawing = inspector_selection.is_none() && !matches!(tool, "v" | "c" | "b");
         self.inspector.defaults.show(drawing.then_some(tool));
         let title = match selection.map(captures_app::editor_chrome::element_label) {
             Some(label) if tool == "v" => Some(label),

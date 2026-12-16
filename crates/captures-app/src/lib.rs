@@ -802,6 +802,15 @@ fn move_export_to_trash(path: &Path) -> Result<(), String> {
     trash::delete(path).map_err(|error| error.to_string())
 }
 
+/// Resolve the PNG path to copy or export for a screenshot: the active editor
+/// draft's flattened `render.png` when present, otherwise the retained History
+/// `capture.png`. Matches `preview_drag::prepare`.
+#[must_use]
+pub fn screenshot_media_path(root: &Path, id: &str, fallback: &Path) -> PathBuf {
+    captures_history::editor_draft::render_path(&root.with_file_name("editor-drafts"), id)
+        .unwrap_or_else(|| fallback.to_path_buf())
+}
+
 fn save_screenshot(
     root: &Path,
     id: &str,
@@ -809,26 +818,31 @@ fn save_screenshot(
     format: ScreenshotFormat,
 ) -> Result<Response, Error> {
     let item = screenshot(root, id)?;
-    // Like shipping Save, a second click reuses the exported file. If it was
-    // removed outside Captures, the lossless history copy can recreate it.
-    if let Some(path) = item
-        .entry
-        .saved_path
-        .as_ref()
-        .map(PathBuf::from)
-        .filter(|p| p.is_file())
+    let edited =
+        captures_history::editor_draft::render_path(&root.with_file_name("editor-drafts"), id);
+    // Like shipping Save, a second click reuses the exported file unless an
+    // active editor draft has newer unsaved edits. If the exported file was
+    // removed outside Captures, the retained image recreates it.
+    if edited.is_none()
+        && let Some(path) = item
+            .entry
+            .saved_path
+            .as_ref()
+            .map(PathBuf::from)
+            .filter(|p| p.is_file())
     {
         return Ok(Response::Saved {
             artifact: item,
             path,
         });
     }
+    let source_path = edited.as_deref().unwrap_or(&item.image_path);
     fs::create_dir_all(directory)?;
     let mut temporary = tempfile::NamedTempFile::new_in(directory)?;
     if format == ScreenshotFormat::Png {
-        std::io::copy(&mut fs::File::open(&item.image_path)?, &mut temporary)?;
+        std::io::copy(&mut fs::File::open(source_path)?, &mut temporary)?;
     } else {
-        let image = image::open(&item.image_path)
+        let image = image::open(source_path)
             .map_err(|e| Error::Image(e.to_string()))?
             .into_rgba8();
         let bytes = match format {
@@ -924,6 +938,42 @@ fn publish_export(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn screenshot_media_and_save_prefer_active_editor_draft() {
+        let profile = tempfile::tempdir().unwrap();
+        let history = profile.path().join("history");
+        let drafts = profile.path().join("editor-drafts");
+        let output = tempfile::tempdir().unwrap();
+        let captured = persist_screenshot(
+            &history,
+            &RgbaImage::from_pixel(4, 4, image::Rgba([20, 40, 60, 255])),
+            CaptureMode::Region,
+        )
+        .unwrap();
+        let id = &captured.entry.id;
+        assert_eq!(
+            screenshot_media_path(&history, id, &captured.image_path),
+            captured.image_path
+        );
+
+        let draft_dir = drafts.join(id);
+        fs::create_dir_all(&draft_dir).unwrap();
+        fs::write(draft_dir.join("manifest.json"), b"{}").unwrap();
+        let edited_image = RgbaImage::from_pixel(4, 4, image::Rgba([220, 30, 40, 255]));
+        let edited_png = captures_history::encode_png(&edited_image).unwrap();
+        captures_history::editor_draft::save_render(&drafts, id, &edited_png).unwrap();
+
+        let resolved = screenshot_media_path(&history, id, &captured.image_path);
+        assert_eq!(resolved, draft_dir.join("render.png"));
+
+        let Response::Saved { path, .. } =
+            save_screenshot(&history, id, output.path(), ScreenshotFormat::Png).unwrap()
+        else {
+            panic!("saved");
+        };
+        assert_eq!(fs::read(&path).unwrap(), edited_png);
+    }
 
     #[test]
     fn preview_trash_moves_only_the_expected_export_and_preserves_history() {

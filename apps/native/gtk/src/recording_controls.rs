@@ -505,7 +505,16 @@ impl Controls {
         let weak = Rc::downgrade(&controls);
         controls.window.connect_close_request(move |_| {
             if let Some(controls) = weak.upgrade() {
-                controls.action(Control::Stop);
+                if controls
+                    .snapshot
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|s| s.state == RecordingState::Failed)
+                {
+                    controls.end();
+                } else {
+                    controls.action(Control::Stop);
+                }
             }
             glib::Propagation::Stop
         });
@@ -1021,7 +1030,7 @@ impl Controls {
                             history.reload();
                         }
                         if self.settings.show_mini_previews {
-                            host.show_preview(recording.entry.clone());
+                            host.show_captured_preview(recording.entry.clone());
                         }
                         if self.settings.recording.open_editor_after_recording {
                             host.show_recording(&recording.entry.id);
@@ -1186,7 +1195,14 @@ impl Controls {
                     exclude_captures_app: false,
                 });
             }
-            Control::Restart if !view.restart_confirms => {
+            Control::Restart
+                if !view.restart_confirms
+                    && self
+                        .snapshot
+                        .borrow()
+                        .as_ref()
+                        .is_none_or(|s| s.elapsed_ms == 0) =>
+            {
                 self.pending.set(Pending::Restart);
                 self.send(Command::Restart { generation });
             }

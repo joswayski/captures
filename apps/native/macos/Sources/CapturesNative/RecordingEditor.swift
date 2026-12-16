@@ -3373,19 +3373,21 @@ final class RecordingEditorController: NSObject, NSWindowDelegate, NSTextFieldDe
 
     /// Decodes the accepted preview at `position`, from a timeline click or
     /// drag (shipping scrubs its video from the track).
-    private func seek(to position: UInt64) {
+    private func seek(to position: UInt64, resumePlaying: Bool = true) {
         invalidateComparison()
         zoomStripCancel?.cancel()
         if playbackState != .idle {
-            guard !stagedDiffers, playbackState == .playing || resumeAfterSeek else { return }
+            guard !stagedDiffers, playbackState == .playing || resumeAfterSeek || pendingSeek != nil else { return }
             pendingSeek = position
             trimTimeline.setAcceptedPosition(position)
             if playbackState == .playing {
-                pausePlayback(resumingAfterSeek: true) { [weak self] in
-                    guard let self, self.resumeAfterSeek, let latest = self.pendingSeek else { return }
+                pausePlayback(resumingAfterSeek: resumePlaying, preservingPendingSeek: true) { [weak self] in
+                    guard let self, let latest = self.pendingSeek else { return }
                     self.pendingSeek = nil
-                    self.seek(to: latest)
+                    self.seek(to: latest, resumePlaying: self.resumeAfterSeek)
                 }
+            } else if !resumePlaying {
+                resumeAfterSeek = false
             }
             return
         }
@@ -3528,7 +3530,8 @@ final class RecordingEditorController: NSObject, NSWindowDelegate, NSTextFieldDe
             }
         case 115, 119:
             guard trimTimeline.seekEnabled, duration > 0 else { return true }
-            let edge = event.keyCode == 115 ? trimTimeline.startMilliseconds : trimTimeline.endMilliseconds
+            let endIncluded = trimTimeline.endMilliseconds > 0 ? trimTimeline.endMilliseconds - 1 : 0
+            let edge = event.keyCode == 115 ? trimTimeline.startMilliseconds : max(trimTimeline.startMilliseconds, endIncluded)
             let target = min(edge, duration - 1)
             trimTimeline.ensurePlayheadVisible(target)
             seek(to: target)
@@ -3540,7 +3543,7 @@ final class RecordingEditorController: NSObject, NSWindowDelegate, NSTextFieldDe
             let next = event.keyCode == 123 ? (playhead > step ? playhead - step : 0)
                 : min(duration - 1, playhead + step)
             trimTimeline.ensurePlayheadVisible(next)
-            seek(to: next)
+            seek(to: next, resumePlaying: false)
         default:
             switch key {
             case "i", "o":
@@ -3673,7 +3676,7 @@ final class RecordingEditorController: NSObject, NSWindowDelegate, NSTextFieldDe
                            ? snapshot.durationMilliseconds - 1 : playhead + step)
         }
         trimTimeline.ensurePlayheadVisible(next)
-        seek(to: next)
+        seek(to: next, resumePlaying: false)
     }
 
     private func zoomTimeline(factor: Double) {
@@ -3798,9 +3801,11 @@ final class RecordingEditorController: NSObject, NSWindowDelegate, NSTextFieldDe
             })
     }
 
-    private func pausePlayback(resumingAfterSeek: Bool = false, after action: (() -> Void)? = nil) {
+    private func pausePlayback(resumingAfterSeek: Bool = false,
+                               preservingPendingSeek: Bool = false,
+                               after action: (() -> Void)? = nil) {
         resumeAfterSeek = resumingAfterSeek
-        if !resumingAfterSeek, playbackState != .idle { pendingSeek = nil }
+        if !resumingAfterSeek, !preservingPendingSeek, playbackState != .idle { pendingSeek = nil }
         if let action { playbackStopActions.append(action) }
         guard playbackState != .idle else {
             let actions = playbackStopActions; playbackStopActions.removeAll()
@@ -4999,8 +5004,11 @@ final class RecordingEditorController: NSObject, NSWindowDelegate, NSTextFieldDe
         if let duration = presentation?.snapshot.durationMilliseconds {
             let start = UInt64(trimStart.stringValue) ?? trimTimeline.startMilliseconds
             let end = UInt64(trimEnd.stringValue) ?? trimTimeline.endMilliseconds
+            let summaryDuration = trimTimeline.viewport.isZoomed
+                ? max(1, UInt64(trimTimeline.viewport.spanMilliseconds.rounded()))
+                : duration
             trimRangeLabel.stringValue = RecordingEditorCopy.trimSummary(
-                start: min(start, end), end: max(start, end), duration: duration)
+                start: min(start, end), end: max(start, end), duration: summaryDuration)
         } else {
             trimRangeLabel.stringValue = ""
         }

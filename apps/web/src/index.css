@@ -364,15 +364,16 @@
     display: grid;
     place-items: center;
     overflow: hidden;
-    cursor: zoom-in;
     touch-action: none;
   }
 
-  .product-lightbox-viewport.is-zoomed {
+  .product-lightbox-viewport.is-zoomed,
+  .product-lightbox-viewport.is-zoomed .product-lightbox-image {
     cursor: grab;
   }
 
-  .product-lightbox-viewport.is-zoomed:active {
+  .product-lightbox-viewport.is-zoomed:active,
+  .product-lightbox-viewport.is-zoomed:active .product-lightbox-image {
     cursor: grabbing;
   }
 
@@ -382,6 +383,7 @@
     max-height: calc(100dvh - 5.5rem);
     width: auto;
     height: auto;
+    cursor: zoom-in;
     user-select: none;
     transform-origin: center center;
     will-change: transform;

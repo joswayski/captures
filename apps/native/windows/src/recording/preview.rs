@@ -1201,7 +1201,7 @@ mod tests {
         assert_eq!(w.tip_label(Tip::Play), "Play (Space)");
         w.preview.playing = true;
         assert_eq!(w.tip_label(Tip::Play), "Pause (Space)");
-        assert_eq!(w.tip_label(Tip::Save), "Save (Command/Ctrl+S)");
+        assert_eq!(w.tip_label(Tip::Save), "Save (Ctrl+S)");
         assert_eq!(
             w.tip_label(Tip::Copy),
             "Save as a new file and leave the original untouched"
@@ -1415,14 +1415,13 @@ mod tests {
         p.full_source = true;
         w.apply_outcome(Outcome::Preview(w.timeline.generation, Box::new(p), None));
         w.apply_outcome(Outcome::Comparison(w.compare.generation, encoded(7, 0)));
-        assert!(w.shown(Target::CompareHide) && w.enabled(Target::CompareSplit));
-        w.set_focus(Some(Target::CompareSplit), true);
-        let r = w.target_rect(Target::CompareSplit);
-        // The crop interior sits above comparison, as in Tauri. Pointer
-        // movement there must move the crop, not the split underneath.
-        assert!(!w.compare_pointer(WM_LBUTTONDOWN, r.x + 18., r.y + 18.));
-        assert!(w.crop_pointer(WM_LBUTTONDOWN, r.x + 18., r.y + 18.));
-        w.crop_pointer(WM_LBUTTONUP, r.x + 18., r.y + 18.);
+        assert!(!w.shown(Target::CompareHide) && !w.shown(Target::CompareSplit));
+        let media = w.preview_media();
+        // While crop is active, comparison hides so cropped frames never
+        // stretch behind the uncropped crop box, and pointer drags move the crop.
+        assert!(!w.compare_pointer(WM_LBUTTONDOWN, media.x + 18., media.y + 18.));
+        assert!(w.crop_pointer(WM_LBUTTONDOWN, media.x + 18., media.y + 18.));
+        w.crop_pointer(WM_LBUTTONUP, media.x + 18., media.y + 18.);
         w.choose_output(Target::QualityMode, 0);
         assert!(!w.compresses());
         drop(w);

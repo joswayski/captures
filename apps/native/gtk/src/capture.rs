@@ -193,7 +193,7 @@ impl Host {
                 capture(root, generation, portal, mode, include_cursor)
             })
             .await
-            .unwrap_or_else(|_| Err("the capture worker stopped".into()));
+            .unwrap_or_else(|_| Err("couldn’t finish the capture".into()));
             for window in &hidden {
                 window.set_visible(true);
             }
@@ -229,7 +229,7 @@ impl Host {
         let id = artifact.entry.id.clone();
         let previews = settings
             .show_mini_previews
-            .then(|| self.show_preview(artifact.entry));
+            .then(|| self.show_captured_preview(artifact.entry));
         if settings.auto_copy_to_clipboard {
             let path = artifact.image_path;
             glib::spawn_future_local(async move {
@@ -330,18 +330,18 @@ pub(crate) async fn copy_image(path: std::path::PathBuf) -> Result<Option<u64>, 
         match steps.recv() {
             Ok(Step::Holding) => {}
             Ok(Step::Done(result)) => return result.map(|()| None),
-            Err(_) => return Err("the copy worker stopped".into()),
+            Err(_) => return Err("couldn’t copy the image".into()),
         }
         // Serving errors arrive at once; a copy still waiting holds it.
         match steps.recv_timeout(std::time::Duration::from_millis(250)) {
             Err(mpsc::RecvTimeoutError::Timeout) => Ok(Some(copy)),
             Ok(Step::Done(Ok(()))) | Ok(Step::Holding) => Ok(None),
             Ok(Step::Done(Err(error))) => Err(error),
-            Err(mpsc::RecvTimeoutError::Disconnected) => Err("the copy worker stopped".into()),
+            Err(mpsc::RecvTimeoutError::Disconnected) => Err("couldn’t copy the image".into()),
         }
     })
     .await
-    .unwrap_or_else(|_| Err("the copy worker stopped".into()))
+    .unwrap_or_else(|_| Err("couldn’t copy the image".into()))
 }
 
 fn capture(

@@ -823,6 +823,7 @@ impl Host {
                     if let Some(requested) = requested {
                         self.scene.set_row(row, !requested);
                     }
+                    self.scene.set_enabled(row, true);
                     preferences::login_item_error(&error)
                 }
             };

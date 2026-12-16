@@ -309,7 +309,7 @@ impl Feedback {
     fn enabled(&self, target: Target) -> bool {
         match target {
             Target::Review(_) => self.review.is_some(),
-            Target::Category(_) => true,
+            Target::Category(_) => !self.sending(),
             Target::Message | Target::Contact => !self.sending(),
             Target::Send => self.can_send(),
         }

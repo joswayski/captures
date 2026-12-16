@@ -7077,7 +7077,11 @@ final class ScreenshotEditorController: NSObject, NSWindowDelegate, NSTableViewD
             } else if command && key.lowercased() == "d" {
                 button = duplicateButton
             } else if command && key.lowercased() == "c" {
-                copyLayer(id: selectedLayerID)
+                if selectedLayerID != nil {
+                    copyLayer(id: selectedLayerID)
+                } else if !event.isARepeat, copyImageButton?.isEnabled == true {
+                    copyImageButton?.performClick(nil)
+                }
                 return true
             } else if command && key.lowercased() == "v" {
                 pasteLayer(after: selectedLayerID)

@@ -1300,9 +1300,8 @@ def previews(binary, scratch):
         wait(lambda: len(cards()) == 1, "Close to dismiss a card")
         before = len(list(root.iterdir()))
         press(find(app, "push button", "Delete")[0])
-        wait(lambda: len(list(root.iterdir())) == before - 1, "Delete to remove the entry")
         wait(lambda: not cards(), "the last card to leave")
-        wait(lambda: find(app, "push button", "All 2"), "History to reload")
+        assert len(list(root.iterdir())) == before, "Delete on an unsaved preview preserves History"
         print("previews: restore, copy, close and delete passed")
     finally:
         process.terminate()

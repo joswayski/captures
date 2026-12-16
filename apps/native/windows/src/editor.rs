@@ -1370,7 +1370,7 @@ fn spawn_worker(
                 ..Published::default()
             };
             // The History entry's size: Preserve's Est. size baseline.
-            let original_bytes = editor_export::original_size_bytes(&root, &id);
+            let mut original_bytes = editor_export::original_size_bytes(&root, &id);
             let send = |outcome| {
                 let sent = results.send(outcome).is_ok();
                 post(hwnd, WM_APP_OUTCOME);
@@ -1406,10 +1406,20 @@ fn spawn_worker(
                         plan,
                         options,
                         mode,
-                    } => Outcome::Saved(
-                        editor_export::publish(&root, &session.pixels(), &plan, options, mode)
-                            .map(|saved| (plan, saved)),
-                    ),
+                    } => {
+                        let result =
+                            editor_export::publish(&root, &session.pixels(), &plan, options, mode);
+                        if let Ok(saved) = &result {
+                            let path = match saved {
+                                SavedExport::Saved { path, .. }
+                                | SavedExport::SavedWithoutHistory { path, .. } => path,
+                            };
+                            if let Ok(meta) = std::fs::metadata(path) {
+                                original_bytes = Some(meta.len());
+                            }
+                        }
+                        Outcome::Saved(result.map(|saved| (plan, saved)))
+                    }
                     Job::Preview { request, card } => Outcome::Preview(
                         session.preview_drawing_with_geometry(request).map(|frame| {
                             if card
@@ -2528,6 +2538,24 @@ impl Editor {
     // ---- actions ----
 
     fn submit(&mut self, request: Request) {
+        if matches!(
+            request,
+            Request::Undo | Request::Redo | Request::TrimCanvas | Request::ResizeCanvas { .. }
+        ) {
+            self.set_crop(None);
+        }
+        if matches!(
+            request,
+            Request::Undo
+                | Request::Redo
+                | Request::Layer {
+                    edit: LayerEdit::Delete | LayerEdit::Duplicate { .. },
+                    ..
+                }
+        ) {
+            self.gesture = None;
+            self.settle_card();
+        }
         self.busy = true;
         let _ = self.jobs.send(Job::Apply(request));
     }
@@ -2618,6 +2646,9 @@ impl Editor {
                 }
             }
             Target::Copy => {
+                if self.inline.is_some() {
+                    self.queue_text_commit();
+                }
                 // Like Save, copy the newest queued live edit too.
                 if let Some(next) = self.pending.take() {
                     self.submit(next);
@@ -2642,13 +2673,19 @@ impl Editor {
     }
 
     fn save(&mut self) {
+        if self.saving {
+            return;
+        }
         let Some(plan) = self
-            .target
-            .as_ref()
-            .and_then(|t| t.plan(self.options.format).ok())
+            .export_view()
+            .filter(|v| v.error.is_none())
+            .and_then(|v| v.plan)
         else {
             return;
         };
+        if self.inline.is_some() {
+            self.queue_text_commit();
+        }
         // Save doesn't wait out an edit in flight; the worker takes it after
         // every accepted edit, so send the newest queued live edit first.
         if let Some(next) = self.pending.take() {
@@ -2946,6 +2983,7 @@ impl Editor {
                         if let Some(target) = self.target.as_mut() {
                             target.record_saved(&saved);
                         }
+                        self.export.estimate_dirty = true;
                         crate::previews::refresh_drag(&self.artifact_id);
                         self.set_notice(Some((text, false)));
                         self.arm(TIMER_NOTICE);
@@ -6923,8 +6961,12 @@ impl Editor {
                             vk,
                             VK_OEM_PLUS | VK_ADD | VK_OEM_MINUS | VK_SUBTRACT | VK_0 | VK_NUMPAD0
                         );
-                    let consumed = self.field.is_some() && self.field_key(vk, ctrl, shift);
-                    if !consumed && !((vk == VK_TAB || zoom) && self.key(vk, ctrl, shift)) {
+                    let save = ctrl && !shift && vk == VK_S;
+                    if save {
+                        self.end_field();
+                    }
+                    let consumed = !save && self.field.is_some() && self.field_key(vk, ctrl, shift);
+                    if !consumed && !((vk == VK_TAB || zoom || save) && self.key(vk, ctrl, shift)) {
                         return None;
                     }
                     self.need = true;

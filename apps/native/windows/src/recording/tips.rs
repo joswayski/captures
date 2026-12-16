@@ -78,7 +78,7 @@ impl Recording {
                 "Changing formats always creates a new file".into()
             }
             Tip::Copy => "Save as a new file and leave the original untouched".into(),
-            Tip::Save => "Save (Command/Ctrl+S)".into(),
+            Tip::Save => "Save (Ctrl+S)".into(),
         }
     }
 

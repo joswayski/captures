@@ -65,7 +65,8 @@ impl Recording {
             self.compresses(),
             self.preview.playing && !self.source_is_gif(),
             self.compare.dismissed,
-        ) && !self.closing
+        ) && !self.output.values.crop_on
+            && !self.closing
             && !self.replacing
     }
 

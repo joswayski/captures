@@ -35,7 +35,7 @@ const THUMBNAIL_CACHE: usize = 36;
 pub struct Actions {
     pub open_preferences: Box<dyn Fn()>,
     pub edit: Box<dyn Fn(&HistoryEntry)>,
-    pub restore: Box<dyn Fn(&HistoryEntry)>,
+    pub restore: Box<dyn Fn(&HistoryEntry) -> Result<(), String>>,
     /// The Captures folder and screenshot format from settings, where Save
     /// file and Save image publish.
     pub destination: Box<dyn Fn() -> (PathBuf, captures_settings::ScreenshotFormat)>,
@@ -1832,12 +1832,23 @@ fn run_action(state: &Rc<State>, entry: &HistoryEntry, action: CardAction) {
     state.restyle_cards();
     match action {
         CardAction::Edit => (state.actions.edit)(entry),
-        CardAction::Restore => {
-            (state.actions.restore)(entry);
-            state.set_card_done(&entry.id, CardAction::Restore);
-        }
+        CardAction::Restore => match (state.actions.restore)(entry) {
+            Ok(()) => state.set_card_done(&entry.id, CardAction::Restore),
+            Err(error) => {
+                state
+                    .card_errors
+                    .borrow_mut()
+                    .insert(entry.id.clone(), error);
+                state.restyle_cards();
+            }
+        },
         CardAction::Copy => {
-            let path = media_path(&state.root, entry);
+            let fallback = media_path(&state.root, entry);
+            let path = if entry.kind.is_recording() {
+                fallback
+            } else {
+                captures_app::screenshot_media_path(&state.root, &entry.id, &fallback)
+            };
             let id = entry.id.clone();
             state.clear_card_done(&id);
             state.card_busy.borrow_mut().insert(id.clone(), action);

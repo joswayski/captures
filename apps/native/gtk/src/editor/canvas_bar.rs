@@ -216,10 +216,15 @@ impl CanvasBar {
         content.update_property(&[gtk::accessible::Property::Label(colors::CANVAS_BACKGROUND)]);
         content.set_size_request(colors::MENU_WIDTH as i32 - 16, -1);
         let solid = check_row(colors::SOLID_BACKGROUND, self.value.borrow().is_some());
+        let solid_syncing = Rc::new(std::cell::Cell::new(false));
         {
             let send = send.clone();
             let last = self.last_solid.clone();
+            let syncing = solid_syncing.clone();
             solid.connect_toggled(move |check| {
+                if syncing.get() {
+                    return;
+                }
                 let color = check.is_active().then(|| last.borrow().clone());
                 send(Request::SetBackground { color });
             });
@@ -228,8 +233,15 @@ impl CanvasBar {
         let field = {
             let send = send.clone();
             let last = self.last_solid.clone();
+            let solid = solid.clone();
+            let syncing = solid_syncing;
             ColorField::new(tokens, colors::CANVAS_BACKGROUND, move |color| {
                 *last.borrow_mut() = color.clone();
+                if !solid.is_active() {
+                    syncing.set(true);
+                    solid.set_active(true);
+                    syncing.set(false);
+                }
                 send(Request::SetBackground { color: Some(color) });
             })
         };

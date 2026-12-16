@@ -153,7 +153,7 @@ impl ExportTarget {
     }
 
     pub fn saving_copy(&self, format: ExportFormat) -> bool {
-        self.save_as_new || self.format_requires_copy(format)
+        self.save_as_new || self.format_requires_copy(format) || self.differs_from_source()
     }
 
     /// Filename suffix without the dot. JPEG keeps a `.jpeg` source spelling.
@@ -1088,6 +1088,19 @@ mod tests {
             "a typed name is never discarded"
         );
         assert!(!target.plan(ExportFormat::Jpeg).unwrap().overwrites());
+        assert!(
+            target.saving_copy(ExportFormat::Jpeg),
+            "switch and hint stay truthful when a custom name forces a new file"
+        );
+        let hint = save_hint(
+            &target,
+            options(ExportFormat::Jpeg, ExportQuality::Preserve),
+            false,
+        );
+        assert!(
+            hint.contains("leaves the original untouched"),
+            "hint should not claim Save overwrites a custom filename: {hint}"
+        );
     }
 
     #[test]

@@ -700,9 +700,16 @@ impl Host {
                 restore: Box::new({
                     let host = Rc::downgrade(self);
                     move |entry| {
-                        if let Some(host) = host.upgrade() {
-                            host.show_preview(entry.clone());
+                        let Some(host) = host.upgrade() else {
+                            return Ok(());
+                        };
+                        let settings =
+                            captures_settings::load(&host.settings_file).unwrap_or_default();
+                        if !settings.show_mini_previews {
+                            return Err("Mini previews are turned off in Preferences.".into());
                         }
+                        host.show_preview(entry.clone());
+                        Ok(())
                     }
                 }),
                 destination: Box::new({
@@ -730,13 +737,29 @@ impl Host {
 }
 
 impl Host {
-    /// The floating preview stack, created on first Restore.
+    /// The floating preview stack, created on first Restore (expands the stack).
     fn show_preview(
         self: &Rc<Self>,
         entry: captures_history::HistoryEntry,
     ) -> Rc<previews::Previews> {
+        let previews = self.ensure_previews();
+        previews.restore(entry);
+        previews
+    }
+
+    /// Add a newly captured screenshot/recording without expanding a collapsed stack.
+    pub(crate) fn show_captured_preview(
+        self: &Rc<Self>,
+        entry: captures_history::HistoryEntry,
+    ) -> Rc<previews::Previews> {
+        let previews = self.ensure_previews();
+        previews.add(entry);
+        previews
+    }
+
+    fn ensure_previews(self: &Rc<Self>) -> Rc<previews::Previews> {
         let existing = self.previews.borrow().clone();
-        let previews = existing.unwrap_or_else(|| {
+        existing.unwrap_or_else(|| {
             let edit = Rc::downgrade(self);
             let changed = Rc::downgrade(self);
             let editing = Rc::downgrade(self);
@@ -775,9 +798,7 @@ impl Host {
             ));
             *self.previews.borrow_mut() = Some(previews.clone());
             previews
-        });
-        previews.restore(entry);
-        previews
+        })
     }
 
     fn sync_preview_editing(&self) {

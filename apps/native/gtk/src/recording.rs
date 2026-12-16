@@ -131,7 +131,7 @@ enum Outcome {
     ZoomThumbnails(u64, RecordingTimelineThumbnails),
     PlaybackEnded(u64, Result<(), String>),
     Progress(String, u16),
-    Saved(Result<(PathBuf, Option<Box<Presented>>), String>),
+    Saved(Result<(PathBuf, Option<Box<Presented>>, Option<String>), String>),
     SourceFrame(u64, Arc<RgbaImage>),
     Estimate(u64, Result<ExportEstimate, String>),
     /// Generation, then the accepted revision and the before/after frames.
@@ -418,8 +418,10 @@ fn worker(
                     Job::Save(request, cancel) => {
                         Outcome::Saved(session.save_new(request, &cancel, progress).map(|saved| {
                             match saved {
-                                SavedRecording::Saved { path, .. }
-                                | SavedRecording::SavedWithoutHistory { path, .. } => (path, None),
+                                SavedRecording::Saved { path, .. } => (path, None, None),
+                                SavedRecording::SavedWithoutHistory { path, warning } => {
+                                    (path, None, Some(warning))
+                                }
                             }
                         }))
                     }
@@ -427,7 +429,7 @@ fn worker(
                         session
                             .replace_original_at(&destination, &cancel, progress)
                             .map(|ReplacedRecording::Replaced { path, .. }| {
-                                (path, Some(Box::new(Presented::of(&session))))
+                                (path, Some(Box::new(Presented::of(&session))), None)
                             })
                             .map_err(|error| error.message),
                     ),
@@ -525,6 +527,7 @@ struct State {
     /// The accepted revision the shown comparison was encoded for.
     compare_revision: Cell<Option<u64>>,
     compare_pending: Cell<bool>,
+    compare_failed: Cell<bool>,
     compare_generation: Cell<u64>,
     compare_cancel: RefCell<Option<CancelToken>>,
     compare_timer: RefCell<Option<glib::SourceId>>,
@@ -1210,6 +1213,7 @@ pub fn build(app: &gtk::Application, tokens: Rc<Tokens>, options: Options) -> Re
         compare_before: RefCell::default(),
         compare_revision: Cell::default(),
         compare_pending: Cell::default(),
+        compare_failed: Cell::default(),
         compare_generation: Cell::default(),
         compare_cancel: RefCell::default(),
         compare_timer: RefCell::default(),
@@ -2173,6 +2177,7 @@ impl State {
                 if generation == self.compare_generation.get() {
                     self.compare_cancel.borrow_mut().take();
                     self.compare_pending.set(false);
+                    self.compare_failed.set(false);
                     let current = self.presented.borrow().as_ref().map(|p| p.revision);
                     match result {
                         Ok((revision, before, after)) if Some(revision) == current => {
@@ -2183,12 +2188,16 @@ impl State {
                             *self.compare.texture.borrow_mut() =
                                 Some(shared_texture_of(after, after_opaque));
                             self.compare_revision.set(Some(revision));
+                            self.compare_failed.set(false);
                         }
                         Ok(_) => {}
-                        // Shipping shows the error in place of the After side.
+                        // Do not stay stuck on "Encoding comparison…" when
+                        // comparison fails (for example, playhead outside trim).
                         Err(_) => {
                             self.compare.texture.borrow_mut().take();
                             self.compare_before.borrow_mut().take();
+                            self.compare_revision.set(None);
+                            self.compare_failed.set(true);
                         }
                     }
                     self.refresh_compare();
@@ -2242,7 +2251,7 @@ impl State {
                     .take()
                     .is_some_and(|cancel| cancel.is_cancelled());
                 match result {
-                    Ok((path, presented)) => {
+                    Ok((path, presented, warning)) => {
                         let gif = self.output.format() == VideoFormat::Gif;
                         let size = std::fs::metadata(&path).map_or(0, |m| m.len());
                         if let Some(presented) = presented {
@@ -2254,7 +2263,11 @@ impl State {
                             let _ = self.jobs.send(Job::Thumbnails);
                         }
                         *self.saved.borrow_mut() = Some((path, self.fingerprint()));
-                        self.toast(&ui::saved_message(gif, size));
+                        if let Some(warning) = warning {
+                            self.notify(&warning, true);
+                        } else {
+                            self.toast(&ui::saved_message(gif, size));
+                        }
                     }
                     Err(_) if cancelled => self.toast("Save cancelled."),
                     Err(error) => self.notify(&error, true),
@@ -2436,13 +2449,14 @@ impl State {
             self.compare.texture.borrow_mut().take();
             self.compare_before.borrow_mut().take();
             self.compare_revision.set(None);
+            self.compare_failed.set(false);
         }
         let current = self.presented.borrow().as_ref().map(|p| p.revision);
         let fresh = current.is_some() && self.compare_revision.get() == current;
         let before = self.output.source().map(|source| source.size_bytes);
         let after = self.estimate.get().bytes;
         self.compare.sync(
-            visible,
+            visible && !self.compare_failed.get(),
             before,
             after,
             self.compare_pending.get() || !fresh,
@@ -2465,6 +2479,7 @@ impl State {
         self.compare_generation
             .set(self.compare_generation.get() + 1);
         self.compare_pending.set(false);
+        self.compare_failed.set(false);
         if !self.compare_visible() {
             self.refresh_compare();
             return;
@@ -3183,18 +3198,21 @@ impl State {
         let stem = w.filename.text();
         let error = ui::filename_error(&stem);
         // Shipping's `formatRequiresCopy`: another format is always a copy.
-        let requires_copy = self.original.borrow().is_none()
-            || self
-                .output
-                .source()
-                .is_some_and(|source| source.format != self.output.format());
+        let no_original = self.original.borrow().is_none();
+        let format_changed = self
+            .output
+            .source()
+            .is_some_and(|source| source.format != self.output.format());
+        let requires_copy = no_original || format_changed;
         if requires_copy && !w.save_as_new.is_on() {
             w.save_as_new.activate_toggle_quietly(true);
         }
         w.save_as_new.set_sensitive(!requires_copy);
         if let Some(row) = w.save_as_new.parent() {
-            row.set_tooltip_text(Some(if requires_copy {
+            row.set_tooltip_text(Some(if format_changed {
                 "Changing formats always creates a new file"
+            } else if no_original {
+                "No saved original file is available"
             } else {
                 "Save as a new file and leave the original untouched"
             }));
@@ -3229,9 +3247,15 @@ impl State {
         );
         match error {
             Some(error) => self.notify(error, true),
-            // `set_text` passes through an empty filename; clear its error
-            // once the name is valid again, as shipping's `setError("")`.
-            None if self.w.status.label() == ui::FILENAME_ERROR => self.notify("", false),
+            None if !valid && self.presented.borrow().is_some() => {
+                self.notify(ui::MAXIMUM_SIZE_ERROR, true)
+            }
+            // Clear validation errors once the inputs are valid again.
+            None if self.w.status.label() == ui::FILENAME_ERROR
+                || self.w.status.label() == ui::MAXIMUM_SIZE_ERROR =>
+            {
+                self.notify("", false)
+            }
             None => {}
         }
     }

@@ -134,7 +134,9 @@ impl Editor {
         }
         match part {
             Part::Handle => !self.compare_processing(),
-            Part::Range => !self.compare_processing() && !self.compare_drawing(),
+            Part::Range => {
+                !self.compare_processing() && !self.compare_drawing() && self.tool != "c"
+            }
             Part::Hide => true,
         }
     }

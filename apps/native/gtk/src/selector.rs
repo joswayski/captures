@@ -235,6 +235,13 @@ impl Host {
                         DisplayRoute::Ignore => {}
                     }
                 }
+                Action::Screenshot(Named::Region | Named::Window) => {
+                    match capture_error::screenshot_route(recording) {
+                        capture_error::ScreenshotRoute::Ignore => {}
+                        capture_error::ScreenshotRoute::Start
+                        | capture_error::ScreenshotRoute::BesideRecording => start(self),
+                    }
+                }
                 _ => start(self),
             },
             // The open capture bar already switches or recaptures in place
@@ -466,7 +473,7 @@ impl Host {
                 })
             })
             .await
-            .unwrap_or_else(|_| Err("the capture worker stopped".into()));
+            .unwrap_or_else(|_| Err("couldn’t finish the capture".into()));
             let Some(host) = host.upgrade() else { return };
             match source {
                 Ok(Some((source, still, recordable))) if capture_flow::is_current(generation) => {
@@ -959,14 +966,16 @@ impl Overlay {
         let state = self.state.borrow();
         let target = match self.mode() {
             MenuTarget::Region => GuidanceTarget::Region,
-            MenuTarget::Window if self.kind == Kind::Window && state.hovered == Some(None) => {
-                GuidanceTarget::Display
-            }
+            MenuTarget::Window if state.hovered == Some(None) => GuidanceTarget::Display,
             MenuTarget::Window => GuidanceTarget::Window,
             MenuTarget::Display => GuidanceTarget::Display,
         };
-        // Full screen shows the display card instead of the chip.
-        self.chip.set_visible(self.mode() != MenuTarget::Display);
+        // Full screen shows the display card instead of the chip; manual Window
+        // hides the chip once a target has been picked.
+        self.chip.set_visible(
+            self.mode() != MenuTarget::Display
+                && !(self.mode() == MenuTarget::Window && state.selected.is_some()),
+        );
         let copy = capture_menu::guidance(target, state.feedback > 0);
         self.chip_title.set_label(copy.title);
         self.chip_hint.set_label(copy.hint);
@@ -1312,6 +1321,13 @@ impl Overlay {
             let Some(overlay) = weak.upgrade() else {
                 return;
             };
+            if overlay.settings.auto_start_on_selection
+                && (overlay.mode() == MenuTarget::Display
+                    || (overlay.portal && overlay.mode() == MenuTarget::Window))
+            {
+                overlay.start();
+                return;
+            }
             if overlay.mode() != MenuTarget::Window || overlay.portal {
                 return;
             }
@@ -1402,11 +1418,13 @@ impl Overlay {
         f64::from(HANDLE + 4.) * width / f64::from(self.area.width().max(1))
     }
 
-    /// Shipping's target switch: hovers and auto-start reset; a second
-    /// Full screen click with auto-start on starts.
+    /// Shipping's target switch: hovers and auto-start reset; choosing Full
+    /// screen (or Wayland portal Window) with auto-start on starts immediately.
     fn set_target(self: &Rc<Self>, target: MenuTarget) {
-        let again = self.retarget(target);
-        if target == MenuTarget::Display && again && self.settings.auto_start_on_selection {
+        let _again = self.retarget(target);
+        if self.settings.auto_start_on_selection
+            && (target == MenuTarget::Display || (self.portal && target == MenuTarget::Window))
+        {
             self.start();
         }
     }
@@ -1527,7 +1545,7 @@ impl Overlay {
                 })
             })
             .await
-            .unwrap_or_else(|_| Err("the capture worker stopped".into()));
+            .unwrap_or_else(|_| Err("couldn’t finish the capture".into()));
             if old.done.get() || !capture_flow::is_current(generation) {
                 return;
             }
@@ -2121,7 +2139,8 @@ impl Overlay {
             rect.x() + (rect.width() - size.0) / 2.
         } else {
             rect.x() + 1.5
-        };
+        }
+        .clamp(4., (self.area.width() as f32 - size.0 - 4.).max(4.));
         let badge = graphene::Rect::new(left, top, size.0, size.1);
         let pill = gsk::RoundedRect::from_rect(badge, size.1 / 2.);
         snapshot.push_rounded_clip(&pill);
@@ -2342,7 +2361,7 @@ impl Overlay {
                 _ => Err("the selection does not match its source".into()),
             })
             .await
-            .unwrap_or_else(|_| Err("the capture worker stopped".into()));
+            .unwrap_or_else(|_| Err("couldn’t finish the capture".into()));
             for window in &overlay.hidden {
                 window.set_visible(true);
             }
