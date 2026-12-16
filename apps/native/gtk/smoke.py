@@ -808,7 +808,12 @@ def editor(binary, scratch):
         press(find(app, "push button", "Undo")[0])
         time.sleep(1)
         assert find(app, "list item", "Smoke label · Text"), "Undo removed the text, not the wand"
-        # Then Align right, Bold and finally the label itself.
+        # Eraser owns Properties while active; return to Select to observe
+        # Undo reverting Align right, Bold and finally the label itself.
+        press(select)
+        wait(lambda: has_state(select, Atspi.StateType.PRESSED), "the Select tool")
+        right = wait(lambda: inspector("Align right"), "the text properties")[0]
+        bold = inspector("Bold")[0]
         press(find(app, "push button", "Undo")[0])
         wait(lambda: not has_state(right, Atspi.StateType.PRESSED), "Undo to revert alignment")
         press(find(app, "push button", "Undo")[0])
