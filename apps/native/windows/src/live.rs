@@ -1030,6 +1030,8 @@ struct UpdateInputs {
     will_close: bool,
     /// The notice is up (its schedule and refresh depend on it).
     notice: bool,
+    /// A notice waiting on a fullscreen app can open now that it left.
+    fullscreen: bool,
 }
 
 impl UpdateInputs {
@@ -1039,6 +1041,8 @@ impl UpdateInputs {
             capture_active,
             will_close: crate::editor::exists() || crate::recording::has_ids(),
             notice: crate::update_notice::visible(),
+            // Asked only while a notice waits, not on every pass of the loop.
+            fullscreen: crate::update_notice::waiting() && crate::update_notice::fullscreen_app(),
         }
     }
 }
@@ -1066,7 +1070,7 @@ fn sync_update_notice(force: bool) {
         Some(crate::update_notice::Live {
             status,
             step: crate::updates::card(current, worker.status(), r.update_install).step,
-            capture_active,
+            busy: capture_active || crate::update_notice::fullscreen_app(),
             settings_file: r.options.settings_file.clone(),
             appearance: r.options.appearance.clone(),
             tray: tray_rect,

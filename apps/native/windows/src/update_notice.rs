@@ -11,8 +11,9 @@
 //! poll. [`Schedule`] is shipping's `schedule_update_notice` and
 //! `notice_disposition`: a newly available version (once per version per
 //! session) or a failed install started here opens the notice, deferred
-//! while a capture or recording runs. The notice's actions reach the worker
-//! through the same `updates::Step`s as Preferences' Updates card.
+//! while a capture or recording runs or a fullscreen app is in front. The
+//! notice's actions reach the worker through the same `updates::Step`s as
+//! Preferences' Updates card.
 use std::cell::RefCell;
 use std::path::PathBuf;
 use std::time::Instant;
@@ -199,7 +200,7 @@ impl Schedule {
     }
 
     /// Observe the status after a poll; true when the notice should open now.
-    pub fn observe(&mut self, status: &UpdateStatus, capture_active: bool, visible: bool) -> bool {
+    pub fn observe(&mut self, status: &UpdateStatus, busy: bool, visible: bool) -> bool {
         let failed = matches!(status, UpdateStatus::Error { .. });
         match status {
             UpdateStatus::Available { version, .. }
@@ -229,7 +230,7 @@ impl Schedule {
             self.pending = false;
             return false;
         }
-        match disposition(status, capture_active) {
+        match disposition(status, busy) {
             Disposition::Show => {
                 self.pending = false;
                 true
@@ -250,7 +251,9 @@ pub struct Live {
     pub status: UpdateStatus,
     /// The Updates card's step: what Update now / Try again runs.
     pub step: Option<Step>,
-    pub capture_active: bool,
+    /// A capture or recording runs, or a fullscreen app is in front: a newly
+    /// available version waits to open the notice.
+    pub busy: bool,
     pub settings_file: PathBuf,
     pub appearance: Option<String>,
     pub tray: TrayRect,
@@ -278,7 +281,7 @@ pub fn sync(live: Live) {
     let show = STATE.with(|s| {
         s.borrow_mut()
             .schedule
-            .observe(&live.status, live.capture_active, visible)
+            .observe(&live.status, live.busy, visible)
     });
     let blocked = STATE.with(|s| s.borrow_mut().blocked.take());
     if visible {
@@ -325,6 +328,27 @@ pub fn show(live: Live) {
 /// The notice is up.
 pub fn visible() -> bool {
     with_notice(|_| ()).is_some()
+}
+
+/// A notice waits to open on its own (see [`Schedule`]).
+pub fn waiting() -> bool {
+    STATE.with(|s| s.try_borrow().is_ok_and(|s| s.schedule.pending))
+}
+
+/// A fullscreen game, video or presentation is in front, the state in which
+/// Windows holds its own notifications. A topmost notice over it would take
+/// the user out of fullscreen.
+pub fn fullscreen_app() -> bool {
+    use windows::Win32::UI::Shell::{
+        QUNS_BUSY, QUNS_PRESENTATION_MODE, QUNS_RUNNING_D3D_FULL_SCREEN,
+        SHQueryUserNotificationState,
+    };
+    unsafe { SHQueryUserNotificationState() }.is_ok_and(|state| {
+        matches!(
+            state,
+            QUNS_BUSY | QUNS_RUNNING_D3D_FULL_SCREEN | QUNS_PRESENTATION_MODE
+        )
+    })
 }
 
 /// A notice button's step for the worker, once.
@@ -374,7 +398,7 @@ pub fn open_fixture(options: &crate::Options) -> Result<()> {
     open(Live {
         status,
         step: None,
-        capture_active: false,
+        busy: false,
         settings_file: options.settings_file.clone(),
         appearance: options.appearance.clone(),
         tray: if options.tool.as_deref() == Some("fallback") {
