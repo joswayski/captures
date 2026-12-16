@@ -124,6 +124,8 @@ enum Job {
     Compare(u64, CancelToken),
 }
 
+type SavedOutcome = Result<(PathBuf, Option<Box<Presented>>, Option<String>), String>;
+
 enum Outcome {
     Opened(Box<Presented>, Option<PathBuf>, SaveDefaults),
     Presented(Result<Box<Presented>, String>),
@@ -131,7 +133,7 @@ enum Outcome {
     ZoomThumbnails(u64, RecordingTimelineThumbnails),
     PlaybackEnded(u64, Result<(), String>),
     Progress(String, u16),
-    Saved(Result<(PathBuf, Option<Box<Presented>>, Option<String>), String>),
+    Saved(SavedOutcome),
     SourceFrame(u64, Arc<RgbaImage>),
     Estimate(u64, Result<ExportEstimate, String>),
     /// Generation, then the accepted revision and the before/after frames.

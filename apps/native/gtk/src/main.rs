@@ -391,6 +391,10 @@ fn emit(event: &str, mut fields: serde_json::Value) {
 }
 
 /// Windows shared across the app: one Preferences and one History.
+/// Lightweight preview card metadata and collapsed state stashed when
+/// Show mini previews is turned off.
+type HiddenPreviews = (Vec<captures_history::HistoryEntry>, bool);
+
 struct Host {
     app: gtk::Application,
     /// The current look; Preferences replaces it when Appearance changes.
@@ -411,7 +415,7 @@ struct Host {
     previews: RefCell<Option<Rc<previews::Previews>>>,
     /// Lightweight card metadata stashed when Show mini previews is off so
     /// the GTK window, textures, and X11 placer socket are freed at idle.
-    hidden_previews: RefCell<Option<(Vec<captures_history::HistoryEntry>, bool)>>,
+    hidden_previews: RefCell<Option<HiddenPreviews>>,
     /// `--find`, for the first Preferences window.
     find: RefCell<Option<String>>,
     feedback: RefCell<Option<gtk::ApplicationWindow>>,

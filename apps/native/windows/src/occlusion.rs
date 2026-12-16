@@ -262,7 +262,7 @@ pub fn take(hwnd: HWND) -> bool {
     let removed = released.len() != before;
     drop(released);
     if removed {
-        let _ = STATE.with(|cell| {
+        STATE.with(|cell| {
             if let Ok(mut state) = cell.try_borrow_mut() {
                 state.next_check = None;
             }

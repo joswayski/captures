@@ -31,14 +31,17 @@ const SHELL_MAX_WIDTH: i32 = 1180;
 /// Decoded thumbnails kept for scrolling back; about two screens of cards.
 const THUMBNAIL_CACHE: usize = 36;
 
+type RestoreAction = Box<dyn Fn(&HistoryEntry) -> Result<(), String>>;
+type DestinationAction = Box<dyn Fn() -> (PathBuf, captures_settings::ScreenshotFormat)>;
+
 /// What History asks the rest of the app to do.
 pub struct Actions {
     pub open_preferences: Box<dyn Fn()>,
     pub edit: Box<dyn Fn(&HistoryEntry)>,
-    pub restore: Box<dyn Fn(&HistoryEntry) -> Result<(), String>>,
+    pub restore: RestoreAction,
     /// The Captures folder and screenshot format from settings, where Save
     /// file and Save image publish.
-    pub destination: Box<dyn Fn() -> (PathBuf, captures_settings::ScreenshotFormat)>,
+    pub destination: DestinationAction,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
