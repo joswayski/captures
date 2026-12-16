@@ -269,8 +269,6 @@ pub struct ReleaseInfo {
 }
 
 pub struct UpdateClient {
-    metadata: Client,
-    download: Client,
     endpoint: Url,
     signature_endpoint: Url,
     key: PublicKey,
@@ -294,7 +292,7 @@ impl std::fmt::Debug for UpdateClient {
 
 /// Only a successfully authenticated, newer, matching manifest creates this.
 pub struct PendingUpdate {
-    client: Client,
+    loopback: bool,
     info: ReleaseInfo,
     url: Url,
     hash: [u8; 32],
@@ -334,19 +332,7 @@ impl UpdateClient {
             .map_err(|_| Error::Configuration("invalid pinned public key"))?;
         let current_version = Version::parse(current_version)
             .map_err(|_| Error::Configuration("invalid current version"))?;
-        let metadata = http_client(Policy::none())?;
-        let download = http_client(Policy::custom(move |attempt| {
-            if attempt.previous().len() >= 5 {
-                attempt.error("too many native update redirects")
-            } else if validate_url(attempt.url(), loopback).is_err() {
-                attempt.error("native update redirect requires HTTPS")
-            } else {
-                attempt.follow()
-            }
-        }))?;
         Ok(Self {
-            metadata,
-            download,
             endpoint,
             signature_endpoint,
             key,
@@ -357,6 +343,10 @@ impl UpdateClient {
             installed_package: installed_package(target),
             base_archive: None,
         })
+    }
+
+    fn metadata_client() -> Result<Client, Error> {
+        http_client(Policy::none())
     }
 
     /// The package root a per-file patch reads its unchanged and base files from.
@@ -386,9 +376,10 @@ impl UpdateClient {
     }
 
     pub fn check(&self, cancel: &CancelToken) -> Result<Option<PendingUpdate>, Error> {
-        let manifest = fetch_metadata(&self.metadata, &self.endpoint, MAX_MANIFEST_BYTES, cancel)?;
+        let metadata = Self::metadata_client()?;
+        let manifest = fetch_metadata(&metadata, &self.endpoint, MAX_MANIFEST_BYTES, cancel)?;
         let signature = fetch_metadata(
-            &self.metadata,
+            &metadata,
             &self.signature_endpoint,
             MAX_SIGNATURE_BYTES,
             cancel,
@@ -453,7 +444,7 @@ impl UpdateClient {
             (None, None) => None,
         };
         Ok(Some(PendingUpdate {
-            client: self.download.clone(),
+            loopback: self.loopback,
             info: ReleaseInfo {
                 renderer: self.renderer,
                 target: self.target,
@@ -471,6 +462,19 @@ impl UpdateClient {
 }
 
 impl PendingUpdate {
+    pub(crate) fn download_client(&self) -> Result<Client, Error> {
+        let loopback = self.loopback;
+        http_client(Policy::custom(move |attempt| {
+            if attempt.previous().len() >= 5 {
+                attempt.error("too many native update redirects")
+            } else if validate_url(attempt.url(), loopback).is_err() {
+                attempt.error("native update redirect requires HTTPS")
+            } else {
+                attempt.follow()
+            }
+        }))
+    }
+
     pub fn info(&self) -> &ReleaseInfo {
         &self.info
     }
@@ -522,7 +526,8 @@ impl PendingUpdate {
         // Also resets byte progress and total after an unsuccessful patch.
         progress(0, self.info.size);
         check_cancel(cancel)?;
-        let response = self.client.get(self.url.clone()).send()?;
+        let client = self.download_client()?;
+        let response = client.get(self.url.clone()).send()?;
         let response = successful(response)?;
         if response
             .content_length()

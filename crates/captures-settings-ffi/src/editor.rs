@@ -376,6 +376,17 @@ pub unsafe extern "C" fn captures_editor_move_preview_v1(
     })
 }
 
+thread_local! {
+    static LAST_MOVE_TEXT_BOUNDS: std::cell::RefCell<Option<(String, TextBounds)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+fn clear_move_text_bounds_cache() {
+    LAST_MOVE_TEXT_BOUNDS.with(|cell| {
+        *cell.borrow_mut() = None;
+    });
+}
+
 /// Move preview using the same snapshot bounds as begin_v2. Moving does not reflow text.
 /// # Safety
 /// Drag is live, bounds JSON is null or readable UTF-8, output is writable.
@@ -401,11 +412,7 @@ pub unsafe extern "C" fn captures_editor_move_preview_v2(
         } else {
             // SAFETY: caller retains readable input for this call.
             unsafe { text(text_bounds_json) }.and_then(|json| {
-                thread_local! {
-                    static LAST_BOUNDS: std::cell::RefCell<Option<(String, TextBounds)>> =
-                        const { std::cell::RefCell::new(None) };
-                }
-                LAST_BOUNDS.with(|cell| {
+                LAST_MOVE_TEXT_BOUNDS.with(|cell| {
                     let mut cached = cell.borrow_mut();
                     let needs_parse = cached.as_ref().is_none_or(|(raw, _)| raw.as_str() != json);
                     if needs_parse {
@@ -1699,6 +1706,7 @@ pub unsafe extern "C" fn captures_editor_frame_free_v1(frame: *mut Arc<RgbaImage
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn captures_editor_free_v1(handle: *mut EditorSession) {
     crate::ffi_catch((), || {
+        clear_move_text_bounds_cache();
         if !handle.is_null() {
             // SAFETY: caller transfers unique ownership after all calls complete.
             drop(unsafe { Box::from_raw(handle) });

@@ -3002,6 +3002,7 @@ final class LiveCaptureController: NSObject {
               let screen = hud.screen ?? recordingDisplay.flatMap(screen(for:)) else { return }
         recordingControlsHidden = true
         updateRecordingMeter()
+        hud.hud.setTimerSuspended(true)
         hud.orderOut(nil)
         let notice = RecordingControlsHiddenNoticePanel(screen: screen, tokens: tokens,
             shortcut: recordingPreferences?.newCaptureShortcut ?? "")
@@ -3052,6 +3053,7 @@ final class LiveCaptureController: NSObject {
         recordingHiddenNoticeTimer?.invalidate(); recordingHiddenNoticeTimer = nil
         recordingHiddenNotice?.close(); recordingHiddenNotice = nil
         hud.sharingType = recordingCapabilities?.controlsExcluded == true ? .none : .readOnly
+        hud.hud.setTimerSuspended(false)
         hud.orderFrontRegardless()
         updateRecordingMeter()
         recordingControlsVisibilityChanged(false)

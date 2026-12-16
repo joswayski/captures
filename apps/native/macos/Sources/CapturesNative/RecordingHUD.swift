@@ -172,6 +172,7 @@ final class RecordingHUDView: NSView {
     private var elapsedMilliseconds: UInt64 = 0
     private var resumedAt: Date?
     private var timer: Timer?
+    private var timerSuspended = false
     private var errorState: [String: Any] = [:]
     private var sessionError: String?
     private var lastControlsKey: (state: String, busy: Bool, hasMicrophone: Bool, microphoneMuted: Bool)?
@@ -383,15 +384,28 @@ final class RecordingHUDView: NSView {
         resumedAt = running ? Date() : nil
         pauseButton.icon = .shipping(paused ? "resume" : "pause")
         updateTimer()
+        syncTimer()
+        if changed || state == "failed" { applyError(nil) }
+    }
+
+    func setTimerSuspended(_ suspended: Bool) {
+        guard timerSuspended != suspended else { return }
+        timerSuspended = suspended
+        if !suspended { updateTimer() }
+        syncTimer()
+    }
+
+    private func syncTimer() {
+        let running = (policy?.timerRunning ?? (state == "recording")) && !timerSuspended
         if running {
             if timer == nil {
                 let timer = Timer(timeInterval: 0.25, repeats: true) { [weak self] _ in self?.updateTimer() }
+                timer.tolerance = 0.05
                 self.timer = timer; RunLoop.main.add(timer, forMode: .common)
             }
         } else {
             timer?.invalidate(); timer = nil
         }
-        if changed || state == "failed" { applyError(nil) }
     }
 
     /// Re-evaluate every control from the shared shipping policy.

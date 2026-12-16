@@ -2481,6 +2481,9 @@ window.captures.preview-stack-window {
 .captures button.property-action.primary.cta-pulse {
   animation: screenshot-cta-pulse 2.4s ease-in-out infinite;
 }
+.captures:backdrop button.property-action.primary.cta-pulse {
+  animation-play-state: paused;
+}
 .captures button.property-action:focus-visible {
   outline: 2px solid var(--text);
   outline-offset: 2px;
@@ -3290,6 +3293,9 @@ popover.captures-menu.canvas-bg-menu > contents {
 .captures button.onboarding-primary-button.cta-pulse:not(:disabled) {
   animation: onboarding-cta-pulse 2.6s ease-in-out infinite;
 }
+.captures:backdrop button.onboarding-primary-button.cta-pulse:not(:disabled) {
+  animation-play-state: paused;
+}
 @keyframes onboarding-cta-pulse {
   0% {
     box-shadow: 0 0 0 0 transparent;
@@ -3994,6 +4000,9 @@ window.captures.capture-surface {
 }
 .captures button.capture-bar-primary:not(:disabled) .capture-record-ping {
   animation: recording-ready-ping 1.1s cubic-bezier(0, 0, 0.2, 1) infinite;
+}
+.captures:backdrop button.capture-bar-primary:not(:disabled) .capture-record-ping {
+  animation-play-state: paused;
 }
 @keyframes recording-ready-ping {
   0% {

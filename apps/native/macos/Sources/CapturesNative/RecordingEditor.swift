@@ -1875,8 +1875,16 @@ final class RecordingEditorController: NSObject, NSWindowDelegate, NSTextFieldDe
                 sourceFrameCache = nil
             }
             compareView.afterImage = nil
-        } else if compareView.afterImage == nil, comparison?.after != nil {
-            publishComparison()
+            // Drop the decoded comparison CGImage (~13-33 MB) while minimized
+            // or occluded; restoring re-encodes it if comparison still applies.
+            comparison = nil
+            comparisonAttempt = nil
+        } else {
+            if comparison == nil, comparisonApplies {
+                scheduleComparisonIfNeeded()
+            } else if compareView.afterImage == nil, comparison?.after != nil {
+                publishComparison()
+            }
         }
     }
     func controlTextDidChange(_ notification: Notification) {

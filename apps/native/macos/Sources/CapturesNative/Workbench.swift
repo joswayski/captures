@@ -503,9 +503,13 @@ final class CaptureButton: NSButton, TokenRestyling {
                     self.readyPingPark.park(on: window) { [weak self] in self?.needsDisplay = true }
                     return
                 }
-                guard !self.isHiddenOrHasHiddenAncestor else { return }
+                guard !self.isHiddenOrHasHiddenAncestor else {
+                    timer.invalidate(); self.readyPingTimer = nil
+                    return
+                }
                 self.needsDisplay = true
             }
+            timer.tolerance = 0.004
             RunLoop.main.add(timer, forMode: .common)
             readyPingTimer = timer
         }

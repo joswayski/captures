@@ -6450,6 +6450,9 @@ impl Editor {
                 if let Err(error) = sent {
                     eprintln!("editor thumbnail: {error}");
                 }
+                if self.released {
+                    self.g.release_unused();
+                }
                 return Some(LRESULT(0));
             }
             // Only the run loop clears `woken`.

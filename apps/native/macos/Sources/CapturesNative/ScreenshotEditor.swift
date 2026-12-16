@@ -2699,11 +2699,17 @@ final class ScreenshotEditorController: NSObject, NSWindowDelegate, NSTableViewD
            !drawOverlay.pixelPreviewVisible, !selectionOverlay.pixelPreviewVisible {
             swapCanvasImage(editedImage)
         }
+        if comparisonVisible, comparisonOutput == nil, !comparisonPending {
+            scheduleComparison()
+        }
         publishComparison()
     }
 
     private func showMiniaturizedCanvas() {
         compareView?.afterImage = nil
+        // Drop the full-resolution decoded comparison CGImage (33-59 MB at 4K/5K)
+        // while minimized or occluded; restoring re-encodes it if still visible.
+        comparisonOutput = nil
         guard let editedImage, preview.image === editedImage,
               let image = editedImage.cgImage(forProposedRect: nil, context: nil, hints: nil) else { return }
         let shown = presentedImageRect, scale = window.backingScaleFactor

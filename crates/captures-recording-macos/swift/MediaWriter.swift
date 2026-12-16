@@ -43,7 +43,7 @@ private final class CapturesMediaWriter {
     private var clickMonitor: Any?
     private var clickMonitorCancelled = false
     private var clickRipples: [CapturesClickRipple] = []
-    private let activity: NSObjectProtocol
+    private var activity: NSObjectProtocol?
     private var droppedFramesCount: UInt64 = 0
     private(set) var failure: String?
 
@@ -157,7 +157,14 @@ private final class CapturesMediaWriter {
     deinit {
         videoDrainTimer?.cancel()
         removeClickMonitor()
-        ProcessInfo.processInfo.endActivity(activity)
+        endActivityIfNeeded()
+    }
+
+    private func endActivityIfNeeded() {
+        if let token = activity {
+            activity = nil
+            ProcessInfo.processInfo.endActivity(token)
+        }
     }
 
     private func installClickMonitorIfNeeded() {
@@ -718,6 +725,7 @@ private final class CapturesMediaWriter {
         guard started, failure == nil else {
             if failure == nil { failure = "the recording did not contain a complete video frame" }
             writer.cancelWriting()
+            endActivityIfNeeded()
             lock.unlock()
             return false
         }
@@ -730,6 +738,7 @@ private final class CapturesMediaWriter {
                 failure = writer.error?.localizedDescription
                     ?? "AVAssetWriter could not append the recording's latest frame"
                 writer.cancelWriting()
+                endActivityIfNeeded()
                 lock.unlock()
                 return false
             }
@@ -743,6 +752,7 @@ private final class CapturesMediaWriter {
                 failure = writer.error?.localizedDescription
                     ?? "AVAssetWriter could not append the recording's final frame"
                 writer.cancelWriting()
+                endActivityIfNeeded()
                 lock.unlock()
                 return false
             }
@@ -758,7 +768,10 @@ private final class CapturesMediaWriter {
         completion.wait()
 
         lock.lock()
-        defer { lock.unlock() }
+        defer {
+            endActivityIfNeeded()
+            lock.unlock()
+        }
         if writer.status != .completed {
             failure = writer.error?.localizedDescription ?? "AVAssetWriter did not finish the recording"
             return false
@@ -777,6 +790,7 @@ private final class CapturesMediaWriter {
         latestVideoBuffer = nil
         latestVideoBufferIsCaptureSurface = false
         writer.cancelWriting()
+        endActivityIfNeeded()
     }
 
     var durationMilliseconds: UInt64 {

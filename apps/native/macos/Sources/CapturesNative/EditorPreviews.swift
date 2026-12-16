@@ -360,9 +360,13 @@ final class NativeEdgeEffectClock {
                 }
                 return
             }
-            guard !view.isHiddenOrHasHiddenAncestor else { return }
+            guard !view.isHiddenOrHasHiddenAncestor else {
+                timer.invalidate(); self.timer = nil
+                return
+            }
             view.needsDisplay = true
         }
+        timer.tolerance = 0.004
         RunLoop.main.add(timer, forMode: .common)
         self.timer = timer
     }
@@ -606,8 +610,14 @@ final class EditorTrimPreviewView: NSView {
         if window == nil { stopAnimating() } else { startAnimatingIfNeeded() }
     }
 
+    override func viewDidUnhide() {
+        super.viewDidUnhide()
+        startAnimatingIfNeeded()
+    }
+
     private func startAnimatingIfNeeded() {
-        guard trimPreview != nil, trimTimer == nil, window != nil, !reducedMotion() else { return }
+        guard trimPreview != nil, trimTimer == nil, window != nil,
+              !isHiddenOrHasHiddenAncestor, !reducedMotion() else { return }
         trimPark.cancel()
         let timer = Timer(timeInterval: 1.0 / 60, repeats: true) { [weak self] timer in
             guard let self, self.trimPreview != nil, let window = self.window, !self.reducedMotion() else {
@@ -619,9 +629,13 @@ final class EditorTrimPreviewView: NSView {
                 self.trimPark.park(on: window) { [weak self] in self?.startAnimatingIfNeeded() }
                 return
             }
-            guard !self.isHiddenOrHasHiddenAncestor else { return }
+            guard !self.isHiddenOrHasHiddenAncestor else {
+                timer.invalidate(); self.trimTimer = nil
+                return
+            }
             self.needsDisplay = true
         }
+        timer.tolerance = 0.004
         RunLoop.main.add(timer, forMode: .common)
         trimTimer = timer
     }
@@ -982,8 +996,14 @@ final class EditorCtaHalo: NSView {
         return (Self.spread * opacity, opacity)
     }
 
+    override func viewDidUnhide() {
+        super.viewDidUnhide()
+        startPulseIfNeeded()
+    }
+
     private func startPulseIfNeeded() {
-        guard pulsing, haloTimer == nil, window != nil, !reducedMotion() else { return }
+        guard pulsing, haloTimer == nil, window != nil,
+              !isHiddenOrHasHiddenAncestor, !reducedMotion() else { return }
         haloPark.cancel()
         let timer = Timer(timeInterval: 1.0 / 60, repeats: true) { [weak self] timer in
             guard let self, self.pulsing, let window = self.window, !self.reducedMotion() else {
@@ -996,9 +1016,13 @@ final class EditorCtaHalo: NSView {
                 self.haloPark.park(on: window) { [weak self] in self?.startPulseIfNeeded() }
                 return
             }
-            guard !self.isHiddenOrHasHiddenAncestor else { return }
+            guard !self.isHiddenOrHasHiddenAncestor else {
+                timer.invalidate(); self.haloTimer = nil
+                return
+            }
             self.needsDisplay = true
         }
+        timer.tolerance = 0.004
         RunLoop.main.add(timer, forMode: .common)
         haloTimer = timer
     }

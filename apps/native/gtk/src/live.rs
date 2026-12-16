@@ -107,10 +107,7 @@ pub fn start(
                         tray.update(&settings);
                     }
                     sync_shortcuts(&host, &settings);
-                    let previews = host.previews.borrow().clone();
-                    if let Some(previews) = previews {
-                        previews.apply_settings(&settings);
-                    }
+                    host.apply_preview_settings(&settings);
                 }
             });
         });

@@ -2154,9 +2154,11 @@ impl Recording {
                 if let Err(error) = sent {
                     eprintln!("recording thumbnail: {error}");
                 }
-                // Painting decoded the preview's bitmap again; let it go.
+                // Painting decoded the preview's bitmap again; let it go and
+                // trim the transient D3D11/DXGI thumbnail surfaces.
                 if self.released {
                     self.preview.release_bitmap();
+                    self.g.release_unused();
                 }
                 return Some(LRESULT(0));
             }

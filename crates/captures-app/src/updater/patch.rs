@@ -192,7 +192,8 @@ impl Candidate {
         }
         progress(0, self.size);
         check_cancel(cancel)?;
-        let response = successful(update.client.get(self.url.clone()).send()?)?;
+        let client = update.download_client()?;
+        let response = successful(client.get(self.url.clone()).send()?)?;
         if response.content_length().is_some_and(|n| n != self.size) {
             return Err(Error::Size);
         }

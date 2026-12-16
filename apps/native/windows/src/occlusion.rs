@@ -34,15 +34,15 @@ use windows::Win32::System::Threading::{GetCurrentProcessId, GetCurrentThreadId,
 use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CHILDID_SELF, EVENT_OBJECT_CLOAKED, EVENT_OBJECT_DESTROY, EVENT_OBJECT_LOCATIONCHANGE,
-    EVENT_OBJECT_REORDER, EVENT_OBJECT_UNCLOAKED, EVENT_SYSTEM_FOREGROUND,
-    EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MOVESIZEEND,
-    EVENT_SYSTEM_MOVESIZESTART, GW_HWNDPREV, GW_OWNER, GWL_EXSTYLE, GetClassNameW,
-    GetForegroundWindow, GetLayeredWindowAttributes, GetMessageW, GetWindow, GetWindowLongPtrW,
-    GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, KillTimer,
-    LAYERED_WINDOW_ATTRIBUTES_FLAGS, LWA_ALPHA, LWA_COLORKEY, MSG, OBJID_WINDOW, PM_NOREMOVE,
-    PeekMessageW, PostMessageW, PostThreadMessageW, SetTimer, WINEVENT_OUTOFCONTEXT, WM_APP,
-    WM_QUIT, WM_TIMER, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
+    CHILDID_SELF, EVENT_OBJECT_CLOAKED, EVENT_OBJECT_DESTROY, EVENT_OBJECT_REORDER,
+    EVENT_OBJECT_UNCLOAKED, EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND,
+    EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MOVESIZEEND, EVENT_SYSTEM_MOVESIZESTART, GW_HWNDPREV,
+    GW_OWNER, GWL_EXSTYLE, GetClassNameW, GetForegroundWindow, GetLayeredWindowAttributes,
+    GetMessageW, GetWindow, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, IsIconic,
+    IsWindow, IsWindowVisible, KillTimer, LAYERED_WINDOW_ATTRIBUTES_FLAGS, LWA_ALPHA, LWA_COLORKEY,
+    MSG, OBJID_WINDOW, PM_NOREMOVE, PeekMessageW, PostMessageW, PostThreadMessageW, SetTimer,
+    WINEVENT_OUTOFCONTEXT, WM_APP, WM_QUIT, WM_TIMER, WS_EX_LAYERED, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_EX_TRANSPARENT,
 };
 
 /// Posted to a released editor that may be visible again; it redraws.
@@ -62,6 +62,9 @@ const CORNER_RADIUS: i32 = 8;
 /// it look uncovered; redrawing them all cost ~280 MB of GPU memory until
 /// they were released again.
 const UNCLOAK_SETTLE_MS: u32 = 100;
+/// Short debounce for non-urgent WinEvents (window hide/destroy/reorder bursts)
+/// so animations and tooltips do not trigger back-to-back DWM RPC sweeps.
+const RECHECK_DEBOUNCE_MS: u32 = 50;
 /// Captures windows that are opaque wherever they are shown. Other Captures
 /// windows (capture overlay, previews, notices) may be see-through.
 const OPAQUE_CLASSES: [&str; 4] = [
@@ -78,6 +81,10 @@ static RELEASED: Mutex<Vec<isize>> = Mutex::new(Vec::new());
 #[derive(Default)]
 struct State {
     next_check: Option<Instant>,
+    /// True while at least one visible editor is unreleased and needs periodic
+    /// occlusion checks; false lets the idle loop sleep without a 10 s timer.
+    poll: bool,
+    editor_count: usize,
     /// Since when each editor has been covered.
     covered: Vec<(isize, Instant)>,
     /// The hook thread's ID while editors are released.
@@ -88,6 +95,8 @@ thread_local! {
     static STATE: RefCell<State> = RefCell::new(State::default());
     /// The watch thread's [`UNCLOAK_SETTLE_MS`] timer, while windows uncloak.
     static SETTLING: Cell<usize> = const { Cell::new(0) };
+    /// The watch thread's [`RECHECK_DEBOUNCE_MS`] timer for coalesced checks.
+    static DEBOUNCE: Cell<usize> = const { Cell::new(0) };
 }
 
 /// How an open window shows on screen.
@@ -122,24 +131,44 @@ pub fn service() -> u32 {
         state.covered.clear();
         lock().clear();
         state.next_check = None;
-    } else if state.next_check.is_none_or(|due| now >= due) {
-        state.next_check = Some(now + CHECK_INTERVAL);
-        check(&mut state, &editors, now);
+        state.poll = false;
+        state.editor_count = 0;
+    } else {
+        let mut should_check =
+            editors.len() != state.editor_count || state.next_check.is_none_or(|due| now >= due);
+        if !should_check && !state.poll {
+            let released = released();
+            should_check = editors
+                .iter()
+                .any(|&hwnd| !released.contains(&(hwnd.0 as isize)));
+        }
+        if should_check {
+            state.editor_count = editors.len();
+            state.next_check = Some(now + CHECK_INTERVAL);
+            state.poll = check(&mut state, &editors, now);
+        }
     }
     sync_watch(&mut state);
-    let wait = state.next_check.map_or(INFINITE, |due| {
-        u32::try_from(due.saturating_duration_since(now).as_millis())
-            .map_or(INFINITE - 1, |ms| ms + 1)
-    });
+    let wait = if state.poll {
+        state.next_check.map_or(INFINITE, |due| {
+            u32::try_from(due.saturating_duration_since(now).as_millis())
+                .map_or(INFINITE - 1, |ms| ms + 1)
+        })
+    } else {
+        INFINITE
+    };
     STATE.with(|s| *s.borrow_mut() = state);
     wait
 }
 
-fn check(state: &mut State, editors: &[HWND], now: Instant) {
+/// Returns `true` when at least one visible editor is unreleased and needs
+/// periodic occlusion checks.
+fn check(state: &mut State, editors: &[HWND], now: Instant) -> bool {
     let released = released();
     state
         .covered
         .retain(|(hwnd, _)| editors.iter().any(|e| e.0 as isize == *hwnd));
+    let mut needs_poll = false;
     for &hwnd in editors {
         let key = hwnd.0 as isize;
         let was_released = released.contains(&key);
@@ -156,16 +185,28 @@ fn check(state: &mut State, editors: &[HWND], now: Instant) {
                     lock().push(key);
                     // Once redrawn, it waits a whole COVERED_RELEASE again.
                     state.covered.retain(|(h, _)| *h != key);
+                } else {
+                    needs_poll = true;
                 }
             }
-            Seen::Covered => {}
-            Seen::Cloaked => state.covered.retain(|(h, _)| *h != key),
+            Seen::Covered => {
+                if !was_released {
+                    needs_poll = true;
+                }
+            }
+            Seen::Cloaked => {
+                state.covered.retain(|(h, _)| *h != key);
+                if !was_released {
+                    needs_poll = true;
+                }
+            }
             Seen::Visible => {
                 state.covered.retain(|(h, _)| *h != key);
                 // A missed uncovering event: redraw now.
                 if was_released && take(hwnd) {
                     restore(hwnd);
                 }
+                needs_poll = true;
             }
             Seen::Hidden => {
                 state.covered.retain(|(h, _)| *h != key);
@@ -174,6 +215,7 @@ fn check(state: &mut State, editors: &[HWND], now: Instant) {
         }
     }
     lock().retain(|hwnd| editors.iter().any(|e| e.0 as isize == *hwnd));
+    needs_poll
 }
 
 /// The foreground window, or a window it belongs to (a dialog or color
@@ -217,7 +259,16 @@ pub fn take(hwnd: HWND) -> bool {
     let mut released = lock();
     let before = released.len();
     released.retain(|h| *h != hwnd.0 as isize);
-    released.len() != before
+    let removed = released.len() != before;
+    drop(released);
+    if removed {
+        let _ = STATE.with(|cell| {
+            if let Ok(mut state) = cell.try_borrow_mut() {
+                state.next_check = None;
+            }
+        });
+    }
+    removed
 }
 
 /// Run the hook thread only while some editor is released.
@@ -247,7 +298,6 @@ fn watch() -> Option<u32> {
                 (EVENT_SYSTEM_MOVESIZESTART, EVENT_SYSTEM_MOVESIZEEND),
                 (EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZEEND),
                 (EVENT_OBJECT_DESTROY, EVENT_OBJECT_REORDER),
-                (EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_LOCATIONCHANGE),
                 (EVENT_OBJECT_CLOAKED, EVENT_OBJECT_UNCLOAKED),
             ]
             .into_iter()
@@ -259,10 +309,24 @@ fn watch() -> Option<u32> {
             // Something may have moved while the hooks were being set.
             recheck(None);
             while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
-                if msg.message == WM_TIMER && msg.wParam.0 == SETTLING.get() {
-                    let _ = KillTimer(None, SETTLING.replace(0));
-                    recheck(None);
+                if msg.message == WM_TIMER {
+                    if msg.wParam.0 == SETTLING.get() {
+                        let _ = KillTimer(None, SETTLING.replace(0));
+                        if DEBOUNCE.get() != 0 {
+                            let _ = KillTimer(None, DEBOUNCE.replace(0));
+                        }
+                        recheck(None);
+                    } else if msg.wParam.0 == DEBOUNCE.get() {
+                        let _ = KillTimer(None, DEBOUNCE.replace(0));
+                        recheck(None);
+                    }
                 }
+            }
+            if SETTLING.get() != 0 {
+                let _ = KillTimer(None, SETTLING.replace(0));
+            }
+            if DEBOUNCE.get() != 0 {
+                let _ = KillTimer(None, DEBOUNCE.replace(0));
             }
             for hook in hooks {
                 let _ = UnhookWinEvent(hook);
@@ -281,7 +345,6 @@ unsafe extern "system" fn on_event(
     _thread: u32,
     _time: u32,
 ) {
-    // Location changes include every cursor and caret move.
     if object != OBJID_WINDOW.0 || child != CHILDID_SELF as i32 || hwnd.is_invalid() {
         return;
     }
@@ -299,14 +362,29 @@ unsafe extern "system" fn on_event(
         return;
     }
     // A window starting to move or minimize is about to uncover what it
-    // covers; redraw those now rather than once they show.
-    let leaving = matches!(
+    // covers; foreground changes may reveal an editor right away. Redraw those
+    // immediately and coalesce noisier destroy/show/hide/reorder bursts.
+    if matches!(
         event,
-        EVENT_SYSTEM_MOVESIZESTART | EVENT_SYSTEM_MINIMIZESTART
-    )
-    .then(|| frame(hwnd))
-    .flatten();
-    recheck(leaving);
+        EVENT_SYSTEM_FOREGROUND | EVENT_SYSTEM_MOVESIZESTART | EVENT_SYSTEM_MINIMIZESTART
+    ) {
+        if DEBOUNCE.get() != 0 {
+            unsafe {
+                let _ = KillTimer(None, DEBOUNCE.replace(0));
+            }
+        }
+        let leaving = matches!(
+            event,
+            EVENT_SYSTEM_MOVESIZESTART | EVENT_SYSTEM_MINIMIZESTART
+        )
+        .then(|| frame(hwnd))
+        .flatten();
+        recheck(leaving);
+    } else if DEBOUNCE.get() == 0 {
+        unsafe {
+            DEBOUNCE.set(SetTimer(None, 0, RECHECK_DEBOUNCE_MS, None));
+        }
+    }
 }
 
 /// Post [`WM_UNCOVERED`] to each released editor that shows again or that

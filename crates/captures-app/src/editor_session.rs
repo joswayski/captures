@@ -729,6 +729,9 @@ impl Drop for EditorSession {
     fn drop(&mut self) {
         self.assets.clear();
         self.layer_clipboard = None;
+        self.brush = None;
+        self.gesture_preview = None;
+        self.text_input = None;
         crate::editor_render::prune_oriented_asset_cache();
         crate::editor_export::release_encodes();
     }

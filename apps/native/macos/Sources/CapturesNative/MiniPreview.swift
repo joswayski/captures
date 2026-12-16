@@ -3639,7 +3639,7 @@ final class MiniPreviewController {
             clipboardOwner = nil
         }
         panel?.previewView.setClipboardOwner(clipboardOwner?.artifactID, continuing: previous)
-        if clipboardOwner != nil, panel?.isVisible == true {
+        if clipboardOwner != nil, panel?.isVisible == true, !stack.isCollapsed {
             guard clipboardTimer == nil else { return }
             let timer = Timer(timeInterval: 1, repeats: true) { [weak self] _ in
                 self?.refreshClipboardOwner()

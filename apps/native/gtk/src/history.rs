@@ -283,6 +283,27 @@ pub fn build(
     });
     window.add_controller(keys);
 
+    // Drop cached thumbnail textures while minimized; visible cards still keep
+    // their painted textures or re-decode lazily on restore.
+    let weak = Rc::downgrade(&state);
+    window.connect_realize(move |window| {
+        if let Some(surface) = window.surface()
+            && let Ok(toplevel) = surface.downcast::<gdk::Toplevel>()
+        {
+            let weak = weak.clone();
+            let was_minimized = Cell::new(false);
+            toplevel.connect_state_notify(move |toplevel| {
+                let minimized = toplevel.state().contains(gdk::ToplevelState::MINIMIZED);
+                if minimized == was_minimized.replace(minimized) {
+                    return;
+                }
+                if minimized && let Some(state) = weak.upgrade() {
+                    state.thumbnails.clear();
+                }
+            });
+        }
+    });
+
     // The last listing shows at once; the reload then corrects it.
     if let Some(entries) = history_view::cached_listing(&state.root) {
         state.set_entries(entries);

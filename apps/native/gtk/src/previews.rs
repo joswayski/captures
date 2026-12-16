@@ -624,6 +624,32 @@ impl Previews {
         self.state.stack.borrow().ids().to_vec()
     }
 
+    /// Snapshot lightweight card metadata and collapsed state before tearing
+    /// down the window when mini previews are turned off.
+    pub fn snapshot_entries(&self) -> (Vec<HistoryEntry>, bool) {
+        let stack = self.state.stack.borrow();
+        let cards = self.state.cards.borrow();
+        let entries = stack
+            .ids()
+            .iter()
+            .filter_map(|id| {
+                cards
+                    .iter()
+                    .find(|card| card.entry.id == *id)
+                    .map(|card| card.entry.clone())
+            })
+            .collect();
+        (entries, stack.is_collapsed())
+    }
+
+    /// Destroy the preview window when Show mini previews is turned off so its
+    /// GSK renderer, textures, and X11 placer socket are freed at idle.
+    pub fn close_for_hide(&self) {
+        crate::live::file_drag(false);
+        self.state.forget_carry();
+        self.window.destroy();
+    }
+
     /// Auto-copy finished for a capture's card: its clipboard chip.
     pub fn copied(&self, id: &str, result: Result<Option<u64>, String>) {
         self.state.copied(id, result);

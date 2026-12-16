@@ -1266,6 +1266,44 @@ pub fn build(app: &gtk::Application, tokens: Rc<Tokens>, options: Options) -> Re
     GtkWindowExt::set_focus(&window, Some(&state.w.play));
 
     window.connect_destroy(move |_| wake.remove());
+
+    // Pause looping playback and release transient compare/crop GPU textures
+    // while minimized (matching Windows and macOS).
+    let weak = Rc::downgrade(&state);
+    window.connect_realize(move |window| {
+        if let Some(surface) = window.surface()
+            && let Ok(toplevel) = surface.downcast::<gdk::Toplevel>()
+        {
+            let weak = weak.clone();
+            let was_minimized = Cell::new(false);
+            toplevel.connect_state_notify(move |toplevel| {
+                let minimized = toplevel.state().contains(gdk::ToplevelState::MINIMIZED);
+                if minimized == was_minimized.replace(minimized) {
+                    return;
+                }
+                let Some(state) = weak.upgrade() else { return };
+                if minimized {
+                    state.stop_playback();
+                    state.compare.texture.borrow_mut().take();
+                    state.compare_before.borrow_mut().take();
+                    state.compare_revision.set(None);
+                    state.source_frame.borrow_mut().take();
+                } else {
+                    if state.output.crop_shown().is_some()
+                        && state.source_frame.borrow().is_none()
+                        && let Some(revision) =
+                            state.presented.borrow().as_ref().map(|p| p.revision)
+                    {
+                        let _ = state.jobs.send(Job::SourceFrame(revision));
+                    }
+                    if state.compare_visible() {
+                        state.schedule_compare();
+                    }
+                    state.w.preview.queue_draw();
+                }
+            });
+        }
+    });
     let weak = Rc::downgrade(&state);
     window.connect_close_request(move |_| {
         if let Some(state) = weak.upgrade() {

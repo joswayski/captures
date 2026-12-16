@@ -5,19 +5,24 @@ use std::{
     sync::{
         Mutex, OnceLock,
         atomic::{AtomicBool, AtomicPtr, AtomicU32, Ordering},
+        mpsc,
     },
+    thread::{self, JoinHandle},
 };
 
 use windows_sys::Win32::{
     Foundation::{LPARAM, LRESULT, WPARAM},
+    System::Threading::GetCurrentThreadId,
     UI::{
         Input::KeyboardAndMouse::{
             GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP,
             SendInput, VK_LSHIFT, VK_LWIN, VK_RSHIFT, VK_RWIN, VK_SHIFT,
         },
         WindowsAndMessaging::{
-            CallNextHookEx, KBDLLHOOKSTRUCT, LLKHF_INJECTED, SetWindowsHookExW,
-            UnhookWindowsHookEx, WH_KEYBOARD_LL, WM_KEYDOWN, WM_KEYUP, WM_SYSKEYDOWN, WM_SYSKEYUP,
+            CallNextHookEx, GetMessageW, KBDLLHOOKSTRUCT, LLKHF_INJECTED, MSG, PM_NOREMOVE,
+            PeekMessageW, PostQuitMessage, PostThreadMessageW, SetWindowsHookExW,
+            UnhookWindowsHookEx, WH_KEYBOARD_LL, WM_KEYDOWN, WM_KEYUP, WM_QUIT, WM_SYSKEYDOWN,
+            WM_SYSKEYUP,
         },
     },
 };
@@ -37,10 +42,24 @@ static ENABLED: AtomicBool = AtomicBool::new(false);
 static SWALLOWED_S: AtomicBool = AtomicBool::new(false);
 static LAST_S_DOWN_MS: AtomicU32 = AtomicU32::new(0);
 static HOOK: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
-static INSTALL: Mutex<()> = Mutex::new(());
+static INSTALL: Mutex<Option<HookThread>> = Mutex::new(None);
 type WinShiftSCallback = fn(WinShiftSPhase);
 type WinShiftSHandlerSlot = Mutex<Option<WinShiftSCallback>>;
 static HANDLER: OnceLock<WinShiftSHandlerSlot> = OnceLock::new();
+
+struct HookThread {
+    tid: u32,
+    join: JoinHandle<()>,
+}
+
+fn stop_thread(thread: HookThread) {
+    // SAFETY: `tid` belongs to the hook thread whose message queue was created
+    // before it reported readiness.
+    unsafe {
+        let _ = PostThreadMessageW(thread.tid, WM_QUIT, 0, 0);
+    }
+    let _ = thread.join.join();
+}
 
 fn handler_slot() -> &'static WinShiftSHandlerSlot {
     HANDLER.get_or_init(|| Mutex::new(None))
@@ -60,33 +79,74 @@ pub fn set_enabled(enabled: bool) {
 }
 
 pub fn ensure_hook() -> Result<(), String> {
-    let _install = INSTALL
+    let mut slot = INSTALL
         .lock()
         .map_err(|_| "Windows screenshot takeover hook is poisoned".to_owned())?;
     if !HOOK.load(Ordering::Acquire).is_null() {
         return Ok(());
     }
-    // SAFETY: WH_KEYBOARD_LL callbacks run in this process. Unhooked when
-    // disabled (after any in-flight swallowed key-up is consumed).
-    let installed =
-        unsafe { SetWindowsHookExW(WH_KEYBOARD_LL, Some(win_shift_s_proc), ptr::null_mut(), 0) };
-    if installed.is_null() {
-        return Err("could not install a keyboard hook for Win+Shift+S".to_owned());
+    if let Some(previous) = slot.take() {
+        stop_thread(previous);
     }
-    HOOK.store(installed, Ordering::Release);
-    Ok(())
+    let (ready_tx, ready_rx) = mpsc::channel::<Result<u32, String>>();
+    // Host WH_KEYBOARD_LL on a dedicated minimal message thread so system-wide
+    // keystrokes in other apps never wake the resident UI loop.
+    let join = thread::Builder::new()
+        .name("captures-win-shift-s".into())
+        .spawn(move || {
+            let mut msg = MSG::default();
+            unsafe {
+                PeekMessageW(&mut msg, ptr::null_mut(), 0, 0, PM_NOREMOVE);
+            }
+            let installed = unsafe {
+                SetWindowsHookExW(WH_KEYBOARD_LL, Some(win_shift_s_proc), ptr::null_mut(), 0)
+            };
+            if installed.is_null() {
+                let _ = ready_tx.send(Err(
+                    "could not install a keyboard hook for Win+Shift+S".to_owned()
+                ));
+                return;
+            }
+            HOOK.store(installed, Ordering::Release);
+            let tid = unsafe { GetCurrentThreadId() };
+            let _ = ready_tx.send(Ok(tid));
+            while unsafe { GetMessageW(&mut msg, ptr::null_mut(), 0, 0) } > 0 {}
+            let hook = HOOK.swap(ptr::null_mut(), Ordering::AcqRel);
+            if !hook.is_null() {
+                unsafe { UnhookWindowsHookEx(hook) };
+            }
+        })
+        .map_err(|error| format!("could not start Win+Shift+S hook thread: {error}"))?;
+    match ready_rx.recv() {
+        Ok(Ok(tid)) => {
+            *slot = Some(HookThread { tid, join });
+            Ok(())
+        }
+        Ok(Err(error)) => {
+            let _ = join.join();
+            Err(error)
+        }
+        Err(_) => {
+            let _ = join.join();
+            Err("Win+Shift+S hook thread exited before installing".to_owned())
+        }
+    }
 }
 
 pub fn uninstall_hook() {
-    let Ok(_install) = INSTALL.lock() else {
+    let Ok(mut slot) = INSTALL.lock() else {
         return;
     };
     if ENABLED.load(Ordering::Acquire) || SWALLOWED_S.load(Ordering::Acquire) {
         return;
     }
-    let hook = HOOK.swap(ptr::null_mut(), Ordering::AcqRel);
-    if !hook.is_null() {
-        unsafe { UnhookWindowsHookEx(hook) };
+    if let Some(thread) = slot.take() {
+        stop_thread(thread);
+    } else {
+        let hook = HOOK.swap(ptr::null_mut(), Ordering::AcqRel);
+        if !hook.is_null() {
+            unsafe { UnhookWindowsHookEx(hook) };
+        }
     }
 }
 
@@ -135,7 +195,7 @@ fn should_swallow(wparam: WPARAM, lparam: LPARAM) -> bool {
         if ENABLED.load(Ordering::Acquire) {
             dispatch(WinShiftSPhase::Released);
         } else {
-            uninstall_hook();
+            unsafe { PostQuitMessage(0) };
         }
         return true;
     }

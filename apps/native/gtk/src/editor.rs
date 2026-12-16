@@ -1335,6 +1335,50 @@ pub fn build(
 
     window.connect_destroy(move |_| wake.remove());
 
+    // Drop full-size GPU canvas/compare textures while minimized (matching
+    // Windows and macOS) and re-wrap the kept CPU frame on restore.
+    let weak = Rc::downgrade(&state);
+    window.connect_realize(move |window| {
+        if let Some(surface) = window.surface()
+            && let Ok(toplevel) = surface.downcast::<gdk::Toplevel>()
+        {
+            let weak = weak.clone();
+            let was_minimized = Cell::new(false);
+            toplevel.connect_state_notify(move |toplevel| {
+                let minimized = toplevel.state().contains(gdk::ToplevelState::MINIMIZED);
+                if minimized == was_minimized.replace(minimized) {
+                    return;
+                }
+                let Some(state) = weak.upgrade() else { return };
+                if minimized {
+                    state.texture.borrow_mut().take();
+                    if state.compare.texture.borrow_mut().take().is_some() {
+                        if let Some(key) = state.estimate_key.borrow_mut().as_mut() {
+                            key.2 = false;
+                        }
+                        state.compare_last.set(None);
+                    }
+                } else if state.texture.borrow().is_none() {
+                    let frame = state.presented.borrow().as_ref().map(|presented| {
+                        (
+                            Arc::clone(&presented.pixels),
+                            captures_app::editor_render::has_opaque_background(&presented.document),
+                        )
+                    });
+                    if let Some((pixels, opaque)) = frame {
+                        *state.texture.borrow_mut() =
+                            Some(texture_with(Arc::clone(&pixels), opaque));
+                        if state.compare_visible() {
+                            state.schedule_estimate(&pixels);
+                        }
+                        state.refresh_compare();
+                        state.canvas.queue_draw();
+                    }
+                }
+            });
+        }
+    });
+
     // Flush the draft on close, as shipping's autosave does.
     let weak = Rc::downgrade(&state);
     window.connect_close_request(move |_| {
@@ -5056,9 +5100,12 @@ impl State {
                     .and_then(|n| n.surface())
                     .and_then(|s| s.downcast::<gdk::Toplevel>().ok())
                     .is_some_and(|top| top.state().contains(gdk::ToplevelState::MINIMIZED));
-            if !hidden {
-                canvas.queue_draw();
+            if hidden {
+                state.expand_since.set(None);
+                state.expand_armed.set(false);
+                return glib::ControlFlow::Break;
             }
+            canvas.queue_draw();
             glib::ControlFlow::Continue
         });
     }

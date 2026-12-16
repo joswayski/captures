@@ -96,7 +96,8 @@ fn demo_visible(area: &SnapshotArea) -> bool {
     }
     if let Some(surface) = area.native().and_then(|n| n.surface())
         && let Ok(toplevel) = surface.downcast::<gdk::Toplevel>()
-        && toplevel.state().contains(gdk::ToplevelState::MINIMIZED)
+        && (toplevel.state().contains(gdk::ToplevelState::MINIMIZED)
+            || !toplevel.state().contains(gdk::ToplevelState::FOCUSED))
     {
         return false;
     }

@@ -409,6 +409,9 @@ struct Host {
     /// Open recording editors, one per artifact.
     recordings: RefCell<Vec<(String, Rc<recording::RecordingEditor>)>>,
     previews: RefCell<Option<Rc<previews::Previews>>>,
+    /// Lightweight card metadata stashed when Show mini previews is off so
+    /// the GTK window, textures, and X11 placer socket are freed at idle.
+    hidden_previews: RefCell<Option<(Vec<captures_history::HistoryEntry>, bool)>>,
     /// `--find`, for the first Preferences window.
     find: RefCell<Option<String>>,
     feedback: RefCell<Option<gtk::ApplicationWindow>>,
@@ -763,6 +766,38 @@ impl Host {
         previews
     }
 
+    pub(crate) fn apply_preview_settings(
+        self: &Rc<Self>,
+        settings: &captures_settings::AppSettings,
+    ) {
+        if !settings.show_mini_previews {
+            if let Some(previews) = self.previews.borrow_mut().take() {
+                let (entries, collapsed) = previews.snapshot_entries();
+                if !entries.is_empty() {
+                    *self.hidden_previews.borrow_mut() = Some((entries, collapsed));
+                }
+                previews.close_for_hide();
+                self.schedule_idle_trim();
+            }
+            return;
+        }
+        if let Some(previews) = self.previews.borrow().clone() {
+            previews.apply_settings(settings);
+            return;
+        }
+        if let Some((entries, collapsed)) = self.hidden_previews.borrow_mut().take()
+            && !entries.is_empty()
+        {
+            let previews = self.ensure_previews();
+            for entry in entries.into_iter().rev() {
+                previews.add(entry);
+            }
+            if collapsed {
+                previews.toggle_collapsed();
+            }
+        }
+    }
+
     fn ensure_previews(self: &Rc<Self>) -> Rc<previews::Previews> {
         let existing = self.previews.borrow().clone();
         existing.unwrap_or_else(|| {
@@ -809,6 +844,14 @@ impl Host {
                 },
             ));
             *self.previews.borrow_mut() = Some(previews.clone());
+            if let Some((entries, collapsed)) = self.hidden_previews.borrow_mut().take() {
+                for entry in entries.into_iter().rev() {
+                    previews.add(entry);
+                }
+                if collapsed {
+                    previews.toggle_collapsed();
+                }
+            }
             previews
         })
     }
@@ -1110,9 +1153,11 @@ fn return_large_buffers_to_os() {
         fn mallopt(param: i32, value: i32) -> i32;
     }
     const M_MMAP_THRESHOLD: i32 = -3;
+    const M_ARENA_MAX: i32 = -8;
     // SAFETY: mallopt only adjusts allocator tuning; called before any thread starts.
     unsafe {
         mallopt(M_MMAP_THRESHOLD, 1024 * 1024);
+        mallopt(M_ARENA_MAX, 4);
     }
 }
 
@@ -1260,6 +1305,7 @@ fn main() -> glib::ExitCode {
             editors: RefCell::default(),
             recordings: RefCell::default(),
             previews: RefCell::default(),
+            hidden_previews: RefCell::default(),
             find: RefCell::new(options.find.clone()),
             feedback: RefCell::default(),
             feedback_endpoint: options.feedback_endpoint.clone(),
