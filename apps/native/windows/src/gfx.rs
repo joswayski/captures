@@ -711,20 +711,31 @@ fn load_ui_fonts(dwrite: &IDWriteFactory) -> Result<IDWriteFontCollection> {
     }
 }
 
-/// Reuse one D3D11 device across offscreen unit tests so the headless
-/// Windows WARP driver does not deadlock tearing down dozens of back-to-back
-/// devices in one process. Stored in a process-lifetime static rather than a
-/// thread-local so teardown never runs in a TLS destructor.
 #[cfg(test)]
-fn test_d3d() -> Result<ID3D11Device> {
-    static TEST_D3D: Mutex<Option<SendDevice>> = Mutex::new(None);
-    let mut slot = TEST_D3D.lock().unwrap_or_else(PoisonError::into_inner);
-    if let Some(device) = slot.as_ref() {
-        return Ok(device.0.clone());
+struct SendTestBase(ID3D11Device, ID2D1Factory1);
+// SAFETY: D3D11 devices and multi-threaded D2D1 factories are free-threaded;
+// sharing one multi-threaded factory lets Direct2D synchronize concurrent test
+// threads targeting the same underlying D3D11 device.
+#[cfg(test)]
+unsafe impl Send for SendTestBase {}
+
+/// Reuse one D3D11 device and multi-threaded D2D1 factory across offscreen
+/// unit tests so the headless Windows WARP driver does not deadlock tearing
+/// down dozens of back-to-back devices in one process. Stored in a
+/// process-lifetime static rather than a thread-local so teardown never runs
+/// in a TLS destructor.
+#[cfg(test)]
+fn test_base() -> Result<(ID3D11Device, ID2D1Factory1)> {
+    static TEST_BASE: Mutex<Option<SendTestBase>> = Mutex::new(None);
+    let mut slot = TEST_BASE.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(base) = slot.as_ref() {
+        return Ok((base.0.clone(), base.1.clone()));
     }
     let device = unsafe { create_d3d(HARDWARE_FIRST)? };
-    *slot = Some(SendDevice(device.clone()));
-    Ok(device)
+    let factory: ID2D1Factory1 =
+        unsafe { D2D1CreateFactory(D2D1_FACTORY_TYPE_MULTI_THREADED, None)? };
+    *slot = Some(SendTestBase(device.clone(), factory.clone()));
+    Ok((device, factory))
 }
 
 impl Gfx {
@@ -870,25 +881,37 @@ impl Gfx {
     /// `composition` is false for the offscreen `--screenshot` renderer.
     pub fn new(tokens: &Tokens, composition: bool) -> Result<Self> {
         #[cfg(test)]
-        let d3d = (!composition).then(test_d3d).transpose()?;
+        let (d3d, factory) = if !composition {
+            let (d3d, factory) = test_base()?;
+            (Some(d3d), Some(factory))
+        } else {
+            (None, None)
+        };
         #[cfg(not(test))]
-        let d3d = None;
-        Self::create(tokens, composition, d3d)
+        let (d3d, factory) = (None, None);
+        Self::create_with(tokens, composition, d3d, factory)
     }
 
     fn create(tokens: &Tokens, composition: bool, d3d: Option<ID3D11Device>) -> Result<Self> {
+        Self::create_with(tokens, composition, d3d, None)
+    }
+
+    fn create_with(
+        tokens: &Tokens,
+        composition: bool,
+        d3d: Option<ID3D11Device>,
+        factory: Option<ID2D1Factory1>,
+    ) -> Result<Self> {
         unsafe {
             let d3d = match d3d {
                 Some(d3d) => d3d,
                 None => create_d3d(HARDWARE_FIRST)?,
             };
             let dxgi: IDXGIDevice = d3d.cast()?;
-            let factory_type = if cfg!(test) {
-                D2D1_FACTORY_TYPE_MULTI_THREADED
-            } else {
-                D2D1_FACTORY_TYPE_SINGLE_THREADED
+            let factory: ID2D1Factory1 = match factory {
+                Some(factory) => factory,
+                None => D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?,
             };
-            let factory: ID2D1Factory1 = D2D1CreateFactory(factory_type, None)?;
             let d2d = factory.CreateDevice(&dxgi)?;
             let dc = d2d.CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE)?;
             let dcomp = if composition {
