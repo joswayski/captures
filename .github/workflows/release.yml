@@ -51,7 +51,7 @@ jobs:
           fetch-depth: 0
       - uses: actions/setup-node@v4
         with:
-          node-version: 26
+          node-version: '26.15.1'
       - name: Resolve the main commit to release
         id: target
         env:
@@ -114,7 +114,7 @@ jobs:
           fetch-depth: 0
       - uses: actions/setup-node@v4
         with:
-          node-version: 26
+          node-version: '26.15.1'
       - name: Choose the next CalVer
         id: version
         env:
@@ -133,7 +133,7 @@ jobs:
           ref: ${{ needs.queue.outputs.release_sha }}
       - uses: actions/setup-node@v4
         with:
-          node-version: 26
+          node-version: '26.15.1'
           cache: npm
       - uses: astral-sh/setup-uv@v10.2.0
         with:
@@ -233,7 +233,7 @@ jobs:
           sparse-checkout-cone-mode: false
       - uses: actions/setup-node@v4
         with:
-          node-version: 26
+          node-version: '26.15.1'
       # One job finds or creates the store, so the three package jobs cannot
       # each create one. Without an ID they build FFmpeg as on a cache miss.
       - name: Find the FFmpeg sidecar store
@@ -440,7 +440,7 @@ jobs:
           xdg-utils xz-utils yasm zlib1g-dev libgtk-4-dev libxkbcommon-dev libx11-dev libxi-dev
       - uses: actions/setup-node@v4
         with:
-          node-version: 26
+          node-version: '26.15.1'
           cache: npm
       # The Win32 and GTK hosts are their own workspaces pinned to 1.95. Install
       # it first: the Rust cache reads each workspace's metadata with its toolchain.
@@ -709,7 +709,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
-          node-version: 26
+          node-version: '26.15.1'
       - name: Download and validate the complete staged release
         env:
           APP_VERSION: ${{ needs.prepare.outputs.app_version }}
@@ -801,7 +801,7 @@ jobs:
           ref: main
       - uses: actions/setup-node@v4
         with:
-          node-version: 26
+          node-version: '26.15.1'
       - name: Publish the newest public release on the permanent download page
         env:
           GH_TOKEN: ${{ github.token }}
