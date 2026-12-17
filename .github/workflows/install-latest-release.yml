@@ -24,7 +24,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
-          node-version: 24
+          node-version: 26
       - name: Check whether a public release is published
         id: release
         shell: bash
@@ -65,6 +65,6 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
-          node-version: 24
+          node-version: 26
       - name: Install and verify the newest complete release
         run: node scripts/install-latest-release.mjs --no-launch

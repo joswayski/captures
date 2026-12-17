@@ -114,9 +114,9 @@ if ! command -v npm >/dev/null 2>&1; then
   sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends nodejs npm
 fi
 node_major="$(node -p 'process.versions.node.split(".")[0]')"
-if ((node_major != 24)); then
+if ((node_major != 26)); then
   npm install --global n
-  n 24
+  n 26
   hash -r
 fi
 npm_major="$(npm --version | cut -d. -f1)"

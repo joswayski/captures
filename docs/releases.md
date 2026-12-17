@@ -535,7 +535,7 @@ installer set, updater channel, or `SHA256SUMS` completion marker:
 npm run install:latest
 ```
 
-The command requires Node.js 24 and an authenticated GitHub CLI. It always
+The command requires Node.js 26 and an authenticated GitHub CLI. It always
 selects the greatest published release CalVer and requires both the current
 system's installer and `SHA256SUMS`. The checksum file is the completion marker
 uploaded only after the entire staged release passes validation.

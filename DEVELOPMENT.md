@@ -41,7 +41,7 @@ in [release procedures](docs/releases.md#native-packaging-and-recovery).
 ## Requirements
 
 - Rust 1.94 with `rustfmt` and `clippy`
-- Node.js 24 and npm 11
+- Node.js 26.15.1+ and npm 11
 - uv 0.12.23 and an existing Python interpreter (CI uses Python 3.12;
   Linux native smokes use the distro interpreter and its bindings)
 - macOS: macOS 26 SDK
@@ -130,7 +130,7 @@ The native Windows workspace likewise uses `tray-icon` 0.25.1 from
 waking the app about 64 times a second after a hover or click on the icon.
 
 The JS/TS toolchain uses Vite 8 (Rolldown/Oxc), Vitest 5, stable native Go
-TypeScript 7 (`tsc`), Oxlint and Oxfmt. Node 24/npm 11 remain the runtime and
+TypeScript 7 (`tsc`), Oxlint and Oxfmt. Node 26/npm 11 remain the runtime and
 package manager. `npm test` runs all isolated desktop, web and repository-script
 suites; `npm run test:release-version` retains its historical name but runs all
 repository-script tests. Workspace test commands remain available.

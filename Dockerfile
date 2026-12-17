@@ -5,7 +5,7 @@
 #   docker build -t captures-web .
 #   docker run --rm -p 8080:3000 captures-web
 
-FROM node:24-alpine AS build
+FROM node:26-alpine AS build
 
 WORKDIR /app
 
@@ -28,7 +28,7 @@ RUN --mount=type=secret,id=github_token \
     GIT_COMMIT_SHA="$GIT_COMMIT_SHA" \
     npm run build:web
 
-FROM node:24-alpine
+FROM node:26-alpine
 
 WORKDIR /app
 
