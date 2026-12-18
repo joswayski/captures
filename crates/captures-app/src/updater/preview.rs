@@ -835,19 +835,51 @@ fn decode_named_signature(signature: &str, filename: &str) -> Result<Signature, 
     Ok(parsed)
 }
 
+/// A privately created file holding cryptographically verified update bytes.
+/// Deleted automatically on drop unless explicitly persisted via [`keep_file`].
+struct VerifiedArtifact {
+    file: Option<fs::File>,
+    path: PathBuf,
+    keep: bool,
+}
+
+impl VerifiedArtifact {
+    fn file_mut(&mut self) -> &mut fs::File {
+        self.file.as_mut().expect("verified artifact file is open")
+    }
+
+    fn keep_file(mut self) -> PathBuf {
+        self.file.take();
+        self.keep = true;
+        std::mem::take(&mut self.path)
+    }
+}
+
+impl Drop for VerifiedArtifact {
+    fn drop(&mut self) {
+        self.file.take();
+        if !self.keep && !self.path.as_os_str().is_empty() {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
+
 /// Streams `source` once in 256 KiB chunks through minisign and optional
-/// ML-DSA-65 SHA-256 verification while writing a private verified copy in
-/// `directory`. Avoids buffering 50–150 MB installers in RAM while preserving
-/// the TOCTOU guarantee that installation reads only verified bytes.
-fn stream_verify_to_temp(
+/// ML-DSA-65 SHA-256 verification while writing a private verified copy to
+/// `dest` (opened with `create_new(true)` so Windows long paths >260 chars
+/// work natively without `NamedTempFile` rename restrictions). Avoids
+/// buffering 50–150 MB installers in RAM while preserving the TOCTOU guarantee
+/// that installation reads only verified bytes.
+#[allow(clippy::too_many_arguments)]
+fn stream_verify_to_file(
     source: &Path,
-    directory: &Path,
+    dest: PathBuf,
     key: &PublicKey,
     signature: &str,
     mldsa_key: Option<&MldsaPublicKey>,
     mldsa_signature: Option<&str>,
     filename: &str,
-) -> Result<tempfile::NamedTempFile, Error> {
+) -> Result<VerifiedArtifact, Error> {
     if fs::metadata(source)?.len() > MAX_ARTIFACT_BYTES {
         return Err(Error::Size);
     }
@@ -861,7 +893,16 @@ fn stream_verify_to_temp(
         .is_some()
         .then(|| aws_lc_rs::digest::Context::new(&aws_lc_rs::digest::SHA256));
     let mut input = fs::File::open(source)?;
-    let mut verified = tempfile::NamedTempFile::new_in(directory)?;
+    let file = fs::File::options()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .open(&dest)?;
+    let mut verified = VerifiedArtifact {
+        file: Some(file),
+        path: dest,
+        keep: false,
+    };
     let mut buffer = vec![0_u8; 256 * 1024];
     let mut total = 0_u64;
     loop {
@@ -880,15 +921,15 @@ fn stream_verify_to_temp(
         if let Some(hasher) = hasher.as_mut() {
             hasher.update(chunk);
         }
-        verified.write_all(chunk)?;
+        verified.file_mut().write_all(chunk)?;
     }
     verifier.finalize().map_err(|_| Error::Signature)?;
     if let (Some(mldsa_key), Some(mldsa_sig), Some(hasher)) = (mldsa_key, mldsa_sig, hasher) {
         let digest = sha256_hex(hasher.finish().as_ref());
         verify_mldsa_digest(mldsa_key, mldsa_sig, &digest, filename)?;
     }
-    verified.as_file().sync_all()?;
-    verified.as_file_mut().seek(SeekFrom::Start(0))?;
+    verified.file_mut().sync_all()?;
+    verified.file_mut().seek(SeekFrom::Start(0))?;
     Ok(verified)
 }
 
@@ -1099,9 +1140,14 @@ fn install_with_mldsa(
     let (mut verified_artifact, patch) = match &request.patch {
         None => {
             let filename = artifact_name(request.target, &request.version);
-            let verified = stream_verify_to_temp(
+            let dest = if matches!(request.installation, InstallTarget::Windows { .. }) {
+                directory.join("verified-setup.exe")
+            } else {
+                directory.join(format!(".verified-{}", uuid::Uuid::new_v4()))
+            };
+            let verified = stream_verify_to_file(
                 &directory.join("artifact"),
-                directory,
+                dest,
                 key,
                 &request.signature,
                 mldsa_key,
@@ -1174,11 +1220,7 @@ fn install_with_mldsa(
                 return Err(Error::Package);
             }
             if let Some(verified) = verified_artifact.take() {
-                let installer = directory.join("verified-setup.exe");
-                let persisted = verified
-                    .persist_noclobber(&installer)
-                    .map_err(|error| Error::Io(error.error))?;
-                drop(persisted);
+                let installer = verified.keep_file();
                 if request.on_quit {
                     // Held through the install, so a launch meanwhile waits
                     // instead of racing the installer.
@@ -1229,7 +1271,7 @@ fn install_with_mldsa(
             let mut replacement = tempfile::NamedTempFile::new_in(parent)?;
             match verified_artifact.take() {
                 Some(mut verified) => {
-                    io::copy(verified.as_file_mut(), replacement.as_file_mut())?;
+                    io::copy(verified.file_mut(), replacement.as_file_mut())?;
                     drop(verified);
                 }
                 // The app rebuilt the AppDir from its own mount; stream-pack
@@ -1285,7 +1327,7 @@ fn install_with_mldsa(
             let replacement = match verified_artifact.take() {
                 Some(mut verified) => {
                     extract_app(
-                        io::BufReader::with_capacity(256 * 1024, verified.as_file_mut()),
+                        io::BufReader::with_capacity(256 * 1024, verified.file_mut()),
                         stage.path(),
                     )?;
                     stage.path().join(crate::preview_channel::APP_BUNDLE)
