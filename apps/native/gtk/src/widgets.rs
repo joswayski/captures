@@ -940,6 +940,9 @@ fn dim_and_blur_pixels(
 }
 
 /// One sliding-window box blur along rows or columns, clamped at the edges.
+/// Columns run a row of window sums down the image, so both directions read
+/// memory in order, and each sum's rounded average comes from a table built
+/// once per pass instead of a division per channel.
 fn box_pass(
     src: &[u8],
     dst: &mut [u8],
@@ -947,33 +950,50 @@ fn box_pass(
     radius: usize,
     rows: bool,
 ) {
-    let (len, lines, step, line_step) = if rows {
-        (width, height, 4, width * 4)
-    } else {
-        (height, width, width * 4, 4)
-    };
     let span = (2 * radius + 1) as u32;
     let half = span / 2;
-    let last = len as isize - 1;
-    let r = radius as isize;
-    for line in 0..lines {
-        let base = line * line_step;
-        let mut sum = [0u32; 4];
-        for i in -r..=r {
-            let offset = base + i.clamp(0, last) as usize * step;
-            for c in 0..4 {
-                sum[c] += u32::from(src[offset + c]);
+    let averages: Vec<u8> = (0..=255 * span)
+        .map(|sum| ((sum + half) / span) as u8)
+        .collect();
+    let stride = width * 4;
+    if rows {
+        let last = width as isize - 1;
+        let r = radius as isize;
+        for (src, dst) in src.chunks_exact(stride).zip(dst.chunks_exact_mut(stride)) {
+            let mut sum = [0u32; 4];
+            for i in -r..=r {
+                let offset = i.clamp(0, last) as usize * 4;
+                for c in 0..4 {
+                    sum[c] += u32::from(src[offset + c]);
+                }
+            }
+            for (i, out) in dst.chunks_exact_mut(4).enumerate() {
+                let i = i as isize;
+                let add = (i + r + 1).clamp(0, last) as usize * 4;
+                let sub = (i - r).clamp(0, last) as usize * 4;
+                for c in 0..4 {
+                    out[c] = averages[sum[c] as usize];
+                    sum[c] += u32::from(src[add + c]);
+                    sum[c] -= u32::from(src[sub + c]);
+                }
             }
         }
-        for i in 0..len as isize {
-            let dst_offset = base + i as usize * step;
-            let add_offset = base + (i + r + 1).clamp(0, last) as usize * step;
-            let sub_offset = base + (i - r).clamp(0, last) as usize * step;
-            for c in 0..4 {
-                dst[dst_offset + c] = ((sum[c] + half) / span) as u8;
-                sum[c] += u32::from(src[add_offset + c]);
-                sum[c] -= u32::from(src[sub_offset + c]);
-            }
+        return;
+    }
+    let last = height - 1;
+    let row = |y: usize| &src[y.min(last) * stride..][..stride];
+    let mut sums = vec![0u32; stride];
+    for y in 0..=radius {
+        let count = if y == 0 { radius as u32 + 1 } else { 1 };
+        for (sum, &value) in sums.iter_mut().zip(row(y)) {
+            *sum += u32::from(value) * count;
+        }
+    }
+    for (y, out) in dst.chunks_exact_mut(stride).enumerate() {
+        let (add, sub) = (row(y + radius + 1), row(y.saturating_sub(radius)));
+        for (((out, sum), &add), &sub) in out.iter_mut().zip(&mut sums).zip(add).zip(sub) {
+            *out = averages[*sum as usize];
+            *sum = *sum + u32::from(add) - u32::from(sub);
         }
     }
 }
@@ -1169,5 +1189,47 @@ impl SnapshotArea {
             self.imp().size.set(size);
         }
         *self.imp().resize.borrow_mut() = Some(Box::new(resize));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::box_pass;
+
+    #[test]
+    fn box_pass_rounds_the_edge_clamped_window_average_along_rows_and_columns() {
+        let (width, height) = (7, 5);
+        let pixels: Vec<u8> = (0..width * height * 4)
+            .map(|i| (i * 37 % 251) as u8)
+            .collect();
+        // Radius 6 reaches past both edges on both axes.
+        for radius in [1, 2, 6] {
+            let span = 2 * radius + 1;
+            for rows in [true, false] {
+                let mut out = vec![0; pixels.len()];
+                box_pass(&pixels, &mut out, (width, height), radius, rows);
+                for y in 0..height {
+                    for x in 0..width {
+                        for c in 0..4 {
+                            let sum: usize = (0..span)
+                                .map(|k| {
+                                    let (sx, sy) = if rows {
+                                        ((x + k).saturating_sub(radius).min(width - 1), y)
+                                    } else {
+                                        (x, (y + k).saturating_sub(radius).min(height - 1))
+                                    };
+                                    usize::from(pixels[(sy * width + sx) * 4 + c])
+                                })
+                                .sum();
+                            assert_eq!(
+                                usize::from(out[(y * width + x) * 4 + c]),
+                                (sum + span / 2) / span,
+                                "radius {radius} rows {rows} at {x},{y} channel {c}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
     }
 }

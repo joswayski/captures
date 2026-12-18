@@ -21,8 +21,9 @@ use std::{
     sync::{Arc, LazyLock},
 };
 
+use captures_history::is_opaque;
 use fontdue::layout::{CoordinateSystem, Layout, LayoutSettings, TextStyle};
-use image::{GrayImage, Pixel, Rgba, RgbaImage};
+use image::{Pixel, Rgba, RgbaImage};
 use tiny_skia::{
     FillRule, LineCap, LineJoin, Mask, Paint, Path, PathBuilder, PathSegment, Pixmap, Stroke,
     Transform,
@@ -867,6 +868,90 @@ fn blend_premultiplied_src_over(
     tiny_skia::PremultipliedColorU8::from_rgba(r.min(a), g.min(a), b.min(a), a).unwrap_or(src)
 }
 
+/// `image::imageops::fast_blur` on one 8-bit channel, byte for byte: the same
+/// three clamp-to-edge box passes. Its float window sums of whole bytes are
+/// exact, so integer sums give the same values, and each box's
+/// `(sum * weight).round()` is computed once per possible sum instead of once
+/// per pixel and pass, where `round` is a libm call on baseline x86-64.
+fn fast_blur_gray(input: &[u8], width: usize, sigma: f32) -> Vec<u8> {
+    let height = input.len() / width;
+    let mut transient = vec![0; input.len()];
+    let mut output = vec![0; input.len()];
+    for (pass, radius) in fast_blur_radii(sigma).into_iter().enumerate() {
+        let kernel = 2 * radius + 1;
+        let weight = 1.0 / kernel as f32;
+        let rounded: Vec<u8> = (0..=255 * kernel)
+            .map(|sum| (sum as f32 * weight).round().clamp(0.0, 255.0) as u8)
+            .collect();
+        let source = if pass == 0 { input } else { &output };
+        box_blur_rows(source, &mut transient, width, radius, &rounded);
+        box_blur_columns(&transient, &mut output, width, height, radius, &rounded);
+    }
+    output
+}
+
+/// `image`'s `boxes_for_gauss(sigma, 3)`: the radius of each box pass.
+fn fast_blur_radii(sigma: f32) -> [usize; 3] {
+    let w_ideal = f32::sqrt((12.0 * sigma.powi(2) / 3.0) + 1.0);
+    let mut w_l = w_ideal.floor();
+    if w_l % 2.0 == 0.0 {
+        w_l -= 1.0;
+    }
+    let w_u = w_l + 2.0;
+    let m_ideal = 0.25 * 3.0 * (w_l + 3.0) - 3.0 * sigma.powi(2) * (w_l + 1.0).recip();
+    let m = f32::round(m_ideal) as usize;
+    std::array::from_fn(|i| {
+        let radius = (if i < m { w_l } else { w_u } as usize).saturating_sub(1) / 2;
+        radius | 1
+    })
+}
+
+fn box_blur_rows(src: &[u8], dst: &mut [u8], width: usize, radius: usize, rounded: &[u8]) {
+    let last = width - 1;
+    for (src, dst) in src.chunks_exact(width).zip(dst.chunks_exact_mut(width)) {
+        let mut sum = u32::from(src[0]) * (radius as u32 + 1)
+            + (1..=radius)
+                .map(|x| u32::from(src[x.min(last)]))
+                .sum::<u32>();
+        for (x, out) in dst.iter_mut().enumerate() {
+            *out = rounded[sum as usize];
+            sum += u32::from(src[(x + radius + 1).min(last)]);
+            sum -= u32::from(src[x.saturating_sub(radius)]);
+        }
+    }
+}
+
+fn box_blur_columns(
+    src: &[u8],
+    dst: &mut [u8],
+    width: usize,
+    height: usize,
+    radius: usize,
+    rounded: &[u8],
+) {
+    let last = height - 1;
+    let row = |y: usize| &src[y.min(last) * width..][..width];
+    let mut sums: Vec<u32> = row(0)
+        .iter()
+        .map(|&value| u32::from(value) * (radius as u32 + 1))
+        .collect();
+    for y in 1..=radius {
+        for (sum, &value) in sums.iter_mut().zip(row(y)) {
+            *sum += u32::from(value);
+        }
+    }
+    for (y, out) in dst.chunks_exact_mut(width).enumerate() {
+        let next = row(y + radius + 1);
+        let previous = row(y.saturating_sub(radius));
+        for (((out, sum), &next), &previous) in
+            out.iter_mut().zip(&mut sums).zip(next).zip(previous)
+        {
+            *out = rounded[*sum as usize];
+            *sum = *sum + u32::from(next) - u32::from(previous);
+        }
+    }
+}
+
 fn draw_shadow(
     canvas: &mut Pixmap,
     layer: &Layer,
@@ -977,19 +1062,17 @@ fn draw_shadow(
         }
     }
     let blurred = if shadow.blur > 0.0 {
-        let raw = if let Some(vec) = coverage_vec.take() {
+        let coverage = if let Some(vec) = coverage_vec.as_deref() {
             vec
         } else {
-            mask_slot.as_ref().expect("mask present").data().to_vec()
+            mask_slot.as_ref().expect("mask present").data()
         };
-        let coverage =
-            GrayImage::from_raw(width, height, raw).ok_or("Invalid drop shadow raster")?;
-        Some(image::imageops::fast_blur(&coverage, shadow.blur / 2.0))
+        Some(fast_blur_gray(coverage, width as usize, shadow.blur / 2.0))
     } else {
         None
     };
-    let coverage_bytes: &[u8] = if let Some(img) = blurred.as_ref() {
-        img.as_raw().as_slice()
+    let coverage_bytes: &[u8] = if let Some(blurred) = blurred.as_ref() {
+        blurred.as_slice()
     } else if let Some(vec) = coverage_vec.as_ref() {
         vec.as_slice()
     } else {
@@ -1113,23 +1196,6 @@ fn stroke_path(
     );
 }
 
-/// Whether every RGBA pixel in `row` is opaque, where premultiplied and
-/// straight bytes are identical.
-fn opaque_row(row: &[u8]) -> bool {
-    const ALPHA_MASK: u64 = 0xff00_0000_ff00_0000;
-    let (blocks, tail) = row.as_chunks::<32>();
-    for block in blocks {
-        let w0 = u64::from_le_bytes(block[0..8].try_into().unwrap());
-        let w1 = u64::from_le_bytes(block[8..16].try_into().unwrap());
-        let w2 = u64::from_le_bytes(block[16..24].try_into().unwrap());
-        let w3 = u64::from_le_bytes(block[24..32].try_into().unwrap());
-        if (w0 & w1 & w2 & w3 & ALPHA_MASK) != ALPHA_MASK {
-            return false;
-        }
-    }
-    tail.chunks_exact(4).all(|pixel| pixel[3] == 255)
-}
-
 fn image_pixmap(pixels: &RgbaImage) -> Option<Pixmap> {
     let mut bitmap = Pixmap::new(pixels.width(), pixels.height())?;
     let stride = pixels.width() as usize * 4;
@@ -1140,7 +1206,7 @@ fn image_pixmap(pixels: &RgbaImage) -> Option<Pixmap> {
         .chunks_exact_mut(stride)
         .zip(pixels.as_raw().chunks_exact(stride))
     {
-        if opaque_row(source) {
+        if is_opaque(source) {
             destination.copy_from_slice(source);
             continue;
         }
@@ -1186,7 +1252,7 @@ fn draw_layer(
         // An opaque image's premultiplied bytes are its own bytes: borrow
         // them instead of copying the whole image on every render.
         let owned;
-        let bitmap = if opaque_row(pixels.as_raw()) {
+        let bitmap = if is_opaque(pixels.as_raw()) {
             tiny_skia::PixmapRef::from_bytes(pixels.as_raw(), pixels.width(), pixels.height())
         } else {
             owned = image_pixmap(pixels);
@@ -1558,9 +1624,7 @@ fn first_opaque_full_canvas_bitmap<'a>(
             && layer.rotation_degrees == 0.
             && layer.color[3] == 255
             && !shadows.contains_key(&layer.id)
-            && pixels.as_raw()[..byte_len]
-                .chunks_exact(4)
-                .all(|pixel| pixel[3] == 255) =>
+            && is_opaque(&pixels.as_raw()[..byte_len]) =>
         {
             Some(pixels)
         }
@@ -1731,7 +1795,7 @@ fn composite_normal(output: &mut RgbaImage, canvas: &Pixmap) {
         let output_row = output_rows.next().expect("canvas matches output size");
         // A fully opaque rendered row (an opaque screenshot under annotations)
         // replaces the output row; its premultiplied bytes are already straight.
-        if opaque_row(rendered_bytes) {
+        if is_opaque(rendered_bytes) {
             output_row.copy_from_slice(rendered_bytes);
             continue;
         }
@@ -1802,7 +1866,7 @@ fn render_validated(
         // RGBA are byte-identical and every subsequent SourceOver layer keeps
         // alpha == 255, so we can draw directly into `output` with zero second
         // full-size plane and zero copy-back.
-        let opaque_first = first_bitmap.filter(|pixels| opaque_row(&pixels.as_raw()[..byte_len]));
+        let opaque_first = first_bitmap.filter(|pixels| is_opaque(&pixels.as_raw()[..byte_len]));
         if let Some(pixels) =
             opaque_first.filter(|_| layers.len() == 1 || output.as_raw().len() == byte_len)
         {
@@ -1874,6 +1938,49 @@ mod tests {
     use std::{hint::black_box, sync::Arc, time::Instant};
 
     use super::*;
+
+    #[test]
+    fn shadow_blur_matches_image_fast_blur_bytes() {
+        let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        // Widths and heights below, at and above each box radius exercise
+        // edge clamping; sigma 50 is the editor's maximum (blur 100 / 2).
+        for (width, height) in [
+            (1, 1),
+            (1, 9),
+            (9, 1),
+            (3, 140),
+            (140, 3),
+            (61, 47),
+            (233, 120),
+        ] {
+            for sigma in [0.25, 0.5, 1.0, 1.7, 4.0, 12.5, 31.0, 50.0] {
+                for fill in ["noise", "full", "sparse"] {
+                    let pixels: Vec<u8> = (0..width * height)
+                        .map(|_| match fill {
+                            "noise" => next() as u8,
+                            "full" => 255,
+                            _ => u8::from(next() % 7 == 0) * 255,
+                        })
+                        .collect();
+                    let expected = image::imageops::fast_blur(
+                        &image::GrayImage::from_raw(width, height, pixels.clone()).unwrap(),
+                        sigma,
+                    );
+                    assert_eq!(
+                        fast_blur_gray(&pixels, width as usize, sigma),
+                        expected.into_raw(),
+                        "{width}x{height} sigma {sigma} {fill}"
+                    );
+                }
+            }
+        }
+    }
 
     fn legacy_render(document: &Document) -> RgbaImage {
         legacy_render_with_shadows(document, &BTreeMap::new())

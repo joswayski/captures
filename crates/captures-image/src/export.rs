@@ -104,12 +104,23 @@ pub fn resize_for_export(
     if image.width() == 0 || image.height() == 0 {
         return Err("Cannot resize an empty image.".into());
     }
-    if image.as_raw().chunks_exact(4).all(|pixel| pixel[3] == 255) {
+    if captures_history::is_opaque(image.as_raw()) {
         return Ok(Cow::Owned(resize_opaque_lanczos3(image, width, height)));
     }
     Ok(Cow::Owned(resize_premultiplied_lanczos3(
         image, width, height,
     )))
+}
+
+/// `value.round() as u8`, also equal to rounding `value.clamp(0.0, 255.0)`,
+/// for every `f32` (checked over all bit patterns), without `round`: a libm
+/// call per channel on baseline x86-64. Truncation and the remainder are exact
+/// in this range.
+#[inline]
+fn round_to_u8(value: f32) -> u8 {
+    let value = value.clamp(0.0, 255.0);
+    let whole = value as u8;
+    whole + u8::from(value - f32::from(whole) >= 0.5)
 }
 
 struct AxisKernel {
@@ -255,9 +266,9 @@ fn resize_opaque_lanczos3(image: &RgbaImage, dst_w: u32, dst_h: u32) -> RgbaImag
                 }
                 let out_tile = &mut out_row[x0 * 4..(x0 + len) * 4];
                 for (out_px, a) in out_tile.chunks_exact_mut(4).zip(&acc[..len]) {
-                    out_px[0] = a[0].clamp(0.0, 255.0).round() as u8;
-                    out_px[1] = a[1].clamp(0.0, 255.0).round() as u8;
-                    out_px[2] = a[2].clamp(0.0, 255.0).round() as u8;
+                    out_px[0] = round_to_u8(a[0]);
+                    out_px[1] = round_to_u8(a[1]);
+                    out_px[2] = round_to_u8(a[2]);
                     out_px[3] = 255;
                 }
                 x0 += len;
@@ -359,14 +370,14 @@ fn resize_premultiplied_lanczos3(image: &RgbaImage, dst_w: u32, dst_h: u32) -> R
                 let out_tile = &mut out_row[x0 * 4..(x0 + len) * 4];
                 for (out_px, [r, g, b, a]) in out_tile.chunks_exact_mut(4).zip(&acc[..len]) {
                     let alpha = a.clamp(0.0, 1.0);
-                    let alpha_byte = (alpha * 255.0).round() as u8;
+                    let alpha_byte = round_to_u8(alpha * 255.0);
                     if alpha_byte == 0 {
                         out_px.copy_from_slice(&[0, 0, 0, 0]);
                     } else {
                         let inv_alpha_255 = 255.0 / alpha;
-                        out_px[0] = (r.clamp(0.0, alpha) * inv_alpha_255).round() as u8;
-                        out_px[1] = (g.clamp(0.0, alpha) * inv_alpha_255).round() as u8;
-                        out_px[2] = (b.clamp(0.0, alpha) * inv_alpha_255).round() as u8;
+                        out_px[0] = round_to_u8(r.clamp(0.0, alpha) * inv_alpha_255);
+                        out_px[1] = round_to_u8(g.clamp(0.0, alpha) * inv_alpha_255);
+                        out_px[2] = round_to_u8(b.clamp(0.0, alpha) * inv_alpha_255);
                         out_px[3] = alpha_byte;
                     }
                 }

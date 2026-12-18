@@ -143,7 +143,7 @@ pub(crate) fn paints_layer_by_layer(
         && asset_h == height
         && rotation == 0.
         && alpha == 255
-        && is_opaque_rgba(asset.as_raw()))
+        && captures_history::is_opaque(asset.as_raw()))
 }
 
 /// Paint `elements` (in document paint order) onto `frame` at their canvas
@@ -286,13 +286,13 @@ fn render_inner_arc(
         && pixels.width() == width
         && pixels.height() == height
         && if background.0 == [0; 4] {
-            is_opaque_rgba(pixels.as_raw())
+            captures_history::is_opaque(pixels.as_raw())
                 || pixels
                     .as_raw()
                     .chunks_exact(4)
                     .all(|px| px[3] == 255 || px == [0, 0, 0, 0])
         } else {
-            is_opaque_rgba(pixels.as_raw())
+            captures_history::is_opaque(pixels.as_raw())
         }
     {
         return Ok(Arc::clone(pixels));
@@ -317,7 +317,7 @@ fn render_inner_arc(
                             && *layer_w == width as f32
                             && *layer_h == height as f32
                             && pixels.dimensions() == (width, height)
-                            && is_opaque_rgba(pixels.as_raw())
+                            && captures_history::is_opaque(pixels.as_raw())
                     )
             }));
     captures_image::render_with_shadows_owned(
@@ -336,22 +336,6 @@ fn render_inner_arc(
         &shadows,
     )
     .map(Arc::new)
-}
-
-/// Fast 8-pixel SWAR alpha check: every RGBA pixel's alpha byte is 255.
-fn is_opaque_rgba(bytes: &[u8]) -> bool {
-    const ALPHA_MASK: u64 = 0xFF00_0000_FF00_0000;
-    let (chunks, rest) = bytes.as_chunks::<32>();
-    for chunk in chunks {
-        let a = u64::from_le_bytes(chunk[0..8].try_into().unwrap());
-        let b = u64::from_le_bytes(chunk[8..16].try_into().unwrap());
-        let c = u64::from_le_bytes(chunk[16..24].try_into().unwrap());
-        let d = u64::from_le_bytes(chunk[24..32].try_into().unwrap());
-        if ((a & b & c & d) & ALPHA_MASK) != ALPHA_MASK {
-            return false;
-        }
-    }
-    rest.chunks_exact(4).all(|px| px[3] == 255)
 }
 
 fn scale_layer(layer: &mut Layer, scale: f32) {
