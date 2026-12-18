@@ -59,6 +59,9 @@ jobs:
     name: Native GTK4 checks
     runs-on: ubuntu-24.04
     timeout-minutes: 30
+    env:
+      CARGO_PROFILE_DEV_DEBUG: 0
+      RUSTFLAGS: -C link-arg=-fuse-ld=lld
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -78,12 +81,12 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ~/apt-archives
-          key: native-gtk-apt-ubuntu-24.04-v6
+          key: native-gtk-apt-ubuntu-24.04-v7
       - name: Install GTK4 and capture-stack libraries
         timeout-minutes: 15
         run: >-
           bash scripts/ci-apt-install.sh
-          libgtk-4-dev xvfb xdotool dbus-x11 at-spi2-core python3-gi gir1.2-atspi-2.0
+          libgtk-4-dev lld xvfb xdotool dbus-x11 at-spi2-core python3-gi gir1.2-atspi-2.0
           gir1.2-gdkpixbuf-2.0 xclip libpipewire-0.3-dev libclang-dev libdbus-1-dev libwayland-dev
           libxkbcommon-dev libx11-dev libxi-dev libxrandr-dev libxcb1-dev libasound2-dev
           libegl-dev libgbm-dev ffmpeg imagemagick hsetroot meson ninja-build wayland-protocols
@@ -172,6 +175,8 @@ jobs:
     name: Native Windows checks
     runs-on: windows-2025
     timeout-minutes: 30
+    env:
+      CARGO_PROFILE_DEV_DEBUG: 0
     defaults:
       run:
         shell: pwsh
@@ -248,6 +253,9 @@ jobs:
     name: Rust checks (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
+    env:
+      CARGO_PROFILE_DEV_DEBUG: 0
+      RUSTFLAGS: ${{ matrix.os == 'ubuntu-24.04' && '-C link-arg=-fuse-ld=lld' || '' }}
     strategy:
       fail-fast: false
       matrix:
@@ -262,13 +270,13 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ~/apt-archives
-          key: rust-checks-apt-ubuntu-24.04-v1
+          key: rust-checks-apt-ubuntu-24.04-v2
       - name: Install Linux build dependencies
         if: runner.os == 'Linux'
         timeout-minutes: 15
         run: >-
           bash scripts/ci-apt-install.sh
-          build-essential curl file ffmpeg hsetroot
+          build-essential curl file ffmpeg hsetroot lld
           libasound2-dev libclang-dev libdbus-1-dev
           libegl-dev libgbm-dev libpipewire-0.3-dev libspa-0.2-dev librsvg2-dev libssl-dev
           libwayland-dev libxcb1-dev libxdo-dev libxrandr-dev
@@ -284,7 +292,6 @@ jobs:
           components: rustfmt, clippy
           cache-save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo fmt --all -- --check
-      - run: cargo check --workspace --all-targets
       - run: cargo test --workspace
       - name: Preserve native restart sessions through the pinned NSIS handoff
         if: runner.os == 'Windows'

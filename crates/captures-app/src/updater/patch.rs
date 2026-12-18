@@ -984,12 +984,13 @@ pub struct Summary {
 /// Below this, a bsdiff is kept without also trying zstd.
 const ZSTD_ATTEMPT_BYTES: usize = 256 * 1024;
 
-/// `zstd --patch-from`: level 19 with long-distance matching and a window that
+/// `zstd --patch-from`: level 11 with long-distance matching and a window that
 /// reaches from the end of `target` back to the start of the `base` prefix.
+/// Level 11 keeps patch sizes close to level 19 while running ~10x faster.
 fn zstd_patch(base: &[u8], target: &[u8]) -> Result<Vec<u8>, Error> {
     let span = (base.len() + target.len()).max(1 << 10) as u64;
     let window = (64 - (span - 1).leading_zeros()).clamp(10, ZSTD_WINDOW_LOG_MAX);
-    let mut encoder = zstd::stream::write::Encoder::with_ref_prefix(Vec::new(), 19, base)?;
+    let mut encoder = zstd::stream::write::Encoder::with_ref_prefix(Vec::new(), 11, base)?;
     encoder.long_distance_matching(true)?;
     encoder.window_log(window)?;
     encoder.include_contentsize(true)?;

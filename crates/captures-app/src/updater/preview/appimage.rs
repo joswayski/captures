@@ -13,8 +13,8 @@ use std::{collections::BTreeMap, io};
 
 /// The AppImage runtime inside the AppDir. Never executed from there.
 pub const RUNTIME: &str = ".captures-appimage-runtime";
-/// Release packaging: the smallest download.
-const RELEASE_LEVEL: u32 = 19;
+/// Release packaging: strong zstd compression without level-19 single-core stalls.
+const RELEASE_LEVEL: u32 = 9;
 /// Patch installs: fast on the user's machine; size only costs local disk.
 pub const INSTALL_LEVEL: u32 = 3;
 

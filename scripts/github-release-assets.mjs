@@ -124,7 +124,7 @@ export async function rewriteUpdaterManifestUrls(releaseId, latestPath, tag) {
   );
 }
 
-const TRANSFER_CONCURRENCY = 4;
+const TRANSFER_CONCURRENCY = 8;
 
 async function runBounded(items, concurrency, task) {
   let cursor = 0;

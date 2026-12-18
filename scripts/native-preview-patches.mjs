@@ -15,7 +15,7 @@
 // dropped. A failure is a warning, never a failed release: clients then
 // download the full artifact. `manifest` in native-preview-build.mjs lists
 // what it wrote.
-import { execFileSync } from "node:child_process";
+import { execFile as execFileCallback, execFileSync } from "node:child_process";
 import {
   chmodSync,
   copyFileSync,
@@ -28,9 +28,12 @@ import {
   statSync,
   unlinkSync,
 } from "node:fs";
-import { tmpdir } from "node:os";
+import { availableParallelism, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { promisify } from "node:util";
+
+const execFile = promisify(execFileCallback);
 
 import { TARGETS, patchName, updaterArtifactName } from "./native-preview-build.mjs";
 
@@ -118,6 +121,14 @@ function run(command, args, options = {}) {
   });
 }
 
+async function runAsync(command, args, options = {}) {
+  const { stdout } = await execFile(command, args, {
+    maxBuffer: 256 * 1024 * 1024,
+    ...options,
+  });
+  return stdout;
+}
+
 /** The package folder an installed copy of `artifact` holds, unpacked into the
  * new empty folder `into`. */
 export function unpack(target, artifact, into) {
@@ -149,57 +160,117 @@ export function unpack(target, artifact, into) {
   return folder;
 }
 
-export function generate(target, version, directory, staging) {
+async function unpackAsync(target, artifact, into) {
+  mkdirSync(into, { recursive: true });
+  if (target.includes("apple-darwin")) {
+    await runAsync("tar", ["-xzf", artifact, "-C", into]);
+    const [app, ...others] = readdirSync(into);
+    if (!app?.endsWith(".app") || others.length)
+      throw new Error(`${artifact} is not one app bundle`);
+    return join(into, app);
+  }
+  if (target.includes("windows")) {
+    const folder = join(into, "Captures");
+    await runAsync("7z", ["x", "-y", `-o${folder}`, artifact]);
+    for (const name of readdirSync(folder))
+      if (installerOnly(name)) rmSync(join(folder, name), { recursive: true, force: true });
+    return folder;
+  }
+  const image = join(into, "Captures.AppImage");
+  copyFileSync(artifact, image);
+  chmodSync(image, 0o755);
+  const env = { ...process.env };
+  delete env.APPIMAGE_EXTRACT_AND_RUN;
+  await runAsync(image, ["--appimage-extract"], { cwd: into, env });
+  unlinkSync(image);
+  const folder = join(into, "Captures.AppDir");
+  renameSync(join(into, "squashfs-root"), folder);
+  return folder;
+}
+
+async function runBounded(items, concurrency, task) {
+  let cursor = 0;
+  const workers = Array.from({ length: Math.min(concurrency, items.length) }, async () => {
+    while (cursor < items.length) {
+      const index = cursor;
+      cursor += 1;
+      await task(items[index], index);
+    }
+  });
+  await Promise.all(workers);
+}
+
+export async function generate(target, version, directory, staging) {
   const suffix = target.includes("windows") ? ".exe" : "";
   const helper = join(ROOT, "target", target, "release", `native_preview_update_helper${suffix}`);
   const artifact = join(directory, updaterArtifactName(target, version));
   const fullSize = statSync(artifact).size;
   const work = mkdtempSync(join(process.env.RUNNER_TEMP ?? tmpdir(), "captures-patches-"));
+  const concurrency = Math.max(2, availableParallelism());
   try {
-    const next = unpack(target, artifact, join(work, "release"));
-    const releases = JSON.parse(
-      run("gh", [
+    const [next, releasesRaw] = await Promise.all([
+      unpackAsync(target, artifact, join(work, "release")),
+      runAsync("gh", [
         "api",
         "--paginate",
         "--slurp",
         `repos/${process.env.GITHUB_REPOSITORY}/releases?per_page=100`,
       ]),
-    ).flat();
+    ]);
+    const releases = JSON.parse(releasesRaw).flat();
     const bases = baseReleases(releases, target, version, staging);
     if (!bases.length) console.log(`No earlier ${target} builds to patch from.`);
-    for (const [index, base] of bases.entries()) {
+    await runBounded(bases, concurrency, async (base, index) => {
       const output = join(directory, patchName(target, version, base.version));
       const scratch = join(work, `base-${index}`);
       try {
         const downloads = join(scratch, "download");
-        run("gh", ["release", "download", base.tag, "--pattern", base.name, "--dir", downloads]);
-        const from = unpack(target, join(downloads, base.name), join(scratch, "package"));
+        await runAsync("gh", [
+          "release",
+          "download",
+          base.tag,
+          "--pattern",
+          base.name,
+          "--dir",
+          downloads,
+        ]);
+        const from = await unpackAsync(
+          target,
+          join(downloads, base.name),
+          join(scratch, "package"),
+        );
         const summary = JSON.parse(
-          run(helper, [
-            "--make-patch",
-            target,
-            base.version,
-            from,
-            version,
-            next,
-            output,
-          ]).toString(),
+          (
+            await runAsync(helper, [
+              "--make-patch",
+              target,
+              base.version,
+              from,
+              version,
+              next,
+              output,
+            ])
+          ).toString(),
         );
         if (summary.size * 2 >= fullSize) {
           unlinkSync(output);
           console.log(`Dropped the ${base.version} patch: ${summary.size} of ${fullSize} bytes.`);
-          continue;
+          return;
         }
-        run(process.execPath, [
+        await runAsync(process.execPath, [
           join(ROOT, "node_modules/@tauri-apps/cli/tauri.js"),
           "signer",
           "sign",
           output,
         ]);
         if (process.env.CAPTURES_UPDATE_MLDSA_SEED_FILE) {
-          run(helper, ["--sign-mldsa", process.env.CAPTURES_UPDATE_MLDSA_SEED_FILE, output]);
+          await runAsync(helper, [
+            "--sign-mldsa",
+            process.env.CAPTURES_UPDATE_MLDSA_SEED_FILE,
+            output,
+          ]);
         }
-        run(helper, ["--verify", version, output, `${output}.sig`]);
+        await runAsync(helper, ["--verify", version, output, `${output}.sig`]);
         console.log(
           `Patch from ${base.version}: ${summary.size} of ${fullSize} bytes ` +
             `(${summary.copied} copied, ${summary.bsdiff} bsdiff, ${summary.zstd} zstd, ${summary.whole} whole).`,
@@ -212,7 +283,7 @@ export function generate(target, version, directory, staging) {
       } finally {
         rmSync(scratch, { recursive: true, force: true });
       }
-    }
+    });
   } catch (error) {
     for (const name of readdirSync(directory))
       if (PATCH.test(name)) rmSync(join(directory, name), { force: true });
@@ -236,5 +307,5 @@ if (process.argv[1] && pathToFileURL(realpathSync(process.argv[1])).href === imp
     throw new Error(
       "usage: native-preview-patches.mjs generate TARGET VERSION DIRECTORY [--staging]",
     );
-  generate(target, version, resolve(directory), flags.includes("--staging"));
+  await generate(target, version, resolve(directory), flags.includes("--staging"));
 }

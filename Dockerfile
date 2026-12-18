@@ -13,7 +13,7 @@ COPY package.json package-lock.json ./
 COPY apps/web/package.json apps/web/
 COPY apps/native/bundle/package.json apps/native/bundle/
 
-RUN npm ci --workspace @captures/web --include-workspace-root=false
+RUN --mount=type=cache,target=/root/.npm npm ci --workspace @captures/web --include-workspace-root=false --prefer-offline --no-audit --no-fund
 
 COPY apps/web apps/web
 COPY vitest.config.mts ./
