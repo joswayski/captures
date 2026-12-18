@@ -4785,7 +4785,9 @@ enum MiniPreviewBackdrop {
         // 4x fewer pixels and 2x smaller box radius with visually identical output.
         let fullWidth = Int(ceil(cardSize.width * scale)), fullHeight = Int(ceil(cardSize.height * scale))
         let baseRadius = hovered ? (radius * radius + CGFloat(hover.blur * hover.blur)).squareRoot() : radius
-        let downsample: CGFloat = (baseRadius * scale >= 4.0 && fullWidth >= 64 && fullHeight >= 64) ? 0.5 : 1.0
+        // Only downscale on Retina (>= 2x) so effScale never drops below 1 px/pt
+        // (avoids aliasing high-frequency 1x stripes in headless tests).
+        let downsample: CGFloat = (scale >= 2.0 && baseRadius * scale >= 8.0 && fullWidth >= 64 && fullHeight >= 64) ? 0.5 : 1.0
         let effScale = scale * downsample
         let width = Int(ceil(cardSize.width * effScale)), height = Int(ceil(cardSize.height * effScale))
         guard width > 0, height > 0, image.size.width > 0, image.size.height > 0,

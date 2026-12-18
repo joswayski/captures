@@ -4893,6 +4893,7 @@ final class ScreenshotEditorController: NSObject, NSWindowDelegate, NSTableViewD
         let left = max(8, layersPanel.frame.minX - 8 - Self.layerMenuWidth)
         layerMenuCard.frame = NSRect(x: left, y: top, width: Self.layerMenuWidth, height: height)
         layerMenuCard.isHidden = false
+        lastLayerRowKeys = []
         layerTable.reloadData(forRowIndexes: IndexSet(integer: row), columnIndexes: IndexSet(integer: 0))
         if layerMenuMonitor == nil {
             layerMenuMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .keyDown]) {
@@ -4927,6 +4928,7 @@ final class ScreenshotEditorController: NSObject, NSWindowDelegate, NSTableViewD
         if let layerMenuMonitor { NSEvent.removeMonitor(layerMenuMonitor) }
         layerMenuMonitor = nil
         if let row = state.snapshot?.layers.firstIndex(where: { $0.id == id }) {
+            lastLayerRowKeys = []
             layerTable.reloadData(forRowIndexes: IndexSet(integer: row), columnIndexes: IndexSet(integer: 0))
         }
     }
@@ -5013,6 +5015,7 @@ final class ScreenshotEditorController: NSObject, NSWindowDelegate, NSTableViewD
         activateTool(section: Section.layers, shape: nil)
         selectLayerRow(id: id)
         renamingLayerID = id
+        lastLayerRowKeys = []
         layerTable.reloadData(forRowIndexes: IndexSet(integer: row), columnIndexes: IndexSet(integer: 0))
         if let cell = layerTable.view(atColumn: 0, row: row, makeIfNecessary: true) as? EditorLayerCell {
             window.makeFirstResponder(cell.renameField)
@@ -5030,6 +5033,7 @@ final class ScreenshotEditorController: NSObject, NSWindowDelegate, NSTableViewD
             .trimmingCharacters(in: .whitespacesAndNewlines)
         renamingLayerID = nil
         if let row {
+            lastLayerRowKeys = []
             layerTable.reloadData(forRowIndexes: IndexSet(integer: row), columnIndexes: IndexSet(integer: 0))
         }
         if field?.currentEditor() != nil { window.makeFirstResponder(layerTable) }

@@ -389,7 +389,7 @@ final class MiniPreviewDragDemoView: NSView {
     private static func blurScreenshot(_ image: NSImage, radius: CGFloat, scale: CGFloat) -> NSImage? {
         let fullWidth = Int(ceil(image.size.width * scale))
         let fullHeight = Int(ceil(image.size.height * scale))
-        let downsample: CGFloat = (radius * scale >= 4.0 && fullWidth >= 64 && fullHeight >= 64) ? 0.5 : 1.0
+        let downsample: CGFloat = (scale >= 2.0 && radius * scale >= 8.0 && fullWidth >= 64 && fullHeight >= 64) ? 0.5 : 1.0
         let effScale = scale * downsample
         let width = Int(ceil(image.size.width * effScale))
         let height = Int(ceil(image.size.height * effScale))
