@@ -201,6 +201,9 @@ impl QuantettePrepared {
             .checked_mul(height as usize)
             .ok_or_else(|| "PNG quantization image dimensions overflowed".to_owned())?;
         let (rgba_pixels, _) = image.as_raw().as_chunks::<4>();
+        let rgba_pixels = rgba_pixels
+            .get(..pixel_count)
+            .ok_or_else(|| "PNG quantization image buffer is shorter than dimensions".to_owned())?;
         let mut oklab_vec = vec![Oklab::new(0.0, 0.0, 0.0); pixel_count];
         let convert_chunk = |dst: &mut [Oklab], src: &[[u8; 4]]| {
             const TILE: usize = 2048;

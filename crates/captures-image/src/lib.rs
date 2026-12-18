@@ -2220,7 +2220,10 @@ static OPAQUE_DST_BLEND_LUT: LazyLock<OpaqueDstBlendLut> = LazyLock::new(|| {
     for a in 0..256 {
         let fa = a as f32 / 255.0;
         let bg_a = 1.0_f32 - fa;
-        let alpha_final = bg_a + fa;
+        // Match `image::Rgba::blend`'s exact IEEE-754 evaluation order
+        // (`bg_a + fg_a - bg_a * fg_a` at `bg_a == 1.0`) so output bytes stay
+        // 100% bit-exact across all 16,646,144 `(a, dst, src)` combinations.
+        let alpha_final = 1.0_f32 + fa - fa;
         fg_a[a] = fa;
         one_minus_fg_a[a] = bg_a;
         scale[a] = 255.0 / alpha_final;
