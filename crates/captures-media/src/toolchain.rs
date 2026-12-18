@@ -626,8 +626,17 @@ impl MediaToolchain {
             .stderr
             .take()
             .ok_or(MediaToolError::IncompleteMetadata)?;
+        let done = Arc::new((Mutex::new(false), Condvar::new()));
         let out = thread::spawn(move || read_capped(stdout, 8 * 1024 * 1024));
-        let err = thread::spawn(move || read_capped(stderr, 64 * 1024));
+        let done_stderr = Arc::clone(&done);
+        let err = thread::spawn(move || {
+            let result = read_capped(stderr, 64 * 1024);
+            if let Ok(mut finished) = done_stderr.0.lock() {
+                *finished = true;
+                done_stderr.1.notify_all();
+            }
+            result
+        });
         let mut exit_poll = ExitPoll::default();
         let status = loop {
             if cancel.is_cancelled() {
@@ -639,7 +648,7 @@ impl MediaToolchain {
             }
             match child.try_wait() {
                 Ok(Some(status)) => break status,
-                Ok(None) => exit_poll.wait(),
+                Ok(None) => exit_poll.wait_or_notify(&done),
                 Err(error) => {
                     let _ = child.kill();
                     let _ = child.wait();
@@ -1217,6 +1226,7 @@ impl MediaToolchain {
                 },
                 &frames,
                 max_colors,
+                None,
                 &temporary,
                 cancel,
             )
@@ -1654,6 +1664,28 @@ impl MediaToolchain {
         sample_edit.trim_start_ms = sample_start_ms;
         sample_edit.trim_end_ms = Some(sample_start_ms + sample_duration_ms);
         let sample_export = sampled_export_spec(export, sample_duration_ms, trimmed_ms);
+        // Comparison previews only extract one video frame (`-an`) and discard
+        // the temporary sample file. When there is no max-size budget (so audio
+        // does not influence video bitrate), validate any audio filter upfront
+        // and skip encoding/muxing audio that would immediately be thrown away.
+        if export.max_size_bytes.is_none() && export.format == ExportFormat::Mp4 {
+            let attempts = export_attempts(probe, edit, export)?;
+            if let Some(first) = attempts.first()
+                && first.has_audio
+            {
+                let _ = audio_filter(edit, first)?;
+            }
+            if mp4_preserves_video_stream(probe, &sample_edit, &sample_export) {
+                sample_edit.audio.mute_system_audio = false;
+                sample_edit.audio.mute_microphone = false;
+                sample_edit.audio.mono_output = false;
+                sample_edit.audio.system_volume = 1.0;
+                sample_edit.audio.microphone_volume = 1.0;
+            } else {
+                sample_edit.audio.mute_system_audio = true;
+                sample_edit.audio.mute_microphone = true;
+            }
+        }
         let extension = match export.format {
             ExportFormat::Mp4 => "mp4",
             ExportFormat::Gif => "gif",
@@ -2090,7 +2122,23 @@ impl MediaToolchain {
             return Err(MediaToolError::Cancelled);
         }
         let probe = self.probe_with_cancel(input, cancel)?;
-        validate_edit_spec(&probe, edit)?;
+        self.estimate_export_size_with_probe(input, &probe, edit, spec, cancel)
+    }
+
+    /// Estimate one export using a caller-supplied [`ProbeResult`], avoiding a
+    /// redundant `ffprobe` spawn when the recording editor already probed `input`.
+    pub fn estimate_export_size_with_probe(
+        &self,
+        input: &Path,
+        probe: &ProbeResult,
+        edit: &EditSpec,
+        spec: &ExportSpec,
+        cancel: &CancelToken,
+    ) -> Result<ExportEstimate, MediaToolError> {
+        if cancel.is_cancelled() {
+            return Err(MediaToolError::Cancelled);
+        }
+        validate_edit_spec(probe, edit)?;
         let extension = match spec.format {
             ExportFormat::Mp4 => "mp4",
             ExportFormat::Gif => "gif",
@@ -2102,17 +2150,17 @@ impl MediaToolchain {
         };
         // Build the real attempt plan before any shortcut so invalid size
         // budgets fail the same way as an export instead of returning a size.
-        drop(export_attempts(&probe, edit, spec)?);
+        drop(export_attempts(probe, edit, spec)?);
         if cancel.is_cancelled() {
             return Err(MediaToolError::Cancelled);
         }
-        if export_preserves_source_bytes(&probe, edit, spec) {
+        if export_preserves_source_bytes(probe, edit, spec) {
             return Ok(ExportEstimate {
                 size_bytes: probe.metadata.size_bytes,
                 exact: true,
             });
         }
-        if mp4_preserves_video_stream(&probe, edit, spec) && spec.max_size_bytes.is_none() {
+        if mp4_preserves_video_stream(probe, edit, spec) && spec.max_size_bytes.is_none() {
             // Only audio is re-encoded. The copied video dominates the file,
             // so shipping behavior uses source size as an approximate result.
             return Ok(ExportEstimate {
@@ -2144,11 +2192,11 @@ impl MediaToolchain {
                 sample_edit.trim_end_ms = Some(start_ms + window_ms);
                 let sample_spec = sampled_export_spec(spec, window_ms, trimmed_ms);
                 let destination = scratch.path().join(format!("sample-{index}.{extension}"));
-                // Reuse the probe from above instead of running ffprobe per sample.
-                let outcome = self.export_with_probe(
+                // Reuse the probe instead of running ffprobe per sample.
+                let outcome = self.export_with_probe_inner(
                     input,
                     &destination,
-                    &probe,
+                    probe,
                     &sample_edit,
                     &sample_spec,
                     cancel,
@@ -2159,7 +2207,6 @@ impl MediaToolchain {
             }
             (sampled_bytes, sampled_ms)
         } else {
-            let probe_ref = &probe;
             let scratch_path = scratch.path();
             let results: Vec<Result<(u64, u64), MediaToolError>> = thread::scope(|scope| {
                 let handles: Vec<_> = windows
@@ -2176,10 +2223,10 @@ impl MediaToolchain {
                             let sample_spec = sampled_export_spec(spec, window_ms, trimmed_ms);
                             let destination =
                                 scratch_path.join(format!("sample-{index}.{extension}"));
-                            let outcome = self.export_with_probe(
+                            let outcome = self.export_with_probe_inner(
                                 input,
                                 &destination,
-                                probe_ref,
+                                probe,
                                 &sample_edit,
                                 &sample_spec,
                                 cancel,
@@ -2229,11 +2276,31 @@ impl MediaToolchain {
     {
         on_progress(progress(ExportStage::Preparing, 0, 0, None));
         let probe = self.probe_with_cancel(input, cancel)?;
-        self.export_with_probe(input, destination, &probe, edit, spec, cancel, on_progress)
+        self.export_with_probe_inner(input, destination, &probe, edit, spec, cancel, on_progress)
+    }
+
+    /// Export using a caller-supplied [`ProbeResult`], skipping a redundant
+    /// `ffprobe` run while preserving the same progress callbacks as [`Self::export`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn export_with_probe<F>(
+        &self,
+        input: &Path,
+        destination: &Path,
+        probe: &ProbeResult,
+        edit: &EditSpec,
+        spec: &ExportSpec,
+        cancel: &CancelToken,
+        mut on_progress: F,
+    ) -> Result<ExportOutcome, MediaToolError>
+    where
+        F: FnMut(ExportProgress),
+    {
+        on_progress(progress(ExportStage::Preparing, 0, 0, None));
+        self.export_with_probe_inner(input, destination, probe, edit, spec, cancel, on_progress)
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn export_with_probe<F>(
+    fn export_with_probe_inner<F>(
         &self,
         input: &Path,
         destination: &Path,
@@ -2298,7 +2365,15 @@ impl MediaToolchain {
             ));
             let temporary =
                 temporary_output_path(destination, &format!("attempt-{attempt_number}"));
-            let result = self.run_export_attempt(input, &temporary, edit, spec, &attempt, cancel);
+            let result = self.run_export_attempt(
+                input,
+                &temporary,
+                probe.metadata.duration_ms,
+                edit,
+                spec,
+                &attempt,
+                cancel,
+            );
             if let Err(error) = result {
                 let _ = fs::remove_file(&temporary);
                 if matches!(error, MediaToolError::Cancelled) {
@@ -2335,17 +2410,19 @@ impl MediaToolchain {
         Err(MediaToolError::UnattainableTarget)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn run_export_attempt(
         &self,
         input: &Path,
         output: &Path,
+        source_duration_ms: Option<u64>,
         edit: &EditSpec,
         spec: &ExportSpec,
         attempt: &VideoAttempt,
         cancel: &CancelToken,
     ) -> Result<(), MediaToolError> {
         if spec.format == ExportFormat::Gif {
-            return self.run_gif_export(input, output, edit, attempt, cancel);
+            return self.run_gif_export(input, output, source_duration_ms, edit, attempt, cancel);
         }
         if spec.format == ExportFormat::WebM {
             return Err(MediaToolError::Process(
@@ -2421,7 +2498,7 @@ impl MediaToolchain {
         if edit.trim_start_ms > 0 {
             command.args(["-ss", &seconds(edit.trim_start_ms)]);
         }
-        command.arg("-i").arg(input);
+        command.args(["-an", "-sn", "-dn"]).arg("-i").arg(input);
         if let Some(trim_end_ms) = edit.trim_end_ms {
             command.args([
                 "-to",
@@ -2544,7 +2621,7 @@ impl MediaToolchain {
         if edit.trim_start_ms > 0 {
             command.args(["-ss", &seconds(edit.trim_start_ms)]);
         }
-        command.arg("-i").arg(input);
+        command.args(["-an", "-sn", "-dn"]).arg("-i").arg(input);
         if let Some(trim_end_ms) = edit.trim_end_ms {
             command.args([
                 "-to",
@@ -2752,6 +2829,7 @@ impl MediaToolchain {
         &self,
         input: &Path,
         output: &Path,
+        source_duration_ms: Option<u64>,
         edit: &EditSpec,
         attempt: &VideoAttempt,
         cancel: &CancelToken,
@@ -2770,28 +2848,80 @@ impl MediaToolchain {
             }
             command.arg("-i").arg(input);
         };
+        let duration_ms = edit
+            .trim_end_ms
+            .or(source_duration_ms)
+            .map(|end| end.saturating_sub(edit.trim_start_ms));
+        let estimated_buffer_bytes = duration_ms.and_then(|ms| {
+            ms.div_ceil(1_000)
+                .checked_add(1)?
+                .checked_mul(u64::from(attempt.frames_per_second))?
+                .checked_mul(u64::from(attempt.width))?
+                .checked_mul(u64::from(attempt.height))?
+                .checked_mul(4)
+        });
         let frames = gif_export_filter(edit, attempt);
-        self.encode_gif(&trimmed, &frames, attempt.gif_colors, output, cancel)
+        self.encode_gif(
+            &trimmed,
+            &frames,
+            attempt.gif_colors,
+            estimated_buffer_bytes,
+            output,
+            cancel,
+        )
     }
 
-    /// A GIF takes two FFmpeg runs. `palettegen` emits its palette only when
-    /// its input ends, so in one graph `paletteuse` queues every scaled frame
-    /// until then (about 850 MB for 30 s at 800 px wide, growing with length).
-    /// Decoding twice keeps memory flat, with the same output bytes.
-    /// Full-frame statistics keep scene colors represented in the global
-    /// palette; diff statistics can spend it on compression noise in large
-    /// frames and omit a later scene color entirely.
+    /// Short GIFs (comparison previews, size-estimate windows, and clips whose
+    /// buffered RGBA frames fit within 64 MiB) use a single `split` filtergraph
+    /// to avoid decoding, cropping, and Lanczos-scaling every frame twice.
+    /// Longer GIFs fall back to two FFmpeg runs via `palette.png` so memory
+    /// stays flat instead of queuing hundreds of megabytes in `paletteuse`.
+    /// Both paths produce the same palette and output bytes.
     fn encode_gif(
         &self,
         input: &dyn Fn(&mut Command),
         frames: &str,
         max_colors: u16,
+        estimated_buffer_bytes: Option<u64>,
         output: &Path,
         cancel: &CancelToken,
     ) -> Result<(), MediaToolError> {
+        const SINGLE_PASS_GIF_BUFFER_LIMIT: u64 = 64 * 1024 * 1024;
+        if estimated_buffer_bytes.is_some_and(|bytes| bytes <= SINGLE_PASS_GIF_BUFFER_LIMIT) {
+            let mut command = media_command(&self.ffmpeg);
+            command.args([
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-y",
+                "-an",
+                "-sn",
+                "-dn",
+            ]);
+            input(&mut command);
+            command
+                .args([
+                    "-filter_complex",
+                    &format!(
+                        "[0:v]{frames},split[s0][s1];[s0]palettegen=max_colors={max_colors}:stats_mode=full[p];[s1][p]paletteuse=dither=sierra2_4a:diff_mode=rectangle"
+                    ),
+                    "-loop",
+                    "0",
+                ])
+                .arg(output);
+            return run_command(&mut command, cancel, "FFmpeg");
+        }
         let palette = temporary_output_path(output, "palette").with_extension("png");
         let mut command = media_command(&self.ffmpeg);
-        command.args(["-hide_banner", "-loglevel", "error", "-y"]);
+        command.args([
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-y",
+            "-an",
+            "-sn",
+            "-dn",
+        ]);
         input(&mut command);
         command
             .args([
@@ -2805,7 +2935,7 @@ impl MediaToolchain {
             .arg(&palette);
         let result = run_command(&mut command, cancel, "FFmpeg").and_then(|()| {
             let mut command = media_command(&self.ffmpeg);
-            command.args(["-hide_banner", "-loglevel", "error", "-y"]);
+            command.args(["-hide_banner", "-loglevel", "error", "-y", "-an", "-sn", "-dn"]);
             input(&mut command);
             command
                 .arg("-i")
@@ -3633,7 +3763,39 @@ fn run_command_stdout_bounded(
     let done = Arc::new((Mutex::new(false), Condvar::new()));
     let reserve = initial_capacity.min(max_stdout_bytes);
     let stdout_reader = thread::spawn(move || -> io::Result<Vec<u8>> {
-        let mut bytes = Vec::with_capacity(reserve);
+        let mut stdout = stdout;
+        // When `reserve == max_stdout_bytes` (e.g. exact 4K/1080p raw RGBA
+        // frame reads), reading directly into a fixed slice avoids `read_to_end`
+        // doubling the buffer on its final EOF probe (33 MB -> 66 MB at 4K).
+        if reserve == max_stdout_bytes {
+            let mut bytes = vec![0_u8; max_stdout_bytes];
+            let mut filled = 0_usize;
+            while filled < max_stdout_bytes {
+                match stdout.read(&mut bytes[filled..]) {
+                    Ok(0) => break,
+                    Ok(count) => filled += count,
+                    Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(error) => return Err(error),
+                }
+            }
+            bytes.truncate(filled);
+            if filled == max_stdout_bytes {
+                let mut extra = [0_u8; 1];
+                loop {
+                    match stdout.read(&mut extra) {
+                        Ok(0) => break,
+                        Ok(_) => {
+                            bytes.push(extra[0]);
+                            break;
+                        }
+                        Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                        Err(error) => return Err(error),
+                    }
+                }
+            }
+            return Ok(bytes);
+        }
+        let mut bytes = Vec::with_capacity(reserve.saturating_add(32));
         stdout
             .take(max_stdout_bytes as u64 + 1)
             .read_to_end(&mut bytes)?;
@@ -3700,7 +3862,7 @@ impl ExitPoll {
         self.0 = (self.0 * 2).min(Self::LONGEST);
     }
 
-    fn wait_or_notify(&mut self, done: &(Mutex<bool>, Condvar)) {
+    pub(crate) fn wait_or_notify(&mut self, done: &(Mutex<bool>, Condvar)) {
         let Ok(guard) = done.0.lock() else {
             self.wait();
             return;
@@ -4084,12 +4246,16 @@ fn read_bounded_diagnostics(reader: &mut impl Read, maximum: usize) -> io::Resul
 
 fn read_bounded_file(path: &Path, maximum: u64) -> Result<Vec<u8>, MediaToolError> {
     let file = fs::File::open(path)?;
-    if file.metadata()?.len() > maximum {
+    let file_len = file.metadata()?.len();
+    if file_len > maximum {
         return Err(MediaToolError::Process(
             "decoded comparison frame exceeds the byte limit".to_owned(),
         ));
     }
-    let mut bytes = Vec::new();
+    // Add 32 bytes of spare room so `read_to_end`'s final EOF check does not
+    // double the buffer right after reading the exact file length.
+    let reserve = usize::try_from(file_len).unwrap_or(0);
+    let mut bytes = Vec::with_capacity(reserve.saturating_add(32));
     file.take(maximum + 1).read_to_end(&mut bytes)?;
     if bytes.len() as u64 > maximum {
         return Err(MediaToolError::Process(

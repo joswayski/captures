@@ -447,40 +447,33 @@ fn image_reply_rgba(mut packet: Vec<u8>, data_len: usize, lsb_first: bool) -> Ve
     let pixel_count = data_len / 4;
     let src_end = IMAGE_REPLY_HEADER + pixel_count * 4;
     if lsb_first {
-        // Process 2 pixels (8 bytes) per iteration via SWAR on slices; dst is
-        // always 32 bytes behind src so copying forward never aliases.
+        // Process 8 pixels (32 bytes) per iteration via `split_at_mut(32)`:
+        // `dst` is always 32 bytes behind `src`, so each 64-byte window splits
+        // into two non-overlapping 32-byte slices that LLVM auto-vectorizes.
         let mut i = 0;
-        let pair_limit = pixel_count & !1;
-        while i < pair_limit {
-            let src = IMAGE_REPLY_HEADER + i * 4;
+        let block_limit = pixel_count & !7;
+        while i < block_limit {
             let dst = i * 4;
-            let pair = u64::from_le_bytes([
-                packet[src],
-                packet[src + 1],
-                packet[src + 2],
-                packet[src + 3],
-                packet[src + 4],
-                packet[src + 5],
-                packet[src + 6],
-                packet[src + 7],
-            ]);
-            let rb =
-                ((pair & 0x00ff_0000_00ff_0000) >> 16) | ((pair & 0x0000_00ff_0000_00ff) << 16);
-            let swizzled = rb | (pair & 0x0000_ff00_0000_ff00) | 0xff00_0000_ff00_0000;
-            packet[dst..dst + 8].copy_from_slice(&swizzled.to_le_bytes());
-            i += 2;
+            let (dst_block, src_block) = packet[dst..dst + 64].split_at_mut(32);
+            for (d, s) in dst_block.chunks_exact_mut(4).zip(src_block.chunks_exact(4)) {
+                d[0] = s[2];
+                d[1] = s[1];
+                d[2] = s[0];
+                d[3] = 255;
+            }
+            i += 8;
         }
-        if i < pixel_count {
+        while i < pixel_count {
             let src = IMAGE_REPLY_HEADER + i * 4;
             let dst = i * 4;
-            let px = u32::from_le_bytes([
-                packet[src],
-                packet[src + 1],
-                packet[src + 2],
-                packet[src + 3],
-            ]);
-            let swizzled = ((px & 0x00ff_00ff).rotate_left(16) | (px & 0xff00_ff00)) | 0xff00_0000;
-            packet[dst..dst + 4].copy_from_slice(&swizzled.to_le_bytes());
+            let b = packet[src];
+            let g = packet[src + 1];
+            let r = packet[src + 2];
+            packet[dst] = r;
+            packet[dst + 1] = g;
+            packet[dst + 2] = b;
+            packet[dst + 3] = 255;
+            i += 1;
         }
     } else {
         packet.copy_within(IMAGE_REPLY_HEADER..src_end, 0);

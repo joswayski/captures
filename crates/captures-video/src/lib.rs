@@ -25,6 +25,9 @@ mod vaapi;
 pub use vaapi::FfmpegH264Writer;
 
 const MP4_TIMESCALE: u32 = 90_000;
+/// Cap the retained NAL sample buffer so an unusually large IDR keyframe
+/// doesn't pin tens of megabytes for the rest of a recording.
+const MAX_RETAINED_SAMPLE_BUF: usize = 4 * 1024 * 1024;
 /// The fastest video either writer accepts: a 240 Hz display's refresh rate.
 pub const MAX_FRAME_RATE: u16 = 240;
 
@@ -71,8 +74,13 @@ pub struct H264Mp4Writer {
     encoder: Encoder,
     /// I420 planes, lazily allocated and reused when encoding RGB frames.
     yuv: Option<[Vec<u8>; 3]>,
-    /// Recording-scoped Rayon pool for YUV conversion; dropped when stopped.
+    /// Recording-scoped Rayon pool for YUV conversion; initialized lazily on
+    /// first RGB/RGBA encode so `encode_i420` callers spawn no idle threads.
     pool: Option<rayon::ThreadPool>,
+    pool_initialized: bool,
+    /// Reusable NAL assembly buffer reclaimed from `PendingSample` after each
+    /// `write_sample` call so steady-state encoding does zero NAL allocations.
+    sample_buf: Vec<u8>,
     /// Buffered: at stop, mp4 writes the sample tables one integer at a
     /// time, about three syscalls per frame on an unbuffered file.
     writer: Option<Mp4Writer<BufWriter<File>>>,
@@ -140,12 +148,21 @@ impl H264Mp4Writer {
             frame_rate,
             encoder,
             yuv: None,
-            pool: build_i420_pool(),
+            pool: None,
+            pool_initialized: false,
+            sample_buf: Vec::new(),
             writer: None,
             pending: None,
             encoded_frames: 0,
             skipped_frames: 0,
         })
+    }
+
+    fn ensure_pool(&mut self) {
+        if !self.pool_initialized {
+            self.pool_initialized = true;
+            self.pool = build_i420_pool();
+        }
     }
 
     pub fn encode_rgb(&mut self, rgb: &[u8], timestamp_ms: u64) -> Result<bool, H264Mp4Error> {
@@ -162,6 +179,7 @@ impl H264Mp4Writer {
             return Err(H264Mp4Error::InvalidFrame);
         }
 
+        self.ensure_pool();
         let (width, height) = (self.width as usize, self.height as usize);
         let pixels = width * height;
         let [y, u, v] = self
@@ -174,7 +192,8 @@ impl H264Mp4Writer {
             .encode_at(&yuv, Timestamp::from_millis(timestamp_ms))
             .map_err(|error| H264Mp4Error::Encoder(error.to_string()))?;
         let frame_type = bitstream.frame_type();
-        let encoded = collect_sample_bytes(&bitstream, self.writer.is_none())?;
+        let buf = std::mem::take(&mut self.sample_buf);
+        let encoded = collect_sample_bytes(&bitstream, self.writer.is_none(), buf)?;
         self.record_encoded_frame(frame_type, encoded, timestamp_ms)
     }
 
@@ -198,6 +217,7 @@ impl H264Mp4Writer {
             return Err(H264Mp4Error::InvalidFrame);
         }
 
+        self.ensure_pool();
         let pixels = width * height;
         let [y, u, v] = self
             .yuv
@@ -209,7 +229,8 @@ impl H264Mp4Writer {
             .encode_at(&yuv, Timestamp::from_millis(timestamp_ms))
             .map_err(|error| H264Mp4Error::Encoder(error.to_string()))?;
         let frame_type = bitstream.frame_type();
-        let encoded = collect_sample_bytes(&bitstream, self.writer.is_none())?;
+        let buf = std::mem::take(&mut self.sample_buf);
+        let encoded = collect_sample_bytes(&bitstream, self.writer.is_none(), buf)?;
         self.record_encoded_frame(frame_type, encoded, timestamp_ms)
     }
 
@@ -226,7 +247,8 @@ impl H264Mp4Writer {
             .encode_at(&yuv, Timestamp::from_millis(timestamp_ms))
             .map_err(|error| H264Mp4Error::Encoder(error.to_string()))?;
         let frame_type = bitstream.frame_type();
-        let encoded = collect_sample_bytes(&bitstream, self.writer.is_none())?;
+        let buf = std::mem::take(&mut self.sample_buf);
+        let encoded = collect_sample_bytes(&bitstream, self.writer.is_none(), buf)?;
         self.record_encoded_frame(frame_type, encoded, timestamp_ms)
     }
 
@@ -255,7 +277,8 @@ impl H264Mp4Writer {
             .encode_at(&yuv, Timestamp::from_millis(timestamp_ms))
             .map_err(|error| H264Mp4Error::Encoder(error.to_string()))?;
         let frame_type = bitstream.frame_type();
-        let encoded = collect_sample_bytes(&bitstream, self.writer.is_none())?;
+        let buf = std::mem::take(&mut self.sample_buf);
+        let encoded = collect_sample_bytes(&bitstream, self.writer.is_none(), buf)?;
         self.record_encoded_frame(frame_type, encoded, timestamp_ms)
     }
 
@@ -268,6 +291,7 @@ impl H264Mp4Writer {
         if matches!(frame_type, FrameType::Skip | FrameType::Invalid)
             || encoded.sample_bytes.is_empty()
         {
+            self.reclaim_sample_buf(encoded.sample_bytes);
             self.skipped_frames = self.skipped_frames.saturating_add(1);
             return Ok(false);
         }
@@ -341,7 +365,21 @@ impl H264Mp4Writer {
             .as_mut()
             .ok_or(H264Mp4Error::EmptyRecording)?
             .write_sample(1, &sample)
-            .map_err(|error| H264Mp4Error::Mp4(error.to_string()))
+            .map_err(|error| H264Mp4Error::Mp4(error.to_string()))?;
+        // `Mp4Writer::write_sample` only borrows `&Mp4Sample`, so `sample.bytes`
+        // remains uniquely owned and converts back into `Vec<u8>` with zero copy.
+        self.reclaim_sample_buf(sample.bytes.into());
+        Ok(())
+    }
+
+    fn reclaim_sample_buf(&mut self, mut buf: Vec<u8>) {
+        buf.clear();
+        if buf.capacity() > MAX_RETAINED_SAMPLE_BUF {
+            buf.shrink_to(MAX_RETAINED_SAMPLE_BUF);
+        }
+        if buf.capacity() > self.sample_buf.capacity() {
+            self.sample_buf = buf;
+        }
     }
 }
 
@@ -354,12 +392,14 @@ struct EncodedNals {
 fn collect_sample_bytes(
     bitstream: &openh264::encoder::EncodedBitStream<'_>,
     capture_parameter_sets: bool,
+    mut sample_bytes: Vec<u8>,
 ) -> Result<EncodedNals, H264Mp4Error> {
+    sample_bytes.clear();
     if matches!(bitstream.frame_type(), FrameType::Skip | FrameType::Invalid) {
         return Ok(EncodedNals {
             sequence_parameter_set: None,
             picture_parameter_set: None,
-            sample_bytes: Vec::new(),
+            sample_bytes,
         });
     }
     let mut sample_capacity = 0_usize;
@@ -373,9 +413,11 @@ fn collect_sample_bytes(
             }
         }
     }
+    if sample_bytes.capacity() < sample_capacity {
+        sample_bytes.reserve(sample_capacity - sample_bytes.len());
+    }
     let mut sequence_parameter_set = None;
     let mut picture_parameter_set = None;
-    let mut sample_bytes = Vec::with_capacity(sample_capacity);
     for layer_index in 0..bitstream.num_layers() {
         let Some(layer) = bitstream.layer(layer_index) else {
             continue;
@@ -760,17 +802,27 @@ fn rgba_i420_rows(
             .zip(u_row.iter_mut())
             .zip(v_row.iter_mut())
         {
-            let average = |channel: usize| {
-                ((u16::from(top[channel])
-                    + u16::from(top[channel + 4])
-                    + u16::from(bottom[channel])
-                    + u16::from(bottom[channel + 4])
-                    + 2)
-                    >> 2) as i16
-            };
-            let (r, g, b) = (average(0), average(1), average(2));
-            *u = (((-38 * r + 112 * b - 74 * g) >> 8) + 128) as u8;
-            *v = (((112 * r - 18 * b - 94 * g) >> 8) + 128) as u8;
+            let t = u64::from_le_bytes(*top);
+            let b = u64::from_le_bytes(*bottom);
+            let t0 = t as u32;
+            let t1 = (t >> 32) as u32;
+            let b0 = b as u32;
+            let b1 = (b >> 32) as u32;
+            let rb = (t0 & 0x00ff_00ff)
+                + (t1 & 0x00ff_00ff)
+                + (b0 & 0x00ff_00ff)
+                + (b1 & 0x00ff_00ff)
+                + 0x0002_0002;
+            let r = ((rb >> 2) & 0xff) as i32;
+            let bl = ((rb >> 18) & 0xff) as i32;
+            let g = ((((t0 >> 8) & 0xff)
+                + ((t1 >> 8) & 0xff)
+                + ((b0 >> 8) & 0xff)
+                + ((b1 >> 8) & 0xff)
+                + 2)
+                >> 2) as i32;
+            *u = (((-38 * r + 112 * bl - 74 * g) >> 8) + 128) as u8;
+            *v = (((112 * r - 18 * bl - 94 * g) >> 8) + 128) as u8;
         }
     }
 }
@@ -779,7 +831,8 @@ fn rgba_i420_rows(
 fn rgba_luma(row: &[u8], y: &mut [u8]) {
     let (pixels, _) = row.as_chunks::<4>();
     for (pixel, y) in pixels.iter().zip(y.iter_mut()) {
-        let sum = 66 * u16::from(pixel[0]) + 129 * u16::from(pixel[1]) + 25 * u16::from(pixel[2]);
+        let p = u32::from_le_bytes(*pixel);
+        let sum = 66 * (p & 0xff) + 129 * ((p >> 8) & 0xff) + 25 * ((p >> 16) & 0xff);
         *y = ((sum >> 8) + 16) as u8;
     }
 }
@@ -868,17 +921,27 @@ fn rgba_nv12_rows(
         let (bottom, _) = bottom.as_chunks::<8>();
         let (uv_pairs, _) = uv_row.as_chunks_mut::<2>();
         for ((top, bottom), uv_pair) in top.iter().zip(bottom).zip(uv_pairs.iter_mut()) {
-            let average = |channel: usize| {
-                ((u16::from(top[channel])
-                    + u16::from(top[channel + 4])
-                    + u16::from(bottom[channel])
-                    + u16::from(bottom[channel + 4])
-                    + 2)
-                    >> 2) as i16
-            };
-            let (r, g, b) = (average(0), average(1), average(2));
-            uv_pair[0] = (((-38 * r + 112 * b - 74 * g) >> 8) + 128) as u8;
-            uv_pair[1] = (((112 * r - 18 * b - 94 * g) >> 8) + 128) as u8;
+            let t = u64::from_le_bytes(*top);
+            let b = u64::from_le_bytes(*bottom);
+            let t0 = t as u32;
+            let t1 = (t >> 32) as u32;
+            let b0 = b as u32;
+            let b1 = (b >> 32) as u32;
+            let rb = (t0 & 0x00ff_00ff)
+                + (t1 & 0x00ff_00ff)
+                + (b0 & 0x00ff_00ff)
+                + (b1 & 0x00ff_00ff)
+                + 0x0002_0002;
+            let r = ((rb >> 2) & 0xff) as i32;
+            let bl = ((rb >> 18) & 0xff) as i32;
+            let g = ((((t0 >> 8) & 0xff)
+                + ((t1 >> 8) & 0xff)
+                + ((b0 >> 8) & 0xff)
+                + ((b1 >> 8) & 0xff)
+                + 2)
+                >> 2) as i32;
+            uv_pair[0] = (((-38 * r + 112 * bl - 74 * g) >> 8) + 128) as u8;
+            uv_pair[1] = (((112 * r - 18 * bl - 94 * g) >> 8) + 128) as u8;
         }
     }
 }

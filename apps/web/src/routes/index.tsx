@@ -7,24 +7,30 @@ import { HERO_PRELOAD } from "../ProductGallery";
 
 const HOMEPAGE_HINT_HEADERS = "User-Agent, Sec-CH-UA-Platform, Sec-CH-UA-Mobile";
 
-const getPreviewDownloadId = createServerFn({ method: "GET" }).handler(() => {
+let cookingPreviewModule: Promise<typeof import("../server/cookingPreview")> | null = null;
+
+function loadCookingPreviewModule() {
+  cookingPreviewModule ??= import("../server/cookingPreview");
+  return cookingPreviewModule;
+}
+
+const getHomepageData = createServerFn({ method: "GET" }).handler(async () => {
   setResponseHeader("Vary", HOMEPAGE_HINT_HEADERS);
   setResponseHeader("Accept-CH", "Sec-CH-UA-Platform, Sec-CH-UA-Mobile");
   setResponseHeader("Cache-Control", "private");
-  return detectPreviewDownloadIdFromRequest({
+  const previewDownloadId = detectPreviewDownloadIdFromRequest({
     userAgent: getRequestHeader("user-agent") ?? "",
     secChUaPlatform: getRequestHeader("sec-ch-ua-platform"),
     secChUaMobile: getRequestHeader("sec-ch-ua-mobile"),
   });
-});
-
-const getCookingPreviewShas = createServerFn({ method: "GET" }).handler(async () => {
+  let cookingShas: string[];
   try {
-    const { resolveCookingPreviewShas } = await import("../server/cookingPreview");
-    return await resolveCookingPreviewShas(__LATEST_CHANGES__);
+    const { resolveCookingPreviewShas } = await loadCookingPreviewModule();
+    cookingShas = await resolveCookingPreviewShas(__LATEST_CHANGES__);
   } catch {
-    return [];
+    cookingShas = [];
   }
+  return { previewDownloadId, cookingShas };
 });
 
 export const Route = createFileRoute("/")({
@@ -37,13 +43,9 @@ export const Route = createFileRoute("/")({
     ],
   }),
   loader: async () => {
-    const [previewDownloadId, cookingShas] = await Promise.all([
-      getPreviewDownloadId(),
-      getCookingPreviewShas(),
-    ]);
+    const { previewDownloadId, cookingShas } = await getHomepageData();
     return {
       initialNow: Date.now(),
-      latestChanges: __LATEST_CHANGES__,
       previewDownloadId,
       cookingShas,
     };
@@ -53,5 +55,5 @@ export const Route = createFileRoute("/")({
 });
 
 function HomeRoute() {
-  return <Home {...Route.useLoaderData()} />;
+  return <Home {...Route.useLoaderData()} latestChanges={__LATEST_CHANGES__} />;
 }

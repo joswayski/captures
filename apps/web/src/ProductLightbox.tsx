@@ -1,6 +1,14 @@
-import { useEffect, useId, useRef, useState, type PointerEvent as ReactPointerEvent } from "react";
+import {
+  useCallback,
+  useEffect,
+  useId,
+  useRef,
+  useState,
+  type PointerEvent as ReactPointerEvent,
+} from "react";
 import type { Picture } from "vite-imagetools";
 
+import "./ProductLightbox.css";
 import type { ProductShot } from "./productShots";
 import {
   FIT_TRANSFORM,
@@ -29,6 +37,11 @@ type ProductLightboxProps = {
   suppressFocusRing?: boolean;
 };
 
+function firstTwoPoints(pointers: Map<number, Point>): [Point | undefined, Point | undefined] {
+  const iter = pointers.values();
+  return [iter.next().value, iter.next().value];
+}
+
 export default function ProductLightbox({
   open,
   picture,
@@ -44,39 +57,84 @@ export default function ProductLightbox({
   const fittedRef = useRef<Size>({ width: 0, height: 0 });
   const viewportSizeRef = useRef<Size>({ width: 0, height: 0 });
   const viewportRectRef = useRef<{ left: number; top: number } | null>(null);
-  const pointersRef = useRef(new Map<number, Point>());
+  const pointersRef = useRef<Map<number, Point> | null>(null);
   const pinchRef = useRef<{ distance: number; transform: ZoomTransform } | null>(null);
   const panRef = useRef<{ x: number; y: number; transform: ZoomTransform } | null>(null);
   const gestureStartRef = useRef<{ x: number; y: number; onImage: boolean } | null>(null);
   const movedRef = useRef(false);
-  const [zoom, setZoom] = useState<ZoomTransform>(FIT_TRANSFORM);
-  const [settling, setSettling] = useState(false);
+  const rafRef = useRef(0);
+  const pendingAnimateRef = useRef(false);
+  const [zoomed, setZoomed] = useState(false);
+  const [atMaxZoom, setAtMaxZoom] = useState(false);
 
-  function commit(next: ZoomTransform, animate: boolean) {
-    const clamped = clampPan(next, viewportSizeRef.current, fittedRef.current);
-    zoomRef.current = clamped;
-    setSettling(animate);
-    setZoom(clamped);
+  function getPointers() {
+    pointersRef.current ??= new Map<number, Point>();
+    return pointersRef.current;
   }
 
-  function zoomBy(factor: number) {
-    commit(
-      zoomFromCenter(
-        zoomRef.current,
-        zoomRef.current.scale * factor,
-        viewportSizeRef.current,
-        fittedRef.current,
-      ),
-      true,
-    );
-  }
+  const applyTransformToDom = useCallback((transform: ZoomTransform, animate: boolean) => {
+    const image = imageRef.current;
+    if (!image) return;
+    image.classList.toggle("is-settling", animate);
+    image.style.transform = `translate(${transform.x}px, ${transform.y}px) scale(${transform.scale})`;
+  }, []);
+
+  const syncZoomControls = useCallback((scale: number) => {
+    const nextZoomed = isZoomed(scale);
+    const nextAtMax = scale >= MAX_SCALE - 0.01;
+    setZoomed((prev) => (prev === nextZoomed ? prev : nextZoomed));
+    setAtMaxZoom((prev) => (prev === nextAtMax ? prev : nextAtMax));
+  }, []);
+
+  const commit = useCallback(
+    (next: ZoomTransform, animate: boolean) => {
+      const clamped = clampPan(next, viewportSizeRef.current, fittedRef.current);
+      zoomRef.current = clamped;
+      syncZoomControls(clamped.scale);
+      if (animate) {
+        if (rafRef.current) {
+          cancelAnimationFrame(rafRef.current);
+          rafRef.current = 0;
+        }
+        applyTransformToDom(clamped, true);
+        return;
+      }
+      pendingAnimateRef.current = false;
+      if (rafRef.current === 0) {
+        rafRef.current = requestAnimationFrame(() => {
+          rafRef.current = 0;
+          applyTransformToDom(zoomRef.current, pendingAnimateRef.current);
+        });
+      }
+    },
+    [applyTransformToDom, syncZoomControls],
+  );
+
+  const zoomBy = useCallback(
+    (factor: number) => {
+      commit(
+        zoomFromCenter(
+          zoomRef.current,
+          zoomRef.current.scale * factor,
+          viewportSizeRef.current,
+          fittedRef.current,
+        ),
+        true,
+      );
+    },
+    [commit],
+  );
 
   useEffect(() => {
     const dialog = dialogRef.current;
     if (!dialog) return;
     let frame1 = 0;
     let frame2 = 0;
-    pointersRef.current.clear();
+    if (rafRef.current) {
+      cancelAnimationFrame(rafRef.current);
+      rafRef.current = 0;
+    }
+    pointersRef.current?.clear();
     pinchRef.current = null;
     panRef.current = null;
     gestureStartRef.current = null;
@@ -85,8 +143,8 @@ export default function ProductLightbox({
     if (open) {
       if (!dialog.open) dialog.showModal();
       zoomRef.current = FIT_TRANSFORM;
-      setZoom(FIT_TRANSFORM);
-      setSettling(false);
+      applyTransformToDom(FIT_TRANSFORM, false);
+      syncZoomControls(FIT_TRANSFORM.scale);
     } else if (dialog.open) {
       dialog.close();
       // Closing a modal restores focus as if it were keyboard navigation, which
@@ -99,8 +157,12 @@ export default function ProductLightbox({
     return () => {
       if (frame1) cancelAnimationFrame(frame1);
       if (frame2) cancelAnimationFrame(frame2);
+      if (rafRef.current) {
+        cancelAnimationFrame(rafRef.current);
+        rafRef.current = 0;
+      }
     };
-  }, [open, suppressFocusRing]);
+  }, [open, suppressFocusRing, applyTransformToDom, syncZoomControls]);
 
   useEffect(() => {
     const dialog = dialogRef.current;
@@ -140,7 +202,8 @@ export default function ProductLightbox({
         return;
       }
       zoomRef.current = clamped;
-      setZoom(clamped);
+      applyTransformToDom(clamped, false);
+      syncZoomControls(clamped.scale);
     }
 
     const observer = new ResizeObserver(updateSize);
@@ -152,7 +215,7 @@ export default function ProductLightbox({
       observer.disconnect();
       imageEl.removeEventListener("load", updateSize);
     };
-  }, [open, picture]);
+  }, [open, picture, applyTransformToDom, syncZoomControls]);
 
   useEffect(() => {
     if (!open) return;
@@ -182,7 +245,7 @@ export default function ProductLightbox({
 
     viewportEl.addEventListener("wheel", onWheel, { passive: false });
     return () => viewportEl.removeEventListener("wheel", onWheel);
-  }, [open, picture]);
+  }, [open, picture, commit]);
 
   useEffect(() => {
     if (!open) return;
@@ -201,7 +264,7 @@ export default function ProductLightbox({
     }
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [open, picture]);
+  }, [open, picture, commit, zoomBy]);
 
   function handlePointerDown(event: ReactPointerEvent<HTMLDivElement>) {
     if (event.pointerType === "mouse" && event.button !== 0) return;
@@ -214,16 +277,17 @@ export default function ProductLightbox({
       const measured = viewportRef.current.getBoundingClientRect();
       viewportRectRef.current = { left: measured.left, top: measured.top };
     }
-    pointersRef.current.set(event.pointerId, { x: event.clientX, y: event.clientY });
+    const pointers = getPointers();
+    pointers.set(event.pointerId, { x: event.clientX, y: event.clientY });
     const onImage = event.target === imageRef.current;
-    if (pointersRef.current.size === 1) {
+    if (pointers.size === 1) {
       movedRef.current = false;
       gestureStartRef.current = { x: event.clientX, y: event.clientY, onImage };
     }
-    if (pointersRef.current.size === 2) {
+    if (pointers.size === 2) {
       movedRef.current = true;
       panRef.current = null;
-      const [first, second] = Array.from(pointersRef.current.values());
+      const [first, second] = firstTwoPoints(pointers);
       if (first && second) {
         pinchRef.current = {
           distance: Math.max(1, pointerDistance(first, second)),
@@ -238,8 +302,9 @@ export default function ProductLightbox({
   }
 
   function handlePointerMove(event: ReactPointerEvent<HTMLDivElement>) {
-    const previous = pointersRef.current.get(event.pointerId);
-    if (!previous) return;
+    const pointers = pointersRef.current;
+    const previous = pointers?.get(event.pointerId);
+    if (!pointers || !previous) return;
     const start = gestureStartRef.current;
     if (
       !movedRef.current &&
@@ -248,10 +313,10 @@ export default function ProductLightbox({
     ) {
       movedRef.current = true;
     }
-    pointersRef.current.set(event.pointerId, { x: event.clientX, y: event.clientY });
+    pointers.set(event.pointerId, { x: event.clientX, y: event.clientY });
 
-    if (pointersRef.current.size >= 2 && pinchRef.current && viewportRef.current) {
-      const [first, second] = Array.from(pointersRef.current.values());
+    if (pointers.size >= 2 && pinchRef.current && viewportRef.current) {
+      const [first, second] = firstTwoPoints(pointers);
       if (!first || !second) return;
       const distance = Math.max(1, pointerDistance(first, second));
       const mid = pointerMidpoint(first, second);
@@ -287,9 +352,10 @@ export default function ProductLightbox({
   }
 
   function handlePointerUp(event: ReactPointerEvent<HTMLDivElement>) {
-    if (!pointersRef.current.delete(event.pointerId)) return;
-    if (pointersRef.current.size < 2) pinchRef.current = null;
-    if (pointersRef.current.size > 0) return;
+    const pointers = pointersRef.current;
+    if (!pointers || !pointers.delete(event.pointerId)) return;
+    if (pointers.size < 2) pinchRef.current = null;
+    if (pointers.size > 0) return;
 
     const start = gestureStartRef.current;
     const moved = movedRef.current;
@@ -323,9 +389,10 @@ export default function ProductLightbox({
   }
 
   function handlePointerCancel(event: ReactPointerEvent<HTMLDivElement>) {
-    if (!pointersRef.current.delete(event.pointerId)) return;
-    if (pointersRef.current.size < 2) pinchRef.current = null;
-    if (pointersRef.current.size === 0) {
+    const pointers = pointersRef.current;
+    if (!pointers || !pointers.delete(event.pointerId)) return;
+    if (pointers.size < 2) pinchRef.current = null;
+    if (pointers.size === 0) {
       panRef.current = null;
       gestureStartRef.current = null;
       movedRef.current = false;
@@ -338,9 +405,7 @@ export default function ProductLightbox({
     return { x: clientX - rect.left, y: clientY - rect.top };
   }
 
-  const zoomed = isZoomed(zoom.scale);
   const atMinZoom = !zoomed;
-  const atMaxZoom = zoom.scale >= MAX_SCALE - 0.01;
 
   return (
     <dialog ref={dialogRef} className="product-lightbox" aria-labelledby={titleId}>
@@ -394,16 +459,16 @@ export default function ProductLightbox({
           <source type="image/avif" srcSet={picture.sources.avif} sizes={`${shot.width}px`} />
           <img
             ref={imageRef}
-            className={settling ? "product-lightbox-image is-settling" : "product-lightbox-image"}
+            className="product-lightbox-image"
             src={picture.img.src}
             srcSet={picture.sources.jpeg}
             sizes={`${shot.width}px`}
             alt={shot.alt}
             width={shot.width}
             height={shot.height}
+            decoding="async"
             loading="lazy"
             draggable={false}
-            style={{ transform: `translate(${zoom.x}px, ${zoom.y}px) scale(${zoom.scale})` }}
           />
         </picture>
       </div>

@@ -1463,7 +1463,7 @@ type BrushCache = (
 type ScratchPool = (ID2D1Device, Vec<(ID2D1DeviceContext, ID2D1SolidColorBrush)>);
 type GeometryCache = (
     ID2D1Factory1,
-    std::collections::HashMap<(String, bool), ID2D1PathGeometry1>,
+    std::collections::HashMap<String, [Option<ID2D1PathGeometry1>; 2]>,
 );
 
 thread_local! {
@@ -2110,7 +2110,6 @@ pub fn glow(
 ) -> Result<()> {
     let sigma = (blur / 2.).max(0.5);
     let band = 2.;
-    let b = brush(dc, color)?;
     let mut d = 0.;
     while d < blur {
         // 0.5·erfc(z) at the band's middle, with Winitzki's erf.
@@ -2122,8 +2121,8 @@ pub fn glow(
         let alpha = color.a * 0.5 * erfc;
         let mid = d + band / 2.;
         let outline = rect(r.left - mid, r.top - mid, r.right + mid, r.bottom + mid);
+        let b = brush(dc, D2D1_COLOR_F { a: alpha, ..color })?;
         unsafe {
-            b.SetColor(&D2D1_COLOR_F { a: alpha, ..color });
             dc.DrawRoundedRectangle(&rounded(outline, (radius + mid).max(0.)), &b, band, None);
         }
         d += band;
@@ -2400,12 +2399,12 @@ pub fn path(
                 &mut slot.as_mut().unwrap().1
             }
         };
-        let key = (d.to_owned(), fill);
-        if let Some(existing) = map.get(&key) {
+        let slot_idx = usize::from(fill);
+        if let Some(existing) = map.get(d).and_then(|pair| pair[slot_idx].as_ref()) {
             return Ok(existing.clone());
         }
         // Computed shapes (a notice caret) vary, so bound the cache.
-        if map.len() >= 512 {
+        if map.len() >= 512 && !map.contains_key(d) {
             map.clear();
         }
         let lines = captures_app::icons::flatten(d);
@@ -2437,7 +2436,7 @@ pub fn path(
             sink.Close()?;
             geometry
         };
-        map.insert(key, geometry.clone());
+        map.entry(d.to_owned()).or_insert([None, None])[slot_idx] = Some(geometry.clone());
         Ok(geometry)
     })?;
     let brush = brush(dc, color)?;

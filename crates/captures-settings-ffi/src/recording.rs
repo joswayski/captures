@@ -82,21 +82,24 @@ pub unsafe extern "C" fn captures_recording_info_v1(request_json: *const c_char)
             )}),
             InfoRequest::MicrophoneDevices => json!({"devices": microphone_devices()}),
             InfoRequest::History { root } => {
-                let recordings = captures_history::load(&root, chrono::Utc::now())
-                    .map_err(|error| error.to_string())?
-                    .into_iter()
-                    .filter(|entry| entry.kind.is_recording())
-                    .filter_map(|entry| {
-                        let directory = captures_history::entry_directory(&root, &entry.id).ok()?;
-                        let media_path = entry.recording_media_path(&root)?;
-                        Some(json!({
-                            "missing": !media_path.is_file(),
-                            "entry": entry,
-                            "media_path": media_path,
-                            "preview_path": directory.join(captures_history::HISTORY_PREVIEW_FILE),
-                        }))
-                    })
-                    .collect::<Vec<_>>();
+                let recordings = captures_history::load_with_media_status(
+                    &root,
+                    chrono::Utc::now(),
+                )
+                .map_err(|error| error.to_string())?
+                .into_iter()
+                .filter(|(entry, _)| entry.kind.is_recording())
+                .filter_map(|(entry, missing)| {
+                    let directory = captures_history::entry_directory(&root, &entry.id).ok()?;
+                    let media_path = entry.recording_media_path(&root)?;
+                    Some(json!({
+                        "missing": missing,
+                        "entry": entry,
+                        "media_path": media_path,
+                        "preview_path": directory.join(captures_history::HISTORY_PREVIEW_FILE),
+                    }))
+                })
+                .collect::<Vec<_>>();
                 json!({"recordings":recordings})
             }
         })

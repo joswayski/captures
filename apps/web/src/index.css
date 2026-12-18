@@ -106,12 +106,6 @@
     @apply outline-2 outline-offset-2 outline-accent;
   }
 
-  @media (prefers-reduced-motion: reduce) {
-    .download-button {
-      transition-property: color, background-color, box-shadow;
-    }
-  }
-
   .source-button {
     @apply inline-flex w-full max-w-full items-center justify-center gap-2.5 rounded-full border border-border-strong px-5 py-3 text-sm font-medium text-ink no-underline transition-colors duration-200 ease-out sm:w-auto;
     background-color: var(--theme-web-control);
@@ -278,28 +272,42 @@
   }
 
   .product-gallery-shot {
+    position: relative;
     display: block;
     width: 100%;
     padding: 0;
     border: 0;
     border-radius: 0.75rem;
-    overflow: hidden;
     background: var(--theme-web-surface);
     /* Hairline so dark UI shots keep an edge against the dark page. */
     box-shadow:
       0 0 0 1px rgba(255, 255, 255, 0.06),
       0 18px 40px rgba(0, 0, 0, 0.45);
     cursor: zoom-in;
-    transition:
-      transform 200ms ease-out,
-      box-shadow 200ms ease-out;
+    transition: transform 200ms ease-out;
+  }
+
+  /* Fade in the elevated hover shadow on a pseudo-element so hover animates
+     composited opacity + transform instead of repainting a large blur shadow. */
+  .product-gallery-shot::after {
+    content: "";
+    position: absolute;
+    inset: 0;
+    border-radius: inherit;
+    box-shadow:
+      0 0 0 1px rgba(255, 255, 255, 0.1),
+      0 24px 48px rgba(0, 0, 0, 0.5);
+    opacity: 0;
+    pointer-events: none;
+    transition: opacity 200ms ease-out;
   }
 
   .product-gallery-shot:hover {
     transform: translateY(-3px);
-    box-shadow:
-      0 0 0 1px rgba(255, 255, 255, 0.1),
-      0 24px 48px rgba(0, 0, 0, 0.5);
+  }
+
+  .product-gallery-shot:hover::after {
+    opacity: 1;
   }
 
   .product-gallery-shot:focus-visible {
@@ -307,15 +315,13 @@
     outline-offset: 3px;
   }
 
-  /* Lay out the <img> as the button's and lightbox viewport's own child; a
-     <source> only picks the file and would otherwise take a grid row. */
-  .product-gallery-shot picture,
-  .product-lightbox-viewport picture {
+  /* Lay out the <img> as the button's own child; a <source> only picks the
+     file and would otherwise take a layout slot. */
+  .product-gallery-shot picture {
     display: contents;
   }
 
-  .product-gallery-shot source,
-  .product-lightbox-viewport source {
+  .product-gallery-shot source {
     display: none;
   }
 
@@ -323,6 +329,7 @@
     display: block;
     width: 100%;
     height: auto;
+    border-radius: inherit;
     user-select: none;
   }
 
@@ -333,137 +340,14 @@
     color: var(--theme-web-ink-muted);
   }
 
-  .product-lightbox {
-    position: fixed;
-    inset: 0;
-    width: 100%;
-    height: 100%;
-    max-width: none;
-    max-height: none;
-    margin: 0;
-    padding: 0;
-    border: 0;
-    outline: none;
-    background: rgba(24, 24, 27, 0.92);
-    color: #f4f4f5;
-    overscroll-behavior: none;
-  }
-
-  .product-lightbox:focus,
-  .product-lightbox:focus-visible {
-    outline: none;
-  }
-
-  .product-lightbox::backdrop {
-    background: rgba(24, 24, 27, 0.92);
-  }
-
-  .product-lightbox-viewport {
-    position: absolute;
-    inset: 0;
-    display: grid;
-    place-items: center;
-    overflow: hidden;
-    touch-action: none;
-  }
-
-  .product-lightbox-viewport.is-zoomed,
-  .product-lightbox-viewport.is-zoomed .product-lightbox-image {
-    cursor: grab;
-  }
-
-  .product-lightbox-viewport.is-zoomed:active,
-  .product-lightbox-viewport.is-zoomed:active .product-lightbox-image {
-    cursor: grabbing;
-  }
-
-  .product-lightbox-image {
-    display: block;
-    max-width: min(100%, calc(100vw - 1rem));
-    max-height: calc(100dvh - 5.5rem);
-    width: auto;
-    height: auto;
-    cursor: zoom-in;
-    user-select: none;
-    transform-origin: center center;
-    will-change: transform;
-  }
-
-  .product-lightbox-image.is-settling {
-    transition: transform 180ms ease-out;
-  }
-
-  .product-lightbox-toolbar {
-    position: absolute;
-    top: max(0.65rem, env(safe-area-inset-top));
-    right: max(0.65rem, env(safe-area-inset-right));
-    left: max(0.65rem, env(safe-area-inset-left));
-    z-index: 3;
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    pointer-events: none;
-  }
-
-  .product-lightbox-zoom-cluster {
-    display: flex;
-    gap: 0.4rem;
-  }
-
-  .product-lightbox-tool {
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    width: 2.5rem;
-    height: 2.5rem;
-    padding: 0;
-    border: 1px solid color-mix(in srgb, #fff 16%, transparent);
-    border-radius: 999px;
-    background: color-mix(in srgb, #18181b 72%, transparent);
-    color: #f4f4f5;
-    cursor: pointer;
-    pointer-events: auto;
-  }
-
-  .product-lightbox-tool:hover:not(:disabled) {
-    background: color-mix(in srgb, #18181b 88%, transparent);
-  }
-
-  .product-lightbox-tool:disabled {
-    opacity: 0.4;
-    cursor: default;
-  }
-
-  .product-lightbox-tool:focus-visible {
-    outline: 2px solid #f4f4f5;
-    outline-offset: 2px;
-  }
-
-  .product-lightbox-hint {
-    position: absolute;
-    left: 0.75rem;
-    right: 0.75rem;
-    bottom: max(0.75rem, env(safe-area-inset-bottom));
-    z-index: 2;
-    margin: 0;
-    color: color-mix(in srgb, #f4f4f5 78%, transparent);
-    font-size: 0.6875rem;
-    line-height: 1.4;
-    text-align: center;
-    pointer-events: none;
-  }
-
   @media (prefers-reduced-motion: reduce) {
-    .product-gallery-shot {
+    .product-gallery-shot,
+    .product-gallery-shot::after {
       transition: none;
     }
 
     .product-gallery-shot:hover {
       transform: none;
-    }
-
-    .product-lightbox-image.is-settling {
-      transition: none;
     }
   }
 }

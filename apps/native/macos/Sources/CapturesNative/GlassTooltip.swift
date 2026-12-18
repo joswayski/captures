@@ -101,6 +101,9 @@ class GlassTooltipView: NSView {
         layer?.removeAllAnimations()
         self.text = text
         self.frame = shown
+        if chipStyle.shadowed {
+            layer?.shadowPath = BoxShadowLayers.roundedPath(bounds, radius: layer?.cornerRadius ?? 0)
+        }
         isHidden = false
         alphaValue = 1
         layer?.opacity = 1

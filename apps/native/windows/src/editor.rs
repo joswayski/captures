@@ -1083,6 +1083,9 @@ struct Published {
     thumbs: BTreeMap<String, (Arc<RgbaImage>, Arc<Thumb>)>,
     /// Takes each new frame for the capture's mini preview (`live_thumbnail`).
     canvas: Option<Sender<Arc<RgbaImage>>>,
+    /// Artifact ID gated on `previews::has_card` before queuing a thumbnail.
+    /// `None` in direct unit tests that instantiate `Published::default()`.
+    card_id: Option<String>,
 }
 
 /// `(x, y, width, height)` in canvas pixels.
@@ -1112,6 +1115,17 @@ impl Published {
                 .is_some_and(|base| std::ptr::eq(Arc::as_ptr(base), since.as_ptr())),
         }
     }
+
+    fn send_canvas(&self, frame: &Arc<RgbaImage>) {
+        if let Some(canvas) = &self.canvas
+            && self
+                .card_id
+                .as_deref()
+                .is_none_or(crate::previews::has_card)
+        {
+            let _ = canvas.send(frame.clone());
+        }
+    }
 }
 
 /// New pixels against the ones on screen: the changed rectangle as
@@ -1129,18 +1143,14 @@ fn publish(
             // A committed edit adopted the preview frame already on screen:
             // refresh the mini preview card and promote `base` so the stale
             // pre-drag buffer is released.
-            if let Some(canvas) = &published.canvas {
-                let _ = canvas.send(rgba.clone());
-            }
+            published.send_canvas(&rgba);
             published.base = Some(rgba);
             published.chain = None;
         }
         return None;
     }
-    if damage.is_none()
-        && let Some(canvas) = &published.canvas
-    {
-        let _ = canvas.send(rgba.clone());
+    if damage.is_none() {
+        published.send_canvas(&rgba);
     }
     let pixels = |rect: Option<(u32, u32, u32, u32)>| Pixels {
         width: size.0,
@@ -1317,18 +1327,25 @@ fn open_request(root: &std::path::Path, id: &str) -> OpenRequest {
 /// `CF_DIB`: a bottom-up 32 bpp BGRA bitmap.
 pub(crate) fn dib(image: &RgbaImage) -> Vec<u8> {
     let (w, h) = image.dimensions();
-    let mut out = Vec::with_capacity(40 + (w * h * 4) as usize);
-    for value in [40u32, w, h] {
-        out.extend_from_slice(&value.to_le_bytes());
-    }
-    out.extend_from_slice(&1u16.to_le_bytes());
-    out.extend_from_slice(&32u16.to_le_bytes());
-    for value in [0u32, w * h * 4, 0, 0, 0, 0] {
-        out.extend_from_slice(&value.to_le_bytes());
-    }
-    for row in image.rows().rev() {
-        for px in row {
-            out.extend_from_slice(&[px[2], px[1], px[0], px[3]]);
+    let row_bytes = (w as usize) * 4;
+    let mut out = vec![0u8; 40 + row_bytes * (h as usize)];
+    out[0..4].copy_from_slice(&40u32.to_le_bytes());
+    out[4..8].copy_from_slice(&w.to_le_bytes());
+    out[8..12].copy_from_slice(&h.to_le_bytes());
+    out[12..14].copy_from_slice(&1u16.to_le_bytes());
+    out[14..16].copy_from_slice(&32u16.to_le_bytes());
+    out[20..24].copy_from_slice(&(w * h * 4).to_le_bytes());
+    if row_bytes > 0 {
+        for (dst_row, src_row) in out[40..]
+            .chunks_exact_mut(row_bytes)
+            .zip(image.as_raw().chunks_exact(row_bytes).rev())
+        {
+            for (dst, px) in dst_row.chunks_exact_mut(4).zip(src_row.chunks_exact(4)) {
+                dst[0] = px[2];
+                dst[1] = px[1];
+                dst[2] = px[0];
+                dst[3] = px[3];
+            }
         }
     }
     out
@@ -1369,6 +1386,7 @@ fn spawn_worker(
                 .expect("editor thumbnail worker");
             let mut published = Published {
                 canvas: Some(canvas),
+                card_id: Some(id.clone()),
                 ..Published::default()
             };
             // The History entry's size: Preserve's Est. size baseline.
@@ -1424,11 +1442,8 @@ fn spawn_worker(
                     }
                     Job::Preview { request, card } => Outcome::Preview(
                         session.preview_drawing_with_geometry(request).map(|frame| {
-                            if card
-                                && frame.damage.is_some()
-                                && let Some(canvas) = &published.canvas
-                            {
-                                let _ = canvas.send(frame.pixels.clone());
+                            if card && frame.damage.is_some() {
+                                published.send_canvas(&frame.pixels);
                             }
                             (
                                 publish(frame.pixels, frame.damage, &mut published),
@@ -1443,9 +1458,7 @@ fn spawn_worker(
                         Outcome::Presented(Box::new(present(session, &id, &mut published)))
                     }
                     Job::CardReset => {
-                        if let Some(canvas) = &published.canvas {
-                            let _ = canvas.send(session.pixels());
-                        }
+                        published.send_canvas(&session.pixels());
                         continue;
                     }
                     Job::Import {

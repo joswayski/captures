@@ -869,23 +869,56 @@ fn blend_premultiplied_src_over(
 }
 
 /// `image::imageops::fast_blur` on one 8-bit channel, byte for byte: the same
-/// three clamp-to-edge box passes. Its float window sums of whole bytes are
-/// exact, so integer sums give the same values, and each box's
-/// `(sum * weight).round()` is computed once per possible sum instead of once
-/// per pixel and pass, where `round` is a libm call on baseline x86-64.
+/// three clamp-to-edge box passes, using exact 24-bit fixed-point division,
+/// zero-row skipping, L1-tiled `u16` vertical accumulators, and scoped thread
+/// bands on large shadow rasters.
 fn fast_blur_gray(input: &[u8], width: usize, sigma: f32) -> Vec<u8> {
+    if width == 0 || input.is_empty() {
+        return input.to_vec();
+    }
     let height = input.len() / width;
-    let mut transient = vec![0; input.len()];
-    let mut output = vec![0; input.len()];
-    for (pass, radius) in fast_blur_radii(sigma).into_iter().enumerate() {
-        let kernel = 2 * radius + 1;
-        let weight = 1.0 / kernel as f32;
-        let rounded: Vec<u8> = (0..=255 * kernel)
-            .map(|sum| (sum as f32 * weight).round().clamp(0.0, 255.0) as u8)
-            .collect();
+    let boxes = fast_blur_radii(sigma);
+    let mut transient = vec![0_u8; width * height];
+    let mut output = vec![0_u8; width * height];
+    let workers = std::thread::available_parallelism().map_or(1, |n| n.get().min(8));
+    let parallel = width * height >= 131_072 && workers > 1;
+    for (pass, radius) in boxes.into_iter().enumerate() {
         let source = if pass == 0 { input } else { &output };
-        box_blur_rows(source, &mut transient, width, radius, &rounded);
-        box_blur_columns(&transient, &mut output, width, height, radius, &rounded);
+        if parallel && height >= 64 {
+            let h_workers = workers.min(height / 32).max(1);
+            let h_rows_per = height.div_ceil(h_workers);
+            std::thread::scope(|scope| {
+                for (si, di) in source
+                    .chunks(h_rows_per * width)
+                    .zip(transient.chunks_mut(h_rows_per * width))
+                {
+                    scope.spawn(move || shadow_blur_h_band(si, di, width, radius));
+                }
+            });
+            let v_workers = workers.min(height / 64).max(1);
+            let v_rows_per = height.div_ceil(v_workers);
+            let transient_ref = &transient;
+            std::thread::scope(|scope| {
+                for (band_idx, dst_band) in output.chunks_mut(v_rows_per * width).enumerate() {
+                    let y0 = band_idx * v_rows_per;
+                    let band_h = dst_band.len() / width;
+                    scope.spawn(move || {
+                        shadow_blur_v_row_band(
+                            transient_ref,
+                            dst_band,
+                            width,
+                            height,
+                            y0,
+                            band_h,
+                            radius,
+                        );
+                    });
+                }
+            });
+        } else {
+            shadow_blur_h_band(source, &mut transient, width, radius);
+            shadow_blur_v_row_band(&transient, &mut output, width, height, 0, height, radius);
+        }
     }
     output
 }
@@ -906,48 +939,153 @@ fn fast_blur_radii(sigma: f32) -> [usize; 3] {
     })
 }
 
-fn box_blur_rows(src: &[u8], dst: &mut [u8], width: usize, radius: usize, rounded: &[u8]) {
-    let last = width - 1;
-    for (src, dst) in src.chunks_exact(width).zip(dst.chunks_exact_mut(width)) {
-        let mut sum = u32::from(src[0]) * (radius as u32 + 1)
-            + (1..=radius)
-                .map(|x| u32::from(src[x.min(last)]))
-                .sum::<u32>();
-        for (x, out) in dst.iter_mut().enumerate() {
-            *out = rounded[sum as usize];
-            sum += u32::from(src[(x + radius + 1).min(last)]);
-            sum -= u32::from(src[x.saturating_sub(radius)]);
+#[inline]
+fn shadow_div_round_params(kernel_size: usize) -> (u32, u32) {
+    let k = kernel_size as u64;
+    let mult = ((1_u64 << 24) + k / 2) / k;
+    (mult as u32, 1_u32 << 23)
+}
+
+#[inline]
+fn shadow_div_round_u8(sum: u32, mult: u32, half: u32) -> u8 {
+    ((sum * mult + half) >> 24) as u8
+}
+
+#[inline]
+fn zero_alpha_row(row: &[u8]) -> bool {
+    let (chunks, tail) = row.as_chunks::<8>();
+    for chunk in chunks {
+        if u64::from_ne_bytes(*chunk) != 0 {
+            return false;
+        }
+    }
+    tail.iter().all(|&b| b == 0)
+}
+
+fn shadow_blur_h_band(src: &[u8], dst: &mut [u8], width: usize, radius: usize) {
+    let kernel_size = radius * 2 + 1;
+    let (mult, half) = shadow_div_round_params(kernel_size);
+    let width_bound = width - 1;
+    let edge_count = (radius + 1) as u32;
+
+    for (src_row, dst_row) in src.chunks_exact(width).zip(dst.chunks_exact_mut(width)) {
+        if zero_alpha_row(src_row) {
+            dst_row.fill(0);
+            continue;
+        }
+        let mut acc = u32::from(src_row[0]) * edge_count;
+        for x in 1..=radius {
+            acc += u32::from(src_row[x.min(width_bound)]);
+        }
+
+        let lead = radius.min(width);
+        for x in 0..lead {
+            dst_row[x] = shadow_div_round_u8(acc, mult, half);
+            let next = (x + radius + 1).min(width_bound);
+            let prev = x.saturating_sub(radius);
+            acc = acc + u32::from(src_row[next]) - u32::from(src_row[prev]);
+        }
+
+        let mid_end = width_bound.saturating_sub(radius + 1);
+        let mut x = lead;
+        if radius * 2 + 1 < width && mid_end > radius {
+            let prev_slice = &src_row[..mid_end - radius];
+            let next_slice = &src_row[radius * 2 + 1..radius * 2 + 1 + (mid_end - radius)];
+            let dst_slice = &mut dst_row[radius..mid_end];
+            for ((out, &prev), &next) in dst_slice.iter_mut().zip(prev_slice).zip(next_slice) {
+                *out = shadow_div_round_u8(acc, mult, half);
+                acc = acc + u32::from(next) - u32::from(prev);
+            }
+            x = mid_end;
+        }
+
+        for xi in x..width {
+            dst_row[xi] = shadow_div_round_u8(acc, mult, half);
+            let next = (xi + radius + 1).min(width_bound);
+            let prev = xi.saturating_sub(radius);
+            acc = acc + u32::from(src_row[next]) - u32::from(src_row[prev]);
         }
     }
 }
 
-fn box_blur_columns(
+fn shadow_blur_v_row_band(
     src: &[u8],
-    dst: &mut [u8],
+    dst_band: &mut [u8],
     width: usize,
     height: usize,
+    y0: usize,
+    band_h: usize,
     radius: usize,
-    rounded: &[u8],
 ) {
-    let last = height - 1;
-    let row = |y: usize| &src[y.min(last) * width..][..width];
-    let mut sums: Vec<u32> = row(0)
-        .iter()
-        .map(|&value| u32::from(value) * (radius as u32 + 1))
-        .collect();
-    for y in 1..=radius {
-        for (sum, &value) in sums.iter_mut().zip(row(y)) {
-            *sum += u32::from(value);
+    let kernel_size = radius * 2 + 1;
+    let (mult, half) = shadow_div_round_params(kernel_size);
+    let height_bound = height - 1;
+    const TILE: usize = 256;
+    if kernel_size <= 257 {
+        // Max sum is 257 * 255 = 65,535 <= u16::MAX, so u16 accumulators
+        // keep 16 lanes per AVX2 register and fit inside 512 bytes of L1.
+        let mut acc = [0_u16; TILE];
+        let mut x0 = 0;
+        while x0 < width {
+            let len = (width - x0).min(TILE);
+            let acc_slice = &mut acc[..len];
+            acc_slice.fill(0);
+            for dy in 0..kernel_size {
+                let sy = (y0 + dy).saturating_sub(radius).min(height_bound);
+                let row = &src[sy * width + x0..][..len];
+                for (a, &v) in acc_slice.iter_mut().zip(row) {
+                    *a += u16::from(v);
+                }
+            }
+            for local_y in 0..band_h {
+                let y = y0 + local_y;
+                let dst_row = &mut dst_band[local_y * width + x0..][..len];
+                for (out, &sum) in dst_row.iter_mut().zip(acc_slice.iter()) {
+                    *out = shadow_div_round_u8(u32::from(sum), mult, half);
+                }
+                if local_y + 1 < band_h {
+                    let next_y = (y + radius + 1).min(height_bound);
+                    let prev_y = y.saturating_sub(radius);
+                    let next_row = &src[next_y * width + x0..][..len];
+                    let prev_row = &src[prev_y * width + x0..][..len];
+                    for ((a, &n), &p) in acc_slice.iter_mut().zip(next_row).zip(prev_row) {
+                        *a = *a + u16::from(n) - u16::from(p);
+                    }
+                }
+            }
+            x0 += len;
         }
-    }
-    for (y, out) in dst.chunks_exact_mut(width).enumerate() {
-        let next = row(y + radius + 1);
-        let previous = row(y.saturating_sub(radius));
-        for (((out, sum), &next), &previous) in
-            out.iter_mut().zip(&mut sums).zip(next).zip(previous)
-        {
-            *out = rounded[*sum as usize];
-            *sum = *sum + u32::from(next) - u32::from(previous);
+    } else {
+        let mut acc = [0_u32; TILE];
+        let mut x0 = 0;
+        while x0 < width {
+            let len = (width - x0).min(TILE);
+            let acc_slice = &mut acc[..len];
+            acc_slice.fill(0);
+            for dy in 0..kernel_size {
+                let sy = (y0 + dy).saturating_sub(radius).min(height_bound);
+                let row = &src[sy * width + x0..][..len];
+                for (a, &v) in acc_slice.iter_mut().zip(row) {
+                    *a += u32::from(v);
+                }
+            }
+            for local_y in 0..band_h {
+                let y = y0 + local_y;
+                let dst_row = &mut dst_band[local_y * width + x0..][..len];
+                for (out, &sum) in dst_row.iter_mut().zip(acc_slice.iter()) {
+                    *out = shadow_div_round_u8(sum, mult, half);
+                }
+                if local_y + 1 < band_h {
+                    let next_y = (y + radius + 1).min(height_bound);
+                    let prev_y = y.saturating_sub(radius);
+                    let next_row = &src[next_y * width + x0..][..len];
+                    let prev_row = &src[prev_y * width + x0..][..len];
+                    for ((a, &n), &p) in acc_slice.iter_mut().zip(next_row).zip(prev_row) {
+                        *a = *a + u32::from(n) - u32::from(p);
+                    }
+                }
+            }
+            x0 += len;
         }
     }
 }
@@ -1030,25 +1168,68 @@ fn draw_shadow(
             mask_slot = Some(mask);
         }
         ShadowPaint::Bitmap(source) => {
-            let mut raster = Pixmap::new(width, height).ok_or("Drop shadow raster is too large")?;
-            raster.draw_pixmap(
-                0,
-                0,
-                source,
-                &tiny_skia::PixmapPaint {
-                    quality: tiny_skia::FilterQuality::Bilinear,
-                    ..Default::default()
-                },
-                local_transform,
-                None,
-            );
-            coverage_vec = Some(
-                raster
-                    .pixels()
-                    .iter()
-                    .map(|pixel| pixel.alpha())
-                    .collect::<Vec<u8>>(),
-            );
+            if local_transform.sx == 1.0
+                && local_transform.sy == 1.0
+                && local_transform.kx == 0.0
+                && local_transform.ky == 0.0
+                && local_transform.tx.is_finite()
+                && local_transform.ty.is_finite()
+                && local_transform.tx.fract() == 0.0
+                && local_transform.ty.fract() == 0.0
+            {
+                // Pure integer translation: extract the 1-byte alpha channel
+                // directly instead of allocating a 4-byte/px Pixmap and running
+                // bilinear RGBA resampling.
+                let domain_w = width as usize;
+                let domain_h = height as usize;
+                let mut alpha = vec![0_u8; domain_w * domain_h];
+                let tx = local_transform.tx as i64;
+                let ty = local_transform.ty as i64;
+                let src_w = i64::from(source.width());
+                let src_h = i64::from(source.height());
+                let dst_x0 = tx.clamp(0, i64::from(width));
+                let dst_y0 = ty.clamp(0, i64::from(height));
+                let dst_x1 = (tx + src_w).clamp(dst_x0, i64::from(width));
+                let dst_y1 = (ty + src_h).clamp(dst_y0, i64::from(height));
+                let copy_w = (dst_x1 - dst_x0) as usize;
+                let copy_h = (dst_y1 - dst_y0) as usize;
+                if copy_w > 0 && copy_h > 0 {
+                    let src_x0 = (dst_x0 - tx) as usize;
+                    let src_y0 = (dst_y0 - ty) as usize;
+                    let src_stride = source.width() as usize;
+                    let src_pixels = source.pixels();
+                    for row in 0..copy_h {
+                        let srow = &src_pixels[(src_y0 + row) * src_stride + src_x0..][..copy_w];
+                        let drow = &mut alpha
+                            [(dst_y0 as usize + row) * domain_w + dst_x0 as usize..][..copy_w];
+                        for (dst, px) in drow.iter_mut().zip(srow) {
+                            *dst = px.alpha();
+                        }
+                    }
+                }
+                coverage_vec = Some(alpha);
+            } else {
+                let mut raster =
+                    Pixmap::new(width, height).ok_or("Drop shadow raster is too large")?;
+                raster.draw_pixmap(
+                    0,
+                    0,
+                    source,
+                    &tiny_skia::PixmapPaint {
+                        quality: tiny_skia::FilterQuality::Bilinear,
+                        ..Default::default()
+                    },
+                    local_transform,
+                    None,
+                );
+                coverage_vec = Some(
+                    raster
+                        .pixels()
+                        .iter()
+                        .map(|pixel| pixel.alpha())
+                        .collect::<Vec<u8>>(),
+                );
+            }
         }
     }
     if source_alpha < 255 {
@@ -1057,8 +1238,10 @@ fn draw_shadow(
         } else {
             mask_slot.as_mut().expect("mask present").data_mut()
         };
+        let scale = u32::from(source_alpha);
         for coverage in bytes {
-            *coverage = ((u16::from(*coverage) * u16::from(source_alpha) + 127) / 255) as u8;
+            let t = u32::from(*coverage) * scale + 128;
+            *coverage = ((t + (t >> 8)) >> 8) as u8;
         }
     }
     let blurred = if shadow.blur > 0.0 {
@@ -1067,7 +1250,11 @@ fn draw_shadow(
         } else {
             mask_slot.as_ref().expect("mask present").data()
         };
-        Some(fast_blur_gray(coverage, width as usize, shadow.blur / 2.0))
+        let out = fast_blur_gray(coverage, width as usize, shadow.blur / 2.0);
+        // Drop the unblurred mask/vector immediately so peak shadow RAM stays bounded.
+        coverage_vec = None;
+        mask_slot = None;
+        Some(out)
     } else {
         None
     };
@@ -1114,7 +1301,22 @@ fn draw_shadow(
         for row in 0..copy_h {
             let src_row = &coverage_bytes[(src_y0 + row) * domain_w + src_x0..][..copy_w];
             let dst_row = &mut canvas_pixels[(dst_y0 + row) * cw + dst_x0..][..copy_w];
-            for (dst, &coverage) in dst_row.iter_mut().zip(src_row) {
+            let (src_chunks, src_tail) = src_row.as_chunks::<8>();
+            let (dst_chunks, dst_tail) = dst_row.as_chunks_mut::<8>();
+            for (dst_chunk, src_chunk) in dst_chunks.iter_mut().zip(src_chunks) {
+                if u64::from_ne_bytes(*src_chunk) == 0 {
+                    continue;
+                }
+                for (dst, &coverage) in dst_chunk.iter_mut().zip(src_chunk) {
+                    if coverage != 0 {
+                        let src = lut[usize::from(coverage)];
+                        if src.alpha() != 0 {
+                            *dst = blend_premultiplied_src_over(*dst, src);
+                        }
+                    }
+                }
+            }
+            for (dst, &coverage) in dst_tail.iter_mut().zip(src_tail) {
                 if coverage != 0 {
                     let src = lut[usize::from(coverage)];
                     if src.alpha() != 0 {
@@ -1196,25 +1398,72 @@ fn stroke_path(
     );
 }
 
-fn image_pixmap(pixels: &RgbaImage) -> Option<Pixmap> {
-    let mut bitmap = Pixmap::new(pixels.width(), pixels.height())?;
-    let stride = pixels.width() as usize * 4;
-    // Screenshots are mostly opaque: copy those rows as bytes and premultiply
-    // only rows that carry partial alpha.
-    for (destination, source) in bitmap
-        .data_mut()
+/// Whether every premultiplied RGBA pixel in `row` is fully transparent
+/// (`[0, 0, 0, 0]`).
+fn transparent_row(row: &[u8]) -> bool {
+    let (blocks, tail) = row.as_chunks::<32>();
+    for block in blocks {
+        let w0 = u64::from_ne_bytes(block[0..8].try_into().unwrap());
+        let w1 = u64::from_ne_bytes(block[8..16].try_into().unwrap());
+        let w2 = u64::from_ne_bytes(block[16..24].try_into().unwrap());
+        let w3 = u64::from_ne_bytes(block[24..32].try_into().unwrap());
+        if (w0 | w1 | w2 | w3) != 0 {
+            return false;
+        }
+    }
+    tail.iter().all(|&b| b == 0)
+}
+
+fn premultiply_rows(dst_band: &mut [u8], src_band: &[u8], stride: usize) {
+    for (destination, source) in dst_band
         .chunks_exact_mut(stride)
-        .zip(pixels.as_raw().chunks_exact(stride))
+        .zip(src_band.chunks_exact(stride))
     {
         if is_opaque(source) {
             destination.copy_from_slice(source);
             continue;
         }
         for (destination, source) in destination.chunks_exact_mut(4).zip(source.chunks_exact(4)) {
-            let color = tiny_skia::ColorU8::from_rgba(source[0], source[1], source[2], source[3])
-                .premultiply();
-            destination.copy_from_slice(&[color.red(), color.green(), color.blue(), color.alpha()]);
+            match source[3] {
+                255 => destination.copy_from_slice(source),
+                0 => destination.copy_from_slice(&[0, 0, 0, 0]),
+                a => {
+                    let color = tiny_skia::ColorU8::from_rgba(source[0], source[1], source[2], a)
+                        .premultiply();
+                    destination.copy_from_slice(&[
+                        color.red(),
+                        color.green(),
+                        color.blue(),
+                        color.alpha(),
+                    ]);
+                }
+            }
         }
+    }
+}
+
+fn image_pixmap(pixels: &RgbaImage) -> Option<Pixmap> {
+    let mut bitmap = Pixmap::new(pixels.width(), pixels.height())?;
+    let stride = pixels.width() as usize * 4;
+    let height = pixels.height() as usize;
+    let total_pixels = pixels.width() as usize * height;
+    let workers = std::thread::available_parallelism().map_or(1, |n| n.get().min(8));
+    // Screenshots are mostly opaque: copy those rows as bytes and premultiply
+    // only rows that carry partial alpha, parallelizing large frames in bands.
+    if total_pixels >= 262_144 && height >= 64 && workers > 1 {
+        let band_workers = workers.min(height / 32).max(1);
+        let rows_per = height.div_ceil(band_workers);
+        std::thread::scope(|scope| {
+            for (dst_band, src_band) in bitmap
+                .data_mut()
+                .chunks_mut(rows_per * stride)
+                .zip(pixels.as_raw().chunks(rows_per * stride))
+            {
+                scope.spawn(move || premultiply_rows(dst_band, src_band, stride));
+            }
+        });
+    } else {
+        premultiply_rows(bitmap.data_mut(), pixels.as_raw(), stride);
     }
     Some(bitmap)
 }
@@ -1793,6 +2042,10 @@ fn composite_normal(output: &mut RgbaImage, canvas: &Pixmap) {
         .zip(canvas.data().chunks_exact(stride))
     {
         let output_row = output_rows.next().expect("canvas matches output size");
+        // Skip rows untouched by any annotation without reading or writing `output_row`.
+        if transparent_row(rendered_bytes) {
+            continue;
+        }
         // A fully opaque rendered row (an opaque screenshot under annotations)
         // replaces the output row; its premultiplied bytes are already straight.
         if is_opaque(rendered_bytes) {
@@ -1898,23 +2151,39 @@ fn render_validated(
             }
             let channels = &*DEMULTIPLY_CHANNELS;
             if blend_source {
-                for (source, rendered) in output.pixels_mut().zip(canvas.pixels()) {
-                    let unchanged = if source[3] == 255 {
-                        rendered.alpha() == 255
-                            && rendered.red() == source[0]
-                            && rendered.green() == source[1]
-                            && rendered.blue() == source[2]
-                    } else {
-                        let original = tiny_skia::ColorU8::from_rgba(
-                            source[0], source[1], source[2], source[3],
-                        )
-                        .premultiply();
-                        original == *rendered
-                    };
-                    // Keep untouched source pixels, including hidden RGB and low
-                    // alpha, exact rather than round-tripping them through skia.
-                    if !unchanged {
-                        *source = demultiply_cached(*rendered, channels);
+                let row_width = width as usize;
+                let row_stride = row_width * 4;
+                for ((output_row, rendered_bytes), rendered_row) in output
+                    .as_mut()
+                    .chunks_exact_mut(row_stride)
+                    .zip(canvas.data().chunks_exact(row_stride))
+                    .zip(canvas.pixels().chunks_exact(row_width))
+                {
+                    // Untouched opaque rows match the rendered premultiplied bytes
+                    // identically; skip them via SIMD memcmp.
+                    if is_opaque(output_row) && output_row == rendered_bytes {
+                        continue;
+                    }
+                    for (source_bytes, rendered) in output_row.chunks_exact_mut(4).zip(rendered_row)
+                    {
+                        let source: &mut Rgba<u8> = Rgba::from_slice_mut(source_bytes);
+                        let unchanged = if source[3] == 255 {
+                            rendered.alpha() == 255
+                                && rendered.red() == source[0]
+                                && rendered.green() == source[1]
+                                && rendered.blue() == source[2]
+                        } else {
+                            let original = tiny_skia::ColorU8::from_rgba(
+                                source[0], source[1], source[2], source[3],
+                            )
+                            .premultiply();
+                            original == *rendered
+                        };
+                        // Keep untouched source pixels, including hidden RGB and low
+                        // alpha, exact rather than round-tripping them through skia.
+                        if !unchanged {
+                            *source = demultiply_cached(*rendered, channels);
+                        }
                     }
                 }
             } else {

@@ -15,7 +15,7 @@ use captures_capture::{
 };
 use image::RgbaImage;
 use serde::{Deserialize, Serialize};
-use std::path::Path;
+use std::{borrow::Cow, path::Path};
 
 pub use captures_capture::macos_window_corner_radius_for_major_version;
 
@@ -79,6 +79,8 @@ pub struct WindowSession {
     include_cursor: bool,
     /// Original pixels under the cursor drawn into `frozen`.
     patch: Option<CursorPatch>,
+    /// Whether `with_frozen_cursor` already composited `cursor` into `frozen`.
+    frozen_cursor_applied: bool,
     targets: WindowSelectionTargets,
     // Keep non-pickable windows too: exclusion from the picker is not evidence
     // that their pixels cannot occlude another application's window.
@@ -134,6 +136,7 @@ impl WindowSession {
             cursor,
             include_cursor,
             patch: None,
+            frozen_cursor_applied: false,
             targets,
             stack,
             fallback_corner_radius,
@@ -148,6 +151,7 @@ impl WindowSession {
             (&mut self.frozen, &self.cursor, self.include_cursor)
         {
             self.patch = draw_frozen_capture_cursor(&mut frame.image, &self.display, cursor);
+            self.frozen_cursor_applied = true;
         }
         self
     }
@@ -165,6 +169,7 @@ impl WindowSession {
             cursor: None,
             include_cursor: false,
             patch: None,
+            frozen_cursor_applied: false,
             targets,
             stack: Vec::new(),
             fallback_corner_radius: 0.,
@@ -225,7 +230,7 @@ impl WindowSession {
             .ok_or(CaptureError::TargetUnavailable)?;
         validate_display(&self.display, &current)?;
         captures_session::dismiss_transient_shell_ui_before_capture();
-        let (image, mode) = self.image(target, after_countdown, &XcapBackend)?;
+        let (image, mode) = self.image_cow(target, after_countdown, &XcapBackend)?;
         ensure_active(self.generation)?;
         if !capture_flow::commit(self.generation) {
             return Err(Error::Cancelled);
@@ -233,12 +238,23 @@ impl WindowSession {
         persist_screenshot(root, &image, mode)
     }
 
+    #[cfg(test)]
     fn image(
         &self,
         target: &Target,
         after_countdown: bool,
         source: &impl Source,
     ) -> Result<(RgbaImage, CaptureMode), Error> {
+        let (image, mode) = self.image_cow(target, after_countdown, source)?;
+        Ok((image.into_owned(), mode))
+    }
+
+    fn image_cow(
+        &self,
+        target: &Target,
+        after_countdown: bool,
+        source: &impl Source,
+    ) -> Result<(Cow<'_, RgbaImage>, CaptureMode), Error> {
         let frozen = self.frozen.as_ref().filter(|_| !after_countdown);
         if let Target::Region { rect } = target {
             crate::region::validate_rect(&self.display, *rect)?;
@@ -255,9 +271,20 @@ impl WindowSession {
                 validate_display(&self.display, &frame.descriptor)?;
                 crate::region::crop(&frame, None, *rect, cursor.as_ref())?
             };
-            return Ok((image, CaptureMode::Region));
+            return Ok((Cow::Owned(image), CaptureMode::Region));
         }
         let Target::Window { id } = target else {
+            if let Some(frame) = frozen
+                && (!self.include_cursor
+                    || self.cursor.is_none()
+                    || self.frozen_cursor_applied
+                    || self.patch.is_some())
+            {
+                // The frozen frame already carries the exact final pixels
+                // (including the cursor when enabled), so avoid cloning 33 MB,
+                // erasing the cursor patch, and re-blending the same cursor.
+                return Ok((Cow::Borrowed(&frame.image), CaptureMode::Display));
+            }
             let (mut image, cursor) = if let Some(frame) = frozen {
                 let mut image = frame.image.clone();
                 if let Some(patch) = &self.patch {
@@ -278,7 +305,7 @@ impl WindowSession {
                     screenshot_pointer_scale(self.display.scale_factor),
                 );
             }
-            return Ok((image, CaptureMode::Display));
+            return Ok((Cow::Owned(image), CaptureMode::Display));
         };
         let selected = self
             .windows()
@@ -321,7 +348,7 @@ impl WindowSession {
                 },
             )?
         };
-        Ok((image, CaptureMode::Window))
+        Ok((Cow::Owned(image), CaptureMode::Window))
     }
 
     /// `patch` holds the original pixels under a cursor drawn into `frame`.
@@ -463,6 +490,7 @@ mod tests {
             cursor: Some(cursor((-4, 37))),
             include_cursor: false,
             patch: None,
+            frozen_cursor_applied: false,
             targets: WindowSelectionTargets {
                 windows: vec![window()],
                 shell_chrome: vec![],

@@ -241,6 +241,7 @@ final class RecordingHUDView: NSView {
         card.layer?.borderColor = tokens.color(RecordingHUDColorToken.glassBorder.rawValue).cgColor
         card.layer?.shadowColor = NSColor.black.cgColor; card.layer?.shadowOpacity = 0.44
         card.layer?.shadowRadius = 8; card.layer?.shadowOffset = NSSize(width: 0, height: -3)
+        card.layer?.shadowPath = BoxShadowLayers.roundedPath(card.bounds, radius: tokens.number("r-3xl"))
         card.setAccessibilityElement(false)
         addSubview(card)
         setAccessibilityRole(.group); setAccessibilityLabel("Recording controls")
@@ -514,6 +515,7 @@ final class RecordingHUDView: NSView {
         errorLabel.isHidden = errorText == nil
         // The card grows to hold the error line, as shipping's does.
         card.frame.size.height = errorText == nil ? 70 : errorLabel.frame.maxY + 6 - card.frame.minY
+        card.layer?.shadowPath = BoxShadowLayers.roundedPath(card.bounds, radius: tokens.number("r-3xl"))
     }
 
     /// Shipping `.recording-hud-privacy`. Where the controls can be kept out
@@ -756,6 +758,7 @@ final class RecordingControlsHiddenNoticeView: NSView {
         layer?.shadowOpacity = 0.4
         layer?.shadowRadius = 18
         layer?.shadowOffset = NSSize(width: 0, height: -6)
+        layer?.shadowPath = BoxShadowLayers.roundedPath(bounds, radius: tokens.number("r-xl"))
         // Shipping `role="status"`.
         setAccessibilityElement(true)
         setAccessibilityRole(.staticText)

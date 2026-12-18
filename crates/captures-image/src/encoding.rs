@@ -1,11 +1,16 @@
 //! Shared screenshot encoders. Preserve shipping chroma, alpha and quality behavior.
 use image::{RgbImage, RgbaImage};
 
-pub fn encode_jpeg(image: &RgbImage, quality: u8) -> Result<Vec<u8>, String> {
-    let width =
-        u16::try_from(image.width()).map_err(|_| "JPEG width is too large to encode".to_owned())?;
-    let height = u16::try_from(image.height())
-        .map_err(|_| "JPEG height is too large to encode".to_owned())?;
+fn encode_jpeg_raw(
+    raw: &[u8],
+    width: u32,
+    height: u32,
+    color_type: jpeg_encoder::ColorType,
+    quality: u8,
+) -> Result<Vec<u8>, String> {
+    let width = u16::try_from(width).map_err(|_| "JPEG width is too large to encode".to_owned())?;
+    let height =
+        u16::try_from(height).map_err(|_| "JPEG height is too large to encode".to_owned())?;
     let capacity = (usize::from(width).saturating_mul(usize::from(height)) / 4)
         .clamp(4 * 1024, 2 * 1024 * 1024);
     let mut bytes = Vec::with_capacity(capacity);
@@ -17,9 +22,47 @@ pub fn encode_jpeg(image: &RgbImage, quality: u8) -> Result<Vec<u8>, String> {
         jpeg_encoder::QuantizationTableType::ImageMagick,
     );
     encoder
-        .encode(image.as_raw(), width, height, jpeg_encoder::ColorType::Rgb)
+        .encode(raw, width, height, color_type)
         .map_err(|error| error.to_string())?;
     Ok(bytes)
+}
+
+pub fn encode_jpeg(image: &RgbImage, quality: u8) -> Result<Vec<u8>, String> {
+    encode_jpeg_raw(
+        image.as_raw(),
+        image.width(),
+        image.height(),
+        jpeg_encoder::ColorType::Rgb,
+        quality,
+    )
+}
+
+/// Encode an `RgbaImage` as JPEG without allocating a 3-byte RGB copy when
+/// every pixel is opaque (verified byte-identical to `composite_onto_white` +
+/// `ColorType::Rgb` on both AVX2 and scalar `jpeg-encoder` paths).
+pub(crate) fn encode_jpeg_rgba(image: &RgbaImage, quality: u8) -> Result<Vec<u8>, String> {
+    if captures_history::is_opaque(image.as_raw()) {
+        encode_jpeg_raw(
+            image.as_raw(),
+            image.width(),
+            image.height(),
+            jpeg_encoder::ColorType::Rgba,
+            quality,
+        )
+    } else {
+        encode_jpeg(&composite_onto_white(image), quality)
+    }
+}
+
+/// Encode an already-known-opaque `RgbaImage` directly via `ColorType::Rgba`.
+pub(crate) fn encode_jpeg_opaque_rgba(image: &RgbaImage, quality: u8) -> Result<Vec<u8>, String> {
+    encode_jpeg_raw(
+        image.as_raw(),
+        image.width(),
+        image.height(),
+        jpeg_encoder::ColorType::Rgba,
+        quality,
+    )
 }
 
 /// `None` quality is lossless; `Some(q)` is lossy at quality 1–100, preserving alpha.
@@ -38,6 +81,7 @@ pub fn encode_webp(image: &RgbaImage, quality: Option<u8>) -> Result<Vec<u8>, St
             config.lossless = 0;
             config.quality = f32::from(q.clamp(1, 100));
             config.use_sharp_yuv = 1;
+            config.thread_level = 1;
             encoder
                 .encode_advanced(&config)
                 .map_err(|error| format!("WebP lossy encode failed: {error:?}"))?
@@ -48,28 +92,43 @@ pub fn encode_webp(image: &RgbaImage, quality: Option<u8>) -> Result<Vec<u8>, St
 
 pub fn composite_onto_white(image: &RgbaImage) -> RgbImage {
     let mut output = RgbImage::new(image.width(), image.height());
-    for (pixel, destination) in image
+    let src_stride = image.width() as usize * 4;
+    let dst_stride = image.width() as usize * 3;
+    if src_stride == 0 {
+        return output;
+    }
+    for (src_row, dst_row) in image
         .as_raw()
-        .chunks_exact(4)
-        .zip(output.as_mut().chunks_exact_mut(3))
+        .chunks_exact(src_stride)
+        .zip(output.as_mut().chunks_exact_mut(dst_stride))
     {
-        match pixel[3] {
-            255 => {
+        if captures_history::is_opaque(src_row) {
+            for (pixel, destination) in src_row.chunks_exact(4).zip(dst_row.chunks_exact_mut(3)) {
                 destination[0] = pixel[0];
                 destination[1] = pixel[1];
                 destination[2] = pixel[2];
             }
-            0 => {
-                destination[0] = 255;
-                destination[1] = 255;
-                destination[2] = 255;
-            }
-            a => {
-                let alpha = u16::from(a);
-                let inverse = 255 - alpha;
-                destination[0] = ((u16::from(pixel[0]) * alpha + 255 * inverse) / 255) as u8;
-                destination[1] = ((u16::from(pixel[1]) * alpha + 255 * inverse) / 255) as u8;
-                destination[2] = ((u16::from(pixel[2]) * alpha + 255 * inverse) / 255) as u8;
+            continue;
+        }
+        for (pixel, destination) in src_row.chunks_exact(4).zip(dst_row.chunks_exact_mut(3)) {
+            match pixel[3] {
+                255 => {
+                    destination[0] = pixel[0];
+                    destination[1] = pixel[1];
+                    destination[2] = pixel[2];
+                }
+                0 => {
+                    destination[0] = 255;
+                    destination[1] = 255;
+                    destination[2] = 255;
+                }
+                a => {
+                    let alpha = u16::from(a);
+                    let inverse = 255 - alpha;
+                    destination[0] = ((u16::from(pixel[0]) * alpha + 255 * inverse) / 255) as u8;
+                    destination[1] = ((u16::from(pixel[1]) * alpha + 255 * inverse) / 255) as u8;
+                    destination[2] = ((u16::from(pixel[2]) * alpha + 255 * inverse) / 255) as u8;
+                }
             }
         }
     }

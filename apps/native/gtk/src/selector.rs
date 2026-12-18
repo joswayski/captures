@@ -572,6 +572,60 @@ struct PremultipliedBgra {
     pixels: Vec<u8>,
 }
 
+fn rgba_row_is_opaque(row: &[u8]) -> bool {
+    const ALPHA_MASK: u64 = 0xFF00_0000_FF00_0000;
+    let mut chunks = row.chunks_exact(32);
+    for c in &mut chunks {
+        let a = u64::from_le_bytes(c[0..8].try_into().unwrap());
+        let b = u64::from_le_bytes(c[8..16].try_into().unwrap());
+        let c0 = u64::from_le_bytes(c[16..24].try_into().unwrap());
+        let d = u64::from_le_bytes(c[24..32].try_into().unwrap());
+        if (a & b & c0 & d & ALPHA_MASK) != ALPHA_MASK {
+            return false;
+        }
+    }
+    chunks.remainder().chunks_exact(4).all(|px| px[3] == 255)
+}
+
+fn premultiplied_bgra_slice(dst: &mut [u8], src: &[u8], row_bytes: usize) {
+    if row_bytes == 0 {
+        return;
+    }
+    for (dst_row, src_row) in dst
+        .chunks_exact_mut(row_bytes)
+        .zip(src.chunks_exact(row_bytes))
+    {
+        if rgba_row_is_opaque(src_row) {
+            for (d, s) in dst_row.chunks_exact_mut(4).zip(src_row.chunks_exact(4)) {
+                d[0] = s[2];
+                d[1] = s[1];
+                d[2] = s[0];
+                d[3] = 255;
+            }
+        } else {
+            for (d, s) in dst_row.chunks_exact_mut(4).zip(src_row.chunks_exact(4)) {
+                let a = s[3];
+                if a == 255 {
+                    d[0] = s[2];
+                    d[1] = s[1];
+                    d[2] = s[0];
+                    d[3] = 255;
+                } else if a != 0 {
+                    let alpha = u32::from(a);
+                    let premul = |c: u8| {
+                        let t = u32::from(c) * alpha + 0x80;
+                        (((t >> 8) + t) >> 8) as u8
+                    };
+                    d[0] = premul(s[2]);
+                    d[1] = premul(s[1]);
+                    d[2] = premul(s[0]);
+                    d[3] = a;
+                }
+            }
+        }
+    }
+}
+
 /// The still in Cairo's native premultiplied BGRA. GSK's Cairo renderer
 /// downloads a texture into that format on every frame it draws, so a
 /// straight RGBA still cost a 33 MB conversion per drag frame at 4K; this
@@ -579,24 +633,22 @@ struct PremultipliedBgra {
 fn premultiplied_bgra(image: &image::RgbaImage) -> PremultipliedBgra {
     let raw = image.as_raw();
     let mut pixels = vec![0_u8; raw.len()];
-    for (dst, src) in pixels.chunks_exact_mut(4).zip(raw.chunks_exact(4)) {
-        let a = src[3];
-        if a == 255 {
-            dst[0] = src[2];
-            dst[1] = src[1];
-            dst[2] = src[0];
-            dst[3] = 255;
-        } else if a != 0 {
-            let alpha = u32::from(a);
-            let premul = |c: u8| {
-                let t = u32::from(c) * alpha + 0x80;
-                (((t >> 8) + t) >> 8) as u8
-            };
-            dst[0] = premul(src[2]);
-            dst[1] = premul(src[1]);
-            dst[2] = premul(src[0]);
-            dst[3] = a;
-        }
+    let row_bytes = image.width() as usize * 4;
+    let height = image.height() as usize;
+    let threads = std::thread::available_parallelism()
+        .map(std::num::NonZeroUsize::get)
+        .unwrap_or(1)
+        .min(8);
+    if threads > 1 && raw.len() >= 4 << 20 && height >= threads && row_bytes > 0 {
+        let rows_per_band = height.div_ceil(threads);
+        let band_bytes = rows_per_band * row_bytes;
+        std::thread::scope(|scope| {
+            for (dst_band, src_band) in pixels.chunks_mut(band_bytes).zip(raw.chunks(band_bytes)) {
+                scope.spawn(move || premultiplied_bgra_slice(dst_band, src_band, row_bytes));
+            }
+        });
+    } else {
+        premultiplied_bgra_slice(&mut pixels, raw, row_bytes);
     }
     PremultipliedBgra {
         width: image.width() as i32,

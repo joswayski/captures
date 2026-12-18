@@ -1,6 +1,7 @@
 import {
   COOKING_STATUS_CACHE_MS,
   cookingPreviewShas,
+  isWithinCookingWindow,
   type CookingChange,
   type GitHubWorkflowRun,
 } from "../cookingPreview.ts";
@@ -79,7 +80,20 @@ type CookingPreviewCache = {
 };
 
 let cookingPreviewCache: CookingPreviewCache | null = null;
-let cookingPreviewInflight: { key: string; promise: Promise<string[]> } | null = null;
+let cookingPreviewInflight: {
+  key: string;
+  promise: Promise<string[]>;
+  coldWaitElapsed: boolean;
+} | null = null;
+const changeListKeys = new WeakMap<readonly CookingChange[], string>();
+
+function changesCacheKey(changes: readonly CookingChange[]): string {
+  const existing = changeListKeys.get(changes);
+  if (existing !== undefined) return existing;
+  const key = changes.map((change) => change.sha).join(",");
+  changeListKeys.set(changes, key);
+  return key;
+}
 
 function previewVersion(tag: string) {
   const match = PREVIEW_TAG.exec(tag);
@@ -174,15 +188,21 @@ export async function resolveCookingPreviewShas(
 ): Promise<string[]> {
   if (changes.length === 0) return [];
 
-  const cacheKey = changes.map((change) => change.sha).join(",");
   const now = Date.now();
+  // Commits older than COOKING_MAX_AGE_MS can never cook, so skip GitHub
+  // requests and cold-start SSR waits completely once the window has passed.
+  if (!changes.some((change) => isWithinCookingWindow(change.committedAt, now))) {
+    return [];
+  }
+
+  const cacheKey = changesCacheKey(changes);
   const cached = cookingPreviewCache?.key === cacheKey ? cookingPreviewCache : null;
   if (cached && now < cached.expiresAt) {
     return [...cached.value];
   }
 
-  let inflight = cookingPreviewInflight?.key === cacheKey ? cookingPreviewInflight.promise : null;
-  if (!inflight) {
+  let inflightEntry = cookingPreviewInflight?.key === cacheKey ? cookingPreviewInflight : null;
+  if (!inflightEntry) {
     const promise = loadCookingPreviewShas(changes)
       .then((value) => {
         cookingPreviewCache = {
@@ -214,8 +234,8 @@ export async function resolveCookingPreviewShas(
         }
       });
 
-    cookingPreviewInflight = { key: cacheKey, promise };
-    inflight = promise;
+    inflightEntry = { key: cacheKey, promise, coldWaitElapsed: false };
+    cookingPreviewInflight = inflightEntry;
   }
 
   if (cached) {
@@ -223,12 +243,22 @@ export async function resolveCookingPreviewShas(
     return [...cached.value];
   }
 
+  if (inflightEntry.coldWaitElapsed) {
+    // An earlier cold-start request already timed out waiting on this inflight
+    // GitHub lookup; return immediately instead of stalling every visitor.
+    return [];
+  }
+
   let timer: ReturnType<typeof setTimeout> | undefined;
+  const entry = inflightEntry;
   const timeout = new Promise<string[]>((resolve) => {
-    timer = setTimeout(() => resolve([]), COLD_SSR_WAIT_MS);
+    timer = setTimeout(() => {
+      entry.coldWaitElapsed = true;
+      resolve([]);
+    }, COLD_SSR_WAIT_MS);
   });
   try {
-    return await Promise.race([inflight, timeout]);
+    return await Promise.race([entry.promise, timeout]);
   } finally {
     if (timer !== undefined) clearTimeout(timer);
   }

@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     PNG_MAXIMUM_COLOR_STEPS, composite_onto_white, encode_jpeg, encode_webp,
+    encoding::{encode_jpeg_opaque_rgba, encode_jpeg_rgba},
     png::{PngQuantizeCache, encode_png_export_with, encode_png_quantized_shared},
     png_palette_colors_for_quality,
 };
@@ -155,12 +156,11 @@ fn build_lanczos3_kernel(src_len: usize, dst_len: usize) -> AxisKernel {
 
     for out in 0..dst_len {
         let center = (out as f32 + 0.5) * ratio;
-        let left = (center - support).floor().max(0.0) as usize;
+        let mut left = (center - support).floor().max(0.0) as usize;
         let right = (center + support)
             .ceil()
             .min(src_len as f32)
             .max((left + 1) as f32) as usize;
-        starts.push(left);
         let base = weights.len();
         let mut sum = 0.0_f32;
         for src in left..right {
@@ -168,6 +168,20 @@ fn build_lanczos3_kernel(src_len: usize, dst_len: usize) -> AxisKernel {
             weights.push(w);
             sum += w;
         }
+        // Trim exact zero endpoint taps (from floor/ceil padding at |x| >= 3.0)
+        // so both passes skip dead multiply-adds with bit-identical results.
+        let mut trim_head = 0_usize;
+        while base + trim_head + 1 < weights.len() && weights[base + trim_head] == 0.0 {
+            trim_head += 1;
+        }
+        if trim_head > 0 {
+            weights.drain(base..base + trim_head);
+            left += trim_head;
+        }
+        while weights.len() > base + 1 && weights[weights.len() - 1] == 0.0 {
+            weights.pop();
+        }
+        starts.push(left);
         if sum != 0.0 {
             let inv_sum = 1.0 / sum;
             for w in &mut weights[base..] {
@@ -206,14 +220,15 @@ fn resize_opaque_lanczos3(image: &RgbaImage, dst_w: u32, dst_h: u32) -> RgbaImag
     let src_raw = image.as_raw();
     let src_stride = src_w * 4;
 
-    let mut horiz = vec![[0.0_f32; 3]; src_h * dst_w_u];
+    let horiz_stride = dst_w_u * 3;
+    let mut horiz = vec![0.0_f32; src_h * horiz_stride];
     let h_workers = resize_workers(src_h);
     let h_rows_per_band = src_h.div_ceil(h_workers).max(1);
-    let horiz_band = |start_y: usize, out_band: &mut [[f32; 3]]| {
-        for (offset, out_row) in out_band.chunks_exact_mut(dst_w_u).enumerate() {
+    let horiz_band = |start_y: usize, out_band: &mut [f32]| {
+        for (offset, out_row) in out_band.chunks_exact_mut(horiz_stride).enumerate() {
             let y = start_y + offset;
             let src_row = &src_raw[y * src_stride..(y + 1) * src_stride];
-            for (x, out_px) in out_row.iter_mut().enumerate() {
+            for (x, out_px) in out_row.chunks_exact_mut(3).enumerate() {
                 let start = h_kernel.starts[x];
                 let ws = &h_kernel.weights[h_kernel.offsets[x]..h_kernel.offsets[x + 1]];
                 let mut r = 0.0_f32;
@@ -225,7 +240,9 @@ fn resize_opaque_lanczos3(image: &RgbaImage, dst_w: u32, dst_h: u32) -> RgbaImag
                     g += f32::from(px[1]) * w;
                     b += f32::from(px[2]) * w;
                 }
-                *out_px = [r, g, b];
+                out_px[0] = r;
+                out_px[1] = g;
+                out_px[2] = b;
             }
         }
     };
@@ -233,7 +250,8 @@ fn resize_opaque_lanczos3(image: &RgbaImage, dst_w: u32, dst_h: u32) -> RgbaImag
         horiz_band(0, &mut horiz);
     } else {
         std::thread::scope(|scope| {
-            for (band_idx, out_band) in horiz.chunks_mut(h_rows_per_band * dst_w_u).enumerate() {
+            for (band_idx, out_band) in horiz.chunks_mut(h_rows_per_band * horiz_stride).enumerate()
+            {
                 let start_y = band_idx * h_rows_per_band;
                 scope.spawn(move || horiz_band(start_y, out_band));
             }
@@ -247,7 +265,7 @@ fn resize_opaque_lanczos3(image: &RgbaImage, dst_w: u32, dst_h: u32) -> RgbaImag
     let v_rows_per_band = dst_h_u.div_ceil(v_workers).max(1);
     let horiz_ref = &horiz;
     let vert_band = |start_y: usize, out_band: &mut [u8]| {
-        let mut acc = [[0.0_f32; 3]; TILE];
+        let mut acc = [0.0_f32; TILE * 3];
         for (offset, out_row) in out_band.chunks_exact_mut(dst_stride).enumerate() {
             let y = start_y + offset;
             let start = v_kernel.starts[y];
@@ -255,17 +273,16 @@ fn resize_opaque_lanczos3(image: &RgbaImage, dst_w: u32, dst_h: u32) -> RgbaImag
             let mut x0 = 0;
             while x0 < dst_w_u {
                 let len = (dst_w_u - x0).min(TILE);
-                acc[..len].fill([0.0; 3]);
+                let acc_slice = &mut acc[..len * 3];
+                acc_slice.fill(0.0);
                 for (i, &w) in ws.iter().enumerate() {
-                    let row_slice = &horiz_ref[(start + i) * dst_w_u + x0..][..len];
-                    for (a, px) in acc[..len].iter_mut().zip(row_slice) {
-                        a[0] += px[0] * w;
-                        a[1] += px[1] * w;
-                        a[2] += px[2] * w;
+                    let row_slice = &horiz_ref[(start + i) * horiz_stride + x0 * 3..][..len * 3];
+                    for (a, &p) in acc_slice.iter_mut().zip(row_slice) {
+                        *a += p * w;
                     }
                 }
                 let out_tile = &mut out_row[x0 * 4..(x0 + len) * 4];
-                for (out_px, a) in out_tile.chunks_exact_mut(4).zip(&acc[..len]) {
+                for (out_px, a) in out_tile.chunks_exact_mut(4).zip(acc_slice.chunks_exact(3)) {
                     out_px[0] = round_to_u8(a[0]);
                     out_px[1] = round_to_u8(a[1]);
                     out_px[2] = round_to_u8(a[2]);
@@ -304,14 +321,15 @@ fn resize_premultiplied_lanczos3(image: &RgbaImage, dst_w: u32, dst_h: u32) -> R
     let src_stride = src_w * 4;
     let inv_255 = 1.0_f32 / 255.0;
 
-    let mut horiz = vec![[0.0_f32; 4]; src_h * dst_w_u];
+    let horiz_stride = dst_w_u * 4;
+    let mut horiz = vec![0.0_f32; src_h * horiz_stride];
     let h_workers = resize_workers(src_h);
     let h_rows_per_band = src_h.div_ceil(h_workers).max(1);
-    let horiz_band = |start_y: usize, out_band: &mut [[f32; 4]]| {
-        for (offset, out_row) in out_band.chunks_exact_mut(dst_w_u).enumerate() {
+    let horiz_band = |start_y: usize, out_band: &mut [f32]| {
+        for (offset, out_row) in out_band.chunks_exact_mut(horiz_stride).enumerate() {
             let y = start_y + offset;
             let src_row = &src_raw[y * src_stride..(y + 1) * src_stride];
-            for (x, out_px) in out_row.iter_mut().enumerate() {
+            for (x, out_px) in out_row.chunks_exact_mut(4).enumerate() {
                 let start = h_kernel.starts[x];
                 let ws = &h_kernel.weights[h_kernel.offsets[x]..h_kernel.offsets[x + 1]];
                 let mut r = 0.0_f32;
@@ -327,7 +345,10 @@ fn resize_premultiplied_lanczos3(image: &RgbaImage, dst_w: u32, dst_h: u32) -> R
                     b += f32::from(px[2]) * wa_rgb;
                     a += wa;
                 }
-                *out_px = [r, g, b, a];
+                out_px[0] = r;
+                out_px[1] = g;
+                out_px[2] = b;
+                out_px[3] = a;
             }
         }
     };
@@ -335,7 +356,8 @@ fn resize_premultiplied_lanczos3(image: &RgbaImage, dst_w: u32, dst_h: u32) -> R
         horiz_band(0, &mut horiz);
     } else {
         std::thread::scope(|scope| {
-            for (band_idx, out_band) in horiz.chunks_mut(h_rows_per_band * dst_w_u).enumerate() {
+            for (band_idx, out_band) in horiz.chunks_mut(h_rows_per_band * horiz_stride).enumerate()
+            {
                 let start_y = band_idx * h_rows_per_band;
                 scope.spawn(move || horiz_band(start_y, out_band));
             }
@@ -349,7 +371,7 @@ fn resize_premultiplied_lanczos3(image: &RgbaImage, dst_w: u32, dst_h: u32) -> R
     let v_rows_per_band = dst_h_u.div_ceil(v_workers).max(1);
     let horiz_ref = &horiz;
     let vert_band = |start_y: usize, out_band: &mut [u8]| {
-        let mut acc = [[0.0_f32; 4]; TILE];
+        let mut acc = [0.0_f32; TILE * 4];
         for (offset, out_row) in out_band.chunks_exact_mut(dst_stride).enumerate() {
             let y = start_y + offset;
             let start = v_kernel.starts[y];
@@ -357,27 +379,25 @@ fn resize_premultiplied_lanczos3(image: &RgbaImage, dst_w: u32, dst_h: u32) -> R
             let mut x0 = 0;
             while x0 < dst_w_u {
                 let len = (dst_w_u - x0).min(TILE);
-                acc[..len].fill([0.0; 4]);
+                let acc_slice = &mut acc[..len * 4];
+                acc_slice.fill(0.0);
                 for (i, &w) in ws.iter().enumerate() {
-                    let row_slice = &horiz_ref[(start + i) * dst_w_u + x0..][..len];
-                    for (sum, px) in acc[..len].iter_mut().zip(row_slice) {
-                        sum[0] += px[0] * w;
-                        sum[1] += px[1] * w;
-                        sum[2] += px[2] * w;
-                        sum[3] += px[3] * w;
+                    let row_slice = &horiz_ref[(start + i) * horiz_stride + x0 * 4..][..len * 4];
+                    for (sum, &p) in acc_slice.iter_mut().zip(row_slice) {
+                        *sum += p * w;
                     }
                 }
                 let out_tile = &mut out_row[x0 * 4..(x0 + len) * 4];
-                for (out_px, [r, g, b, a]) in out_tile.chunks_exact_mut(4).zip(&acc[..len]) {
-                    let alpha = a.clamp(0.0, 1.0);
+                for (out_px, rgba) in out_tile.chunks_exact_mut(4).zip(acc_slice.chunks_exact(4)) {
+                    let alpha = rgba[3].clamp(0.0, 1.0);
                     let alpha_byte = round_to_u8(alpha * 255.0);
                     if alpha_byte == 0 {
                         out_px.copy_from_slice(&[0, 0, 0, 0]);
                     } else {
                         let inv_alpha_255 = 255.0 / alpha;
-                        out_px[0] = round_to_u8(r.clamp(0.0, alpha) * inv_alpha_255);
-                        out_px[1] = round_to_u8(g.clamp(0.0, alpha) * inv_alpha_255);
-                        out_px[2] = round_to_u8(b.clamp(0.0, alpha) * inv_alpha_255);
+                        out_px[0] = round_to_u8(rgba[0].clamp(0.0, alpha) * inv_alpha_255);
+                        out_px[1] = round_to_u8(rgba[1].clamp(0.0, alpha) * inv_alpha_255);
+                        out_px[2] = round_to_u8(rgba[2].clamp(0.0, alpha) * inv_alpha_255);
                         out_px[3] = alpha_byte;
                     }
                 }
@@ -436,14 +456,20 @@ fn encode_export_with(
     };
 
     if options.format == ExportFormat::Jpeg {
-        // Composite onto white once and reuse across the preserve check and binary search.
-        let rgb = composite_onto_white(image);
-        let preserve = encode_jpeg(&rgb, 100)?;
+        // Skip the 3-byte RGB copy completely when every pixel is opaque;
+        // composite onto white once for translucent images.
+        let flattened =
+            (!captures_history::is_opaque(image.as_raw())).then(|| composite_onto_white(image));
+        let encode_q = |quality: u8| match &flattened {
+            Some(rgb) => encode_jpeg(rgb, quality),
+            None => encode_jpeg_opaque_rgba(image, quality),
+        };
+        let preserve = encode_q(100)?;
         if encoded_len(&preserve) <= maximum {
             return Ok(preserve);
         }
         let maximum_quality = quality_ceiling.clamp(40, 100);
-        let minimum = encode_jpeg(&rgb, 40)?;
+        let minimum = encode_q(40)?;
         if encoded_len(&minimum) > maximum {
             return Err(
                 "JPEG cannot meet the requested maximum at the supported quality range; reduce the output size or raise the limit"
@@ -451,21 +477,15 @@ fn encode_export_with(
             );
         }
 
-        let mut best = minimum;
-        let mut low = 41_u8;
-        // Quality 100 was already tried above and exceeded `maximum`.
-        let mut high = maximum_quality.min(99);
-        while low <= high {
-            let quality = low + (high - low) / 2;
-            let candidate = encode_jpeg(&rgb, quality)?;
-            if encoded_len(&candidate) <= maximum {
-                best = candidate;
-                low = quality.saturating_add(1);
-            } else {
-                high = quality - 1;
-            }
-        }
-        return Ok(best);
+        let parallel_search = image.width() as usize * image.height() as usize >= 262_144;
+        return binary_search_quality(
+            minimum,
+            41,
+            maximum_quality.min(99),
+            maximum,
+            parallel_search,
+            &encode_q,
+        );
     }
 
     // Highest quality that still fits: start from an uncompressed/preserve
@@ -580,20 +600,15 @@ fn encode_export_with(
                         .to_owned(),
                 );
             }
-            let mut best = minimum;
-            let mut low = 2_u8;
-            let mut high = quality_ceiling.clamp(1, 100);
-            while low <= high {
-                let quality = low + (high - low) / 2;
-                let candidate = encode_webp(image, Some(quality))?;
-                if encoded_len(&candidate) <= maximum {
-                    best = candidate;
-                    low = quality.saturating_add(1);
-                } else {
-                    high = quality - 1;
-                }
-            }
-            Ok(best)
+            let parallel_search = image.width() as usize * image.height() as usize >= 65_536;
+            binary_search_quality(
+                minimum,
+                2,
+                quality_ceiling.clamp(1, 100),
+                maximum,
+                parallel_search,
+                &|quality| encode_webp(image, Some(quality)),
+            )
         }
     }
 }
@@ -634,7 +649,7 @@ fn encode_without_limit(
             } else {
                 options.quality_value
             };
-            encode_jpeg(&composite_onto_white(image), quality)
+            encode_jpeg_rgba(image, quality)
         }
         ExportFormat::Webp => {
             let quality = match options.quality {
@@ -645,6 +660,83 @@ fn encode_without_limit(
             encode_webp(image, quality)
         }
     }
+}
+
+/// Exact binary search for the highest quality in `low..=high` whose encoded
+/// output fits within `maximum`. On large images, speculatively evaluates `mid`
+/// alongside both next-level midpoints (`mid_low`, `mid_high`) in one scoped
+/// thread round, resolving two binary-search levels per wall-clock step while
+/// following the exact same branch sequence as sequential binary search.
+fn binary_search_quality<F>(
+    mut best: Vec<u8>,
+    mut low: u8,
+    mut high: u8,
+    maximum: u64,
+    parallel: bool,
+    encode: &F,
+) -> Result<Vec<u8>, String>
+where
+    F: Fn(u8) -> Result<Vec<u8>, String> + Sync,
+{
+    let allow_parallel =
+        parallel && std::thread::available_parallelism().map_or(1, |n| n.get()) >= 3;
+    while low <= high {
+        let mid = low + (high - low) / 2;
+        if allow_parallel && high - low >= 2 {
+            let high_low = mid.saturating_add(1);
+            let low_high = mid.saturating_sub(1);
+            let next_high = (high_low <= high).then(|| high_low + (high - high_low) / 2);
+            let next_low = (low <= low_high).then(|| low + (low_high - low) / 2);
+            let (mid_res, low_res, high_res) = std::thread::scope(|scope| {
+                let low_handle = next_low.map(|q| scope.spawn(move || encode(q)));
+                let high_handle = next_high.map(|q| scope.spawn(move || encode(q)));
+                let mid_res = encode(mid);
+                let low_res = low_handle.map(|h| {
+                    h.join()
+                        .unwrap_or_else(|_| Err("export worker panicked".to_owned()))
+                });
+                let high_res = high_handle.map(|h| {
+                    h.join()
+                        .unwrap_or_else(|_| Err("export worker panicked".to_owned()))
+                });
+                (mid_res, low_res, high_res)
+            });
+            let mid_bytes = mid_res?;
+            if encoded_len(&mid_bytes) <= maximum {
+                best = mid_bytes;
+                low = high_low;
+                if let (Some(q), Some(res)) = (next_high, high_res) {
+                    let bytes = res?;
+                    if encoded_len(&bytes) <= maximum {
+                        best = bytes;
+                        low = q.saturating_add(1);
+                    } else {
+                        high = q - 1;
+                    }
+                }
+            } else {
+                high = low_high;
+                if let (Some(q), Some(res)) = (next_low, low_res) {
+                    let bytes = res?;
+                    if encoded_len(&bytes) <= maximum {
+                        best = bytes;
+                        low = q.saturating_add(1);
+                    } else {
+                        high = q - 1;
+                    }
+                }
+            }
+        } else {
+            let candidate = encode(mid)?;
+            if encoded_len(&candidate) <= maximum {
+                best = candidate;
+                low = mid.saturating_add(1);
+            } else {
+                high = mid - 1;
+            }
+        }
+    }
+    Ok(best)
 }
 
 fn encoded_len(bytes: &[u8]) -> u64 {

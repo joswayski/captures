@@ -215,7 +215,16 @@ impl PlaybackProcesses {
                 "failed to read decoded playback output".to_owned(),
             ));
         };
-        let stderr_reader = thread::spawn(move || read_diagnostics(&mut stderr));
+        let stderr_done = Arc::new((Mutex::new(false), Condvar::new()));
+        let stderr_done_reader = Arc::clone(&stderr_done);
+        let stderr_reader = thread::spawn(move || {
+            let result = read_diagnostics(&mut stderr);
+            if let Ok(mut finished) = stderr_done_reader.0.lock() {
+                *finished = true;
+                stderr_done_reader.1.notify_all();
+            }
+            result
+        });
         let child = Arc::new(Mutex::new(child));
         state.live.retain(|live| live.strong_count() > 0);
         state.live.push(Arc::downgrade(&child));
@@ -223,6 +232,7 @@ impl PlaybackProcesses {
             child,
             stdout: Some(stdout),
             stderr_reader: Some(stderr_reader),
+            stderr_done,
             finished: false,
         })
     }
@@ -263,6 +273,7 @@ pub(crate) struct DecoderProcess {
     child: Arc<Mutex<Child>>,
     stdout: Option<ChildStdout>,
     stderr_reader: Option<thread::JoinHandle<io::Result<Vec<u8>>>>,
+    stderr_done: Arc<(Mutex<bool>, Condvar)>,
     finished: bool,
 }
 
@@ -294,7 +305,7 @@ impl DecoderProcess {
                 }
                 Ok(None) => {
                     drop(child);
-                    poll.wait();
+                    poll.wait_or_notify(&self.stderr_done);
                 }
                 Err(error) => {
                     let _ = child.kill();
