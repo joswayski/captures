@@ -113,18 +113,19 @@ impl CursorImage {
                     let alpha = background[3];
                     if alpha == 255 {
                         // Fast integer source-over onto opaque destinations
-                        // (screenshots and recordings), avoiding float blend.
+                        // (screenshots and recordings), matching `image::Rgba::blend`
+                        // truncation without float conversions.
                         let a = u16::from(fg_a);
                         let inv = 255 - a;
-                        background[0] =
-                            ((u16::from(foreground[0]) * a + u16::from(background[0]) * inv + 127)
-                                / 255) as u8;
-                        background[1] =
-                            ((u16::from(foreground[1]) * a + u16::from(background[1]) * inv + 127)
-                                / 255) as u8;
-                        background[2] =
-                            ((u16::from(foreground[2]) * a + u16::from(background[2]) * inv + 127)
-                                / 255) as u8;
+                        background[0] = ((u16::from(foreground[0]) * a
+                            + u16::from(background[0]) * inv)
+                            / 255) as u8;
+                        background[1] = ((u16::from(foreground[1]) * a
+                            + u16::from(background[1]) * inv)
+                            / 255) as u8;
+                        background[2] = ((u16::from(foreground[2]) * a
+                            + u16::from(background[2]) * inv)
+                            / 255) as u8;
                     } else {
                         background.blend(foreground);
                         // Source-over cannot reduce destination opacity. Float blending

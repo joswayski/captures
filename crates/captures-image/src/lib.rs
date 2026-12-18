@@ -979,8 +979,8 @@ fn shadow_blur_h_band(src: &[u8], dst: &mut [u8], width: usize, radius: usize) {
         }
 
         let lead = radius.min(width);
-        for x in 0..lead {
-            dst_row[x] = shadow_div_round_u8(acc, mult, half);
+        for (x, out) in dst_row[..lead].iter_mut().enumerate() {
+            *out = shadow_div_round_u8(acc, mult, half);
             let next = (x + radius + 1).min(width_bound);
             let prev = x.saturating_sub(radius);
             acc = acc + u32::from(src_row[next]) - u32::from(src_row[prev]);
@@ -999,8 +999,9 @@ fn shadow_blur_h_band(src: &[u8], dst: &mut [u8], width: usize, radius: usize) {
             x = mid_end;
         }
 
-        for xi in x..width {
-            dst_row[xi] = shadow_div_round_u8(acc, mult, half);
+        for (offset, out) in dst_row[x..width].iter_mut().enumerate() {
+            let xi = x + offset;
+            *out = shadow_div_round_u8(acc, mult, half);
             let next = (xi + radius + 1).min(width_bound);
             let prev = xi.saturating_sub(radius);
             acc = acc + u32::from(src_row[next]) - u32::from(src_row[prev]);
