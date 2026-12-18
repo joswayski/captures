@@ -1280,6 +1280,22 @@ mod tests {
             }
         }
 
+        let (mut direct_y, mut direct_u, mut direct_v) =
+            (vec![0; pixels], vec![0; pixels / 4], vec![0; pixels / 4]);
+        super::rgba_to_i420_strided(
+            &rgba,
+            width,
+            height,
+            stride,
+            &mut direct_y,
+            &mut direct_u,
+            &mut direct_v,
+            pool.as_ref(),
+        );
+        assert_eq!(direct_y, expected_y);
+        assert_eq!(direct_u, expected_u);
+        assert_eq!(direct_v, expected_v);
+
         let (mut direct_nv_y, mut direct_nv_uv) = (vec![0; pixels], vec![0; pixels / 2]);
         super::rgba_to_nv12_strided(
             &rgba,

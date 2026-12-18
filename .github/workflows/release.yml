@@ -304,7 +304,12 @@ jobs:
                 || true
             fi
             if [[ "$tag_owned" == "true" ]]; then
-              git push origin --delete "$TAG" >/dev/null 2>&1 || true
+              gh api \
+                --method DELETE \
+                "repos/${GITHUB_REPOSITORY}/git/refs/tags/${TAG}" \
+                --silent \
+                >/dev/null 2>&1 \
+                || true
             fi
           }
           trap cleanup_failed_stage EXIT
@@ -325,8 +330,16 @@ jobs:
               exit 1
             fi
           else
-            git tag "$TAG" "$RELEASE_SHA"
-            git push origin "refs/tags/${TAG}"
+            gh api \
+              --method POST \
+              "repos/${GITHUB_REPOSITORY}/git/refs" \
+              -f ref="refs/tags/${TAG}" \
+              -f sha="$RELEASE_SHA" \
+              --silent
+            git fetch \
+              --force \
+              origin \
+              "refs/tags/${TAG}:refs/tags/${TAG}"
             tag_owned=true
           fi
 

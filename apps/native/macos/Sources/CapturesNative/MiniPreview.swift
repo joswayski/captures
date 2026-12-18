@@ -43,7 +43,7 @@ private final class MiniPreviewImageView: NSView {
         guard width > 0, height > 0 else { return }
         let sourceImage = image.cgImage(forProposedRect: nil, context: nil, hints: nil)
         let needsExtended = (sourceImage?.bitsPerComponent ?? 8) > 8
-            || (sourceImage?.colorSpace?.usesExtendedRange ?? false)
+            || (sourceImage?.colorSpace.map(CGColorSpaceUsesExtendedRange) ?? false)
         // Preserve extended Display P3 half floats for >8-bit / EDR images,
         // and use 8-bit Display P3 BGRA (half the backing memory) for SDR thumbnails.
         let context: CGContext?
