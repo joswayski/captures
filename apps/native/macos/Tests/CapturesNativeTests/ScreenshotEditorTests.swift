@@ -3044,10 +3044,11 @@ final class ScreenshotEditorTests: XCTestCase {
         let bitmap = try XCTUnwrap(NSBitmapImageRep(data: png))
         XCTAssertEqual(bitmap.pixelsWide, 4); XCTAssertEqual(bitmap.pixelsHigh, 2)
         // Check encoded samples, not AppKit's display-profile conversion of an
-        // untagged PNG. The independent fixture's source pixel (2,1) is RGBA.
+        // untagged PNG. Opaque lossless PNGs pack as 24-bit RGB (`!hasAlpha`).
         var pixel = [UInt](repeating: 0, count: bitmap.samplesPerPixel)
         bitmap.getPixel(&pixel, atX: 0, y: 0)
-        XCTAssertEqual(pixel, [62, 71, 19, 255])
+        let rgba = bitmap.hasAlpha ? pixel : pixel + [255]
+        XCTAssertEqual(rgba, [62, 71, 19, 255])
         XCTAssertEqual(controller.state.snapshot, edited)
         XCTAssertFalse(FileManager.default.fileExists(atPath: fixture.drafts.path))
         XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: fixture.history.path), [fixture.id])
@@ -3340,7 +3341,8 @@ final class ScreenshotEditorTests: XCTestCase {
         XCTAssertEqual(bitmap.pixelsWide, 4); XCTAssertEqual(bitmap.pixelsHigh, 2)
         var pixel = [UInt](repeating: 0, count: bitmap.samplesPerPixel)
         bitmap.getPixel(&pixel, atX: 3, y: 1)
-        XCTAssertEqual(pixel, [155, 142, 19, 255], "independent source pixel (5,2) survives the crop and Save")
+        let rgba = bitmap.hasAlpha ? pixel : pixel + [255]
+        XCTAssertEqual(rgba, [155, 142, 19, 255], "independent source pixel (5,2) survives the crop and Save")
         XCTAssertNotNil(copied)
         XCTAssertEqual(try Data(contentsOf: originalURL), original)
         let reopened = expectation(description: "final draft reopens")
