@@ -132,16 +132,20 @@ fn image_to_srgb(source: &CGImage) -> CaptureResult<RgbaImage> {
     };
     // vImage writes straight into the storage the RgbaImage keeps, so a
     // capture holds one frame-sized buffer instead of converting and copying.
+    // Avoid zero-filling 30-81 MB before vImage overwrites every pixel.
     let row = width * 4;
-    let mut pixels = vec![0_u8; row * height];
+    let byte_len = row
+        .checked_mul(height)
+        .ok_or_else(|| CaptureError::Image("sRGB capture dimensions overflow".into()))?;
+    let mut pixels: Vec<u8> = Vec::with_capacity(byte_len);
     let mut buffer = VImageBuffer {
         data: pixels.as_mut_ptr().cast(),
         height,
         width,
         row_bytes: row,
     };
-    // SAFETY: `buffer` describes `pixels` (row * height writable bytes), which
-    // outlives the call, as do `format`, `source` and `srgb`.
+    // SAFETY: `buffer` describes `pixels` (`byte_len` writable bytes of spare
+    // capacity), which outlives the call, as do `format`, `source` and `srgb`.
     let error = unsafe {
         vImageBuffer_InitWithCGImage(
             &mut buffer,
@@ -155,6 +159,11 @@ fn image_to_srgb(source: &CGImage) -> CaptureResult<RgbaImage> {
         return Err(CaptureError::Image(format!(
             "sRGB conversion failed (vImage error {error})"
         )));
+    }
+    // SAFETY: `vImageBuffer_InitWithCGImage` returned `kvImageNoError` (0) and
+    // initialized all `height` rows of `row` bytes (`byte_len` bytes total).
+    unsafe {
+        pixels.set_len(byte_len);
     }
     // image::RgbaImage uses straight alpha; the conversion above produces
     // premultiplied alpha. Skip the full-frame scan when the source CGImage

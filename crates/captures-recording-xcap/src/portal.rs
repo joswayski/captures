@@ -5,7 +5,7 @@ use std::{
     os::fd::{FromRawFd, IntoRawFd, OwnedFd},
     sync::{
         Arc,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc::{self, Receiver, SyncSender, TrySendError},
     },
     thread,
@@ -463,6 +463,7 @@ pub struct PortalVideoSource {
     warning: Arc<Mutex<Option<String>>>,
     dropped: Arc<AtomicU64>,
     region: Arc<Mutex<Option<SelectedRegion>>>,
+    bgra: Arc<AtomicBool>,
 }
 
 /// A Region chosen on frames of `(width, height)`, in their pixels.
@@ -480,6 +481,28 @@ impl PortalVideoSource {
         frame_rate: u16,
         cancelled: &dyn Fn() -> bool,
     ) -> Result<(Self, Receiver<Frame>), PortalVideoError> {
+        Self::start_inner(target, show_cursor, frame_rate, false, cancelled)
+    }
+
+    /// Start a portal recording stream that keeps native PipeWire `BGRx`/`BGRA`
+    /// byte order (and skips `RGBx` alpha-fill) so the video encoder can convert
+    /// BGRA directly to I420/NV12 without a per-frame 4K swizzle pass.
+    pub(crate) fn start_recording(
+        target: &RecordingTarget,
+        show_cursor: bool,
+        frame_rate: u16,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<(Self, Receiver<Frame>), PortalVideoError> {
+        Self::start_inner(target, show_cursor, frame_rate, true, cancelled)
+    }
+
+    fn start_inner(
+        target: &RecordingTarget,
+        show_cursor: bool,
+        frame_rate: u16,
+        preserve_bgra: bool,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<(Self, Receiver<Frame>), PortalVideoError> {
         let source_type = match target {
             // A Region is cropped from a display stream after selection.
             RecordingTarget::PortalDisplay | RecordingTarget::PortalRegion { .. } => 1,
@@ -495,9 +518,11 @@ impl PortalVideoSource {
         let warning = Arc::new(Mutex::new(None));
         let dropped = Arc::new(AtomicU64::new(0));
         let region = Arc::new(Mutex::new(None));
+        let bgra = Arc::new(AtomicBool::new(false));
         let thread_warning = warning.clone();
         let thread_dropped = dropped.clone();
         let thread_region = region.clone();
+        let thread_bgra = bgra.clone();
         let worker = thread::Builder::new()
             .name("captures-portal-video".into())
             .spawn(move || {
@@ -506,11 +531,13 @@ impl PortalVideoSource {
                     fd,
                     stream,
                     frame_rate,
+                    preserve_bgra,
                     commands,
                     tx,
                     thread_warning.clone(),
                     thread_dropped,
                     thread_region,
+                    thread_bgra,
                 ) {
                     *thread_warning.lock() = Some(problem);
                 }
@@ -523,9 +550,15 @@ impl PortalVideoSource {
                 warning,
                 dropped,
                 region,
+                bgra,
             },
             frames,
         ))
+    }
+
+    /// Whether delivered recording frames are in native BGRA/BGRx byte order.
+    pub(crate) fn is_bgra(&self) -> bool {
+        self.bgra.load(Ordering::Acquire)
     }
 
     /// Deliver only `rect` of frames that are `width` x `height`, the
@@ -625,6 +658,8 @@ struct VideoData {
     dropped: Arc<AtomicU64>,
     warning: Arc<Mutex<Option<String>>>,
     region: Arc<Mutex<Option<SelectedRegion>>>,
+    preserve_bgra: bool,
+    bgra: Arc<AtomicBool>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -633,11 +668,13 @@ fn video_loop(
     fd: OwnedFd,
     selected: Stream,
     frame_rate: u16,
+    preserve_bgra: bool,
     control: pw::channel::Receiver<()>,
     frames: SyncSender<Frame>,
     warning: Arc<Mutex<Option<String>>>,
     dropped: Arc<AtomicU64>,
     region: Arc<Mutex<Option<SelectedRegion>>>,
+    bgra: Arc<AtomicBool>,
 ) -> Result<(), String> {
     crate::init_pipewire();
     let main_loop = pw::main_loop::MainLoopRc::new(None).map_err(error)?;
@@ -714,6 +751,8 @@ fn video_loop(
             dropped,
             warning,
             region,
+            preserve_bgra,
+            bgra,
         })
         .state_changed(move |_, data, _, state| {
             if let StreamState::Error(problem) = state {
@@ -751,7 +790,14 @@ fn video_loop(
                 Ok((info.format(), info.size().width, info.size().height))
             })();
             match parsed {
-                Ok(format) => data.format = Some(format),
+                Ok(format) => {
+                    data.bgra.store(
+                        data.preserve_bgra
+                            && matches!(format.0, VideoFormat::BGRx | VideoFormat::BGRA),
+                        Ordering::Release,
+                    );
+                    data.format = Some(format);
+                }
                 Err(problem) => {
                     *data.warning.lock() = Some(problem);
                     format_quit.quit();
@@ -804,8 +850,17 @@ fn video_loop(
                     .data()
                     .ok_or_else(|| error("video buffer has no CPU mapping"))?;
                 let crop = region_crop(crop, width, height, transform, *data.region.lock());
-                let frame =
-                    decode_frame_cropped(bytes, format, width, height, offset, size, stride, crop)?;
+                let frame = decode_frame_cropped_with_order(
+                    bytes,
+                    format,
+                    width,
+                    height,
+                    offset,
+                    size,
+                    stride,
+                    crop,
+                    data.preserve_bgra,
+                )?;
                 orient_frame(frame, transform).map(Some)
             })();
             match decoded {
@@ -996,6 +1051,7 @@ fn decode_frame(
     decode_frame_cropped(bytes, format, width, height, offset, size, stride, None)
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn decode_frame_cropped(
     bytes: &[u8],
@@ -1006,6 +1062,23 @@ fn decode_frame_cropped(
     size: usize,
     stride: i32,
     crop: Option<(i32, i32, u32, u32)>,
+) -> Result<RgbaImage, String> {
+    decode_frame_cropped_with_order(
+        bytes, format, width, height, offset, size, stride, crop, false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn decode_frame_cropped_with_order(
+    bytes: &[u8],
+    format: VideoFormat,
+    width: u32,
+    height: u32,
+    offset: usize,
+    size: usize,
+    stride: i32,
+    crop: Option<(i32, i32, u32, u32)>,
+    preserve_bgra: bool,
 ) -> Result<RgbaImage, String> {
     let _full_length = validate_format(format, width, height)?;
     let stride =
@@ -1041,10 +1114,14 @@ fn decode_frame_cropped(
     let mut output = frame_buffer(out_length);
     let source = &bytes[offset..end];
     let x_offset = crop_x * 4;
-    if format == VideoFormat::RGBA {
-        for (row, output_row) in output.chunks_exact_mut(out_row_bytes).enumerate() {
-            let start = (crop_y + row) * stride + x_offset;
-            output_row.copy_from_slice(&source[start..start + out_row_bytes]);
+    if format == VideoFormat::RGBA || preserve_bgra {
+        if crop_x == 0 && crop_y == 0 && stride == out_row_bytes {
+            output.copy_from_slice(&source[..out_length]);
+        } else {
+            for (row, output_row) in output.chunks_exact_mut(out_row_bytes).enumerate() {
+                let start = (crop_y + row) * stride + x_offset;
+                output_row.copy_from_slice(&source[start..start + out_row_bytes]);
+            }
         }
     } else if format == VideoFormat::RGBx {
         for (row, output_row) in output.chunks_exact_mut(out_row_bytes).enumerate() {

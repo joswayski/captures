@@ -7256,20 +7256,34 @@ final class ScreenshotEditorController: NSObject, NSWindowDelegate, NSTableViewD
         preview.frame = presentedImageRect
         canvasSurface.isHidden = editedImage == nil || presentedImageRect.isEmpty
         canvasSurface.frame = presentedImageRect.insetBy(dx: -1, dy: -1)
-        if let layer = canvasSurface.layer, canvasSurface.bounds.size != canvasSurfaceShadowSize {
-            canvasSurfaceShadowSize = canvasSurface.bounds.size
-            BoxShadowLayers.install(tokens.shadow("shadow-lg"), on: layer, bounds: canvasSurface.bounds, radius: 0)
+        let vp = viewportInput.bounds
+        let allEdgesOffscreen = presentedImageRect.minX < vp.minX - 64
+            && presentedImageRect.minY < vp.minY - 64
+            && presentedImageRect.maxX > vp.maxX + 64
+            && presentedImageRect.maxY > vp.maxY + 64
+        if let layer = canvasSurface.layer {
+            if allEdgesOffscreen {
+                if canvasSurfaceShadowSize != .zero {
+                    canvasSurfaceShadowSize = .zero
+                    BoxShadowLayers.remove(from: layer)
+                }
+            } else if canvasSurface.bounds.size != canvasSurfaceShadowSize {
+                canvasSurfaceShadowSize = canvasSurface.bounds.size
+                BoxShadowLayers.install(tokens.shadow("shadow-lg"), on: layer, bounds: canvasSurface.bounds, radius: 0)
+            }
         }
         recenterButton?.isHidden = editedImage == nil
-            || !EditorChrome.canvasOffscreen(viewport: viewportInput.bounds, canvas: presentedImageRect)
+            || !EditorChrome.canvasOffscreen(viewport: vp, canvas: presentedImageRect)
         updateInlineTextFrame()
         updateTextQuickBar()
         publishZoomPreset()
-        drawOverlay.needsDisplay = true; selectionOverlay.needsDisplay = true
-        cropOverlay.needsDisplay = true
+        if !drawOverlay.isHidden { drawOverlay.needsDisplay = true }
+        if !selectionOverlay.isHidden { selectionOverlay.needsDisplay = true }
+        if !cropOverlay.isHidden { cropOverlay.needsDisplay = true }
         publishComparison()
-        selectionOverlay.layoutExpandButton(); dropGuideView.needsDisplay = true
-        trimPreviewView.needsDisplay = true
+        selectionOverlay.layoutExpandButton()
+        if !dropGuideView.isHidden { dropGuideView.needsDisplay = true }
+        if !trimPreviewView.isHidden { trimPreviewView.needsDisplay = true }
     }
 
     private func publishTextInputPresentation(_ presentation: EditorPresentation) {

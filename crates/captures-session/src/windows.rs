@@ -84,10 +84,20 @@ struct IAppVisibilityVtbl {
 struct ComGuard {
     initialized: Cell<bool>,
     should_uninit: Cell<bool>,
+    app_visibility: Cell<*mut IAppVisibility>,
 }
 
 impl Drop for ComGuard {
     fn drop(&mut self) {
+        let cached = self.app_visibility.replace(ptr::null_mut());
+        if !cached.is_null() {
+            // SAFETY: `cached` is a live COM pointer from CoCreateInstance on
+            // this thread; release it before CoUninitialize tears down the STA.
+            unsafe {
+                let vtable = (*cached).vtable;
+                ((*vtable).release)(cached);
+            }
+        }
         if self.should_uninit.get() {
             // SAFETY: balances the matching successful CoInitializeEx on this thread.
             unsafe {
@@ -102,6 +112,7 @@ thread_local! {
         ComGuard {
             initialized: Cell::new(false),
             should_uninit: Cell::new(false),
+            app_visibility: Cell::new(ptr::null_mut()),
         }
     };
 }
@@ -223,36 +234,56 @@ fn transient_shell_ui_is_visible() -> bool {
 
 fn launcher_visible_via_com() -> Option<bool> {
     ensure_com();
-    let mut visibility = ptr::null_mut::<IAppVisibility>();
-    // SAFETY: `visibility` is a valid out-pointer for the COM instance. The
-    // class and interface IDs match IAppVisibility in shobjidl_core.h.
-    let created = unsafe {
-        CoCreateInstance(
-            &CLSID_APP_VISIBILITY,
-            ptr::null_mut(),
-            CLSCTX_INPROC_SERVER,
-            &IID_IAPP_VISIBILITY,
-            ptr::from_mut(&mut visibility).cast(),
-        )
-    };
-    if created < 0 || visibility.is_null() {
-        return None;
-    }
+    COM_GUARD.with(|guard| {
+        let can_cache = guard.should_uninit.get();
+        let mut visibility = if can_cache {
+            guard.app_visibility.get()
+        } else {
+            ptr::null_mut()
+        };
+        if visibility.is_null() {
+            // SAFETY: `visibility` is a valid out-pointer for the COM instance.
+            // The class and interface IDs match IAppVisibility in shobjidl_core.h.
+            let created = unsafe {
+                CoCreateInstance(
+                    &CLSID_APP_VISIBILITY,
+                    ptr::null_mut(),
+                    CLSCTX_INPROC_SERVER,
+                    &IID_IAPP_VISIBILITY,
+                    ptr::from_mut(&mut visibility).cast(),
+                )
+            };
+            if created < 0 || visibility.is_null() {
+                return None;
+            }
+            if can_cache {
+                guard.app_visibility.set(visibility);
+            }
+        }
 
-    let mut visible: BOOL = 0;
-    // SAFETY: `visibility` is a live IAppVisibility from CoCreateInstance. The
-    // vtable layout matches the interface, and Release balances the implicit
-    // AddRef from construction.
-    let queried = unsafe {
-        let vtable = (*visibility).vtable;
-        let result = ((*vtable).is_launcher_visible)(visibility, &mut visible);
-        ((*vtable).release)(visibility);
-        result
-    };
-    if queried < 0 {
-        return None;
-    }
-    Some(visible != 0)
+        let mut visible: BOOL = 0;
+        // SAFETY: `visibility` is a live IAppVisibility proxy on this thread.
+        let queried = unsafe {
+            let vtable = (*visibility).vtable;
+            ((*vtable).is_launcher_visible)(visibility, &mut visible)
+        };
+        if !can_cache || queried < 0 {
+            if can_cache {
+                // Explorer may have restarted; drop the stale proxy so the next
+                // check creates a fresh one.
+                guard.app_visibility.set(ptr::null_mut());
+            }
+            // SAFETY: balances the AddRef from CoCreateInstance.
+            unsafe {
+                let vtable = (*visibility).vtable;
+                ((*vtable).release)(visibility);
+            }
+            if queried < 0 {
+                return None;
+            }
+        }
+        Some(visible != 0)
+    })
 }
 
 fn ensure_com() {

@@ -2597,9 +2597,10 @@ impl State {
             return;
         }
         self.playhead.set(position);
-        self.w
-            .playhead_label
-            .set_label(&format_precise_time(position));
+        let formatted_time = format_precise_time(position);
+        if self.w.playhead_label.label().as_str() != formatted_time {
+            self.w.playhead_label.set_label(&formatted_time);
+        }
         let vp = self.timeline_viewport.get();
         if vp.is_zoomed() {
             let followed = vp.follow_playhead(position as f64);

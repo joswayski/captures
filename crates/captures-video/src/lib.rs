@@ -182,10 +182,6 @@ impl H264Mp4Writer {
         self.ensure_pool();
         let (width, height) = (self.width as usize, self.height as usize);
         let pixels = width * height;
-        if !self.pool_initialized {
-            self.pool = build_i420_pool();
-            self.pool_initialized = true;
-        }
         let pool = self.pool.as_ref();
         let [y, u, v] = self
             .yuv
@@ -244,10 +240,6 @@ impl H264Mp4Writer {
 
         self.ensure_pool();
         let pixels = width * height;
-        if !self.pool_initialized {
-            self.pool = build_i420_pool();
-            self.pool_initialized = true;
-        }
         let pool = self.pool.as_ref();
         let [y, u, v] = self
             .yuv
@@ -600,11 +592,66 @@ fn i420_bands(
     }
 }
 
-/// One row pair at a time: luma for each row, then chroma for each 2×2
-/// block. A pair (11 KB at 1080p) is still cached when chroma reads it
-/// again, and the separate loops ran about 18% faster than one fused loop
-/// (3.3 ms instead of 4.0 ms per 1080p frame on one thread). Every value
-/// fits 16 bits: luma at most 220 × 255, chroma within ±112 × 255.
+/// Fused 16-pixel (8-chroma-block) single-pass BT.601 luma + chroma kernel for
+/// packed RGB24 rows, matching [`rgba_block16_to_yuv`].
+#[inline(always)]
+#[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+fn rgb_block16_to_yuv(
+    top: &[u8; 48],
+    bottom: &[u8; 48],
+    y_top: &mut [u8; 16],
+    y_bottom: &mut [u8; 16],
+) -> ([u8; 8], [u8; 8]) {
+    let mut r = [0_u16; 16];
+    let mut g = [0_u16; 16];
+    let mut b = [0_u16; 16];
+    for i in 0..16 {
+        let o = i * 3;
+        r[i] = u16::from(top[o]);
+        g[i] = u16::from(top[o + 1]);
+        b[i] = u16::from(top[o + 2]);
+    }
+    for i in 0..16 {
+        y_top[i] = (((66 * r[i] + 129 * g[i] + 25 * b[i]) >> 8) + 16) as u8;
+    }
+    let mut cr = [0_u16; 8];
+    let mut cg = [0_u16; 8];
+    let mut cb = [0_u16; 8];
+    for k in 0..8 {
+        let i = k * 2;
+        cr[k] = r[i] + r[i + 1];
+        cg[k] = g[i] + g[i + 1];
+        cb[k] = b[i] + b[i + 1];
+    }
+
+    for i in 0..16 {
+        let o = i * 3;
+        r[i] = u16::from(bottom[o]);
+        g[i] = u16::from(bottom[o + 1]);
+        b[i] = u16::from(bottom[o + 2]);
+    }
+    for i in 0..16 {
+        y_bottom[i] = (((66 * r[i] + 129 * g[i] + 25 * b[i]) >> 8) + 16) as u8;
+    }
+    let mut ar = [0_i16; 8];
+    let mut ag = [0_i16; 8];
+    let mut ab = [0_i16; 8];
+    for k in 0..8 {
+        let i = k * 2;
+        ar[k] = ((cr[k] + r[i] + r[i + 1] + 2) >> 2) as i16;
+        ag[k] = ((cg[k] + g[i] + g[i + 1] + 2) >> 2) as i16;
+        ab[k] = ((cb[k] + b[i] + b[i + 1] + 2) >> 2) as i16;
+    }
+    let mut u_out = [0_u8; 8];
+    let mut v_out = [0_u8; 8];
+    for k in 0..8 {
+        u_out[k] = (((-38 * ar[k] + 112 * ab[k] - 74 * ag[k]) >> 8) + 128) as u8;
+        v_out[k] = (((112 * ar[k] - 18 * ab[k] - 94 * ag[k]) >> 8) + 128) as u8;
+    }
+    (u_out, v_out)
+}
+
+/// Fused single-pass BT.601 limited-range I420 conversion for packed RGB24 rows.
 #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
 fn i420_rows(rgb: &[u8], width: usize, y: &mut [u8], u: &mut [u8], v: &mut [u8]) {
     let half = width / 2;
@@ -617,27 +664,47 @@ fn i420_rows(rgb: &[u8], width: usize, y: &mut [u8], u: &mut [u8], v: &mut [u8])
     {
         let (top, bottom) = pair.split_at(row_bytes);
         let (y_top, y_bottom) = y_pair.split_at_mut(width);
-        i420_luma(top, y_top);
-        i420_luma(bottom, y_bottom);
-        let (top, _) = top.as_chunks::<6>();
-        let (bottom, _) = bottom.as_chunks::<6>();
-        for (((top, bottom), u), v) in top
+        let (top_blocks, top_tail) = top.as_chunks::<48>();
+        let (bot_blocks, bot_tail) = bottom.as_chunks::<48>();
+        let (yt_blocks, yt_tail) = y_top.as_chunks_mut::<16>();
+        let (yb_blocks, yb_tail) = y_bottom.as_chunks_mut::<16>();
+        let (u_blocks, u_tail) = u_row.as_chunks_mut::<8>();
+        let (v_blocks, v_tail) = v_row.as_chunks_mut::<8>();
+        for (((((tb, bb), ytb), ybb), ub), vb) in top_blocks
             .iter()
-            .zip(bottom)
-            .zip(u_row.iter_mut())
-            .zip(v_row.iter_mut())
+            .zip(bot_blocks)
+            .zip(yt_blocks.iter_mut())
+            .zip(yb_blocks.iter_mut())
+            .zip(u_blocks.iter_mut())
+            .zip(v_blocks.iter_mut())
         {
-            let average = |channel: usize| {
-                ((u16::from(top[channel])
-                    + u16::from(top[channel + 3])
-                    + u16::from(bottom[channel])
-                    + u16::from(bottom[channel + 3])
-                    + 2)
-                    >> 2) as i16
-            };
-            let (r, g, b) = (average(0), average(1), average(2));
-            *u = (((-38 * r + 112 * b - 74 * g) >> 8) + 128) as u8;
-            *v = (((112 * r - 18 * b - 94 * g) >> 8) + 128) as u8;
+            let (u8s, v8s) = rgb_block16_to_yuv(tb, bb, ytb, ybb);
+            *ub = u8s;
+            *vb = v8s;
+        }
+        if !u_tail.is_empty() {
+            i420_luma(top_tail, yt_tail);
+            i420_luma(bot_tail, yb_tail);
+            let (top_pairs, _) = top_tail.as_chunks::<6>();
+            let (bot_pairs, _) = bot_tail.as_chunks::<6>();
+            for (((t, b), u), v) in top_pairs
+                .iter()
+                .zip(bot_pairs)
+                .zip(u_tail.iter_mut())
+                .zip(v_tail.iter_mut())
+            {
+                let average = |channel: usize| {
+                    ((u16::from(t[channel])
+                        + u16::from(t[channel + 3])
+                        + u16::from(b[channel])
+                        + u16::from(b[channel + 3])
+                        + 2)
+                        >> 2) as i16
+                };
+                let (r, g, b) = (average(0), average(1), average(2));
+                *u = (((-38 * r + 112 * b - 74 * g) >> 8) + 128) as u8;
+                *v = (((112 * r - 18 * b - 94 * g) >> 8) + 128) as u8;
+            }
         }
     }
 }
@@ -707,23 +774,43 @@ fn nv12_rows(rgb: &[u8], width: usize, y: &mut [u8], uv: &mut [u8]) {
     {
         let (top, bottom) = pair.split_at(row_bytes);
         let (y_top, y_bottom) = y_pair.split_at_mut(width);
-        i420_luma(top, y_top);
-        i420_luma(bottom, y_bottom);
-        let (top, _) = top.as_chunks::<6>();
-        let (bottom, _) = bottom.as_chunks::<6>();
-        let (uv_pairs, _) = uv_row.as_chunks_mut::<2>();
-        for ((top, bottom), uv_pair) in top.iter().zip(bottom).zip(uv_pairs.iter_mut()) {
-            let average = |channel: usize| {
-                ((u16::from(top[channel])
-                    + u16::from(top[channel + 3])
-                    + u16::from(bottom[channel])
-                    + u16::from(bottom[channel + 3])
-                    + 2)
-                    >> 2) as i16
-            };
-            let (r, g, b) = (average(0), average(1), average(2));
-            uv_pair[0] = (((-38 * r + 112 * b - 74 * g) >> 8) + 128) as u8;
-            uv_pair[1] = (((112 * r - 18 * b - 94 * g) >> 8) + 128) as u8;
+        let (top_blocks, top_tail) = top.as_chunks::<48>();
+        let (bot_blocks, bot_tail) = bottom.as_chunks::<48>();
+        let (yt_blocks, yt_tail) = y_top.as_chunks_mut::<16>();
+        let (yb_blocks, yb_tail) = y_bottom.as_chunks_mut::<16>();
+        let (uv_blocks, uv_tail) = uv_row.as_chunks_mut::<16>();
+        for ((((tb, bb), ytb), ybb), uvb) in top_blocks
+            .iter()
+            .zip(bot_blocks)
+            .zip(yt_blocks.iter_mut())
+            .zip(yb_blocks.iter_mut())
+            .zip(uv_blocks.iter_mut())
+        {
+            let (u8s, v8s) = rgb_block16_to_yuv(tb, bb, ytb, ybb);
+            for k in 0..8 {
+                uvb[k * 2] = u8s[k];
+                uvb[k * 2 + 1] = v8s[k];
+            }
+        }
+        if !uv_tail.is_empty() {
+            i420_luma(top_tail, yt_tail);
+            i420_luma(bot_tail, yb_tail);
+            let (top_pairs, _) = top_tail.as_chunks::<6>();
+            let (bot_pairs, _) = bot_tail.as_chunks::<6>();
+            let (uv_pairs, _) = uv_tail.as_chunks_mut::<2>();
+            for ((t, b), uv_pair) in top_pairs.iter().zip(bot_pairs).zip(uv_pairs.iter_mut()) {
+                let average = |channel: usize| {
+                    ((u16::from(t[channel])
+                        + u16::from(t[channel + 3])
+                        + u16::from(b[channel])
+                        + u16::from(b[channel + 3])
+                        + 2)
+                        >> 2) as i16
+                };
+                let (r, g, b) = (average(0), average(1), average(2));
+                uv_pair[0] = (((-38 * r + 112 * b - 74 * g) >> 8) + 128) as u8;
+                uv_pair[1] = (((112 * r - 18 * b - 94 * g) >> 8) + 128) as u8;
+            }
         }
     }
 }

@@ -706,32 +706,55 @@ fn draw_click_strided(
     let boundary = radius.ceil() as i32 + 1;
     let inner = (radius - thickness).max(0.0);
     let outer = radius + thickness;
-    let min_d2 = (inner * inner).floor() as i32;
-    let max_d2 = (outer * outer).ceil() as i32;
+    let inner_sq = inner * inner;
+    let outer_sq = outer * outer;
+    let min_d2 = inner_sq.floor() as i32;
+    let max_d2 = outer_sq.ceil() as i32;
+    let inv = 1.0 - alpha;
+    let color_a = [
+        f64::from(CLICK_COLOR[0]) * alpha,
+        f64::from(CLICK_COLOR[1]) * alpha,
+        f64::from(CLICK_COLOR[2]) * alpha,
+    ];
     for y in -boundary..=boundary {
         let yy = y * y;
         if yy > max_d2 {
             continue;
         }
+        let py = click.position.1 + y;
+        if py < 0 || py >= height as i32 {
+            continue;
+        }
+        let row_base = (py as usize).saturating_mul(stride);
         for x in -boundary..=boundary {
             let d2 = x * x + yy;
             if d2 < min_d2 || d2 > max_d2 {
                 continue;
             }
-            let distance = f64::from(d2).sqrt();
-            if (distance - radius).abs() <= thickness {
-                blend_pixel_strided(
-                    buf,
-                    width,
-                    height,
-                    stride,
-                    channels,
-                    click.position.0 + x,
-                    click.position.1 + y,
-                    CLICK_COLOR,
-                    alpha,
-                    patch.as_deref_mut(),
-                );
+            let d2_f = f64::from(d2);
+            if d2_f >= inner_sq && d2_f <= outer_sq {
+                let px = click.position.0 + x;
+                if px < 0 || px >= width as i32 {
+                    continue;
+                }
+                let index = row_base.saturating_add((px as usize).saturating_mul(channels));
+                let Some(destination) = buf.get_mut(index..index.saturating_add(3)) else {
+                    continue;
+                };
+                if let Some(patch) = patch.as_deref_mut() {
+                    patch
+                        .pixels
+                        .push((index, [destination[0], destination[1], destination[2]]));
+                }
+                if alpha >= 1.0 {
+                    destination.copy_from_slice(&CLICK_COLOR);
+                } else {
+                    for channel in 0..3 {
+                        destination[channel] =
+                            (f64::from(destination[channel]) * inv + color_a[channel] + 0.5)
+                                .clamp(0.0, 255.0) as u8;
+                    }
+                }
             }
         }
     }
@@ -903,10 +926,9 @@ fn blend_pixel_strided(
     }
     let inv = 1.0 - alpha;
     for channel in 0..3 {
-        destination[channel] = (f64::from(destination[channel]) * inv
-            + f64::from(color[channel]) * alpha)
-            .round()
-            .clamp(0.0, 255.0) as u8;
+        destination[channel] =
+            (f64::from(destination[channel]) * inv + f64::from(color[channel]) * alpha + 0.5)
+                .clamp(0.0, 255.0) as u8;
     }
 }
 

@@ -625,7 +625,15 @@ final class HistoryCardView: NSView {
     private(set) var actionButtons: [HistoryButton] = []
     private var actionIconOnly: [Bool] = []
     private(set) var deleteButton: HistoryButton!
-    var selected = false { didSet { if selected != oldValue { needsDisplay = true; needsLayout = true } } }
+    var selected = false {
+        didSet {
+            if selected != oldValue {
+                setAccessibilitySelected(selected)
+                needsDisplay = true
+                needsLayout = true
+            }
+        }
+    }
     var enabled = true
     var onSelect: () -> Void = {}
     var onOpen: () -> Void = {}
@@ -1042,8 +1050,14 @@ final class HistoryGridView: NSView {
     func setSelectedRow(_ row: Int, notify: Bool) {
         let row = items.indices.contains(row) ? row : -1
         guard row != selectedRow else { return }
+        let previous = selectedRow
         selectedRow = row
-        tile(force: true)
+        if previous >= 0, previous < items.count, let card = cards[items[previous].id] {
+            card.selected = false
+        }
+        if row >= 0, let card = cards[items[row].id] {
+            card.selected = true
+        }
         if row >= 0 { scrollRowToVisible(row) }
         if notify { onSelectionChange() }
     }

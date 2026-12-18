@@ -276,7 +276,11 @@ impl FfmpegH264Writer {
             frame_rate,
             pixel_format,
             frame_len: pixels + pixels / 2,
-            pool: build_i420_pool(),
+            pool: if (height as usize / 2) >= 64 {
+                build_i420_pool()
+            } else {
+                None
+            },
             frames: 0,
             completed: false,
         })

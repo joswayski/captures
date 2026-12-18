@@ -229,19 +229,51 @@ fn wrap(
                 }
                 continue;
             }
-            let mut piece = String::new();
             // The shipping implementation breaks oversized tokens by Unicode
             // scalars, not bytes, UTF-16 code units or grapheme clusters.
-            for c in token.chars() {
-                let prev_len = piece.len();
-                piece.push(c);
-                if prev_len > 0 && advance(&piece, measure)? > width {
-                    piece.truncate(prev_len);
-                    pieces.push(std::mem::take(&mut piece));
-                    piece.push(c);
+            let char_ends: Vec<usize> = token
+                .char_indices()
+                .map(|(idx, ch)| idx + ch.len_utf8())
+                .collect();
+            if char_ends.len() > 16 {
+                let mut start_idx = 0;
+                let mut start_byte = 0;
+                while start_idx < char_ends.len() {
+                    let rest = &token[start_byte..];
+                    if start_idx + 1 == char_ends.len() || advance(rest, measure)? <= width {
+                        pieces.push(rest.to_owned());
+                        break;
+                    }
+                    let mut fit = start_idx + 1;
+                    let mut lo = start_idx + 2;
+                    let mut hi = char_ends.len();
+                    while lo < hi {
+                        let mid = lo + (hi - lo) / 2;
+                        if advance(&token[start_byte..char_ends[mid - 1]], measure)? <= width {
+                            fit = mid;
+                            lo = mid + 1;
+                        } else {
+                            hi = mid;
+                        }
+                    }
+                    let end_byte = char_ends[fit - 1];
+                    pieces.push(token[start_byte..end_byte].to_owned());
+                    start_idx = fit;
+                    start_byte = end_byte;
                 }
+            } else {
+                let mut piece = String::new();
+                for c in token.chars() {
+                    let prev_len = piece.len();
+                    piece.push(c);
+                    if prev_len > 0 && advance(&piece, measure)? > width {
+                        piece.truncate(prev_len);
+                        pieces.push(std::mem::take(&mut piece));
+                        piece.push(c);
+                    }
+                }
+                pieces.push(piece);
             }
-            pieces.push(piece);
             for piece in pieces {
                 let prev_len = current.len();
                 current.push_str(&piece);

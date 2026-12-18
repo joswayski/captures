@@ -18,7 +18,7 @@ pub use png::{
 
 use std::{
     collections::BTreeMap,
-    sync::{Arc, LazyLock},
+    sync::{Arc, LazyLock, OnceLock},
 };
 
 use captures_history::is_opaque;
@@ -821,7 +821,6 @@ fn push_rounded_rectangle(path: &mut PathBuilder, rect: tiny_skia::Rect, radius:
 #[derive(Clone, Copy)]
 enum ShadowPaint<'a> {
     Fill(&'a Path),
-    Stroke(&'a Path, &'a Stroke),
     Bitmap(tiny_skia::PixmapRef<'a>),
 }
 
@@ -1358,14 +1357,6 @@ fn draw_shadow(
         ShadowPaint::Fill(path) => {
             let mut mask = Mask::new(width, height).ok_or("Drop shadow raster is too large")?;
             mask.fill_path(path, FillRule::Winding, true, local_transform);
-            mask_slot = Some(mask);
-        }
-        ShadowPaint::Stroke(path, stroke) => {
-            let mut mask = Mask::new(width, height).ok_or("Drop shadow raster is too large")?;
-            let outline = path
-                .stroke(stroke, 1.0)
-                .ok_or("Drop shadow stroke is too large")?;
-            mask.fill_path(&outline, FillRule::Winding, true, local_transform);
             mask_slot = Some(mask);
         }
         ShadowPaint::Bitmap(source) => {
@@ -2024,6 +2015,11 @@ fn draw_layer(
             }
         }
     });
+    // When a stroked layer has a drop shadow, expand the stroke outline once
+    // instead of running `path.stroke` three times (shadow + shadow-pass + top).
+    // `transform` in `draw_layer` is a pure rotation (scale == 1.0), matching
+    // `Pixmap::stroke_path`'s resolution scale of 1.0.
+    let mut precomputed_stroke_outline: Option<Path> = None;
     if let Some(shadow) = shadow.copied() {
         if closed && let Some(color) = layer.fill {
             if let Some(source_bounds) = shadow_bounds {
@@ -2041,23 +2037,31 @@ fn draw_layer(
         }
         if let Some(stroke) = stroke.as_ref() {
             if let Some(source_bounds) = shadow_bounds {
+                let outline = path
+                    .stroke(stroke, 1.0)
+                    .ok_or("Drop shadow stroke is too large")?;
                 draw_shadow(
                     canvas,
                     layer,
                     source_bounds,
                     transform,
-                    ShadowPaint::Stroke(&path, stroke),
+                    ShadowPaint::Fill(&outline),
                     layer.color[3],
                     shadow,
                 )?;
+                fill_path(canvas, layer, &outline, transform, layer.color);
+                precomputed_stroke_outline = Some(outline);
+            } else {
+                stroke_path(canvas, layer, &path, transform, stroke);
             }
-            stroke_path(canvas, layer, &path, transform, stroke);
         }
     }
     if closed && let Some(color) = layer.fill {
         fill_path(canvas, layer, &path, transform, color);
     }
-    if let Some(stroke) = stroke.as_ref() {
+    if let Some(outline) = precomputed_stroke_outline.as_ref() {
+        fill_path(canvas, layer, outline, transform, layer.color);
+    } else if let Some(stroke) = stroke.as_ref() {
         stroke_path(canvas, layer, &path, transform, stroke);
     }
     Ok(())
@@ -2520,52 +2524,76 @@ fn composite_normal(output: &mut RgbaImage, canvas: &Pixmap) {
             return;
         }
     }
-    let mut custom_backdrop: Option<BackdropCompositor> = None;
-    let mut custom_hits = 0_u32;
-    let mut output_rows = output.chunks_exact_mut(stride);
-    for (rendered_row, rendered_bytes) in canvas
-        .pixels()
-        .chunks_exact(width)
-        .zip(canvas.data().chunks_exact(stride))
-    {
-        let output_row = output_rows.next().expect("canvas matches output size");
-        // Skip rows untouched by any annotation without reading or writing `output_row`.
-        if transparent_row(rendered_bytes) {
-            continue;
-        }
-        // A fully opaque rendered row (an opaque screenshot under annotations)
-        // replaces the output row; its premultiplied bytes are already straight.
-        if is_opaque(rendered_bytes) {
-            output_row.copy_from_slice(rendered_bytes);
-            continue;
-        }
-        for (source, rendered) in output_row.chunks_exact_mut(4).zip(rendered_row) {
-            let source: &mut Rgba<u8> = Rgba::from_slice_mut(source);
-            match rendered.alpha() {
-                0 => {}
-                255 => *source = Rgba([rendered.red(), rendered.green(), rendered.blue(), 255]),
-                _ => {
-                    if *source == Rgba([0, 0, 0, 0]) && large {
-                        *source = TRANSPARENT_BACKDROP.pixel(*rendered);
-                    } else if !transparent_bg && large && *source == first_bg {
-                        if let Some(backdrop) = &custom_backdrop {
-                            *source = backdrop.pixel(*rendered);
-                        } else {
-                            custom_hits += 1;
-                            if custom_hits >= 16_384 {
-                                let backdrop = custom_backdrop
-                                    .insert(BackdropCompositor::new(first_bg, channels));
+    let custom_backdrop: OnceLock<BackdropCompositor> = OnceLock::new();
+    let custom_backdrop_ref = &custom_backdrop;
+    let composite_band = |output_band: &mut [u8],
+                          rendered_pixels: &[tiny_skia::PremultipliedColorU8],
+                          rendered_bytes: &[u8]| {
+        let mut custom_hits = 0_u32;
+        for ((output_row, rendered_row), rendered_byte_row) in output_band
+            .chunks_exact_mut(stride)
+            .zip(rendered_pixels.chunks_exact(width))
+            .zip(rendered_bytes.chunks_exact(stride))
+        {
+            // Skip rows untouched by any annotation without reading or writing `output_row`.
+            if transparent_row(rendered_byte_row) {
+                continue;
+            }
+            // A fully opaque rendered row (an opaque screenshot under annotations)
+            // replaces the output row; its premultiplied bytes are already straight.
+            if is_opaque(rendered_byte_row) {
+                output_row.copy_from_slice(rendered_byte_row);
+                continue;
+            }
+            for (source, rendered) in output_row.chunks_exact_mut(4).zip(rendered_row) {
+                let source: &mut Rgba<u8> = Rgba::from_slice_mut(source);
+                match rendered.alpha() {
+                    0 => {}
+                    255 => *source = Rgba([rendered.red(), rendered.green(), rendered.blue(), 255]),
+                    _ => {
+                        if *source == Rgba([0, 0, 0, 0]) && large {
+                            *source = TRANSPARENT_BACKDROP.pixel(*rendered);
+                        } else if !transparent_bg && large && *source == first_bg {
+                            if let Some(backdrop) = custom_backdrop_ref.get() {
                                 *source = backdrop.pixel(*rendered);
                             } else {
-                                source.blend(&demultiply_cached(*rendered, channels));
+                                custom_hits += 1;
+                                if custom_hits >= 2_048 {
+                                    let backdrop = custom_backdrop_ref.get_or_init(|| {
+                                        BackdropCompositor::new(first_bg, channels)
+                                    });
+                                    *source = backdrop.pixel(*rendered);
+                                } else {
+                                    source.blend(&demultiply_cached(*rendered, channels));
+                                }
                             }
+                        } else {
+                            source.blend(&demultiply_cached(*rendered, channels));
                         }
-                    } else {
-                        source.blend(&demultiply_cached(*rendered, channels));
                     }
                 }
             }
         }
+    };
+    let workers = if large && stride > 0 {
+        parallel_row_workers(height)
+    } else {
+        1
+    };
+    if workers <= 1 || stride == 0 {
+        composite_band(output.as_mut(), canvas.pixels(), canvas.data());
+    } else {
+        let rows_per_band = height.div_ceil(workers).max(1);
+        std::thread::scope(|scope| {
+            for ((out_band, px_band), byte_band) in output
+                .as_mut()
+                .chunks_mut(rows_per_band * stride)
+                .zip(canvas.pixels().chunks(rows_per_band * width))
+                .zip(canvas.data().chunks(rows_per_band * stride))
+            {
+                scope.spawn(move || composite_band(out_band, px_band, byte_band));
+            }
+        });
     }
 }
 
@@ -2622,6 +2650,22 @@ fn render_validated(
                 output = RgbaImage::from_raw(width, height, canvas.take())
                     .ok_or("Source image is too large")?;
             }
+        } else if blend_source
+            && output.as_raw().len() == byte_len
+            && is_opaque(&output.as_raw()[..byte_len])
+        {
+            // Every supported BlendMode is a separable Porter-Duff blend whose
+            // result alpha stays 255 over an opaque backdrop, so premultiplied
+            // bytes remain straight RGBA in place with zero copy or demultiply.
+            let size =
+                tiny_skia::IntSize::from_wh(width, height).ok_or("Source image is too large")?;
+            let mut canvas =
+                Pixmap::from_vec(output.into_raw(), size).ok_or("Source image is too large")?;
+            for layer in layers {
+                draw_layer(&mut canvas, layer, shadows.get(&layer.id))?;
+            }
+            output = RgbaImage::from_raw(width, height, canvas.take())
+                .ok_or("Source image is too large")?;
         } else {
             let mut canvas = if let Some(pixels) = first_bitmap {
                 image_pixmap(pixels)

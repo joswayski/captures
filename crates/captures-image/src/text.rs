@@ -49,6 +49,15 @@ pub struct TextLine {
     pub pixels: RgbaImage,
 }
 
+/// Cached variant of [`TextLine`] sharing its rendered bitmap across frames.
+#[derive(Clone)]
+pub struct SharedTextLine {
+    pub advance: f32,
+    pub baseline: f32,
+    pub bounds: Bounds,
+    pub pixels: Arc<RgbaImage>,
+}
+
 /// Faces consulted only for glyphs that no supplied face covers. They are never
 /// requested by name, persisted or copied anywhere; results that use them depend
 /// on the faces present, as shipping's browser fallback does.
@@ -94,13 +103,23 @@ pub struct TextRenderer {
     /// never change after construction, so an advance never changes.
     measured: Vec<(MeasureStyleKey, HashMap<String, f32>)>,
     measured_count: usize,
+    /// Rendered line bitmaps grouped by style + color + outline so unchanged
+    /// text layers reuse their `Arc<RgbaImage>` without re-shaping or blitting.
+    rendered_lines: Vec<(LineCacheStyleKey, HashMap<String, SharedTextLine>)>,
+    rendered_line_count: usize,
+    rendered_line_bytes: usize,
 }
 
 /// Family, size bits, bold, italic: everything besides the text an advance depends on.
 type MeasureStyleKey = (String, u32, bool, bool);
+/// Family, size bits, bold, italic, RGBA color, optional outline width bits.
+type LineCacheStyleKey = (String, u32, bool, bool, [u8; 4], Option<u32>);
 
 /// Bounds the measurement cache; it is cleared, not evicted, when full.
 const MAX_MEASURED: usize = 8192;
+/// Bounds retained rendered line bitmaps; cleared when full.
+const MAX_RENDERED_LINES: usize = 128;
+const MAX_RENDERED_LINE_BYTES: usize = 8 << 20;
 /// Bounds retained glyph raster masks per font system; cleared when full.
 const MAX_RASTER_GLYPHS: usize = 1024;
 /// Bounds the bytes of those masks too: a glyph at the 512 px maximum size
@@ -205,6 +224,9 @@ impl TextRenderer {
             supplied_families,
             measured: Vec::new(),
             measured_count: 0,
+            rendered_lines: Vec::new(),
+            rendered_line_count: 0,
+            rendered_line_bytes: 0,
         })
     }
 
@@ -255,6 +277,16 @@ impl TextRenderer {
         self.render_line_inner(text, style, None)
     }
 
+    /// Cached version of [`TextRenderer::render_line`] returning an `Arc<RgbaImage>`
+    /// so unchanged text layers skip shaping and glyph blitting across frames.
+    pub fn render_line_shared(
+        &mut self,
+        text: &str,
+        style: &TextStyle<'_>,
+    ) -> Result<SharedTextLine, String> {
+        self.render_line_shared_inner(text, style, None)
+    }
+
     /// Stroke actual glyph contours with round joins and no filled interior.
     /// The centered width is in raster pixels; advances and baseline stay unchanged.
     /// Color/bitmap glyphs are explicit errors rather than dilated or substituted.
@@ -268,6 +300,86 @@ impl TextRenderer {
             return Err("Text outline width must be greater than zero and at most 512.".into());
         }
         self.render_line_inner(text, style, Some(width))
+    }
+
+    /// Cached version of [`TextRenderer::render_outline_line`] sharing its bitmap.
+    pub fn render_outline_line_shared(
+        &mut self,
+        text: &str,
+        style: &TextStyle<'_>,
+        width: f32,
+    ) -> Result<SharedTextLine, String> {
+        if !width.is_finite() || width <= 0. || width > 512. {
+            return Err("Text outline width must be greater than zero and at most 512.".into());
+        }
+        self.render_line_shared_inner(text, style, Some(width))
+    }
+
+    fn render_line_shared_inner(
+        &mut self,
+        text: &str,
+        style: &TextStyle<'_>,
+        outline_width: Option<f32>,
+    ) -> Result<SharedTextLine, String> {
+        let size_bits = style.size.to_bits();
+        let outline_bits = outline_width.map(f32::to_bits);
+        if let Some((_, bucket)) = self.rendered_lines.iter().find(|(key, _)| {
+            key.0 == style.family
+                && key.1 == size_bits
+                && key.2 == style.bold
+                && key.3 == style.italic
+                && key.4 == style.color
+                && key.5 == outline_bits
+        }) && let Some(cached) = bucket.get(text)
+        {
+            return Ok(cached.clone());
+        }
+        let line = self.render_line_inner(text, style, outline_width)?;
+        let pixel_bytes = line.pixels.as_raw().len();
+        let shared = SharedTextLine {
+            advance: line.advance,
+            baseline: line.baseline,
+            bounds: line.bounds,
+            pixels: Arc::new(line.pixels),
+        };
+        if pixel_bytes <= MAX_RENDERED_LINE_BYTES / 2 {
+            if self.rendered_line_count >= MAX_RENDERED_LINES
+                || self.rendered_line_bytes.saturating_add(pixel_bytes) > MAX_RENDERED_LINE_BYTES
+            {
+                self.rendered_lines.clear();
+                self.rendered_line_count = 0;
+                self.rendered_line_bytes = 0;
+            }
+            let bucket = if let Some((_, bucket)) =
+                self.rendered_lines.iter_mut().find(|(key, _)| {
+                    key.0 == style.family
+                        && key.1 == size_bits
+                        && key.2 == style.bold
+                        && key.3 == style.italic
+                        && key.4 == style.color
+                        && key.5 == outline_bits
+                }) {
+                bucket
+            } else {
+                self.rendered_lines.push((
+                    (
+                        style.family.to_owned(),
+                        size_bits,
+                        style.bold,
+                        style.italic,
+                        style.color,
+                        outline_bits,
+                    ),
+                    HashMap::new(),
+                ));
+                &mut self.rendered_lines.last_mut().expect("just pushed").1
+            };
+            if bucket.insert(text.to_owned(), shared.clone()).is_none() {
+                self.rendered_line_count += 1;
+                self.rendered_line_bytes = self.rendered_line_bytes.saturating_add(pixel_bytes);
+            }
+        }
+        Ok(shared)
     }
 
     /// Shape without allocating glyph bitmaps; wrapping measures many candidate lines.
@@ -443,17 +555,7 @@ impl TextRenderer {
                     outline_bytes,
                 )
             };
-        let current_len = raster.image_cache.len();
-        if current_len != *tracked_len {
-            *tracked_bytes = raster
-                .image_cache
-                .values()
-                .flatten()
-                .map(|image| image.data.len())
-                .sum();
-            *tracked_len = current_len;
-        }
-        if current_len >= MAX_RASTER_GLYPHS || *tracked_bytes > MAX_RASTER_BYTES {
+        if *tracked_len >= MAX_RASTER_GLYPHS || *tracked_bytes > MAX_RASTER_BYTES {
             raster.image_cache.clear();
             *tracked_len = 0;
             *tracked_bytes = 0;
@@ -490,7 +592,15 @@ impl TextRenderer {
                 }
                 &outlines[&outline_key]
             } else {
-                raster.get_image(fonts, physical.cache_key)
+                let was_present = raster.image_cache.contains_key(&physical.cache_key);
+                let img = raster.get_image(fonts, physical.cache_key);
+                if !was_present {
+                    *tracked_len = tracked_len.saturating_add(1);
+                    if let Some(img) = img {
+                        *tracked_bytes = tracked_bytes.saturating_add(img.data.len());
+                    }
+                }
+                img
             };
             let Some(image) = image else {
                 continue; // Spaces and other nonpainting glyphs still contribute advance.

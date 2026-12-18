@@ -1298,6 +1298,8 @@ struct PendingSample {
 }
 
 /// The MP4 track, written like captures-video's `H264Mp4Writer`.
+const MAX_RETAINED_SAMPLE_BUF: usize = 4 * 1024 * 1024;
+
 struct Mux {
     path: PathBuf,
     size: (u32, u32),
@@ -1306,6 +1308,9 @@ struct Mux {
     /// written one integer at a time at stop.
     writer: Option<Mp4Writer<BufWriter<File>>>,
     pending: Option<PendingSample>,
+    /// Recycled AVCC sample buffer reclaimed after `write_sample`, avoiding
+    /// 60-240 heap allocations per second during hardware recordings.
+    sample_buf: Vec<u8>,
     encoded: u64,
 }
 
@@ -1317,18 +1322,30 @@ impl Mux {
             frame_rate,
             writer: None,
             pending: None,
+            sample_buf: Vec::new(),
             encoded: 0,
         }
     }
 
     fn write(&mut self, time_100ns: u64, key: bool, annex_b: &[u8], mft: &Mft) -> Result<()> {
+        let capture_parameter_sets = self.writer.is_none();
         let mut sps = None;
         let mut pps = None;
-        let mut bytes = Vec::with_capacity(annex_b.len() + 16);
+        let mut bytes = std::mem::take(&mut self.sample_buf);
+        bytes.clear();
+        bytes.reserve(annex_b.len().saturating_add(16));
         for nal in nal_units(annex_b) {
             match nal[0] & 0x1f {
-                7 => sps = Some(nal.to_vec()),
-                8 => pps = Some(nal.to_vec()),
+                7 => {
+                    if capture_parameter_sets {
+                        sps = Some(nal.to_vec());
+                    }
+                }
+                8 => {
+                    if capture_parameter_sets {
+                        pps = Some(nal.to_vec());
+                    }
+                }
                 // Access unit delimiters carry nothing an MP4 sample needs.
                 9 => {}
                 _ => {
@@ -1340,6 +1357,7 @@ impl Mux {
             }
         }
         if bytes.is_empty() {
+            self.reclaim_sample_buf(bytes);
             return Ok(());
         }
         if self.writer.is_none() {
@@ -1437,7 +1455,19 @@ impl Mux {
             .as_mut()
             .ok_or_else(|| Error::new(E_FAIL, "MP4 writer closed before sample write"))?
             .write_sample(1, &sample)
-            .map_err(|e| Error::new(E_FAIL, format!("MP4 sample write failed: {e}")))
+            .map_err(|e| Error::new(E_FAIL, format!("MP4 sample write failed: {e}")))?;
+        self.reclaim_sample_buf(sample.bytes.into());
+        Ok(())
+    }
+
+    fn reclaim_sample_buf(&mut self, mut buf: Vec<u8>) {
+        buf.clear();
+        if buf.capacity() > MAX_RETAINED_SAMPLE_BUF {
+            buf.shrink_to(MAX_RETAINED_SAMPLE_BUF);
+        }
+        if buf.capacity() > self.sample_buf.capacity() {
+            self.sample_buf = buf;
+        }
     }
 
     fn finish(&mut self, end_ms: u64) -> Result<()> {

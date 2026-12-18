@@ -668,6 +668,9 @@ fn difference(a: &RgbaImage, b: &RgbaImage) -> Option<(u32, u32, u32, u32)> {
         if let Some(x) = a[from..].iter().zip(&b[from..]).rposition(|(a, b)| a != b) {
             right = from + x + 1;
         }
+        if left == 0 && right == width {
+            break;
+        }
     }
     Some((
         left as u32,
@@ -733,6 +736,10 @@ struct GesturePreview {
     /// Canvas-clamped pixel footprint of the active element in `pixels`, so
     /// the next frame only repaints `union(last_rect, next_rect)`.
     last_rect: Option<(u32, u32, u32, u32)>,
+    /// Cached painted reaches of layers above `layer_index` plus whether any
+    /// visible upper layer has unbounded reach, so drag frames check overlap
+    /// without re-sampling arrows, curves, or text bounds on every pointer move.
+    upper_reaches: (Vec<Option<Option<Rect>>>, bool),
     /// Document corresponding to `pixels`, allowing `execute()` on mouse-up to
     /// adopt `pixels` directly without re-rendering when the commit matches.
     last_document: Document,
@@ -2870,12 +2877,13 @@ impl EditorSession {
             .gesture_preview
             .take()
             .filter(|cache| cache.base == *current && cache.layer_index == layer_index);
-        let (below, working, mut spare, prev_rect, is_first) = match retained {
+        let (below, working, mut spare, prev_rect, upper_reaches, is_first) = match retained {
             Some(cache) => (
                 cache.below,
                 cache.pixels,
                 cache.spare,
                 cache.last_rect,
+                cache.upper_reaches,
                 false,
             ),
             None => {
@@ -2927,7 +2935,29 @@ impl EditorSession {
                 if below.dimensions() != (canvas_w, canvas_h) {
                     return Ok(None);
                 }
-                (below, self.frame.pixels.clone(), None, old_rect, true)
+                let upper_slice = &document.elements[active_index + 1..];
+                let mut upper_reaches_list = Vec::with_capacity(upper_slice.len());
+                let mut any_unbounded = false;
+                for upper in upper_slice {
+                    if !upper.base().visible {
+                        upper_reaches_list.push(None);
+                        continue;
+                    }
+                    let reach = paint_reach(upper, self.fonts.as_mut())?;
+                    if reach.is_none() {
+                        any_unbounded = true;
+                        break;
+                    }
+                    upper_reaches_list.push(Some(reach));
+                }
+                (
+                    below,
+                    self.frame.pixels.clone(),
+                    None,
+                    old_rect,
+                    (upper_reaches_list, any_unbounded),
+                    true,
+                )
             }
         };
 
@@ -2983,33 +3013,18 @@ impl EditorSession {
                     height: f64::from(dh),
                 };
                 // Find upper layers whose paint reach intersects the dirty
-                // area (transitively). When they cover < 50% of the canvas,
-                // restore only that union rect from `below` and repaint only
-                // `[active] + overlapping_upper`, avoiding a 33 MB full-frame
-                // copy and untouched upper layers/shadows on every pointer move.
+                // area (transitively) using the cached gesture-start reaches.
+                // When they cover < 50% of the canvas, restore only that union
+                // rect from `below` and repaint only `[active] + overlapping_upper`.
                 let upper_slice = &document.elements[active_index + 1..];
-                let mut upper_reaches: Vec<Option<Option<crate::editor::Rect>>> =
-                    Vec::with_capacity(upper_slice.len());
-                let mut any_unbounded = false;
-                for upper in upper_slice {
-                    if !upper.base().visible {
-                        upper_reaches.push(None);
-                        continue;
-                    }
-                    let reach = paint_reach(upper, self.fonts.as_mut())?;
-                    if reach.is_none() {
-                        any_unbounded = true;
-                        break;
-                    }
-                    upper_reaches.push(Some(reach));
-                }
+                let (ref upper_reaches_list, any_unbounded) = upper_reaches;
                 let mut union_f = dirty_f;
                 let mut selected_upper: Vec<bool> = vec![false; upper_slice.len()];
                 let mut has_upper = false;
                 if !any_unbounded {
                     loop {
                         let mut grew = false;
-                        for (i, reach_opt) in upper_reaches.iter().enumerate() {
+                        for (i, reach_opt) in upper_reaches_list.iter().enumerate() {
                             if selected_upper[i] {
                                 continue;
                             }
@@ -3143,6 +3158,7 @@ impl EditorSession {
             pixels: next_pixels.clone(),
             spare,
             last_rect: new_rect,
+            upper_reaches,
             last_document: document.clone(),
             last_text_bounds: text_bounds.clone(),
             last_outlines: selection_outlines.clone(),

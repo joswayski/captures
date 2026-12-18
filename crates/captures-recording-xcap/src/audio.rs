@@ -208,10 +208,10 @@ impl CpalAudioSegment {
                 has_failure,
                 level_bits,
             }),
-            Ok(Err(message)) => {
+            Ok(Err(error)) => {
                 let _ = thread.join();
                 let _ = remove_audio_file(&path);
-                Err(XcapRecordingError::Audio(message))
+                Err(error)
             }
             Err(error) => {
                 let _ = control.send(());
@@ -282,7 +282,7 @@ fn run_cpal_audio(
     has_failure: Arc<AtomicBool>,
     level_bits: Arc<AtomicU32>,
     control: mpsc::Receiver<()>,
-    ready: mpsc::SyncSender<Result<(), String>>,
+    ready: mpsc::SyncSender<XcapRecordingResult<()>>,
 ) -> XcapRecordingResult<()> {
     let initialized = initialize_cpal_stream(&source, path, &failure, &has_failure, &level_bits);
     let (stream, mut writer, mut consumer) = match initialized {
@@ -291,8 +291,8 @@ fn run_cpal_audio(
             initialized
         }
         Err(error) => {
-            let _ = ready.send(Err(error.to_string()));
-            return Err(error);
+            let _ = ready.send(Err(error));
+            return Ok(());
         }
     };
     let label = source.label();
@@ -389,14 +389,16 @@ fn initialize_cpal_stream(
         CpalSource::Microphone(Some(expected_name)) => host
             .input_devices()
             .map_err(audio_error)?
-            .find(|device| device.name().is_ok_and(|name| name == *expected_name)),
-        CpalSource::Microphone(None) => host.default_input_device(),
+            .find(|device| device.name().is_ok_and(|name| name == *expected_name))
+            .ok_or(XcapRecordingError::TargetUnavailable)?,
+        CpalSource::Microphone(None) => host.default_input_device().ok_or_else(|| {
+            XcapRecordingError::Audio(format!("no {} device is available", source.label()))
+        })?,
         #[cfg(target_os = "windows")]
-        CpalSource::SystemAudio => host.default_output_device(),
-    }
-    .ok_or_else(|| {
-        XcapRecordingError::Audio(format!("no {} device is available", source.label()))
-    })?;
+        CpalSource::SystemAudio => host.default_output_device().ok_or_else(|| {
+            XcapRecordingError::Audio(format!("no {} device is available", source.label()))
+        })?,
+    };
     let config = match source {
         CpalSource::Microphone(_) => device.default_input_config(),
         #[cfg(target_os = "windows")]
@@ -628,16 +630,10 @@ fn microphone_name_for_id(device_id: &str) -> XcapRecordingResult<Option<String>
         .strip_prefix(DEVICE_ID_PREFIX)
         .filter(|name| !name.is_empty())
         .ok_or(XcapRecordingError::TargetUnavailable)?;
-    let available = cpal::default_host()
-        .input_devices()
-        .map_err(audio_error)?
-        .filter_map(|device| device.name().ok())
-        .any(|candidate| candidate == name);
-    if available {
-        Ok(Some(name.to_owned()))
-    } else {
-        Err(XcapRecordingError::TargetUnavailable)
-    }
+    // Avoid enumerating all CPAL input devices twice on recording start;
+    // `initialize_cpal_stream` performs the single enumeration and returns
+    // `TargetUnavailable` if the named device is not present.
+    Ok(Some(name.to_owned()))
 }
 
 pub(crate) fn prepare_audio_path(path: &Path) -> XcapRecordingResult<()> {

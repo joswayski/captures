@@ -378,16 +378,18 @@ pub(crate) fn cached_lossless_png(image: &RgbaImage) -> Option<std::sync::Arc<[u
         .then(|| std::sync::Arc::clone(png))
 }
 
-/// The export an estimate last encoded, which Save and Copy of the same frame
-/// with the same options write instead of encoding it again (see
-/// [`encoded_export`]). It also holds only a `Weak` to the frame.
+/// Recently encoded exports for the active editor frame, which Save, Copy, and
+/// preset toggles reuse instead of re-encoding (see [`encoded_export`]). Holds
+/// only `Weak` references to the frame and is cleared on editor close.
 type EncodedExport = (
     std::sync::Weak<RgbaImage>,
     ExportOptions,
     std::sync::Arc<[u8]>,
 );
 
-static LAST_EXPORT: std::sync::Mutex<Option<EncodedExport>> = std::sync::Mutex::new(None);
+const MAX_CACHED_EXPORTS: usize = 4;
+
+static LAST_EXPORT: std::sync::Mutex<Vec<EncodedExport>> = std::sync::Mutex::new(Vec::new());
 
 pub(crate) fn store_export_for_epoch(
     image: &std::sync::Arc<RgbaImage>,
@@ -395,31 +397,46 @@ pub(crate) fn store_export_for_epoch(
     bytes: impl Into<std::sync::Arc<[u8]>>,
     epoch: u64,
 ) {
-    let mut slot = LAST_EXPORT
+    let mut slots = LAST_EXPORT
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     if RELEASE_EPOCH.load(std::sync::atomic::Ordering::Acquire) == epoch {
-        *slot = Some((std::sync::Arc::downgrade(image), options, bytes.into()));
+        // Drop entries for other frames or dead Weak references so switching
+        // frames never retains stale multi-MB buffers.
+        slots.retain(|(weak, encoded_options, _)| {
+            *encoded_options != options
+                && weak
+                    .upgrade()
+                    .is_some_and(|frame| std::sync::Arc::ptr_eq(&frame, image))
+        });
+        if slots.len() >= MAX_CACHED_EXPORTS {
+            slots.remove(0);
+        }
+        slots.push((std::sync::Arc::downgrade(image), options, bytes.into()));
     }
 }
 
 /// The bytes `captures_image::encode_export(image, options)` returns, when an
-/// estimate of this very frame already encoded them. While the slot's `Weak`
+/// estimate of this very frame already encoded them. While a slot's `Weak`
 /// upgrades, no other image can share the frame's address and its pixels
 /// cannot change, so matching the address matches the pixels.
 pub(crate) fn encoded_export(
     image: &RgbaImage,
     options: ExportOptions,
 ) -> Option<std::sync::Arc<[u8]>> {
-    let slot = LAST_EXPORT
+    let slots = LAST_EXPORT
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let (weak, encoded_options, bytes) = slot.as_ref()?;
-    (*encoded_options == options
-        && weak
-            .upgrade()
-            .is_some_and(|frame| std::ptr::eq(&*frame, image)))
-    .then(|| std::sync::Arc::clone(bytes))
+    slots
+        .iter()
+        .rev()
+        .find_map(|(weak, encoded_options, bytes)| {
+            (*encoded_options == options
+                && weak
+                    .upgrade()
+                    .is_some_and(|frame| std::ptr::eq(&*frame, image)))
+            .then(|| std::sync::Arc::clone(bytes))
+        })
 }
 
 /// `captures_image::encode_export(image, options)`, taken from the last
@@ -441,7 +458,7 @@ pub(crate) fn release_encodes() {
     LAST_EXPORT
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .take();
+        .clear();
 }
 
 /// Encode exactly as Save would, without I/O. Preserve compares with the

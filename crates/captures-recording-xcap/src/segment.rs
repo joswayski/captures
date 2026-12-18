@@ -108,6 +108,7 @@ struct EncoderContext {
     writer: VideoWriter,
     started_at: Instant,
     pointer_overlay: Option<PointerOverlay>,
+    bgra: bool,
 }
 
 /// The fastest openh264 records: it is CPU-bound, and above this it drops
@@ -178,16 +179,28 @@ impl VideoWriter {
         Ok((Self::Software(Box::new(writer)), frame_rate))
     }
 
-    fn encode_rgba_strided(
+    fn encode_strided(
         &mut self,
-        rgba: &[u8],
+        pixels: &[u8],
         stride: usize,
+        bgra: bool,
         timestamp_ms: u64,
     ) -> Result<bool, H264Mp4Error> {
-        match self {
-            Self::Software(writer) => writer.encode_rgba_strided(rgba, stride, timestamp_ms),
+        match (self, bgra) {
+            (Self::Software(writer), false) => {
+                writer.encode_rgba_strided(pixels, stride, timestamp_ms)
+            }
+            (Self::Software(writer), true) => {
+                writer.encode_bgra_strided(pixels, stride, timestamp_ms)
+            }
             #[cfg(target_os = "linux")]
-            Self::Hardware(writer) => writer.encode_rgba_strided(rgba, stride, timestamp_ms),
+            (Self::Hardware(writer), false) => {
+                writer.encode_rgba_strided(pixels, stride, timestamp_ms)
+            }
+            #[cfg(target_os = "linux")]
+            (Self::Hardware(writer), true) => {
+                writer.encode_bgra_strided(pixels, stride, timestamp_ms)
+            }
         }
     }
 
@@ -256,6 +269,7 @@ struct RecordingInput {
     receiver: Receiver<Frame>,
     first_image: RgbaImage,
     transform: FrameTransform,
+    bgra: bool,
     #[cfg(target_os = "windows")]
     hardware: Option<crate::windows_hw::HardwareEncoder>,
 }
@@ -401,6 +415,7 @@ impl XcapRecordingSegment {
                 receiver,
                 first_image,
                 transform,
+                bgra: false,
                 #[cfg(target_os = "windows")]
                 hardware,
             },
@@ -425,7 +440,7 @@ impl XcapRecordingSegment {
         if !options.target.is_portal() {
             return Err(XcapRecordingError::InvalidTarget);
         }
-        let (source, receiver) = crate::PortalVideoSource::start(
+        let (source, receiver) = crate::PortalVideoSource::start_recording(
             &options.target,
             options.show_cursor,
             options.frames_per_second,
@@ -455,6 +470,7 @@ impl XcapRecordingSegment {
                 }
             }
         };
+        let bgra = source.is_bgra();
         let (receiver, region) = match &options.target {
             RecordingTarget::PortalRegion {
                 selection: Some(selection),
@@ -463,8 +479,35 @@ impl XcapRecordingSegment {
                 let select = select_region.ok_or_else(|| {
                     XcapRecordingError::Worker("Region recording requires a selection".into())
                 })?;
-                let (chosen, receiver, latest) =
-                    select_while_draining(receiver, &first_image, select)?;
+                let preview_rgba = if bgra {
+                    let mut raw = first_image.as_raw().clone();
+                    for px in raw.chunks_exact_mut(4) {
+                        px.swap(0, 2);
+                        px[3] = 255;
+                    }
+                    Some(
+                        RgbaImage::from_raw(first_image.width(), first_image.height(), raw)
+                            .ok_or(XcapRecordingError::FirstFrameUnavailable)?,
+                    )
+                } else if !first_image.as_raw().chunks_exact(4).all(|px| px[3] == 255) {
+                    // `RGBx` frames skip padding-byte alpha fill during recording;
+                    // repair alpha on the one-time selection preview if needed.
+                    let mut raw = first_image.as_raw().clone();
+                    for px in raw.chunks_exact_mut(4) {
+                        px[3] = 255;
+                    }
+                    Some(
+                        RgbaImage::from_raw(first_image.width(), first_image.height(), raw)
+                            .ok_or(XcapRecordingError::FirstFrameUnavailable)?,
+                    )
+                } else {
+                    None
+                };
+                let (chosen, receiver, latest) = select_while_draining(
+                    receiver,
+                    preview_rgba.as_ref().unwrap_or(&first_image),
+                    select,
+                )?;
                 let Some(rect) = chosen else {
                     return Err(XcapRecordingError::PortalCancelled);
                 };
@@ -523,6 +566,7 @@ impl XcapRecordingSegment {
                 receiver,
                 first_image,
                 transform,
+                bgra,
             },
             None,
         )?;
@@ -547,6 +591,7 @@ impl XcapRecordingSegment {
             receiver,
             first_image,
             transform,
+            bgra,
             #[cfg(target_os = "windows")]
             hardware,
         } = input;
@@ -640,6 +685,7 @@ impl XcapRecordingSegment {
                             writer: *writer,
                             started_at: video_started_at,
                             pointer_overlay,
+                            bgra,
                         },
                         &dropped_frames,
                         &encoder_stop,
@@ -909,6 +955,7 @@ fn record_frames(
         mut writer,
         started_at,
         mut pointer_overlay,
+        bgra,
     } = context;
     let frame_interval = Duration::from_secs_f64(1.0 / f64::from(frame_rate));
     let _high_res_timer = HighResTimerGuard::new();
@@ -928,6 +975,7 @@ fn record_frames(
             &mut writer,
             rgba,
             stride,
+            bgra,
             0,
             &mut pointer_overlay,
             pointer_source.as_ref(),
@@ -954,6 +1002,7 @@ fn record_frames(
                 &mut writer,
                 rgba,
                 stride,
+                bgra,
                 elapsed_ms,
                 &mut pointer_overlay,
                 pointer_source.as_ref(),
@@ -1101,6 +1150,7 @@ fn encode_frame(
     writer: &mut VideoWriter,
     rgba: &mut [u8],
     stride: usize,
+    bgra: bool,
     elapsed_ms: u64,
     overlay: &mut Option<PointerOverlay>,
     pointer: Option<&PointerSource>,
@@ -1112,7 +1162,7 @@ fn encode_frame(
         if previous_static == Some(&StaticOverlayState::None) {
             let _ = writer.repeat_last_frame(elapsed_ms)?;
         } else {
-            let _ = writer.encode_rgba_strided(rgba, stride, elapsed_ms)?;
+            let _ = writer.encode_strided(rgba, stride, bgra, elapsed_ms)?;
         }
         return Ok(StaticOverlayState::None);
     };
@@ -1138,7 +1188,7 @@ fn encode_frame(
         return Ok(current_state);
     }
     overlay.draw_rgba_into(rgba, stride, sample, cursor.as_deref(), now, patch);
-    let encoded = writer.encode_rgba_strided(rgba, stride, elapsed_ms);
+    let encoded = writer.encode_strided(rgba, stride, bgra, elapsed_ms);
     patch.restore_in_place(rgba);
     let _ = encoded?;
     Ok(current_state)

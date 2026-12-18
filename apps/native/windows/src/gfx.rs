@@ -1466,12 +1466,22 @@ type GeometryCache = (
     std::collections::HashMap<String, [Option<ID2D1PathGeometry1>; 2]>,
 );
 
+type CheckerboardBitmapCache = (
+    usize,
+    std::collections::HashMap<([u8; 4], [u8; 4]), ID2D1Bitmap>,
+);
+
 thread_local! {
     /// Immutable solid color brushes cached for the active `ID2D1DeviceContext`
     /// pointer (each unique RGBA key keeps its own brush so `ID2D1CommandList`
     /// playback is unaffected). Cleared whenever the DC changes or the device
     /// releases/flushes so it never pins a D3D11/D2D device at idle.
     static BRUSH_CACHE: RefCell<Option<BrushCache>> = const { RefCell::new(None) };
+    /// Immutable 2×2 checkerboard tile bitmaps cached for the active DC so
+    /// canvas pan/zoom and layer-row thumbnails skip per-call GPU texture
+    /// uploads while keeping per-call brush transforms independent for command lists.
+    static CHECKERBOARD_BITMAP_CACHE: RefCell<Option<CheckerboardBitmapCache>> =
+        const { RefCell::new(None) };
     /// Pool of reusable scratch `(ID2D1DeviceContext, opaque_black_brush)` pairs
     /// for offscreen `ID2D1CommandList` recording (`shadow_blur`, `blurred`),
     /// keyed by their owning `ID2D1Device`. A pool (instead of a single slot)
@@ -1489,6 +1499,7 @@ thread_local! {
 /// device-loss recovery never keep a COM reference to the D3D11/D2D device.
 pub fn clear_scratch_caches() {
     BRUSH_CACHE.with(|c| c.borrow_mut().take());
+    CHECKERBOARD_BITMAP_CACHE.with(|c| c.borrow_mut().take());
     SCRATCH_POOL.with(|c| c.borrow_mut().take());
 }
 
@@ -1614,28 +1625,48 @@ pub fn checkerboard_brush(
     };
     let ca = pack(a);
     let cb = pack(b);
-    let pixels: [u8; 16] = [
-        ca[0], ca[1], ca[2], ca[3], cb[0], cb[1], cb[2], cb[3], cb[0], cb[1], cb[2], cb[3], ca[0],
-        ca[1], ca[2], ca[3],
-    ];
+    let dc_key = dc.as_raw() as usize;
     let target: &ID2D1RenderTarget = dc;
-    unsafe {
-        let bitmap = target.CreateBitmap(
-            D2D_SIZE_U {
-                width: 2,
-                height: 2,
-            },
-            Some(pixels.as_ptr().cast()),
-            8,
-            &D2D1_BITMAP_PROPERTIES {
-                pixelFormat: D2D1_PIXEL_FORMAT {
-                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                    alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+    let bitmap = CHECKERBOARD_BITMAP_CACHE.with_borrow_mut(|slot| -> Result<ID2D1Bitmap> {
+        let map = match slot {
+            Some((owner, map)) if *owner == dc_key => map,
+            _ => {
+                *slot = Some((dc_key, std::collections::HashMap::with_capacity(8)));
+                &mut slot.as_mut().unwrap().1
+            }
+        };
+        if let Some(existing) = map.get(&(ca, cb)) {
+            return Ok(existing.clone());
+        }
+        if map.len() >= 16 {
+            map.clear();
+        }
+        let pixels: [u8; 16] = [
+            ca[0], ca[1], ca[2], ca[3], cb[0], cb[1], cb[2], cb[3], cb[0], cb[1], cb[2], cb[3],
+            ca[0], ca[1], ca[2], ca[3],
+        ];
+        let created = unsafe {
+            target.CreateBitmap(
+                D2D_SIZE_U {
+                    width: 2,
+                    height: 2,
                 },
-                dpiX: 96.,
-                dpiY: 96.,
-            },
-        )?;
+                Some(pixels.as_ptr().cast()),
+                8,
+                &D2D1_BITMAP_PROPERTIES {
+                    pixelFormat: D2D1_PIXEL_FORMAT {
+                        format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                        alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                    },
+                    dpiX: 96.,
+                    dpiY: 96.,
+                },
+            )?
+        };
+        map.insert((ca, cb), created.clone());
+        Ok(created)
+    })?;
+    unsafe {
         target.CreateBitmapBrush(
             &bitmap,
             Some(&D2D1_BITMAP_BRUSH_PROPERTIES {

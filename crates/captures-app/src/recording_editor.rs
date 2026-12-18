@@ -16,7 +16,7 @@ use captures_media::{
     MediaMetadata, MediaPlayback, MediaToolError, MediaToolchain, ProbeResult, QualityPreset,
     TimelineRangeSpriteSpec, preview_frame_filter, validate_edit_spec, validate_export_spec,
 };
-use image::{ImageFormat, ImageReader, RgbaImage};
+use image::{ImageDecoder, ImageFormat, ImageReader, RgbaImage};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -1660,67 +1660,52 @@ fn extract_timeline_thumbnails_range(
     source: &Path,
     start_ms: u64,
     span_ms: u64,
-    scratch: &Path,
+    _scratch: &Path,
     cancel: &CancelToken,
 ) -> Result<RecordingTimelineThumbnails, String> {
-    let path = scratch.join(format!("timeline-{}.png", uuid::Uuid::new_v4()));
-    let result = (|| {
-        tools
-            .create_timeline_range_sprite(
-                source,
-                &path,
-                TimelineRangeSpriteSpec {
-                    start_ms,
-                    duration_ms: span_ms,
-                    frame_count: TIMELINE_FRAME_COUNT as u16,
-                    frame_width: TIMELINE_FRAME_WIDTH,
-                    frame_height: TIMELINE_FRAME_HEIGHT,
-                },
-                cancel,
-            )
-            .map_err(|error| error.to_string())?;
-        if cancel.is_cancelled() {
-            return Err(MediaToolError::Cancelled.to_string());
-        }
-        let pixels = decode_frame(&path)?;
-        if cancel.is_cancelled() {
-            return Err(MediaToolError::Cancelled.to_string());
-        }
-        let sprite_width = TIMELINE_FRAME_WIDTH * TIMELINE_FRAME_COUNT;
-        if pixels.dimensions() != (sprite_width, TIMELINE_FRAME_HEIGHT) {
-            return Err("Timeline thumbnail dimensions do not match the shared media plan.".into());
-        }
-        Ok(RecordingTimelineThumbnails {
-            frame_count: TIMELINE_FRAME_COUNT,
-            frame_width: TIMELINE_FRAME_WIDTH,
-            frame_height: TIMELINE_FRAME_HEIGHT,
-            sprite_width,
-            sprite_height: TIMELINE_FRAME_HEIGHT,
-            start_ms,
-            span_ms,
-            pixels: Arc::new(pixels),
-        })
-    })();
-    let _ = fs::remove_file(path);
-    result
-}
-
-fn decode_frame(path: &Path) -> Result<RgbaImage, String> {
-    let bytes = read_bounded(path, MAX_FRAME_BYTES)?;
-    decode_png_bytes(&bytes)
+    let bytes = tools
+        .create_timeline_range_sprite_rgba(
+            source,
+            TimelineRangeSpriteSpec {
+                start_ms,
+                duration_ms: span_ms,
+                frame_count: TIMELINE_FRAME_COUNT as u16,
+                frame_width: TIMELINE_FRAME_WIDTH,
+                frame_height: TIMELINE_FRAME_HEIGHT,
+            },
+            cancel,
+        )
+        .map_err(|error| error.to_string())?;
+    if cancel.is_cancelled() {
+        return Err(MediaToolError::Cancelled.to_string());
+    }
+    let sprite_width = TIMELINE_FRAME_WIDTH * TIMELINE_FRAME_COUNT;
+    let pixels =
+        RgbaImage::from_raw(sprite_width, TIMELINE_FRAME_HEIGHT, bytes).ok_or_else(|| {
+            "Timeline thumbnail dimensions do not match the shared media plan.".to_owned()
+        })?;
+    Ok(RecordingTimelineThumbnails {
+        frame_count: TIMELINE_FRAME_COUNT,
+        frame_width: TIMELINE_FRAME_WIDTH,
+        frame_height: TIMELINE_FRAME_HEIGHT,
+        sprite_width,
+        sprite_height: TIMELINE_FRAME_HEIGHT,
+        start_ms,
+        span_ms,
+        pixels: Arc::new(pixels),
+    })
 }
 
 fn decode_png_bytes(bytes: &[u8]) -> Result<RgbaImage, String> {
     if bytes.len() as u64 > MAX_FRAME_BYTES {
         return Err("Recording editor input exceeds its size limit.".into());
     }
-    let reader = || ImageReader::with_format(Cursor::new(bytes), ImageFormat::Png);
-    let (width, height) = reader()
-        .into_dimensions()
+    let decoder = ImageReader::with_format(Cursor::new(bytes), ImageFormat::Png)
+        .into_decoder()
         .map_err(|error| error.to_string())?;
+    let (width, height) = decoder.dimensions();
     validate_dimensions(width, height)?;
-    reader()
-        .decode()
+    image::DynamicImage::from_decoder(decoder)
         .map_err(|error| error.to_string())
         .map(image::DynamicImage::into_rgba8)
 }

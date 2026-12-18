@@ -99,11 +99,14 @@ fn query_login1_session(
     session_path: &Path<'static>,
 ) -> Option<(bool, bool)> {
     let session = connection.with_proxy(LOGIN1_DESTINATION, session_path.clone(), QUERY_TIMEOUT);
-    let active: bool = session.get(LOGIN1_SESSION_INTERFACE, "Active").ok()?;
+    // Read Active and LockedHint in a single Properties.GetAll round trip
+    // instead of two sequential D-Bus RPCs on every 250 ms session watch tick.
+    let props = session.get_all(LOGIN1_SESSION_INTERFACE).ok()?;
+    let active = *dbus::arg::prop_cast::<bool>(&props, "Active")?;
     if !active {
         return Some((false, false));
     }
-    let locked: bool = session.get(LOGIN1_SESSION_INTERFACE, "LockedHint").ok()?;
+    let locked = *dbus::arg::prop_cast::<bool>(&props, "LockedHint")?;
     Some((active, locked))
 }
 

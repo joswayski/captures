@@ -443,6 +443,9 @@ enum EntryCheck {
 /// genuine expiry/corruption from transient I/O errors so `load` never deletes
 /// captures that are merely unreadable at the moment.
 fn classify_entry(path: &Path, name: &str, cutoff: DateTime<Utc>) -> EntryCheck {
+    if Uuid::parse_str(name).is_err() {
+        return EntryCheck::Invalid;
+    }
     let bytes = match fs::read(path.join(HISTORY_METADATA_FILE)) {
         Ok(bytes) => bytes,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return EntryCheck::Invalid,
@@ -455,7 +458,7 @@ fn classify_entry(path: &Path, name: &str, cutoff: DateTime<Utc>) -> EntryCheck 
         return EntryCheck::Invalid;
     };
     let created = created.with_timezone(&Utc);
-    if entry.id != name || Uuid::parse_str(&entry.id).is_err() {
+    if entry.id != name {
         return EntryCheck::Invalid;
     }
     if created < cutoff {

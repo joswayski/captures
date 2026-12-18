@@ -1208,6 +1208,140 @@ impl MediaToolchain {
         result
     }
 
+    /// Stream timeline thumbnail sprite pixels directly as raw RGBA over FFmpeg
+    /// stdout, skipping PNG compression, temp-file I/O, and PNG decompression.
+    pub fn create_timeline_range_sprite_rgba(
+        &self,
+        input: &Path,
+        spec: TimelineRangeSpriteSpec,
+        cancel: &CancelToken,
+    ) -> Result<Vec<u8>, MediaToolError> {
+        if spec.duration_ms == 0
+            || spec.frame_count == 0
+            || spec.frame_width < 2
+            || spec.frame_height < 2
+        {
+            return Err(MediaToolError::InvalidEdit(
+                "timeline preview dimensions and duration must be greater than zero".to_owned(),
+            ));
+        }
+        let sprite_width = spec
+            .frame_width
+            .checked_mul(u32::from(spec.frame_count))
+            .ok_or(MediaToolError::IncompleteMetadata)?;
+        let expected_bytes = rgba_frame_byte_len(sprite_width, spec.frame_height)?;
+        let seekable_video = input
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| {
+                matches!(
+                    ext.to_ascii_lowercase().as_str(),
+                    "mp4" | "m4v" | "mov" | "webm" | "mkv"
+                )
+            });
+        if seekable_video
+            && spec.frame_count > 1
+            && spec.duration_ms / u64::from(spec.frame_count) >= 500
+        {
+            let mut command = media_command(&self.ffmpeg);
+            command.args(["-hide_banner", "-loglevel", "error"]);
+            let count = u64::from(spec.frame_count);
+            let mut graph = Vec::with_capacity(usize::from(spec.frame_count) + 1);
+            let mut inputs = String::new();
+            for index in 0..spec.frame_count {
+                let sample_ms = spec.start_ms.saturating_add(
+                    spec.duration_ms.saturating_mul(u64::from(index) * 2 + 1) / (count * 2),
+                );
+                command
+                    .args([
+                        "-threads",
+                        "1",
+                        "-an",
+                        "-sn",
+                        "-dn",
+                        "-noaccurate_seek",
+                        "-ss",
+                        &seconds(sample_ms),
+                        "-i",
+                    ])
+                    .arg(input);
+                graph.push(format!(
+                    "[{index}:v]trim=end_frame=1,scale={}:{}:force_original_aspect_ratio=increase:flags=bilinear,crop={}:{},setsar=1[t{index}]",
+                    spec.frame_width, spec.frame_height, spec.frame_width, spec.frame_height,
+                ));
+                inputs.push_str(&format!("[t{index}]"));
+            }
+            graph.push(format!("{inputs}hstack=inputs={}[out]", spec.frame_count));
+            let filter_complex = graph.join(";");
+            command.args([
+                "-filter_complex",
+                &filter_complex,
+                "-map",
+                "[out]",
+                "-frames:v",
+                "1",
+                "-pix_fmt",
+                "rgba",
+                "-f",
+                "rawvideo",
+                "pipe:1",
+            ]);
+            match run_command_stdout_bounded(
+                &mut command,
+                expected_bytes,
+                expected_bytes,
+                cancel,
+                "FFmpeg",
+            ) {
+                Ok(bytes) if bytes.len() == expected_bytes => return Ok(bytes),
+                Err(MediaToolError::Cancelled) => return Err(MediaToolError::Cancelled),
+                _ => {}
+            }
+        }
+        let frames_per_second = f64::from(spec.frame_count) * 1_000.0 / spec.duration_ms as f64;
+        let filter = format!(
+            "trim=duration={},fps={frames_per_second:.6},scale={}:{}:force_original_aspect_ratio=increase:flags=bilinear,crop={}:{},setsar=1,tpad=stop_mode=clone:stop_duration=1,tile={}x1",
+            seconds(spec.duration_ms),
+            spec.frame_width,
+            spec.frame_height,
+            spec.frame_width,
+            spec.frame_height,
+            spec.frame_count,
+        );
+        let mut command = media_command(&self.ffmpeg);
+        command.args(["-hide_banner", "-loglevel", "error"]);
+        if spec.start_ms > 0 {
+            command.args(["-ss", &seconds(spec.start_ms)]);
+        }
+        command
+            .args(["-threads", "4", "-an", "-sn", "-dn", "-i"])
+            .arg(input)
+            .args([
+                "-frames:v",
+                "1",
+                "-vf",
+                &filter,
+                "-pix_fmt",
+                "rgba",
+                "-f",
+                "rawvideo",
+                "pipe:1",
+            ]);
+        let bytes = run_command_stdout_bounded(
+            &mut command,
+            expected_bytes,
+            expected_bytes,
+            cancel,
+            "FFmpeg",
+        )?;
+        if bytes.len() != expected_bytes {
+            return Err(MediaToolError::Process(
+                "decoded timeline sprite dimensions do not match the planned size".to_owned(),
+            ));
+        }
+        Ok(bytes)
+    }
+
     pub fn create_gif(
         &self,
         input: &Path,
@@ -1522,13 +1656,27 @@ impl MediaToolchain {
             Ok((width, actual_height, bytes))
         } else {
             let expected_bytes = rgba_frame_byte_len(width, height)?;
-            let identity_mp4 = edit.crop.is_none()
-                && spec.format == ExportFormat::Mp4
-                && (width, height) == (probe.metadata.width, probe.metadata.height);
+            let crop_only_filter = if spec.format == ExportFormat::Mp4 {
+                match edit.crop {
+                    None if (width, height) == (probe.metadata.width, probe.metadata.height) => {
+                        Some(None)
+                    }
+                    Some(crop) if (width, height) == (crop.width, crop.height) => Some(Some(
+                        format!("crop={}:{}:{}:{}", crop.width, crop.height, crop.x, crop.y),
+                    )),
+                    _ => None,
+                }
+            } else {
+                None
+            };
+            let effective_filter = match &crop_only_filter {
+                Some(override_filter) => override_filter.as_deref(),
+                None => Some(filter.as_str()),
+            };
             let bytes = self.extract_still_rgba(
                 input,
                 at_ms,
-                (!identity_mp4).then_some(filter.as_str()),
+                effective_filter,
                 expected_bytes,
                 expected_bytes,
                 Some(expected_bytes),
@@ -2647,7 +2795,12 @@ impl MediaToolchain {
         if edit.trim_start_ms > 0 {
             command.args(["-ss", &seconds(edit.trim_start_ms)]);
         }
-        command.args(["-an", "-sn", "-dn"]).arg("-i").arg(input);
+        // Cap FFmpeg decode threads to avoid ~300-400 MB extra 4K frame-pool
+        // RAM and thread oversubscription against OpenH264's encoder threads.
+        command
+            .args(["-threads", "4", "-an", "-sn", "-dn"])
+            .arg("-i")
+            .arg(input);
         if let Some(trim_end_ms) = edit.trim_end_ms {
             command.args([
                 "-to",

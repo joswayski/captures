@@ -778,45 +778,37 @@ impl Reorder {
         );
     }
 
-    /// Where each card should sit now, as visual offsets from its slot.
-    fn targets(&self) -> Vec<f64> {
-        let closed = closing_shift(self.slot, self.top_anchor);
-        let (from_slot, to_slot) = (
-            visual_slot(self.count, self.from, self.top_anchor),
-            visual_slot(self.count, self.to, self.top_anchor),
-        );
-        (0..self.count)
-            .map(|index| {
-                let slot = visual_slot(self.count, index, self.top_anchor);
-                // Its chronological index once the carried card lands at `to`;
-                // older (lower) ones sit beyond it from the anchored edge.
-                let landed = if index == self.from {
-                    self.to
-                } else if self.from < index && index <= self.to {
-                    index - 1
-                } else if self.to <= index && index < self.from {
-                    index + 1
-                } else {
-                    index
-                };
-                // Beyond the carried card's slot, from the anchored edge.
-                let beyond = if landed < self.to { closed } else { 0. };
-                let offset = if index == self.from {
-                    if self.aiming || self.dropped.is_some() {
-                        (to_slot as f64 - from_slot as f64) * SLOT_PITCH
-                    } else {
-                        self.carried_top - Self::slot_top(self.count, self.from, self.top_anchor)
-                    }
-                } else if from_slot < to_slot && slot > from_slot && slot <= to_slot {
-                    -SLOT_PITCH
-                } else if to_slot < from_slot && slot >= to_slot && slot < from_slot {
-                    SLOT_PITCH
-                } else {
-                    0.
-                };
-                beyond + offset
-            })
-            .collect()
+    /// Where card `index` should sit now, as a visual offset from its slot.
+    #[inline]
+    fn target_for(&self, index: usize, closed: f64, from_slot: usize, to_slot: usize) -> f64 {
+        let slot = visual_slot(self.count, index, self.top_anchor);
+        // Its chronological index once the carried card lands at `to`;
+        // older (lower) ones sit beyond it from the anchored edge.
+        let landed = if index == self.from {
+            self.to
+        } else if self.from < index && index <= self.to {
+            index - 1
+        } else if self.to <= index && index < self.from {
+            index + 1
+        } else {
+            index
+        };
+        // Beyond the carried card's slot, from the anchored edge.
+        let beyond = if landed < self.to { closed } else { 0. };
+        let offset = if index == self.from {
+            if self.aiming || self.dropped.is_some() {
+                (to_slot as f64 - from_slot as f64) * SLOT_PITCH
+            } else {
+                self.carried_top - Self::slot_top(self.count, self.from, self.top_anchor)
+            }
+        } else if from_slot < to_slot && slot > from_slot && slot <= to_slot {
+            -SLOT_PITCH
+        } else if to_slot < from_slot && slot >= to_slot && slot < from_slot {
+            SLOT_PITCH
+        } else {
+            0.
+        };
+        beyond + offset
     }
 
     /// Advance to `now_ms`. Returns each card's visual y offset from its
@@ -832,8 +824,14 @@ impl Reorder {
         self.last_ms = now_ms.max(self.last_ms);
         self.framed = true;
         let exp = (-REORDER_SPRING_OMEGA * dt).exp();
-        let targets = self.targets();
-        for (index, target) in targets.iter().copied().enumerate() {
+        let closed = closing_shift(self.slot, self.top_anchor);
+        let (from_slot, to_slot) = (
+            visual_slot(self.count, self.from, self.top_anchor),
+            visual_slot(self.count, self.to, self.top_anchor),
+        );
+        let mut all_at_rest = true;
+        for index in 0..self.count {
+            let target = self.target_for(index, closed, from_slot, to_slot);
             let offset = &mut self.offsets[index];
             let velocity = &mut self.velocities[index];
             // The carried card follows the pointer exactly until it is let go,
@@ -857,6 +855,9 @@ impl Reorder {
                     *velocity = next_vel;
                 }
             }
+            if *offset != target || *velocity != 0. {
+                all_at_rest = false;
+            }
         }
         let lift = if self.aiming {
             0.
@@ -867,14 +868,23 @@ impl Reorder {
         } else {
             SETTLE.ease(((now_ms - self.began_ms) / REORDER_LIFT_MS).clamp(0., 1.))
         };
-        if self.aiming && self.dropped.is_none() && self.at_rest(&targets) {
+        if self.aiming && self.dropped.is_none() && all_at_rest {
             self.idle = true;
         }
         (self.offsets.clone(), lift)
     }
 
-    fn at_rest(&self, targets: &[f64]) -> bool {
-        self.offsets == targets && self.velocities.iter().all(|&v| v == 0.)
+    fn at_rest(&self) -> bool {
+        let closed = closing_shift(self.slot, self.top_anchor);
+        let (from_slot, to_slot) = (
+            visual_slot(self.count, self.from, self.top_anchor),
+            visual_slot(self.count, self.to, self.top_anchor),
+        );
+        self.offsets.iter().zip(&self.velocities).enumerate().all(
+            |(index, (&offset, &velocity))| {
+                velocity == 0. && offset == self.target_for(index, closed, from_slot, to_slot)
+            },
+        )
     }
 
     /// Let go: the carried card glides into its new slot.
@@ -896,7 +906,7 @@ impl Reorder {
     /// whose stack has opened its aimed slot holds still, until it is aimed
     /// elsewhere, let go or cancelled, or its [slot](Self::set_slot) moves.
     pub fn moving(&self) -> bool {
-        !self.aiming || self.dropped.is_some() || !self.at_rest(&self.targets())
+        !self.aiming || self.dropped.is_some() || !self.at_rest()
     }
 
     /// Let go and every card has reached its slot: commit `from → to` to the
@@ -905,7 +915,7 @@ impl Reorder {
         let Some(at) = self.dropped else {
             return false;
         };
-        (self.reduced || now_ms - at >= REORDER_LIFT_MS) && self.at_rest(&self.targets())
+        (self.reduced || now_ms - at >= REORDER_LIFT_MS) && self.at_rest()
     }
 }
 

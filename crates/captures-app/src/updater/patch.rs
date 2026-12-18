@@ -917,7 +917,7 @@ pub(super) fn validate_controls(
     if delta_end > patch.len() {
         return Err(Error::Archive);
     }
-    let mut controls = BzDecoder::new(&patch[32..controls_end]);
+    let mut controls = std::io::BufReader::new(BzDecoder::new(&patch[32..controls_end]));
     let mut record = [0; 24];
     let mut source = 0_i64;
     let mut produced = 0_u64;

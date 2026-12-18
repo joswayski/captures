@@ -5208,9 +5208,18 @@ impl State {
             rect.width as f32,
             rect.height as f32,
         );
-        let edge = gsk::RoundedRect::from_rect(bounds, 0.);
-        for (x, y, blur, spread, color) in t.shadow("shadow-lg") {
-            snapshot.append_outset_shadow(&edge, &color, x, y, spread, blur);
+        // Skip outset shadows and border when zoomed past all four viewport
+        // edges (matching Windows), avoiding multi-megapixel offscreen blur
+        // nodes at high zoom.
+        let all_edges_offscreen = bounds.x() < -1.
+            && bounds.y() < -1.
+            && bounds.x() + bounds.width() > width + 1.
+            && bounds.y() + bounds.height() > height + 1.;
+        if !all_edges_offscreen {
+            let edge = gsk::RoundedRect::from_rect(bounds, 0.);
+            for (x, y, blur, spread, color) in t.shadow("shadow-lg") {
+                snapshot.append_outset_shadow(&edge, &color, x, y, spread, blur);
+            }
         }
         // `.screenshot-canvas-surface`: the document background under the
         // image, so erased pixels show it (a checkerboard when transparent).
@@ -5224,38 +5233,43 @@ impl State {
             .map(|background| {
                 background.filter(|_| !matches!(*self.gesture.borrow(), Some(Gesture::Brush(_))))
             });
-        match background {
-            Some(None) => {
-                let tile = graphene::Rect::new(bounds.x(), bounds.y(), 16., 16.);
-                snapshot.push_repeat(&bounds, Some(&tile));
-                snapshot.append_color(&t.rgba("canvas-checker-b"), &tile);
-                let a = t.rgba("canvas-checker-a");
-                snapshot.append_color(&a, &graphene::Rect::new(bounds.x(), bounds.y(), 8., 8.));
-                snapshot.append_color(
-                    &a,
-                    &graphene::Rect::new(bounds.x() + 8., bounds.y() + 8., 8., 8.),
-                );
-                snapshot.pop();
+        let viewport_rect = graphene::Rect::new(0., 0., width, height);
+        if let Some(visible_bounds) = bounds.intersection(&viewport_rect) {
+            match background {
+                Some(None) => {
+                    let tile = graphene::Rect::new(bounds.x(), bounds.y(), 16., 16.);
+                    snapshot.push_repeat(&visible_bounds, Some(&tile));
+                    snapshot.append_color(&t.rgba("canvas-checker-b"), &tile);
+                    let a = t.rgba("canvas-checker-a");
+                    snapshot.append_color(&a, &graphene::Rect::new(bounds.x(), bounds.y(), 8., 8.));
+                    snapshot.append_color(
+                        &a,
+                        &graphene::Rect::new(bounds.x() + 8., bounds.y() + 8., 8., 8.),
+                    );
+                    snapshot.pop();
+                }
+                Some(Some(color)) => {
+                    let color = gdk::RGBA::parse(color.as_str())
+                        .unwrap_or_else(|_| gdk::RGBA::new(0.969, 0.969, 0.961, 1.));
+                    snapshot.append_color(&color, &visible_bounds);
+                }
+                None => {}
             }
-            Some(Some(color)) => {
-                let color = gdk::RGBA::parse(color.as_str())
-                    .unwrap_or_else(|_| gdk::RGBA::new(0.969, 0.969, 0.961, 1.));
-                snapshot.append_color(&color, &bounds);
-            }
-            None => {}
         }
         snapshot.append_texture(&texture, &bounds);
-        let border = t.rgba("border");
-        let outline = gsk::RoundedRect::from_rect(
-            graphene::Rect::new(
-                bounds.x() - 1.,
-                bounds.y() - 1.,
-                bounds.width() + 2.,
-                bounds.height() + 2.,
-            ),
-            0.,
-        );
-        snapshot.append_border(&outline, &[1.; 4], &[border; 4]);
+        if !all_edges_offscreen {
+            let border = t.rgba("border");
+            let outline = gsk::RoundedRect::from_rect(
+                graphene::Rect::new(
+                    bounds.x() - 1.,
+                    bounds.y() - 1.,
+                    bounds.width() + 2.,
+                    bounds.height() + 2.,
+                ),
+                0.,
+            );
+            snapshot.append_border(&outline, &[1.; 4], &[border; 4]);
+        }
         self.draw_compare(snapshot, &bounds);
 
         let accent = t.rgba("theme-accent");

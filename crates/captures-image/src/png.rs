@@ -474,7 +474,7 @@ fn index_image_shared(
         return Ok(exact);
     }
 
-    let pool = cache.pool.as_ref();
+    let pool = (workers > 1).then_some(cache.pool.as_ref()).flatten();
     let alpha_kind = cache.alpha_kind.unwrap_or_else(|| classify_alpha(image));
     match alpha_kind {
         AlphaKind::Opaque => {
@@ -571,16 +571,35 @@ fn has_at_most_colors(image: &RgbaImage, max_colors: u16) -> bool {
 
 fn exact_indexed_rgba(image: &RgbaImage, max_colors: u16) -> Option<(Vec<[u8; 4]>, Vec<u8>)> {
     let limit = usize::from(max_colors).min(256);
-    if !has_at_most_colors(image, max_colors) {
-        return None;
-    }
+    let (pixels, _) = image.as_raw().as_chunks::<4>();
     let mut table = SmallColorTable::new();
     let mut palette = Vec::with_capacity(limit);
-    let (pixels, _) = image.as_raw().as_chunks::<4>();
-    let mut indices = Vec::with_capacity(pixels.len());
     let mut last_pixel: Option<[u8; 4]> = None;
     let mut last_index = 0_u8;
-    for &pixel in pixels {
+
+    // Buffer the first 4096 pixel indices on the stack so photographic /
+    // anti-aliased images that exceed `max_colors` early reject with zero
+    // full-frame heap allocation, while flat-UI captures finish in a single pass.
+    const PREFIX_LEN: usize = 4096;
+    let prefix_len = pixels.len().min(PREFIX_LEN);
+    let mut prefix = [0_u8; PREFIX_LEN];
+    for (out, &pixel) in prefix[..prefix_len].iter_mut().zip(&pixels[..prefix_len]) {
+        if last_pixel == Some(pixel) {
+            *out = last_index;
+            continue;
+        }
+        let (index, inserted) = table.get_or_insert(pixel, limit)?;
+        if inserted {
+            palette.push(pixel);
+        }
+        last_pixel = Some(pixel);
+        last_index = index;
+        *out = index;
+    }
+
+    let mut indices = Vec::with_capacity(pixels.len());
+    indices.extend_from_slice(&prefix[..prefix_len]);
+    for &pixel in &pixels[prefix_len..] {
         // Flat screenshot regions repeat colors: reuse the previous index
         // without hashing, while retaining first-seen palette order.
         if last_pixel == Some(pixel) {
@@ -631,12 +650,37 @@ fn quantette_rgb_binary_alpha_from(
             .map(|color| [color.red, color.green, color.blue, 255]),
     );
     let (pixels, _) = image.as_raw().as_chunks::<4>();
-    for (pixel, index) in pixels.iter().zip(&mut indices) {
-        if pixel[3] == 0 {
-            *index = 0;
-        } else {
-            *index = index.saturating_add(1);
+    let workers = if pool.is_some() && pixels.len() >= 262_144 {
+        default_remap_workers()
+    } else {
+        1
+    };
+    if workers <= 1 {
+        for (pixel, index) in pixels.iter().zip(&mut indices) {
+            if pixel[3] == 0 {
+                *index = 0;
+            } else {
+                *index = index.saturating_add(1);
+            }
         }
+    } else {
+        let chunk_size = pixels.len().div_ceil(workers);
+        std::thread::scope(|scope| {
+            for (px_chunk, idx_chunk) in pixels
+                .chunks(chunk_size)
+                .zip(indices.chunks_mut(chunk_size))
+            {
+                scope.spawn(move || {
+                    for (pixel, index) in px_chunk.iter().zip(idx_chunk) {
+                        if pixel[3] == 0 {
+                            *index = 0;
+                        } else {
+                            *index = index.saturating_add(1);
+                        }
+                    }
+                });
+            }
+        });
     }
     Ok((palette, indices))
 }
@@ -763,6 +807,30 @@ fn median_cut_palettes(image: &RgbaImage, sizes: &[u16]) -> Vec<Vec<[u8; 4]>> {
         representative: None,
     }];
     let snapshot = |storage: &[[u8; 4]], boxes: &mut [ColorBox]| {
+        let missing_pixels: usize = boxes
+            .iter()
+            .filter(|b| b.representative.is_none())
+            .map(|b| b.range.len())
+            .sum();
+        let workers = if missing_pixels >= 262_144 && boxes.len() >= 2 {
+            default_remap_workers().min(boxes.len())
+        } else {
+            1
+        };
+        if workers > 1 {
+            let chunk_size = boxes.len().div_ceil(workers);
+            std::thread::scope(|scope| {
+                for box_chunk in boxes.chunks_mut(chunk_size) {
+                    scope.spawn(move || {
+                        for color_box in box_chunk {
+                            color_box.representative.get_or_insert_with(|| {
+                                box_representative(&storage[color_box.range.clone()])
+                            });
+                        }
+                    });
+                }
+            });
+        }
         let mut palette: Vec<_> = boxes
             .iter_mut()
             .map(|color_box| {
@@ -846,7 +914,7 @@ fn next_split(storage: &[[u8; 4]], boxes: &mut [ColorBox]) -> Option<(usize, usi
     best.map(|(box_index, channel, _)| (box_index, channel))
 }
 
-fn box_bounds(members: &[[u8; 4]]) -> ([u8; 4], [u8; 4]) {
+fn box_bounds_serial(members: &[[u8; 4]]) -> ([u8; 4], [u8; 4]) {
     let mut min = [255_u8; 4];
     let mut max = [0_u8; 4];
     for &pixel in members {
@@ -858,6 +926,36 @@ fn box_bounds(members: &[[u8; 4]]) -> ([u8; 4], [u8; 4]) {
         max[1] = max[1].max(pixel[1]);
         max[2] = max[2].max(pixel[2]);
         max[3] = max[3].max(pixel[3]);
+    }
+    (min, max)
+}
+
+fn box_bounds(members: &[[u8; 4]]) -> ([u8; 4], [u8; 4]) {
+    if members.len() < 262_144 {
+        return box_bounds_serial(members);
+    }
+    let workers = default_remap_workers();
+    if workers <= 1 {
+        return box_bounds_serial(members);
+    }
+    let chunk_size = members.len().div_ceil(workers);
+    let partials = std::thread::scope(|scope| {
+        let handles: Vec<_> = members
+            .chunks(chunk_size)
+            .map(|chunk| scope.spawn(move || box_bounds_serial(chunk)))
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| h.join().unwrap_or(([255; 4], [0; 4])))
+            .collect::<Vec<_>>()
+    });
+    let mut min = [255_u8; 4];
+    let mut max = [0_u8; 4];
+    for (pmin, pmax) in partials {
+        for c in 0..4 {
+            min[c] = min[c].min(pmin[c]);
+            max[c] = max[c].max(pmax[c]);
+        }
     }
     (min, max)
 }
@@ -1168,14 +1266,12 @@ fn dither_rgba_indices(image: &RgbaImage, palette: &[[u8; 4]]) -> Vec<u8> {
         for (x, (&pixel, out_index)) in row_pixels.iter().zip(row_indices.iter_mut()).enumerate() {
             let slot = x + 1;
             let row_err = current_error[slot];
-            let err0 = row_err[0].saturating_add(right_err[0]);
-            let err1 = row_err[1].saturating_add(right_err[1]);
-            let err2 = row_err[2].saturating_add(right_err[2]);
-            let err3 = row_err[3].saturating_add(right_err[3]);
-            let c0 = (i16::from(pixel[0]) + err0).clamp(0, 255);
-            let c1 = (i16::from(pixel[1]) + err1).clamp(0, 255);
-            let c2 = (i16::from(pixel[2]) + err2).clamp(0, 255);
-            let c3 = (i16::from(pixel[3]) + err3).clamp(0, 255);
+            // Quantization errors stay within [-255, 255], so diffused sums are
+            // bounded by [-252, 252] and can never overflow `i16`.
+            let c0 = (i16::from(pixel[0]) + row_err[0] + right_err[0]).clamp(0, 255);
+            let c1 = (i16::from(pixel[1]) + row_err[1] + right_err[1]).clamp(0, 255);
+            let c2 = (i16::from(pixel[2]) + row_err[2] + right_err[2]).clamp(0, 255);
+            let c3 = (i16::from(pixel[3]) + row_err[3] + right_err[3]).clamp(0, 255);
             let query = [c0 as u8, c1 as u8, c2 as u8, c3 as u8];
             let best_index = if last_query == Some(query) {
                 last_index
@@ -1199,16 +1295,16 @@ fn dither_rgba_indices(image: &RgbaImage, palette: &[[u8; 4]]) -> Vec<u8> {
                 continue;
             }
             next_error[slot - 1] = [
-                next_prev[0].saturating_add((q0 * 3) / 16),
-                next_prev[1].saturating_add((q1 * 3) / 16),
-                next_prev[2].saturating_add((q2 * 3) / 16),
-                next_prev[3].saturating_add((q3 * 3) / 16),
+                next_prev[0] + (q0 * 3) / 16,
+                next_prev[1] + (q1 * 3) / 16,
+                next_prev[2] + (q2 * 3) / 16,
+                next_prev[3] + (q3 * 3) / 16,
             ];
             next_prev = [
-                next_cur[0].saturating_add((q0 * 5) / 16),
-                next_cur[1].saturating_add((q1 * 5) / 16),
-                next_cur[2].saturating_add((q2 * 5) / 16),
-                next_cur[3].saturating_add((q3 * 5) / 16),
+                next_cur[0] + (q0 * 5) / 16,
+                next_cur[1] + (q1 * 5) / 16,
+                next_cur[2] + (q2 * 5) / 16,
+                next_cur[3] + (q3 * 5) / 16,
             ];
             next_cur = [q0 / 16, q1 / 16, q2 / 16, q3 / 16];
             right_err = [(q0 * 7) / 16, (q1 * 7) / 16, (q2 * 7) / 16, (q3 * 7) / 16];

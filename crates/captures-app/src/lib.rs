@@ -537,7 +537,9 @@ fn open_media(
         .create_poster(&source, &poster, &cancel)
         .map_err(|error| Error::Media(error.to_string()))?;
     let preview = fs::read(&poster)?;
-    image::load_from_memory(&preview).map_err(|error| Error::Media(error.to_string()))?;
+    image::ImageReader::with_format(std::io::Cursor::new(&preview), image::ImageFormat::Png)
+        .into_dimensions()
+        .map_err(|error| Error::Media(error.to_string()))?;
     let source_path = source
         .to_str()
         .ok_or_else(|| Error::Media("The media path is not valid UTF-8.".into()))?;

@@ -103,7 +103,7 @@ impl Frame {
     /// swizzling RGBA to BGRA.
     pub fn from_arc(image: Arc<RgbaImage>) -> Self {
         let (width, height) = image.dimensions();
-        let opaque = image.as_raw().chunks_exact(4).all(|px| px[3] == u8::MAX);
+        let opaque = captures_history::is_opaque(image.as_raw());
         let pixels = if opaque {
             FramePixels::Opaque(image)
         } else {
@@ -124,7 +124,7 @@ impl Frame {
         known_opaque: bool,
     ) -> Self {
         let (width, height) = image.dimensions();
-        let opaque = known_opaque || image.as_raw().chunks_exact(4).all(|px| px[3] == u8::MAX);
+        let opaque = known_opaque || captures_history::is_opaque(image.as_raw());
         let pixels = if opaque {
             FramePixels::RecycledOpaque {
                 image: Some(image),

@@ -328,8 +328,7 @@ pub unsafe extern "C" fn captures_editor_move_begin_v2(
         // SAFETY: caller supplies writable pointer storage.
         unsafe { output.write(ptr::null_mut()) };
         // SAFETY: input strings remain readable during this call.
-        let document: Document = serde_json::from_str(unsafe { text(document_json) }?)
-            .map_err(|error| error.to_string())?;
+        let document = parse_cached_document(unsafe { text(document_json) }?)?;
         let id = unsafe { text(layer_id) }?;
         let element = document
             .elements
@@ -343,8 +342,7 @@ pub unsafe extern "C" fn captures_editor_move_begin_v2(
             MoveDrag::new(&document, id, display_scale)?
         } else {
             // SAFETY: caller retains the readable snapshot JSON for this call.
-            let bounds: TextBounds = serde_json::from_str(unsafe { text(text_bounds_json) }?)
-                .map_err(|error| error.to_string())?;
+            let bounds = parse_cached_text_bounds(unsafe { text(text_bounds_json) }?)?;
             MoveDrag::new_with(&document, id, display_scale, &mut |text| {
                 bounds.bounds(text)
             })?
@@ -543,8 +541,7 @@ pub unsafe extern "C" fn captures_editor_resize_begin_v2(
             return Err("Resize display scale must be positive and finite.".into());
         }
         // SAFETY: both input strings remain readable during this call.
-        let document: Document = serde_json::from_str(unsafe { text(document_json) }?)
-            .map_err(|error| error.to_string())?;
+        let document = parse_cached_document(unsafe { text(document_json) }?)?;
         let id = unsafe { text(layer_id) }?;
         let element = document
             .elements
@@ -554,14 +551,13 @@ pub unsafe extern "C" fn captures_editor_resize_begin_v2(
         if element.base().locked || !element.base().visible {
             return Ok(json!({"handle": null}));
         }
-        let bounds: Option<TextBounds> = if text_bounds_json.is_null() {
+        let bounds = if text_bounds_json.is_null() {
             None
         } else {
             // SAFETY: caller retains readable snapshot JSON.
-            Some(
-                serde_json::from_str(unsafe { text(text_bounds_json) }?)
-                    .map_err(|error| error.to_string())?,
-            )
+            Some(parse_cached_text_bounds(unsafe {
+                text(text_bounds_json)
+            }?)?)
         };
         let point = Point {
             x: point.x,

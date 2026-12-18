@@ -576,13 +576,13 @@ fn text_layers(
     for row in layout.rows {
         let sample = canvas_text_line(&row.text);
         let line = if element.outlined {
-            renderer.render_outline_line(
+            renderer.render_outline_line_shared(
                 &sample,
                 &style,
                 (element.font_size * 0.08).max(1.5) as f32,
             )?
         } else {
-            renderer.render_line(&sample, &style)?
+            renderer.render_line_shared(&sample, &style)?
         };
         if line.pixels.width() == 0 || line.pixels.height() == 0 {
             continue;
@@ -602,7 +602,7 @@ fn text_layers(
                 },
                 width: line.pixels.width() as f32,
                 height: line.pixels.height() as f32,
-                pixels: Arc::new(line.pixels),
+                pixels: line.pixels,
             },
             [255; 4],
             None,
