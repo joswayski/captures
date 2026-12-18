@@ -59,9 +59,17 @@ jobs:
           else
             printf 'exists=false\n' >> "$GITHUB_OUTPUT"
           fi
+      - name: Check S3 BuildKit cache
+        id: s3cache
+        if: steps.existing.outputs.exists != 'true' && github.event_name == 'push' && github.ref == 'refs/heads/main'
+        run: |
+          if aws s3api list-objects-v2 --bucket production-valerio-ci-build-cache --prefix "captures/" --max-keys 1 >/dev/null 2>&1; then
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+          fi
       # GitHub-hosted runners start empty, so they build in a BuildKit container
-      # backed by GitHub's layer cache. Self-hosted runners use their own Docker
-      # daemon, whose layer cache stays on the machine.
+      # backed by S3 (when provisioned) or GitHub's layer cache.
       - if: steps.existing.outputs.exists != 'true' && runner.environment == 'github-hosted'
         uses: docker/setup-buildx-action@v3
         with:
@@ -74,8 +82,8 @@ jobs:
           platforms: linux/arm64
           load: true
           tags: captures-api:test
-          cache-from: ${{ runner.environment == 'github-hosted' && 'type=gha,scope=captures-api' || '' }}
-          cache-to: ${{ runner.environment == 'github-hosted' && 'type=gha,scope=captures-api,mode=max' || '' }}
+          cache-from: ${{ steps.s3cache.outputs.ready == 'true' && 'type=s3,region=us-east-1,bucket=production-valerio-ci-build-cache,prefix=captures/buildkit,name=api' || (runner.environment == 'github-hosted' && 'type=gha,scope=captures-api' || '') }}
+          cache-to: ${{ steps.s3cache.outputs.ready == 'true' && 'type=s3,region=us-east-1,bucket=production-valerio-ci-build-cache,prefix=captures/buildkit,name=api,mode=max' || (runner.environment == 'github-hosted' && 'type=gha,scope=captures-api,mode=max' || '') }}
       - name: Verify image and API endpoints
         if: steps.existing.outputs.exists != 'true'
         shell: bash

@@ -10,7 +10,7 @@
 ## Repository map
 
 - `apps/native` contains the native desktop hosts (`macos`, `windows`, and `gtk`); `apps/native/bundle` holds the installer inputs (icons, plists, notices, bundler config), packaged by `scripts/native-preview-build.mjs`, which uses the Tauri CLI only as an installer bundler.
-- `apps/web` contains the TanStack website and a Node server for its same-origin `/api/*` routes. AWS k3s runs that process; Cloudflare proxies `captur.es` and caches hashed static assets.
+- `apps/web` contains the TanStack website and a Node server for its same-origin `/api/*` routes. AWS `joswayski/cluster` nodes run that process; Cloudflare proxies `captur.es` and caches hashed static assets.
 - `crates` contains the shared Rust capture and platform-integration crates.
 - `DEVELOPMENT.md` contains local setup, validation, and packaging instructions.
 - `docs/releases.md` contains maintainer release and recovery procedures.

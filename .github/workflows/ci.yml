@@ -45,11 +45,18 @@ jobs:
     name: API checks and image
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    permissions:
+      contents: read
+      id-token: write
     steps:
       - uses: actions/checkout@v4
       - uses: actions-rust-lang/setup-rust-toolchain@v1
         with:
           toolchain: 1.94.0
+      - uses: ./.github/actions/setup-sccache
+        with:
+          repo-prefix: captures
+          role-arn: arn:aws:iam::395451633568:role/production-captures-ci-cache
       - run: cargo test -p captures-api
       - run: docker build -f apps/api/Dockerfile -t captures-api:test .
 
@@ -59,6 +66,9 @@ jobs:
     name: Native GTK4 checks
     runs-on: ubuntu-24.04
     timeout-minutes: 30
+    permissions:
+      contents: read
+      id-token: write
     env:
       CARGO_PROFILE_DEV_DEBUG: 0
       RUSTFLAGS: -C link-arg=-fuse-ld=lld
@@ -73,6 +83,10 @@ jobs:
           components: rustfmt, clippy
           cache-workspaces: apps/native/gtk
           cache-save-if: ${{ github.ref == 'refs/heads/main' }}
+      - uses: ./.github/actions/setup-sccache
+        with:
+          repo-prefix: captures
+          role-arn: arn:aws:iam::395451633568:role/production-captures-ci-cache
       # captures-app links the shared capture stack (PipeWire, D-Bus, X11/Wayland, ALSA).
       # The Azure apt mirror sometimes trickles: downloads run separately so
       # each retry resumes partial files, later attempts switch to
@@ -175,6 +189,9 @@ jobs:
     name: Native Windows checks
     runs-on: windows-2025
     timeout-minutes: 30
+    permissions:
+      contents: read
+      id-token: write
     env:
       CARGO_PROFILE_DEV_DEBUG: 0
     defaults:
@@ -191,6 +208,10 @@ jobs:
           components: rustfmt, clippy
           cache-workspaces: apps/native/windows
           cache-save-if: ${{ github.ref == 'refs/heads/main' }}
+      - uses: ./.github/actions/setup-sccache
+        with:
+          repo-prefix: captures
+          role-arn: arn:aws:iam::395451633568:role/production-captures-ci-cache
       - run: node apps/native/prepare.mjs --output apps/native/windows/resources
       - run: cargo +1.95.0 fmt --manifest-path apps/native/windows/Cargo.toml --all -- --check
       - run: cargo +1.95.0 test --manifest-path apps/native/windows/Cargo.toml --locked
@@ -253,6 +274,9 @@ jobs:
     name: Rust checks (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
+    permissions:
+      contents: read
+      id-token: write
     env:
       CARGO_PROFILE_DEV_DEBUG: 0
       RUSTFLAGS: ${{ matrix.os == 'ubuntu-24.04' && '-C link-arg=-fuse-ld=lld' || '' }}
@@ -291,6 +315,10 @@ jobs:
           toolchain: 1.94.0
           components: rustfmt, clippy
           cache-save-if: ${{ github.ref == 'refs/heads/main' }}
+      - uses: ./.github/actions/setup-sccache
+        with:
+          repo-prefix: captures
+          role-arn: arn:aws:iam::395451633568:role/production-captures-ci-cache
       - run: cargo fmt --all -- --check
       - run: cargo test --workspace
       - name: Preserve native restart sessions through the pinned NSIS handoff

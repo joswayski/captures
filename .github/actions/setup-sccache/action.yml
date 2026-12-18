@@ -1,0 +1,57 @@
+name: Setup S3 sccache
+description: >
+  Enables sccache backed by the shared production S3 build cache when the
+  repository's OIDC cache role and bucket are reachable (falls back cleanly
+  before OpenTofu apply or on non-main runs).
+inputs:
+  repo-prefix:
+    description: S3 key prefix for this repository (e.g. captures, caper, anybase)
+    required: true
+  role-arn:
+    description: Optional OIDC role ARN to assume (omit when AWS credentials are already configured)
+    required: false
+    default: ""
+runs:
+  using: composite
+  steps:
+    - name: Assume CI cache role
+      id: aws
+      if: inputs.role-arn != '' && github.ref == 'refs/heads/main'
+      continue-on-error: true
+      uses: aws-actions/configure-aws-credentials@v6.2.3
+      with:
+        role-to-assume: ${{ inputs.role-arn }}
+        aws-region: us-east-1
+        allowed-account-ids: "395451633568"
+    - name: Verify S3 cache bucket access
+      id: probe
+      if: github.ref == 'refs/heads/main' && (inputs.role-arn == '' || steps.aws.outcome == 'success')
+      continue-on-error: true
+      shell: bash
+      env:
+        PREFIX: ${{ inputs.repo-prefix }}
+      run: |
+        if aws s3api list-objects-v2 --bucket production-valerio-ci-build-cache --prefix "${PREFIX}/" --max-keys 1 >/dev/null 2>&1; then
+          echo "ready=true" >> "$GITHUB_OUTPUT"
+        else
+          echo "ready=false" >> "$GITHUB_OUTPUT"
+          echo "::notice::S3 CI build cache not yet active for ${PREFIX}; continuing with local/GHA cache."
+        fi
+    - name: Install sccache
+      if: steps.probe.outputs.ready == 'true'
+      uses: mozilla-actions/sccache-action@v0.0.9
+    - name: Enable sccache for Cargo
+      if: steps.probe.outputs.ready == 'true'
+      shell: bash
+      env:
+        PREFIX: ${{ inputs.repo-prefix }}
+      run: |
+        {
+          echo "RUSTC_WRAPPER=sccache"
+          echo "CARGO_INCREMENTAL=0"
+          echo "SCCACHE_BUCKET=production-valerio-ci-build-cache"
+          echo "SCCACHE_REGION=us-east-1"
+          echo "SCCACHE_S3_KEY_PREFIX=${PREFIX}/sccache"
+          echo "SCCACHE_S3_USE_SSL=true"
+          echo "SCCACHE_IDLE_TIMEOUT=0"
+        } >> "$GITHUB_ENV"

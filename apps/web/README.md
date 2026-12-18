@@ -80,16 +80,16 @@ does not define API routes.
 
 ## AWS
 
-The production origin is one `linux/arm64` container on the AWS k3s cluster. The
-process listens on port `3000` (`PORT` / `HOST` from the environment). Health
-check is `GET /health`.
+The production origin is a `linux/arm64` container on the AWS `joswayski/cluster`
+nodes. The process listens on port `3000` (`PORT` / `HOST` from the
+environment). Health check is `GET /health`.
 
 The `AWS image` GitHub Actions workflow builds the production Dockerfile for
 `linux/arm64` on every push to `main`, verifies `/health` inside the resulting
 container, and uses GitHub OIDC to publish that same image to the private
 `production/captures` ECR repository.
-Images use the immutable application Git SHA as the tag; Kubernetes deployments
-must also pin the ECR digest and must not use `latest` or a Docker-login Secret.
+Images use the immutable application Git SHA as the tag; `cluster/production.toml`
+also pins the ECR digest and never uses `latest`.
 The short-lived GitHub token used to fetch homepage history is mounted only as a
 BuildKit secret and is not stored in the image or its build arguments.
 
@@ -108,11 +108,9 @@ gh workflow run ship.yml \
 `deploy-captures.yml` there still deploys one exact image
 (`-f git_sha=<full-40-character-main-sha>`), which must already exist as an
 immutable ECR tag from this repository's `main` image pipeline. The next Ship
-rolls forward again, so follow a manual rollback with a revert or fix. Host lookup and the bounded SSM document live in infrastructure so
-they are not copied per app. The workflow writes the pin into git; Flux
-applies that image. Captures retains one steady-state replica with
-`maxSurge: 1` and `maxUnavailable: 0`, so a deploy temporarily starts one
-extra pod and removes the old pod only after the new one is Ready.
+rolls forward again, so follow a manual rollback with a revert or fix. Host lookup and the bounded SSM document live in infrastructure so they are not
+copied per app. The workflow pins the image in `cluster/production.toml` and
+deploys directly to the cluster nodes over SSM with rolling replacement.
 
 CI passes `GIT_COMMIT_SHA` (the GitHub SHA) so the Docker layer that fetches
 homepage history is not reused across commits.
@@ -126,7 +124,7 @@ docker run --rm -p 8080:3000 captures-web
 
 ## Cloudflare in front
 
-`captur.es` stays on Cloudflare. The AWS k3s Deployment is the origin, reached
+`captur.es` stays on Cloudflare. The AWS cluster service is the origin, reached
 through Cloudflare Tunnel. Visitors hit Cloudflare; hashed JS/CSS are cached at
 the edge; HTML and `/api/*` go to the origin.
 
