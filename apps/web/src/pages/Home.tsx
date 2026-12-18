@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { COOKING_MAX_AGE_MS } from "../cookingPreview";
 import { detectPreviewDownloadId, type PreviewDownloadId } from "../detectPreviewDownload";
 import ProductGallery from "../ProductGallery";
+import type { DownloadSizes } from "../server/downloadSizes";
 
 const REPO_URL = "https://github.com/joswayski/captures";
 const X_URL = "https://x.com/josevalerio";
@@ -65,6 +66,7 @@ type HomeProps = {
   latestChanges: readonly LatestChange[];
   previewDownloadId: PreviewDownloadId | null;
   cookingShas: readonly string[];
+  downloadSizes: DownloadSizes;
 };
 
 export default function Home({
@@ -72,6 +74,7 @@ export default function Home({
   latestChanges,
   previewDownloadId,
   cookingShas,
+  downloadSizes,
 }: HomeProps) {
   const [resolvedDownloadId, setResolvedDownloadId] = useState<PreviewDownloadId | null>(
     previewDownloadId,
@@ -124,7 +127,7 @@ export default function Home({
               <>
                 <div className="flex flex-col gap-2.5 sm:flex-row sm:flex-wrap sm:items-center">
                   {detectedDownload.family === "linux" ? (
-                    <LinuxDownloadPicker />
+                    <LinuxDownloadPicker sizes={downloadSizes} />
                   ) : (
                     <a href={detectedDownload.href} className="download-button">
                       <OsIcon
@@ -132,6 +135,7 @@ export default function Home({
                         className="h-[1.15rem] w-[1.15rem]"
                       />
                       {detectedDownload.label}
+                      <DownloadSize bytes={downloadSizes[detectedDownload.fileName]} />
                       <span className="sr-only"> {detectedDownload.fileName}</span>
                     </a>
                   )}
@@ -299,6 +303,16 @@ function previewDownloadById(id: PreviewDownloadId | null) {
   return PREVIEW_DOWNLOADS.find((download) => download.id === id) ?? null;
 }
 
+/** Decimal megabytes, as macOS and browsers' download lists show them. */
+function formatDownloadSize(bytes: number) {
+  const megabytes = bytes / 1_000_000;
+  return `${megabytes < 10 ? megabytes.toFixed(1) : Math.round(megabytes)} MB`;
+}
+
+function DownloadSize({ bytes }: { bytes: number | undefined }) {
+  return bytes ? <small className="download-size">{formatDownloadSize(bytes)}</small> : null;
+}
+
 // Browsers report Linux but rarely the distribution, so Linux visitors pick
 // the package themselves, as on caper.chat.
 const LINUX_DOWNLOADS = [
@@ -310,7 +324,7 @@ const LINUX_DOWNLOADS = [
   },
 ] as const;
 
-function LinuxDownloadPicker() {
+function LinuxDownloadPicker({ sizes }: { sizes: DownloadSizes }) {
   const [open, setOpen] = useState(false);
   const rootRef = useRef<HTMLDivElement>(null);
   const buttonRef = useRef<HTMLButtonElement>(null);
@@ -363,7 +377,10 @@ function LinuxDownloadPicker() {
             return (
               <li key={option.id}>
                 <a href={download.href} onClick={() => setOpen(false)}>
-                  <span className="text-sm font-medium text-ink">{option.name}</span>
+                  <span className="text-sm font-medium text-ink">
+                    {option.name}
+                    <DownloadSize bytes={sizes[download.fileName]} />
+                  </span>
                   <span className="text-xs text-ink-soft">{option.detail}</span>
                   <span className="sr-only"> {download.fileName}</span>
                 </a>

@@ -123,6 +123,14 @@
   }
 
   /* Linux package choice, opened from the download button. */
+  .download-size {
+    @apply text-xs font-medium tabular-nums opacity-70;
+  }
+
+  .download-picker .download-size {
+    @apply ml-2;
+  }
+
   .download-picker {
     @apply absolute top-full left-0 z-30 m-0 mt-2 w-full min-w-72 list-none overflow-hidden rounded-xl border border-border-strong bg-surface p-1;
     box-shadow: 0 12px 32px rgba(0, 0, 0, 0.45);

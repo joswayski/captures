@@ -23,14 +23,13 @@ const getHomepageData = createServerFn({ method: "GET" }).handler(async () => {
     secChUaPlatform: getRequestHeader("sec-ch-ua-platform"),
     secChUaMobile: getRequestHeader("sec-ch-ua-mobile"),
   });
-  let cookingShas: string[];
-  try {
-    const { resolveCookingPreviewShas } = await loadCookingPreviewModule();
-    cookingShas = await resolveCookingPreviewShas(__LATEST_CHANGES__);
-  } catch {
-    cookingShas = [];
-  }
-  return { previewDownloadId, cookingShas };
+  const [cookingShas, downloadSizes] = await Promise.all([
+    loadCookingPreviewModule()
+      .then(({ resolveCookingPreviewShas }) => resolveCookingPreviewShas(__LATEST_CHANGES__))
+      .catch((): string[] => []),
+    import("../server/downloadSizes").then(({ getDownloadSizes }) => getDownloadSizes()),
+  ]);
+  return { previewDownloadId, cookingShas, downloadSizes };
 });
 
 export const Route = createFileRoute("/")({
@@ -43,11 +42,12 @@ export const Route = createFileRoute("/")({
     ],
   }),
   loader: async () => {
-    const { previewDownloadId, cookingShas } = await getHomepageData();
+    const { previewDownloadId, cookingShas, downloadSizes } = await getHomepageData();
     return {
       initialNow: Date.now(),
       previewDownloadId,
       cookingShas,
+      downloadSizes,
     };
   },
   staleTime: Number.POSITIVE_INFINITY,
