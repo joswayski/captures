@@ -184,3 +184,21 @@ test("publishing status uses the latest Tauri release, ignoring a newer native a
     vi.unstubAllGlobals();
   }
 });
+
+test("skips GitHub requests when all commits are older than the cooking window", async () => {
+  const fetchSpy = vi.fn(() => {
+    throw new Error("should not fetch GitHub when no commits are within the cooking window");
+  });
+  vi.stubGlobal("fetch", fetchSpy);
+  try {
+    const { resolveCookingPreviewShas } = await import("./server/cookingPreview.ts");
+    const oldCommit = new Date(Date.now() - COOKING_MAX_AGE_MS - HOUR).toISOString();
+    assert.deepEqual(
+      await resolveCookingPreviewShas([{ sha: "a".repeat(40), committedAt: oldCommit }]),
+      [],
+    );
+    assert.equal(fetchSpy.mock.calls.length, 0);
+  } finally {
+    vi.unstubAllGlobals();
+  }
+});

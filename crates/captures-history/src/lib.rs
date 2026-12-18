@@ -106,7 +106,7 @@ impl HistoryEntry {
             return None;
         }
         let directory = root.join(&self.id);
-        find_recording_media(&directory)
+        find_recording_media_for_kind(&directory, self.kind)
             .or_else(|| self.saved_path.as_ref().map(PathBuf::from))
             .or_else(|| {
                 Some(directory.join(if self.kind == ArtifactKind::Gif {
@@ -135,7 +135,20 @@ pub fn recording_media_file_name(kind: ArtifactKind, source: &Path) -> Option<St
 }
 
 pub fn find_recording_media(directory: &Path) -> Option<PathBuf> {
-    ["media.mp4", "media.gif", "media.webm"]
+    find_recording_media_candidates(directory, ["media.mp4", "media.gif", "media.webm"])
+}
+
+fn find_recording_media_for_kind(directory: &Path, kind: ArtifactKind) -> Option<PathBuf> {
+    let candidates = if kind == ArtifactKind::Gif {
+        ["media.gif", "media.mp4", "media.webm"]
+    } else {
+        ["media.mp4", "media.gif", "media.webm"]
+    };
+    find_recording_media_candidates(directory, candidates)
+}
+
+fn find_recording_media_candidates(directory: &Path, candidates: [&str; 3]) -> Option<PathBuf> {
+    candidates
         .iter()
         .map(|n| directory.join(n))
         .find(|p| p.is_file())
@@ -337,6 +350,18 @@ pub fn update_metadata(root: &Path, entry: &HistoryEntry) -> Result<(), Error> {
 }
 
 pub fn load(root: &Path, now: DateTime<Utc>) -> Result<Vec<HistoryEntry>, Error> {
+    Ok(load_with_media_status(root, now)?
+        .into_iter()
+        .map(|(entry, _)| entry)
+        .collect())
+}
+
+/// Like [`load`], also returning whether each entry's recording media is
+/// missing on disk without repeating the private-media `stat`/`read_dir` scan.
+pub fn load_with_media_status(
+    root: &Path,
+    now: DateTime<Utc>,
+) -> Result<Vec<(HistoryEntry, bool)>, Error> {
     let entries = match fs::read_dir(root) {
         Ok(v) => v,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(vec![]),
@@ -382,7 +407,10 @@ pub fn load(root: &Path, now: DateTime<Utc>) -> Result<Vec<HistoryEntry>, Error>
         }
     }
     history.sort_by(|a, b| b.0.cmp(&a.0));
-    Ok(history.into_iter().map(|(_, e)| e).collect())
+    Ok(history
+        .into_iter()
+        .map(|(_, entry, media_missing)| (entry, media_missing))
+        .collect())
 }
 
 /// One entry as `load` would list it, without reading the rest of History.
@@ -405,7 +433,7 @@ pub fn load_entry(
 }
 
 enum EntryCheck {
-    Valid(Box<(DateTime<Utc>, HistoryEntry)>),
+    Valid(Box<(DateTime<Utc>, HistoryEntry, bool)>),
     Expired,
     Invalid,
     TransientIo,
@@ -433,22 +461,32 @@ fn classify_entry(path: &Path, name: &str, cutoff: DateTime<Utc>) -> EntryCheck 
     if created < cutoff {
         return EntryCheck::Expired;
     }
-    let valid = path.join(HISTORY_PREVIEW_FILE).is_file()
-        && match entry.kind {
-            ArtifactKind::Screenshot => {
-                entry.mode.is_some() && path.join(HISTORY_IMAGE_FILE).is_file()
+    if !path.join(HISTORY_PREVIEW_FILE).is_file() {
+        return EntryCheck::Invalid;
+    }
+    match entry.kind {
+        ArtifactKind::Screenshot => {
+            if entry.mode.is_some() && path.join(HISTORY_IMAGE_FILE).is_file() {
+                EntryCheck::Valid(Box::new((created, entry, false)))
+            } else {
+                EntryCheck::Invalid
             }
-            _ => {
-                entry.mime_type.is_some()
-                    && entry.duration_ms.is_some()
-                    && entry.target.is_some()
-                    && (find_recording_media(path).is_some() || entry.saved_path.is_some())
+        }
+        _ => {
+            if entry.mime_type.is_none() || entry.duration_ms.is_none() || entry.target.is_none() {
+                return EntryCheck::Invalid;
             }
-        };
-    if valid {
-        EntryCheck::Valid(Box::new((created, entry)))
-    } else {
-        EntryCheck::Invalid
+            let has_private_media = find_recording_media_for_kind(path, entry.kind).is_some();
+            if !has_private_media && entry.saved_path.is_none() {
+                return EntryCheck::Invalid;
+            }
+            let media_missing = !has_private_media
+                && entry
+                    .saved_path
+                    .as_deref()
+                    .is_none_or(|saved| !Path::new(saved).is_file());
+            EntryCheck::Valid(Box::new((created, entry, media_missing)))
+        }
     }
 }
 
@@ -500,6 +538,55 @@ pub fn delete_each(
 pub fn encode_png(image: &RgbaImage) -> Result<Vec<u8>, Error> {
     encode_png_with_quality(image, CompressionType::Fast, FilterType::Sub)
 }
+/// Fast 8-pixel SWAR alpha check: every RGBA pixel's alpha byte is 255.
+fn is_opaque_rgba(bytes: &[u8]) -> bool {
+    const ALPHA_MASK: u64 = 0xFF00_0000_FF00_0000;
+    let (chunks, rest) = bytes.as_chunks::<32>();
+    for chunk in chunks {
+        let a = u64::from_le_bytes(chunk[0..8].try_into().unwrap());
+        let b = u64::from_le_bytes(chunk[8..16].try_into().unwrap());
+        let c = u64::from_le_bytes(chunk[16..24].try_into().unwrap());
+        let d = u64::from_le_bytes(chunk[24..32].try_into().unwrap());
+        if ((a & b & c & d) & ALPHA_MASK) != ALPHA_MASK {
+            return false;
+        }
+    }
+    rest.chunks_exact(4).all(|px| px[3] == 255)
+}
+
+fn region_is_opaque(
+    image: &RgbaImage,
+    crop: Option<(f64, f64, f64, f64)>,
+    dst_w: u32,
+    dst_h: u32,
+) -> bool {
+    let Some((left, top, crop_w, crop_h)) = crop else {
+        return is_opaque_rgba(image.as_raw());
+    };
+    let (sw, sh) = (image.width() as usize, image.height() as usize);
+    // Include Catmull-Rom's convolution support radius (2 * scale) around the
+    // crop so `use_alpha(false)` is only chosen when every sampled pixel is opaque.
+    let scale_x = (crop_w / f64::from(dst_w.max(1))).max(1.0);
+    let scale_y = (crop_h / f64::from(dst_h.max(1))).max(1.0);
+    let margin_x = (2.0 * scale_x).ceil() as usize + 1;
+    let margin_y = (2.0 * scale_y).ceil() as usize + 1;
+    let x0 = (left.floor().max(0.0) as usize).saturating_sub(margin_x);
+    let y0 = (top.floor().max(0.0) as usize).saturating_sub(margin_y);
+    let x1 = (((left + crop_w).ceil().max(0.0) as usize).saturating_add(margin_x)).min(sw);
+    let y1 = (((top + crop_h).ceil().max(0.0) as usize).saturating_add(margin_y)).min(sh);
+    if x0 == 0 && x1 == sw {
+        return is_opaque_rgba(&image.as_raw()[y0 * sw * 4..y1 * sw * 4]);
+    }
+    let stride = sw * 4;
+    let raw = image.as_raw();
+    for y in y0..y1 {
+        if !is_opaque_rgba(&raw[y * stride + x0 * 4..y * stride + x1 * 4]) {
+            return false;
+        }
+    }
+    true
+}
+
 fn resize_region(
     image: &RgbaImage,
     crop: Option<(f64, f64, f64, f64)>,
@@ -518,7 +605,7 @@ fn resize_region(
     if crop.is_none() && (image.width(), image.height()) == (width, height) {
         return image.clone();
     }
-    let opaque = image.as_raw().chunks_exact(4).all(|pixel| pixel[3] == 255);
+    let opaque = region_is_opaque(image, crop, width, height);
     let mut dst_buf = vec![0_u8; width as usize * height as usize * 4];
     if let (Ok(src), Ok(mut dst)) = (
         ImageRef::new(

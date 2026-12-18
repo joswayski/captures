@@ -183,9 +183,15 @@ async fn preview_manifest_caches_and_backs_off_on_upstream_errors() {
         .unwrap();
     assert_eq!(first.status(), StatusCode::OK);
     assert_eq!(first.headers()[header::CACHE_CONTROL], "public, max-age=60");
+    let etag = first
+        .headers()
+        .get(header::ETAG)
+        .expect("manifest response should include ETag")
+        .clone();
     assert_eq!(hits.load(Ordering::SeqCst), 1);
 
     let second = app
+        .clone()
         .oneshot(
             Request::get("/api/updates/preview")
                 .body(Body::empty())
@@ -199,5 +205,18 @@ async fn preview_manifest_caches_and_backs_off_on_upstream_errors() {
         1,
         "second request should be served from cache"
     );
+
+    let conditional = app
+        .oneshot(
+            Request::get("/api/updates/preview")
+                .header(header::IF_NONE_MATCH, etag.clone())
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(conditional.status(), StatusCode::NOT_MODIFIED);
+    assert_eq!(conditional.headers()[header::ETAG], etag);
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
     server.abort();
 }

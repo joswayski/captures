@@ -2,7 +2,7 @@ import { tanstackStart } from "@tanstack/react-start/plugin/vite";
 import react from "@vitejs/plugin-react";
 import tailwindcss from "@tailwindcss/vite";
 import { nitro } from "nitro/vite";
-import { defineConfig, searchForWorkspaceRoot } from "vite";
+import { defineConfig, searchForWorkspaceRoot, type Plugin } from "vite";
 import { imagetools } from "vite-imagetools";
 import { isDependencyUpdateTitle } from "./src/dependencyUpdates.ts";
 
@@ -38,8 +38,29 @@ type LatestChange = {
   title: string;
   url: string;
   committedAt: string;
-  pullRequest: number | null;
 };
+
+/**
+ * Strip desktop `[data-capture-theme="..."]` override blocks from
+ * `shared/themes.css` when bundling the website: the website never sets
+ * `data-capture-theme` and only reads the default `:root` palette.
+ */
+function stripUnusedDesktopThemes(): Plugin {
+  return {
+    name: "strip-unused-desktop-themes",
+    transform(code, id) {
+      const cleanId = id.split("?", 1)[0];
+      if (!cleanId.endsWith(".css") || !code.includes("data-capture-theme")) return null;
+      const stripped = code
+        .replaceAll(
+          /:root\s*,\s*\[data-capture-theme=["']?mustard["']?\]\s*,\s*\[data-capture-theme=["']?custom["']?\]/gu,
+          ":root",
+        )
+        .replaceAll(/\[data-capture-theme=["']?[a-z-]+["']?\]\s*\{[^}]*\}/gu, "");
+      return stripped === code ? null : { code: stripped, map: null };
+    },
+  };
+}
 
 function pullRequestNumber(title: string) {
   return (
@@ -77,7 +98,6 @@ function toLatestChange(entry: GitHubCommit): LatestChange {
     title: prNumber ? title.replace(/\s+\(#\d+\)$/u, "") : title,
     url: prNumber ? `https://github.com/${REPOSITORY}/pull/${prNumber}` : entry.html_url,
     committedAt,
-    pullRequest: prNumber ? Number(prNumber) : null,
   };
 }
 
@@ -138,6 +158,7 @@ export default defineConfig(async ({ command }) => {
       }),
       react(),
       tailwindcss(),
+      stripUnusedDesktopThemes(),
       imagetools(),
       nitro({
         routeRules: {

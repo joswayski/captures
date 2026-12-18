@@ -742,6 +742,7 @@ final class UpdateNoticeView: NSView {
         card.layer?.shadowOpacity = 0.35
         card.layer?.shadowRadius = 10
         card.layer?.shadowOffset = NSSize(width: 0, height: -8)
+        card.layer?.shadowPath = BoxShadowLayers.roundedPath(card.bounds, radius: tokens.number("r-xl"))
         card.setAccessibilityRole(.group)
         card.setAccessibilityLabel(p.title)
         card.setAccessibilityHelp(p.description)

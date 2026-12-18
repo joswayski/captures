@@ -40,13 +40,26 @@ private final class MiniPreviewImageView: NSView {
     override func updateLayer() {
         let scale = window?.backingScaleFactor ?? layer?.contentsScale ?? 2
         let width = Int((bounds.width * scale).rounded(.up)), height = Int((bounds.height * scale).rounded(.up))
-        // The same pixels the drawn backing store held on the XDR display:
-        // extended Display P3 in half floats.
-        guard width > 0, height > 0, let space = CGColorSpace(name: CGColorSpace.extendedDisplayP3),
-              let context = CGContext(data: nil, width: width, height: height, bitsPerComponent: 16, bytesPerRow: 0,
-                                      space: space, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
-                                          | CGBitmapInfo.floatComponents.rawValue
-                                          | CGBitmapInfo.byteOrder16Little.rawValue) else { return }
+        guard width > 0, height > 0 else { return }
+        let sourceImage = image.cgImage(forProposedRect: nil, context: nil, hints: nil)
+        let needsExtended = (sourceImage?.bitsPerComponent ?? 8) > 8
+            || (sourceImage?.colorSpace?.usesExtendedRange ?? false)
+        // Preserve extended Display P3 half floats for >8-bit / EDR images,
+        // and use 8-bit Display P3 BGRA (half the backing memory) for SDR thumbnails.
+        let context: CGContext?
+        if needsExtended, let space = CGColorSpace(name: CGColorSpace.extendedDisplayP3) {
+            context = CGContext(data: nil, width: width, height: height, bitsPerComponent: 16, bytesPerRow: 0,
+                                space: space, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+                                    | CGBitmapInfo.floatComponents.rawValue
+                                    | CGBitmapInfo.byteOrder16Little.rawValue)
+        } else if let space = CGColorSpace(name: CGColorSpace.displayP3) {
+            context = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0,
+                                space: space, bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue
+                                    | CGBitmapInfo.byteOrder32Little.rawValue)
+        } else {
+            context = nil
+        }
+        guard let context else { return }
         context.scaleBy(x: scale, y: scale)
         NSGraphicsContext.saveGraphicsState()
         NSGraphicsContext.current = NSGraphicsContext(cgContext: context, flipped: isFlipped)

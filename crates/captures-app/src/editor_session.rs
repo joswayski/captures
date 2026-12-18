@@ -1463,6 +1463,20 @@ impl EditorSession {
     /// same-size image still shown. Prevents 4K brush/wand/merge buffers from
     /// piling up in RAM and tripping `MAX_RENDER_PIXELS`.
     fn prune_unreferenced_assets(&mut self) {
+        // Common fast path: when there are no cold-stored diffs and every
+        // decoded asset is already referenced by the current document (which is
+        // in both `referenced` and `shown`), nothing can be pruned or demoted.
+        if self.cold.is_empty() && !self.assets.is_empty() {
+            let current = self.history.current();
+            if self.assets.keys().all(|key| {
+                current.elements.iter().any(|element| match element {
+                    Element::Image(image) => image.src == *key,
+                    _ => false,
+                })
+            }) {
+                return;
+            }
+        }
         let mut referenced: BTreeSet<String> = BTreeSet::new();
         for doc in self.history.iter_documents() {
             for src in sources(doc) {
@@ -2577,12 +2591,50 @@ impl EditorSession {
             .as_mut()
             .ok_or("Text requires explicit font bytes.")?;
         let (renderer, families) = fonts.renderer_and_families()?;
-        *element = prepare_text_edit(element, true, renderer, families)?;
+        let updated_text = prepare_text_edit(element, true, renderer, families)?;
+        let measured = fonts.bounds(&updated_text);
+        let relative_bounds = match measured {
+            Ok(bounds) => Some(Rect {
+                x: bounds.x - updated_text.base.x,
+                y: bounds.y - updated_text.base.y,
+                ..bounds
+            }),
+            Err(error) if updated_text.base.visible => return Err(error),
+            Err(_) => None,
+        };
+        *element = updated_text;
         // Only the edited layer changed, and the preview hides it; every other
-        // mutation waits for this input to finish. So the pixels from
-        // `begin_text_input` still apply: reuse them instead of recompositing
-        // the whole canvas on every keystroke, and refresh only the geometry.
-        let frame = prepare_geometry(&document, self.frame.pixels.clone(), self.fonts.as_mut())?;
+        // mutation waits for this input to finish. Update only this layer's
+        // bounds and selection outline instead of re-shaping every text layer
+        // in the document on every keystroke.
+        let mut text_bounds = self.frame.text_bounds.clone();
+        if let Some(bounds) = relative_bounds {
+            text_bounds.0.insert(layer_id.clone(), bounds);
+        } else {
+            text_bounds.0.remove(&layer_id);
+        }
+        let mut selection_outlines = self.frame.selection_outlines.clone();
+        if let Some(edited) = document
+            .elements
+            .iter()
+            .find(|element| element.base().id == layer_id)
+        {
+            match edited.selection_outline_with(&mut |text| text_bounds.bounds(text)) {
+                Ok(outline) => {
+                    selection_outlines.insert(layer_id.clone(), outline);
+                }
+                Err(_) => {
+                    selection_outlines.remove(&layer_id);
+                }
+            }
+        }
+        let frame = DrawingPreview {
+            pixels: self.frame.pixels.clone(),
+            text_bounds,
+            selection_outlines,
+            guides: Vec::new(),
+            damage: None,
+        };
 
         self.text_input
             .as_mut()
@@ -3093,8 +3145,12 @@ impl EditorSession {
                 ..
             }
         );
-        let mut next = self.history.clone();
-        match request {
+        enum HistoryAction {
+            Undo,
+            Redo,
+            Commit(Document),
+        }
+        let action = match request {
             Request::Snapshot
             | Request::BeginTextInput { .. }
             | Request::UpdateTextInput { .. }
@@ -3107,42 +3163,40 @@ impl EditorSession {
             | Request::Live { .. } => unreachable!(),
             Request::Undo => {
                 self.live = None;
-                next.undo();
+                HistoryAction::Undo
             }
             Request::Redo => {
                 self.live = None;
-                next.redo();
+                HistoryAction::Redo
             }
-            Request::Commit { document } => {
-                next.commit(document);
-            }
+            Request::Commit { document } => HistoryAction::Commit(document),
             Request::SetBackground { color } => {
-                let mut document = next.current().clone();
+                let mut document = self.history.current().clone();
                 document.background = color;
-                next.commit(document);
+                HistoryAction::Commit(document)
             }
             Request::CreateClosedShape { create } => {
-                let mut document = next.current().clone();
+                let mut document = self.history.current().clone();
                 document.create_closed_shape(create)?;
-                next.commit(document);
+                HistoryAction::Commit(document)
             }
             Request::CreateOpenShape { create } => {
-                let mut document = next.current().clone();
+                let mut document = self.history.current().clone();
                 document.create_open_shape(create)?;
-                next.commit(document);
+                HistoryAction::Commit(document)
             }
             Request::CreateFreehandPath { create } => {
-                let mut document = next.current().clone();
+                let mut document = self.history.current().clone();
                 document.create_freehand_path(create)?;
-                next.commit(document);
+                HistoryAction::Commit(document)
             }
             Request::CreateText { create } => {
-                let mut document = next.current().clone();
+                let mut document = self.history.current().clone();
                 prepare_text_create(&mut document, create, self.fonts.as_mut())?;
-                next.commit(document);
+                HistoryAction::Commit(document)
             }
             Request::EditText { id, patch } => {
-                let mut document = next.current().clone();
+                let mut document = self.history.current().clone();
                 let element = document
                     .elements
                     .iter_mut()
@@ -3164,17 +3218,17 @@ impl EditorSession {
                 }
                 let (renderer, families) = fonts.renderer_and_families()?;
                 *element = prepare_text_edit(element, refit, renderer, families)?;
-                next.commit(document);
+                HistoryAction::Commit(document)
             }
             Request::Layer { id, edit } => {
-                let mut document = next.current().clone();
+                let mut document = self.history.current().clone();
                 document.edit_layer_with_geometry(&id, edit, true, &mut |text| {
                     self.fonts
                         .as_mut()
                         .ok_or("Text requires explicit font bytes.")?
                         .bounds(text)
                 })?;
-                next.commit(document);
+                HistoryAction::Commit(document)
             }
             Request::PasteRetainedLayer {
                 clipboard,
@@ -3184,7 +3238,7 @@ impl EditorSession {
                 if !Arc::ptr_eq(&clipboard.scope, &self.clipboard_scope) {
                     return Err("The copied layer belongs to a closed or reset editor.".into());
                 }
-                let mut document = next.current().clone();
+                let mut document = self.history.current().clone();
                 if new_id.is_empty()
                     || document
                         .elements
@@ -3205,7 +3259,7 @@ impl EditorSession {
                     })
                     .map_or(document.elements.len(), |index| index + 1);
                 document.elements.insert(insertion, pasted);
-                next.commit(document);
+                HistoryAction::Commit(document)
             }
             Request::CopyLayer { .. } | Request::PasteLayer { .. } => unreachable!(),
             Request::MergeDown { .. } | Request::MergeVisible { .. } | Request::Flatten { .. } => {
@@ -3220,30 +3274,41 @@ impl EditorSession {
                 {
                     return Err("Crop geometry must be finite with positive dimensions.".into());
                 }
-                let mut document = next.current().clone();
+                let mut document = self.history.current().clone();
                 document.crop(rect);
-                next.commit(document);
+                HistoryAction::Commit(document)
             }
             Request::ResizeCanvas { width, height } => {
                 if !width.is_finite() || !height.is_finite() || width <= 0. || height <= 0. {
                     return Err("Canvas dimensions must be finite and positive.".into());
                 }
-                let mut document = next.current().clone();
+                let mut document = self.history.current().clone();
                 document.resize_canvas(width, height);
-                next.commit(document);
+                HistoryAction::Commit(document)
             }
             Request::TrimCanvas => {
-                let mut document = next.current().clone();
+                let mut document = self.history.current().clone();
                 document.trim_to_content_with(&mut |text| {
                     self.fonts
                         .as_mut()
                         .ok_or("Text requires explicit font bytes.")?
                         .bounds(text)
                 })?;
-                next.commit(document);
+                HistoryAction::Commit(document)
             }
-        }
-        if next.current() == self.history.current() {
+        };
+        let candidate: &Document = match &action {
+            HistoryAction::Undo => match self.history.peek_undo() {
+                Some(doc) => doc,
+                None => return Ok(()),
+            },
+            HistoryAction::Redo => match self.history.peek_redo() {
+                Some(doc) => doc,
+                None => return Ok(()),
+            },
+            HistoryAction::Commit(doc) => doc,
+        };
+        if candidate == self.history.current() {
             return Ok(());
         }
         let amends = live_key.as_ref().is_some_and(|key| {
@@ -3252,17 +3317,12 @@ impl EditorSession {
                     live == key && document == self.history.current()
                 })
         });
-        if amends {
-            let mut amended = self.history.clone();
-            amended.amend(next.current().clone());
-            next = amended;
-        }
         // Rebuild images that undo or redo shows again from their kept
         // difference. If a retained clipboard entry refers to an asset pruned
         // after its original layer fell out of undo/redo, restore it for this
         // paste.
         let mut restored_assets = None;
-        if sources(next.current())
+        if sources(candidate)
             .into_iter()
             .any(|source| !self.assets.contains_key(source))
         {
@@ -3272,7 +3332,7 @@ impl EditorSession {
                     assets.entry(key.clone()).or_insert_with(|| pixels.clone());
                 }
             }
-            for source in sources(next.current()) {
+            for source in sources(candidate) {
                 if !assets.contains_key(source)
                     && let Some(image) = self.decoded_asset(source)
                 {
@@ -3284,7 +3344,7 @@ impl EditorSession {
         let active_assets = restored_assets.as_ref().unwrap_or(&self.assets);
         // Check even hidden/original image references: a later save or unhide
         // must not turn a successful edit into a missing-asset draft.
-        for source in sources(next.current()) {
+        for source in sources(candidate) {
             if !active_assets.contains_key(source) {
                 return Err(format!("The editor does not own image asset {source}."));
             }
@@ -3294,7 +3354,7 @@ impl EditorSession {
         let frame = if metadata_only {
             self.frame.clone()
         } else if let Some(cached) = retained_gesture
-            && cached.last_document == *next.current()
+            && cached.last_document == *candidate
         {
             DrawingPreview {
                 pixels: cached.pixels,
@@ -3304,14 +3364,28 @@ impl EditorSession {
                 damage: None,
             }
         } else {
-            prepare_frame(next.current(), active_assets, self.fonts.as_mut())?
+            prepare_frame(candidate, active_assets, self.fonts.as_mut())?
         };
         // Rendering/validation failure leaves both the undo stacks and frame
         // unchanged. Hosts never receive a half-applied edit.
         if let Some(assets) = restored_assets {
             self.assets = assets;
         }
-        self.history = next;
+        match action {
+            HistoryAction::Undo => {
+                self.history.undo();
+            }
+            HistoryAction::Redo => {
+                self.history.redo();
+            }
+            HistoryAction::Commit(document) => {
+                if amends {
+                    self.history.amend(document);
+                } else {
+                    self.history.commit(document);
+                }
+            }
+        }
         self.frame = frame;
         self.live = live_key.map(|key| (key, self.history.current().clone()));
         if let Some(clipboard) = pasted_clipboard {

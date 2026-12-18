@@ -579,7 +579,13 @@ impl RecordingEditorSession {
     pub fn estimate_export(&self, cancel: &CancelToken) -> Result<ExportEstimate, String> {
         self.ensure_active()?;
         self.tools
-            .estimate_export_size(&self.source_path, &self.edit, &self.preview_export, cancel)
+            .estimate_export_size_with_probe(
+                &self.source_path,
+                &self.probe,
+                &self.edit,
+                &self.preview_export,
+                cancel,
+            )
             .map_err(|error| error.to_string())
     }
 
@@ -587,7 +593,13 @@ impl RecordingEditorSession {
     pub fn estimate_save_export(&self, cancel: &CancelToken) -> Result<ExportEstimate, String> {
         self.ensure_active()?;
         self.tools
-            .estimate_export_size(&self.source_path, &self.edit, &self.save_export, cancel)
+            .estimate_export_size_with_probe(
+                &self.source_path,
+                &self.probe,
+                &self.edit,
+                &self.save_export,
+                cancel,
+            )
             .map_err(|error| error.to_string())
     }
 
@@ -912,9 +924,10 @@ impl RecordingEditorSession {
         self.ensure_active()?;
         validate_destination(&request.destination, request.export.format)?;
         self.tools
-            .export(
+            .export_with_probe(
                 &self.source_path,
                 &request.destination,
+                &self.probe,
                 &self.edit,
                 &request.export,
                 cancel,
@@ -1140,9 +1153,10 @@ impl RecordingEditorSession {
             .map_err(|error| unchanged(error.to_string()))?;
         let stage = stage_dir.path().join(format!("staged.{extension}"));
         self.tools
-            .export(
+            .export_with_probe(
                 &recovery,
                 &stage,
+                &self.probe,
                 &self.edit,
                 &self.save_export,
                 cancel,

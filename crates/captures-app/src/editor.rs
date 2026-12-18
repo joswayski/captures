@@ -3302,6 +3302,16 @@ impl DocumentHistory {
         self.redo.len()
     }
 
+    #[must_use]
+    pub fn peek_undo(&self) -> Option<&Document> {
+        self.undo.back().map(Arc::as_ref)
+    }
+
+    #[must_use]
+    pub fn peek_redo(&self) -> Option<&Document> {
+        self.redo.front().map(Arc::as_ref)
+    }
+
     pub fn iter_documents(&self) -> impl Iterator<Item = &Document> {
         std::iter::once(&self.current)
             .chain(self.undo.iter().map(Arc::as_ref))

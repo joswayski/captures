@@ -489,12 +489,10 @@ pub fn estimate_export_arc(
     let epoch = encode_epoch();
     if options.quality != ExportQuality::Preserve {
         let (bytes, baseline) = encode_with_baseline_for_epoch(image, options, epoch)?;
-        let estimate = ExportEstimate {
+        return Ok(ExportEstimate {
             bytes: bytes.len() as u64,
             baseline_bytes: Some(baseline),
-        };
-        store_export_for_epoch(image, options, bytes, epoch);
-        return Ok(estimate);
+        });
     }
     // Preserve PNG at full size is exactly `captures_history::encode_png`.
     let bytes = if options.format == ExportFormat::Png
@@ -510,8 +508,10 @@ pub fn estimate_export_arc(
                 bytes
             }
         }
+    } else if let Some(cached) = encoded_export(image, options) {
+        cached.len() as u64
     } else {
-        let bytes = export_bytes(image, options)?;
+        let bytes = captures_image::encode_export(image, options)?;
         let len = bytes.len() as u64;
         store_export_for_epoch(image, options, bytes, epoch);
         len
@@ -534,28 +534,31 @@ pub(crate) fn encode_with_baseline_for_epoch(
     image: &std::sync::Arc<RgbaImage>,
     options: ExportOptions,
     epoch: u64,
-) -> Result<(Vec<u8>, u64), String> {
+) -> Result<(std::sync::Arc<[u8]>, u64), String> {
     validate_options(options, image.width(), image.height())?;
     if let Some(baseline) = cached_lossless_png_bytes(image) {
         if let Some(bytes) = encoded_export(image, options) {
-            return Ok((bytes.to_vec(), baseline));
+            return Ok((bytes, baseline));
         }
-        if options.format == ExportFormat::Png
+        let encoded = if options.format == ExportFormat::Png
             && at_full_size(image, options)
             && let Some(lossless) = cached_lossless_png(image)
         {
-            return Ok((
-                captures_image::encode_export_with_lossless_png(image, options, &lossless)?,
-                baseline,
-            ));
-        }
-        return Ok((captures_image::encode_export(image, options)?, baseline));
+            captures_image::encode_export_with_lossless_png(image, options, &lossless)?
+        } else {
+            captures_image::encode_export(image, options)?
+        };
+        let bytes: std::sync::Arc<[u8]> = encoded.into();
+        store_export_for_epoch(image, options, std::sync::Arc::clone(&bytes), epoch);
+        return Ok((bytes, baseline));
     }
     if options.format == ExportFormat::Png && at_full_size(image, options) {
         let lossless = captures_history::encode_png(image).map_err(|error| error.to_string())?;
-        let bytes = captures_image::encode_export_with_lossless_png(image, options, &lossless)?;
+        let encoded = captures_image::encode_export_with_lossless_png(image, options, &lossless)?;
         let baseline = lossless.len() as u64;
         store_lossless_png_for_epoch(image, lossless, epoch);
+        let bytes: std::sync::Arc<[u8]> = encoded.into();
+        store_export_for_epoch(image, options, std::sync::Arc::clone(&bytes), epoch);
         return Ok((bytes, baseline));
     }
     // Other exports never use the lossless PNG; encode it alongside.
@@ -568,10 +571,11 @@ pub(crate) fn encode_with_baseline_for_epoch(
                 .unwrap_or_else(|panic| std::panic::resume_unwind(panic)),
         )
     });
-    let bytes = bytes?;
+    let bytes: std::sync::Arc<[u8]> = bytes?.into();
     let lossless = lossless.map_err(|error| error.to_string())?;
     let baseline = lossless.len() as u64;
     store_lossless_png_for_epoch(image, lossless, epoch);
+    store_export_for_epoch(image, options, std::sync::Arc::clone(&bytes), epoch);
     Ok((bytes, baseline))
 }
 

@@ -672,9 +672,11 @@ final class FeedbackController: NSObject, NSTextViewDelegate, NSTextFieldDelegat
             my += rowHeight + s("s-3")
         }
         metaCard.frame = NSRect(x: x, y: y, width: shell, height: my - s("s-3") + pad)
+        metaCard.layer?.shadowPath = BoxShadowLayers.roundedPath(metaCard.bounds, radius: tokens.number("r-xl"))
         y = metaCard.frame.maxY + s("s-6")
         if !reviewCard.isHidden {
             reviewCard.frame = NSRect(x: x, y: y, width: shell, height: layoutReview(pad: pad, inner: inner))
+            reviewCard.layer?.shadowPath = BoxShadowLayers.roundedPath(reviewCard.bounds, radius: tokens.number("r-xl"))
             y = reviewCard.frame.maxY + s("s-6")
         }
 
@@ -729,6 +731,7 @@ final class FeedbackController: NSObject, NSTextViewDelegate, NSTextFieldDelegat
         contactHelp.frame = NSRect(x: pad, y: cy, width: inner, height: height(contactHelp, width: inner))
         cy = contactHelp.frame.maxY + pad
         formCard.frame = NSRect(x: x, y: y, width: shell, height: cy)
+        formCard.layer?.shadowPath = BoxShadowLayers.roundedPath(formCard.bounds, radius: tokens.number("r-xl"))
         y = formCard.frame.maxY + s("s-6")
 
         // `.feedback-actions`: Send on the right, the status filling the rest.

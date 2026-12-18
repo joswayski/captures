@@ -17,14 +17,14 @@ use captures_app::{
     selection::Point as AbiPoint,
 };
 use image::RgbaImage;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::{
     ffi::c_char,
     panic::{AssertUnwindSafe, catch_unwind},
     path::PathBuf,
     ptr,
-    sync::Arc,
+    sync::{Arc, Mutex},
 };
 
 pub struct DrawGeometry(Vec<AbiPoint>);
@@ -376,6 +376,45 @@ pub unsafe extern "C" fn captures_editor_move_preview_v1(
     })
 }
 
+const MAX_CACHED_DOCUMENT_JSON_BYTES: usize = 4 * 1024 * 1024;
+
+static LAST_PARSED_DOCUMENT: Mutex<Option<(String, Arc<Document>)>> = Mutex::new(None);
+static LAST_PARSED_TEXT_BOUNDS: Mutex<Option<(String, Arc<TextBounds>)>> = Mutex::new(None);
+
+fn parse_cached_document(raw: &str) -> Result<Arc<Document>, String> {
+    if raw.len() <= MAX_CACHED_DOCUMENT_JSON_BYTES
+        && let Ok(guard) = LAST_PARSED_DOCUMENT.lock()
+        && let Some((cached_raw, doc)) = guard.as_ref()
+        && cached_raw.as_str() == raw
+    {
+        return Ok(Arc::clone(doc));
+    }
+    let parsed = Arc::new(serde_json::from_str::<Document>(raw).map_err(|e| e.to_string())?);
+    if raw.len() <= MAX_CACHED_DOCUMENT_JSON_BYTES
+        && let Ok(mut guard) = LAST_PARSED_DOCUMENT.lock()
+    {
+        *guard = Some((raw.to_owned(), Arc::clone(&parsed)));
+    }
+    Ok(parsed)
+}
+
+fn parse_cached_text_bounds(raw: &str) -> Result<Arc<TextBounds>, String> {
+    if raw.len() <= MAX_CACHED_DOCUMENT_JSON_BYTES
+        && let Ok(guard) = LAST_PARSED_TEXT_BOUNDS.lock()
+        && let Some((cached_raw, bounds)) = guard.as_ref()
+        && cached_raw.as_str() == raw
+    {
+        return Ok(Arc::clone(bounds));
+    }
+    let parsed = Arc::new(serde_json::from_str::<TextBounds>(raw).map_err(|e| e.to_string())?);
+    if raw.len() <= MAX_CACHED_DOCUMENT_JSON_BYTES
+        && let Ok(mut guard) = LAST_PARSED_TEXT_BOUNDS.lock()
+    {
+        *guard = Some((raw.to_owned(), Arc::clone(&parsed)));
+    }
+    Ok(parsed)
+}
+
 thread_local! {
     static LAST_MOVE_TEXT_BOUNDS: std::cell::RefCell<Option<(String, TextBounds)>> =
         const { std::cell::RefCell::new(None) };
@@ -385,6 +424,12 @@ fn clear_move_text_bounds_cache() {
     LAST_MOVE_TEXT_BOUNDS.with(|cell| {
         *cell.borrow_mut() = None;
     });
+    if let Ok(mut guard) = LAST_PARSED_DOCUMENT.lock() {
+        *guard = None;
+    }
+    if let Ok(mut guard) = LAST_PARSED_TEXT_BOUNDS.lock() {
+        *guard = None;
+    }
 }
 
 /// Move preview using the same snapshot bounds as begin_v2. Moving does not reflow text.
@@ -753,14 +798,12 @@ pub unsafe extern "C" fn captures_editor_hit_test_document_v2(
 ) -> *mut c_char {
     let result = catch_unwind(AssertUnwindSafe(|| {
         // SAFETY: caller retains readable input during this call.
-        let document: Document = serde_json::from_str(unsafe { text(document_json) }?)
-            .map_err(|error| error.to_string())?;
+        let document = parse_cached_document(unsafe { text(document_json) }?)?;
         let hit = if text_bounds_json.is_null() {
             document.hit_test(Point { x, y }, tolerance)?
         } else {
             // SAFETY: caller retains readable snapshot JSON for this call.
-            let bounds: TextBounds = serde_json::from_str(unsafe { text(text_bounds_json) }?)
-                .map_err(|error| error.to_string())?;
+            let bounds = parse_cached_text_bounds(unsafe { text(text_bounds_json) }?)?;
             document.hit_test_with(Point { x, y }, tolerance, &mut |text| bounds.bounds(text))?
         };
         Ok::<_, String>(json!({"hit": hit.map(|element| element.base().id.as_str())}))
@@ -811,8 +854,7 @@ pub unsafe extern "C" fn captures_editor_canvas_query_v1(
 ) -> *mut c_char {
     let result = catch_unwind(AssertUnwindSafe(|| {
         // SAFETY: caller retains readable inputs during this call.
-        let document: Document = serde_json::from_str(unsafe { text(document_json) }?)
-            .map_err(|error| error.to_string())?;
+        let document = parse_cached_document(unsafe { text(document_json) }?)?;
         let query: CanvasQuery = serde_json::from_str(unsafe { text(request_json) }?)
             .map_err(|error| error.to_string())?;
         match query {
@@ -863,20 +905,40 @@ pub unsafe extern "C" fn captures_editor_canvas_query_v1(
                         json!({"handle": null, "hint": null, "on_path": false, "closest": null}),
                     );
                 };
+                // Compute handle and closest-point once instead of re-sampling
+                // the 96-segment curve inside `curve_hover_hint`.
+                let handle = canvas::hit_test_curve_handle(shape, point, radius);
                 let (closest, _, distance) = canvas::closest_point_on_curve(shape, point);
+                let on_path = distance <= canvas::curve_path_hit_radius(shape, radius);
+                let hint = if shape.base.locked {
+                    None
+                } else {
+                    match handle {
+                        Some(canvas::CurveHandle::Control { .. }) => {
+                            Some("Double-click to remove curve point")
+                        }
+                        Some(canvas::CurveHandle::StarterControl { .. }) => {
+                            Some("Drag a dot to curve · Double-click the path to add points")
+                        }
+                        Some(canvas::CurveHandle::Start | canvas::CurveHandle::End) => {
+                            Some("Drag to move endpoint")
+                        }
+                        None => on_path.then_some("Double-click to add a curve point"),
+                    }
+                };
                 Ok(json!({
-                    "handle": canvas::hit_test_curve_handle(shape, point, radius),
-                    "hint": canvas::curve_hover_hint(shape, point, radius),
-                    "on_path": distance <= canvas::curve_path_hit_radius(shape, radius),
+                    "handle": handle,
+                    "hint": hint,
+                    "on_path": on_path,
                     "closest": closest,
                 }))
             }
             CanvasQuery::CurvePreview { id, handle, point } => {
                 let mut shape = document
                     .elements
-                    .into_iter()
+                    .iter()
                     .find_map(|element| match element {
-                        Element::Shape(shape) if shape.base.id == id => Some(shape),
+                        Element::Shape(shape) if shape.base.id == id => Some(shape.clone()),
                         _ => None,
                     })
                     .ok_or("The selected layer no longer exists.")?;
@@ -1147,13 +1209,21 @@ pub unsafe extern "C" fn captures_editor_import_image_v1(
             point: request.point,
         })?;
         session.refresh_layer_thumbnails();
-        Ok::<_, String>(json!({"layer_id":layer_id,"snapshot":session.snapshot()}))
+        #[derive(Serialize)]
+        struct Imported<S> {
+            layer_id: String,
+            snapshot: S,
+        }
+        Ok::<_, String>(crate::region::ok_response(&Imported {
+            layer_id,
+            snapshot: session.snapshot(),
+        }))
     }))
     .unwrap_or_else(|_| Err("internal panic".into()));
-    response(match result {
-        Ok(imported) => json!({"ok":true,"result":imported}),
-        Err(error) => json!({"ok":false,"error":error}),
-    })
+    match result {
+        Ok(json_ptr) => json_ptr,
+        Err(error) => response(json!({"ok":false,"error":error})),
+    }
 }
 
 #[derive(Deserialize)]
@@ -1216,13 +1286,21 @@ pub unsafe extern "C" fn captures_editor_import_images_v1(
             .collect::<Result<Vec<_>, _>>()?;
         let layer_id = session.import_sourced_images(images, request.selected_id, request.point)?;
         session.refresh_layer_thumbnails();
-        Ok::<_, String>(json!({"layer_id":layer_id,"snapshot":session.snapshot()}))
+        #[derive(Serialize)]
+        struct Imported<S> {
+            layer_id: String,
+            snapshot: S,
+        }
+        Ok::<_, String>(crate::region::ok_response(&Imported {
+            layer_id,
+            snapshot: session.snapshot(),
+        }))
     }))
     .unwrap_or_else(|_| Err("internal panic".into()));
-    response(match result {
-        Ok(imported) => json!({"ok":true,"result":imported}),
-        Err(error) => json!({"ok":false,"error":error}),
-    })
+    match result {
+        Ok(json_ptr) => json_ptr,
+        Err(error) => response(json!({"ok":false,"error":error})),
+    }
 }
 
 unsafe fn copy_import_pixels(pixels: &RegionPixels) -> Result<RgbaImage, String> {
@@ -1560,19 +1638,25 @@ pub unsafe extern "C" fn captures_editor_preview_drawing_v1(
         session.preview_drawing_with_geometry(request)
     }))
     .unwrap_or_else(|_| Err("internal panic".into()));
-    let (frame, value) = match result {
-        Ok(preview) => (
-            Box::into_raw(Box::new(preview.pixels)),
-            json!({"ok":true,"result":{
-                "text_bounds": preview.text_bounds,
-                "selection_outlines": preview.selection_outlines,
-                "guides": preview.guides,
-            }}),
-        ),
-        Err(error) => (ptr::null_mut(), json!({"ok":false,"error":error})),
+    let (frame, json_ptr) = match result {
+        Ok(preview) => {
+            #[derive(Serialize)]
+            struct PreviewResult<'a, O, G> {
+                text_bounds: &'a TextBounds,
+                selection_outlines: &'a O,
+                guides: &'a [G],
+            }
+            let json_ptr = crate::region::ok_response(&PreviewResult {
+                text_bounds: &preview.text_bounds,
+                selection_outlines: &preview.selection_outlines,
+                guides: &preview.guides,
+            });
+            (Box::into_raw(Box::new(preview.pixels)), json_ptr)
+        }
+        Err(error) => (ptr::null_mut(), response(json!({"ok":false,"error":error}))),
     };
     // SAFETY: caller supplies writable pointer storage.
-    unsafe { output.write(response(value)) };
+    unsafe { output.write(json_ptr) };
     frame
 }
 
@@ -1597,13 +1681,15 @@ pub unsafe extern "C" fn captures_editor_wand_loupe_v1(
         }
         // SAFETY: caller retains a live session without concurrent mutations.
         let session = unsafe { handle.as_ref() }.ok_or("editor handle is null")?;
-        Ok(json!(session.wand_loupe(Point { x, y })))
+        Ok(crate::region::ok_response(
+            &session.wand_loupe(Point { x, y }),
+        ))
     }))
     .unwrap_or_else(|_| Err("internal panic".into()));
-    response(match result {
-        Ok(result) => json!({"ok":true,"result":result}),
-        Err(error) => json!({"ok":false,"error":error}),
-    })
+    match result {
+        Ok(json_ptr) => json_ptr,
+        Err(error) => response(json!({"ok":false,"error":error})),
+    }
 }
 
 /// Decode an imported file on a host's decode worker into an independent frame.

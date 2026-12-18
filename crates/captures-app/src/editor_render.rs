@@ -297,34 +297,42 @@ fn render_inner_arc(
     {
         return Ok(Arc::clone(pixels));
     }
-    let skip_background_fill = background.0 == [0; 4]
-        || (layers
-            .iter()
-            .all(|layer| layer.blend_mode == BlendMode::Normal)
-            && layers.first().is_some_and(|layer| {
-                layer.rotation_degrees == 0.
-                    && layer.color[3] == 255
-                    && !shadows.contains_key(&layer.id)
-                    && matches!(
-                        &layer.shape,
-                        Shape::Image {
-                            origin,
-                            width: layer_w,
-                            height: layer_h,
-                            pixels,
-                        } if origin.x == 0.
-                            && origin.y == 0.
-                            && *layer_w == width as f32
-                            && *layer_h == height as f32
-                            && pixels.dimensions() == (width, height)
-                            && is_opaque_rgba(pixels.as_raw())
-                    )
-            }));
+    let opaque_first_layer = layers
+        .iter()
+        .all(|layer| layer.blend_mode == BlendMode::Normal)
+        && layers.first().is_some_and(|layer| {
+            layer.rotation_degrees == 0.
+                && layer.color[3] == 255
+                && !shadows.contains_key(&layer.id)
+                && matches!(
+                    &layer.shape,
+                    Shape::Image {
+                        origin,
+                        width: layer_w,
+                        height: layer_h,
+                        pixels,
+                    } if origin.x == 0.
+                        && origin.y == 0.
+                        && *layer_w == width as f32
+                        && *layer_h == height as f32
+                        && pixels.dimensions() == (width, height)
+                        && is_opaque_rgba(pixels.as_raw())
+                )
+        });
+    if opaque_first_layer
+        && let Some(first_layer) = layers.first()
+        && let Shape::Image { pixels, .. } = &first_layer.shape
+    {
+        // Base layer covers the entire canvas opaquely with Normal blend mode:
+        // paint remaining layers directly onto a clone of its pixels via
+        // `paint_over` (33 MB peak instead of 66 MB + layer-0 draw + readback).
+        return captures_image::paint_over((**pixels).clone(), &layers[1..], &shadows)
+            .map(Arc::new);
+    }
+    let skip_background_fill = background.0 == [0; 4];
     captures_image::render_with_shadows_owned(
         captures_image::Document {
-            // A transparent background (or an opaque full-canvas first layer
-            // that immediately overwrites every pixel) avoids filling 33 MB on
-            // CPU before compositing.
+            // A transparent background avoids filling 33 MB on CPU before compositing.
             source: Arc::new(if skip_background_fill {
                 RgbaImage::new(width, height)
             } else {

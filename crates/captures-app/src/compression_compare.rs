@@ -165,7 +165,16 @@ pub fn encode_arc(
 ) -> Result<Vec<u8>, String> {
     let epoch = editor_export::encode_epoch();
     let (bytes, _) = editor_export::encode_with_baseline_for_epoch(image, options, epoch)?;
-    editor_export::store_export_for_epoch(image, options, bytes.clone(), epoch);
+    Ok(bytes.to_vec())
+}
+
+/// [`encode_arc`] returning shared `Arc<[u8]>` bytes without copying on cache hits.
+pub fn encode_arc_shared(
+    image: &std::sync::Arc<RgbaImage>,
+    options: ExportOptions,
+) -> Result<std::sync::Arc<[u8]>, String> {
+    let epoch = editor_export::encode_epoch();
+    let (bytes, _) = editor_export::encode_with_baseline_for_epoch(image, options, epoch)?;
     Ok(bytes)
 }
 
@@ -194,8 +203,6 @@ pub fn encode_after_and_estimate(
         bytes: bytes.len() as u64,
         baseline_bytes: Some(baseline),
     };
-    // Save and Copy of this frame write these bytes.
-    editor_export::store_export_for_epoch(image, options, bytes, epoch);
     Ok((after, estimate))
 }
 

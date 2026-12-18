@@ -4412,6 +4412,29 @@ struct Carry {
 /// carries it instead of expanding.
 const CARRY_THRESHOLD: f64 = 8.;
 
+static HAS_ACTIVE_CARDS: AtomicBool = AtomicBool::new(false);
+static ACTIVE_CARDS: std::sync::LazyLock<Mutex<std::collections::HashSet<String>>> =
+    std::sync::LazyLock::new(|| Mutex::new(std::collections::HashSet::new()));
+
+/// Whether a live mini preview card currently exists for `id`. Safe to call
+/// from background editor workers to skip scaling frames with no visible card.
+pub fn has_card(id: &str) -> bool {
+    if !HAS_ACTIVE_CARDS.load(Ordering::Relaxed) {
+        return false;
+    }
+    ACTIVE_CARDS.lock().is_ok_and(|cards| cards.contains(id))
+}
+
+fn set_active_cards<'a>(ids: impl IntoIterator<Item = &'a str>) {
+    if let Ok(mut cards) = ACTIVE_CARDS.lock() {
+        cards.clear();
+        for id in ids {
+            cards.insert(id.to_owned());
+        }
+        HAS_ACTIVE_CARDS.store(!cards.is_empty(), Ordering::Relaxed);
+    }
+}
+
 thread_local! {
     static PREVIEWS: RefCell<Option<Previews>> = const { RefCell::new(None) };
     /// Lightweight card entries kept when "Show mini previews" is toggled off,
@@ -4445,6 +4468,7 @@ pub fn ids() -> Vec<String> {
 /// Close the stack's window and keep its captures, for reopening its cards
 /// on a new renderer (`live` after a lost device).
 pub fn close() {
+    set_active_cards(std::iter::empty());
     let previews = PREVIEWS.with(|p| p.try_borrow_mut().ok()?.take());
     if let Some(previews) = previews {
         PRESENCE_WINDOW.set(0);
@@ -4527,6 +4551,7 @@ pub fn show(
         let g = previews.g.clone();
         previews.stack.reduced = crate::appearance::reduced_motion();
         previews.stack.push(&g, entry.clone(), image.as_ref());
+        set_active_cards(previews.stack.cards.iter().map(|c| c.entry.id.as_str()));
         previews.sync_presence();
         if previews.stack.carried.is_none() && previews.reorder_press.take().is_some() {
             let _ = unsafe { ReleaseCapture() };
@@ -5051,6 +5076,7 @@ impl Previews {
 
     /// The stack changed size: refit, or hide once it is empty.
     fn relayout(&mut self) -> Result<()> {
+        set_active_cards(self.stack.cards.iter().map(|c| c.entry.id.as_str()));
         if self.stack.cards.is_empty() {
             // An emptied stack forgets where its pile was carried.
             self.dragged = None;

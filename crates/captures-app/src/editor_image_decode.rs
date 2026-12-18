@@ -286,15 +286,50 @@ fn decode_image(bytes: &[u8], name: &str, import: bool) -> Result<RgbaImage, Str
         }
         Source::Profile(profile) => {
             let image = DynamicImage::from_decoder(decoder).map_err(failed)?;
-            let (layout, samples) = match profile.color_space {
-                DataColorSpace::Rgb => (Layout::Rgba, image.into_rgba8().into_raw()),
-                DataColorSpace::Gray if !image.color().has_color() => {
-                    (Layout::GrayAlpha, image.into_luma_alpha8().into_raw())
+            let mut pixels = RgbaImage::new(width, height);
+            match (&profile.color_space, image) {
+                // Convert 8-bit RGB/Gray directly into RGBA without an extra
+                // full-frame expansion buffer (saves 33 MB on 4K Display P3 photos).
+                (DataColorSpace::Rgb, DynamicImage::ImageRgb8(rgb)) => {
+                    transform(
+                        &profile,
+                        Layout::Rgb,
+                        rgb.as_raw(),
+                        Layout::Rgba,
+                        pixels.as_mut(),
+                    )?;
+                }
+                (DataColorSpace::Rgb, image) => {
+                    let samples = image.into_rgba8().into_raw();
+                    transform(
+                        &profile,
+                        Layout::Rgba,
+                        &samples,
+                        Layout::Rgba,
+                        pixels.as_mut(),
+                    )?;
+                }
+                (DataColorSpace::Gray, DynamicImage::ImageLuma8(gray)) => {
+                    transform(
+                        &profile,
+                        Layout::Gray,
+                        gray.as_raw(),
+                        Layout::Rgba,
+                        pixels.as_mut(),
+                    )?;
+                }
+                (DataColorSpace::Gray, image) if !image.color().has_color() => {
+                    let samples = image.into_luma_alpha8().into_raw();
+                    transform(
+                        &profile,
+                        Layout::GrayAlpha,
+                        &samples,
+                        Layout::Rgba,
+                        pixels.as_mut(),
+                    )?;
                 }
                 _ => return Err(UNSUPPORTED_COLOR_SPACE.into()),
-            };
-            let mut pixels = RgbaImage::new(width, height);
-            transform(&profile, layout, &samples, Layout::Rgba, pixels.as_mut())?;
+            }
             pixels
         }
     };
@@ -384,17 +419,21 @@ fn decode_svg(bytes: &[u8], not_loaded: &str) -> Result<RgbaImage, String> {
         return Err("SVG imports need absolute width and height, or one absolute dimension and a viewBox aspect ratio. Set their dimensions or convert to PNG first.".into());
     }
     let mut ids = HashMap::new();
+    let mut has_text = false;
     for node in xml.descendants().filter(roxmltree::Node::is_element) {
         if node.ancestors().take(34).count() > 33 {
             return Err("This SVG is too deeply nested. Convert it to PNG first.".into());
         }
-        if matches!(
-            node.tag_name().name(),
-            "image" | "feImage" | "foreignObject"
-        ) {
-            return Err(
-                "This SVG contains images or HTML content. Convert it to PNG first.".into(),
-            );
+        match node.tag_name().name() {
+            "image" | "feImage" | "foreignObject" => {
+                return Err(
+                    "This SVG contains images or HTML content. Convert it to PNG first.".into(),
+                );
+            }
+            "text" | "tspan" | "textPath" => {
+                has_text = true;
+            }
+            _ => {}
         }
         if let Some(id) = node.attribute("id") {
             // Match usvg's first-ID-wins lookup, including duplicate IDs.
@@ -414,12 +453,15 @@ fn decode_svg(bytes: &[u8], not_loaded: &str) -> Result<RgbaImage, String> {
         )?;
     }
     let mut database = resvg::usvg::fontdb::Database::new();
-    for bytes in crate::editor_fonts::bundled().files.values() {
-        database.load_font_source(resvg::usvg::fontdb::Source::Binary(Arc::new(bytes.clone())));
+    // Skip parsing all 16 bundled TTFs (~6 MB) when the SVG contains no text nodes.
+    if has_text {
+        for bytes in crate::editor_fonts::bundled().files.values() {
+            database.load_font_source(resvg::usvg::fontdb::Source::Binary(Arc::new(bytes.clone())));
+        }
+        database.set_sans_serif_family("Liberation Sans");
+        database.set_serif_family("Liberation Serif");
+        database.set_monospace_family("Liberation Mono");
     }
-    database.set_sans_serif_family("Liberation Sans");
-    database.set_serif_family("Liberation Serif");
-    database.set_monospace_family("Liberation Mono");
     let mut options = resvg::usvg::Options {
         font_family: "Liberation Sans".into(),
         fontdb: Arc::new(database),

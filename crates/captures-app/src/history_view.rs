@@ -505,13 +505,7 @@ static LISTING: Mutex<Option<(PathBuf, Listing)>> = Mutex::new(None);
 /// remember the result for [`cached_listing`]. Performs I/O, including
 /// `captures_history::load`'s cleanup of expired entries.
 pub fn load_listing(root: &Path) -> Result<Listing, captures_history::Error> {
-    let listing: Listing = captures_history::load(root, chrono::Utc::now())?
-        .into_iter()
-        .map(|entry| {
-            let missing = media_missing(root, &entry);
-            (entry, missing)
-        })
-        .collect();
+    let listing: Listing = captures_history::load_with_media_status(root, chrono::Utc::now())?;
     remember_listing(root, listing.clone());
     Ok(listing)
 }

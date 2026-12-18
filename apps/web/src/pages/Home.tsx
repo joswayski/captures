@@ -1,5 +1,5 @@
-import { useEffect, useRef, useState } from "react";
-import { isWithinCookingWindow } from "../cookingPreview";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { COOKING_MAX_AGE_MS } from "../cookingPreview";
 import { detectPreviewDownloadId, type PreviewDownloadId } from "../detectPreviewDownload";
 import ProductGallery from "../ProductGallery";
 
@@ -190,27 +190,68 @@ export default function Home({
   );
 }
 
+const RELATIVE_TIME_DIVISIONS = [
+  { amount: 60, unit: "second" },
+  { amount: 60, unit: "minute" },
+  { amount: 24, unit: "hour" },
+  { amount: 7, unit: "day" },
+  { amount: 4.345, unit: "week" },
+  { amount: 12, unit: "month" },
+  { amount: Number.POSITIVE_INFINITY, unit: "year" },
+] as const;
+
 function LatestChangesList({
   initialNow,
   latestChanges,
   cookingShas,
 }: Pick<HomeProps, "initialNow" | "latestChanges" | "cookingShas">) {
   const [now, setNow] = useState(initialNow);
+  const cookingShaSet = useMemo(() => new Set(cookingShas), [cookingShas]);
+  const parsedChanges = useMemo(
+    () =>
+      latestChanges.map((change) => ({
+        change,
+        committedMs: Date.parse(change.committedAt),
+      })),
+    [latestChanges],
+  );
 
   useEffect(() => {
-    setNow(Date.now());
-    const tick = () => {
-      if (document.visibilityState === "visible") {
-        setNow(Date.now());
+    const mountedAt = Date.now();
+    if (mountedAt - initialNow >= 1_000) {
+      setNow(mountedAt);
+    }
+
+    let interval: number | null = null;
+    const stop = () => {
+      if (interval !== null) {
+        window.clearInterval(interval);
+        interval = null;
       }
     };
-    const interval = window.setInterval(tick, 60_000);
-    document.addEventListener("visibilitychange", tick);
-    return () => {
-      window.clearInterval(interval);
-      document.removeEventListener("visibilitychange", tick);
+    const start = () => {
+      if (interval === null) {
+        interval = window.setInterval(() => setNow(Date.now()), 60_000);
+      }
     };
-  }, []);
+    const syncVisibility = () => {
+      if (document.visibilityState === "visible") {
+        setNow(Date.now());
+        start();
+      } else {
+        stop();
+      }
+    };
+
+    if (document.visibilityState === "visible") {
+      start();
+    }
+    document.addEventListener("visibilitychange", syncVisibility);
+    return () => {
+      stop();
+      document.removeEventListener("visibilitychange", syncVisibility);
+    };
+  }, [initialNow]);
 
   return (
     <section
@@ -222,9 +263,11 @@ function LatestChangesList({
       </h2>
 
       <ol className="mt-6 space-y-5">
-        {latestChanges.map((change) => {
+        {parsedChanges.map(({ change, committedMs }) => {
           const cooking =
-            cookingShas.includes(change.sha) && isWithinCookingWindow(change.committedAt, now);
+            cookingShaSet.has(change.sha) &&
+            !Number.isNaN(committedMs) &&
+            now - committedMs <= COOKING_MAX_AGE_MS;
           return (
             <li key={change.sha}>
               <a
@@ -236,9 +279,7 @@ function LatestChangesList({
                 {change.title}
               </a>
               <p className="mt-1.5 text-xs text-ink-soft">
-                <time dateTime={change.committedAt}>
-                  {formatRelativeTime(change.committedAt, now)}
-                </time>
+                <time dateTime={change.committedAt}>{formatRelativeTime(committedMs, now)}</time>
                 {cooking ? (
                   <>
                     <span aria-hidden="true"> · </span>
@@ -423,20 +464,11 @@ function CopyEmailRow({ email }: { email: string }) {
   );
 }
 
-function formatRelativeTime(date: string, now: number) {
-  const secondsFromNow = (new Date(date).getTime() - now) / 1_000;
-  const divisions = [
-    { amount: 60, unit: "second" },
-    { amount: 60, unit: "minute" },
-    { amount: 24, unit: "hour" },
-    { amount: 7, unit: "day" },
-    { amount: 4.345, unit: "week" },
-    { amount: 12, unit: "month" },
-    { amount: Number.POSITIVE_INFINITY, unit: "year" },
-  ] as const;
+function formatRelativeTime(committedMs: number, now: number) {
+  const secondsFromNow = (committedMs - now) / 1_000;
 
   let duration = secondsFromNow;
-  for (const division of divisions) {
+  for (const division of RELATIVE_TIME_DIVISIONS) {
     const rounded = Math.round(duration);
     if (Math.abs(rounded) < division.amount) {
       return relativeTimeFormatter.format(rounded, division.unit);

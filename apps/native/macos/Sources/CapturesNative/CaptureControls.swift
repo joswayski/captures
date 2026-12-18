@@ -893,6 +893,7 @@ final class CaptureControlsView: NSView {
         layer?.borderWidth = 1; layer?.borderColor = tokens.color("glass-border").cgColor
         layer?.shadowColor = NSColor.black.cgColor; layer?.shadowOpacity = 0.44
         layer?.shadowRadius = 22; layer?.shadowOffset = NSSize(width: 0, height: -8)
+        layer?.shadowPath = BoxShadowLayers.roundedPath(bounds, radius: tokens.number("r-3xl"))
         setAccessibilityRole(.group); setAccessibilityLabel("Capture controls")
 
         let narrow = frame.width < 820
@@ -1455,6 +1456,7 @@ final class CaptureControlsView: NSView {
         errorBand.frame = NSRect(x: 0, y: baseHeight, width: bounds.width, height: bandHeight)
         errorBand.isHidden = inlineError == nil
         layoutNote()
+        layer?.shadowPath = BoxShadowLayers.roundedPath(bounds, radius: tokens.number("r-3xl"))
     }
 
     /// Moves a switch's indicator under the selected segment. The first
@@ -1666,6 +1668,7 @@ final class DisplayIdentityIcon: NSView {
         // `--glass-shadow`'s dominant 0 16px 44px layer.
         layer?.shadowColor = NSColor.black.cgColor; layer?.shadowOpacity = 0.44
         layer?.shadowRadius = 22; layer?.shadowOffset = NSSize(width: 0, height: -16)
+        layer?.shadowPath = BoxShadowLayers.roundedPath(bounds, radius: tokens.number("r-xl"))
         setAccessibilityElement(false)
     }
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }

@@ -1,7 +1,5 @@
 //! PNG export packing and palette quantization shared by every native host.
 
-use std::collections::HashMap;
-
 use image::{
     RgbImage, RgbaImage,
     codecs::png::{CompressionType, FilterType},
@@ -130,9 +128,29 @@ enum AlphaKind {
 }
 
 fn classify_alpha(image: &RgbaImage) -> AlphaKind {
-    let (pixels, _) = image.as_raw().as_chunks::<4>();
+    const ALPHA_MASK: u64 = 0xff00_0000_ff00_0000;
+    let raw = image.as_raw();
+    let (blocks, tail) = raw.as_chunks::<32>();
     let mut has_zero = false;
-    for pixel in pixels {
+    for block in blocks {
+        let w0 = u64::from_le_bytes(block[0..8].try_into().unwrap());
+        let w1 = u64::from_le_bytes(block[8..16].try_into().unwrap());
+        let w2 = u64::from_le_bytes(block[16..24].try_into().unwrap());
+        let w3 = u64::from_le_bytes(block[24..32].try_into().unwrap());
+        if (w0 & w1 & w2 & w3 & ALPHA_MASK) == ALPHA_MASK {
+            continue;
+        }
+        for pixel in block.chunks_exact(4) {
+            let alpha = pixel[3];
+            if alpha > 0 && alpha < 255 {
+                return AlphaKind::PartialAlpha;
+            }
+            if alpha == 0 {
+                has_zero = true;
+            }
+        }
+    }
+    for pixel in tail.chunks_exact(4) {
         let alpha = pixel[3];
         if alpha > 0 && alpha < 255 {
             return AlphaKind::PartialAlpha;
@@ -482,56 +500,91 @@ fn index_image_shared(
     }
 }
 
+/// Stack-allocated 512-slot open-addressed table for exact indexed palettes
+/// (`<= 256` unique RGBA colors, load factor <= 0.5). Avoids SipHash `HashMap`
+/// overhead and heap allocations on flat-UI screenshots.
+struct SmallColorTable {
+    slots: [u64; 512],
+    len: usize,
+}
+
+impl SmallColorTable {
+    const MASK: usize = 511;
+
+    #[inline]
+    fn new() -> Self {
+        Self {
+            slots: [u64::MAX; 512],
+            len: 0,
+        }
+    }
+
+    #[inline]
+    fn get_or_insert(&mut self, pixel: [u8; 4], limit: usize) -> Option<(u8, bool)> {
+        let key = u32::from_ne_bytes(pixel);
+        let mut slot = ((key.wrapping_mul(0x9e37_79b1)) >> 23) as usize & Self::MASK;
+        loop {
+            let entry = self.slots[slot];
+            if entry == u64::MAX {
+                if self.len >= limit {
+                    return None;
+                }
+                let index = u8::try_from(self.len).ok()?;
+                self.slots[slot] = (u64::from(key) << 8) | u64::from(index);
+                self.len += 1;
+                return Some((index, true));
+            }
+            if (entry >> 8) == u64::from(key) {
+                return Some((entry as u8, false));
+            }
+            slot = (slot + 1) & Self::MASK;
+        }
+    }
+}
+
 /// Fast check without allocating the full-frame indices vector when an image
 /// exceeds `max_colors` (the common case for photographic/anti-aliased captures).
 fn has_at_most_colors(image: &RgbaImage, max_colors: u16) -> bool {
-    let limit = usize::from(max_colors);
+    let limit = usize::from(max_colors).min(256);
     let (pixels, _) = image.as_raw().as_chunks::<4>();
-    let mut seen = HashMap::with_capacity(limit.min(256));
+    let mut seen = SmallColorTable::new();
     let mut last: Option<[u8; 4]> = None;
     for &pixel in pixels {
         if last == Some(pixel) {
             continue;
         }
         last = Some(pixel);
-        if !seen.contains_key(&pixel) {
-            if seen.len() >= limit {
-                return false;
-            }
-            seen.insert(pixel, ());
+        if seen.get_or_insert(pixel, limit).is_none() {
+            return false;
         }
     }
     true
 }
 
 fn exact_indexed_rgba(image: &RgbaImage, max_colors: u16) -> Option<(Vec<[u8; 4]>, Vec<u8>)> {
-    let limit = usize::from(max_colors);
+    let limit = usize::from(max_colors).min(256);
     if !has_at_most_colors(image, max_colors) {
         return None;
     }
-    let mut map = HashMap::with_capacity(limit.min(256));
-    let mut palette = Vec::with_capacity(limit.min(256));
+    let mut table = SmallColorTable::new();
+    let mut palette = Vec::with_capacity(limit);
     let (pixels, _) = image.as_raw().as_chunks::<4>();
     let mut indices = Vec::with_capacity(pixels.len());
+    let mut last_pixel: Option<[u8; 4]> = None;
+    let mut last_index = 0_u8;
     for &pixel in pixels {
         // Flat screenshot regions repeat colors: reuse the previous index
         // without hashing, while retaining first-seen palette order.
-        if let Some(&index) = indices.last()
-            && palette[usize::from(index)] == pixel
-        {
-            indices.push(index);
+        if last_pixel == Some(pixel) {
+            indices.push(last_index);
             continue;
         }
-        if let Some(&index) = map.get(&pixel) {
-            indices.push(index);
-            continue;
+        let (index, inserted) = table.get_or_insert(pixel, limit)?;
+        if inserted {
+            palette.push(pixel);
         }
-        if palette.len() >= limit {
-            return None;
-        }
-        let index = u8::try_from(palette.len()).ok()?;
-        map.insert(pixel, index);
-        palette.push(pixel);
+        last_pixel = Some(pixel);
+        last_index = index;
         indices.push(index);
     }
     Some((palette, indices))
@@ -777,12 +830,21 @@ fn box_centroid(members: &[[u8; 4]]) -> [u8; 4] {
     if members.is_empty() {
         return [0, 0, 0, 255];
     }
+    // Chunk into 65,536-pixel blocks so inner sums stay in `u32` (max 16.7M)
+    // for wider SIMD accumulation before folding into `u64`.
     let mut sum = [0_u64; 4];
-    for &pixel in members {
-        sum[0] += u64::from(pixel[0]);
-        sum[1] += u64::from(pixel[1]);
-        sum[2] += u64::from(pixel[2]);
-        sum[3] += u64::from(pixel[3]);
+    for chunk in members.chunks(65_536) {
+        let mut block = [0_u32; 4];
+        for &pixel in chunk {
+            block[0] += u32::from(pixel[0]);
+            block[1] += u32::from(pixel[1]);
+            block[2] += u32::from(pixel[2]);
+            block[3] += u32::from(pixel[3]);
+        }
+        sum[0] += u64::from(block[0]);
+        sum[1] += u64::from(block[1]);
+        sum[2] += u64::from(block[2]);
+        sum[3] += u64::from(block[3]);
     }
     let count = u64::try_from(members.len()).unwrap_or(1);
     [
@@ -831,12 +893,14 @@ struct PaletteIndex<'a> {
     nodes: Vec<KdNode>,
 }
 
+const KD_NONE: u16 = u16::MAX;
+
 struct KdNode {
     color: [u8; 4],
     color_index: u8,
     axis: u8,
-    left: Option<u16>,
-    right: Option<u16>,
+    left: u16,
+    right: u16,
 }
 
 impl<'a> PaletteIndex<'a> {
@@ -859,13 +923,7 @@ impl<'a> PaletteIndex<'a> {
         if self.colors.len() <= 16 || self.nodes.is_empty() {
             return nearest_linear(self.colors, query);
         }
-        let root = &self.nodes[0];
-        let mut best_index = root.color_index;
-        let mut best_dist = rgba_dist2(query, root.color);
-        if best_dist > 0 {
-            search_kd(&self.nodes, 0, query, &mut best_index, &mut best_dist);
-        }
-        best_index
+        search_kd(&self.nodes, query)
     }
 }
 
@@ -919,21 +977,26 @@ fn build_kd_node(
     order: &mut [u8],
     depth: usize,
     nodes: &mut Vec<KdNode>,
-) -> Option<u16> {
+) -> u16 {
     if order.is_empty() {
-        return None;
+        return KD_NONE;
     }
     let axis = u8::try_from(depth % 4).unwrap_or(0);
     order.sort_unstable_by_key(|&index| colors[usize::from(index)][usize::from(axis)]);
     let mid = order.len() / 2;
-    let node_id = u16::try_from(nodes.len()).ok()?;
+    let Ok(node_id) = u16::try_from(nodes.len()) else {
+        return KD_NONE;
+    };
+    if node_id == KD_NONE {
+        return KD_NONE;
+    }
     let color_index = order[mid];
     nodes.push(KdNode {
         color: colors[usize::from(color_index)],
         color_index,
         axis,
-        left: None,
-        right: None,
+        left: KD_NONE,
+        right: KD_NONE,
     });
     let left = build_kd_node(colors, &mut order[..mid], depth.saturating_add(1), nodes);
     let right = build_kd_node(
@@ -946,45 +1009,55 @@ fn build_kd_node(
         node.left = left;
         node.right = right;
     }
-    Some(node_id)
+    node_id
 }
 
-fn search_kd(
-    nodes: &[KdNode],
-    node_id: usize,
-    query: [u8; 4],
-    best_index: &mut u8,
-    best_dist: &mut u32,
-) {
-    let node = &nodes[node_id];
-    let color = node.color;
-    let dist = rgba_dist2(query, color);
-    if dist < *best_dist {
-        *best_dist = dist;
-        *best_index = node.color_index;
-        if dist == 0 {
-            return;
+#[inline]
+fn search_kd(nodes: &[KdNode], query: [u8; 4]) -> u8 {
+    let root = &nodes[0];
+    let mut best_index = root.color_index;
+    let mut best_dist = rgba_dist2(query, root.color);
+    if best_dist == 0 {
+        return best_index;
+    }
+    let mut stack = [(0_u16, 0_u32); 32];
+    let mut sp = 1_usize;
+    while sp > 0 {
+        sp -= 1;
+        let (node_id, min_plane_dist) = stack[sp];
+        if min_plane_dist >= best_dist {
+            continue;
+        }
+        let node = &nodes[usize::from(node_id)];
+        let color = node.color;
+        if node_id != 0 {
+            let dist = rgba_dist2(query, color);
+            if dist < best_dist {
+                best_dist = dist;
+                best_index = node.color_index;
+                if dist == 0 {
+                    return best_index;
+                }
+            }
+        }
+        let axis = usize::from(node.axis);
+        let delta = i32::from(query[axis]) - i32::from(color[axis]);
+        let (near, far) = if delta <= 0 {
+            (node.left, node.right)
+        } else {
+            (node.right, node.left)
+        };
+        let plane = (delta * delta) as u32;
+        if far != KD_NONE && plane < best_dist && sp < stack.len() {
+            stack[sp] = (far, plane);
+            sp += 1;
+        }
+        if near != KD_NONE && sp < stack.len() {
+            stack[sp] = (near, 0);
+            sp += 1;
         }
     }
-    let axis = usize::from(node.axis);
-    let delta = i32::from(query[axis]) - i32::from(color[axis]);
-    let (near, far) = if delta <= 0 {
-        (node.left, node.right)
-    } else {
-        (node.right, node.left)
-    };
-    if let Some(child) = near {
-        search_kd(nodes, usize::from(child), query, best_index, best_dist);
-        if *best_dist == 0 {
-            return;
-        }
-    }
-    let plane = (delta * delta) as u32;
-    if let Some(child) = far
-        && plane < *best_dist
-    {
-        search_kd(nodes, usize::from(child), query, best_index, best_dist);
-    }
+    best_index
 }
 
 fn default_remap_workers() -> usize {

@@ -502,6 +502,7 @@ dependencies = [
  "axum",
  "reqwest",
  "rustls",
+ "serde",
  "serde_json",
  "tokio",
  "tower",
