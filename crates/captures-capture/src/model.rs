@@ -174,10 +174,16 @@ impl DisplayFrame {
             return None;
         }
 
-        Some(
-            image::imageops::crop_imm(&self.image, rect.x, rect.y, rect.width, rect.height)
-                .to_image(),
-        )
+        let src_stride = self.image.width() as usize * 4;
+        let dst_stride = rect.width as usize * 4;
+        let x_bytes = rect.x as usize * 4;
+        let src = self.image.as_raw();
+        let mut out = Vec::with_capacity(dst_stride * rect.height as usize);
+        for row in 0..rect.height as usize {
+            let start = (rect.y as usize + row) * src_stride + x_bytes;
+            out.extend_from_slice(&src[start..start + dst_stride]);
+        }
+        RgbaImage::from_raw(rect.width, rect.height, out)
     }
 }
 

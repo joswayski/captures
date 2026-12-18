@@ -1015,17 +1015,29 @@ fn shadow_blur_h_band(
     let width_bound = width - 1;
     let edge_count = (radius + 1) as u32;
 
-    for ((src_row, dst_row), nz) in src
-        .chunks_exact(width)
-        .zip(dst.chunks_exact_mut(width))
-        .zip(row_nonzero.iter_mut())
-    {
+    let mut prev_src_row: Option<&[u8]> = None;
+    let mut prev_nz = false;
+    for row_idx in 0..(src.len() / width) {
+        let row_start = row_idx * width;
+        let src_row = &src[row_start..row_start + width];
+        if let Some(prev) = prev_src_row
+            && src_row == prev
+        {
+            dst.copy_within(row_start - width..row_start, row_start);
+            row_nonzero[row_idx] = prev_nz;
+            continue;
+        }
+        prev_src_row = Some(src_row);
+        let dst_row = &mut dst[row_start..row_start + width];
+        let nz = &mut row_nonzero[row_idx];
         if zero_alpha_row(src_row) {
             dst_row.fill(0);
             *nz = false;
+            prev_nz = false;
             continue;
         }
         *nz = true;
+        prev_nz = true;
         let mut acc = u32::from(src_row[0]) * edge_count;
         for x in 1..=radius {
             acc += u32::from(src_row[x.min(width_bound)]);
@@ -1155,15 +1167,22 @@ fn shadow_blur_v_row_band(
                     }
                 }
             }
+            let mut row_unchanged = false;
             for local_y in 0..active_h {
                 let y = active_y0 + local_y;
-                let dst_row = &mut active_dst[local_y * width + x0..][..len];
-                if tile_nonzero {
-                    for (out, &sum) in dst_row.iter_mut().zip(acc_slice.iter()) {
-                        *out = shadow_div_round_u8(u32::from(sum), mult, half);
-                    }
+                if row_unchanged {
+                    let prev_off = (local_y - 1) * width + x0;
+                    let cur_off = local_y * width + x0;
+                    active_dst.copy_within(prev_off..prev_off + len, cur_off);
                 } else {
-                    dst_row.fill(0);
+                    let dst_row = &mut active_dst[local_y * width + x0..][..len];
+                    if tile_nonzero {
+                        for (out, &sum) in dst_row.iter_mut().zip(acc_slice.iter()) {
+                            *out = shadow_div_round_u8(u32::from(sum), mult, half);
+                        }
+                    } else {
+                        dst_row.fill(0);
+                    }
                 }
                 if local_y + 1 < active_h {
                     let next_y = (y + radius + 1).min(height_bound);
@@ -1171,39 +1190,58 @@ fn shadow_blur_v_row_band(
                     let next_nz = row_nonzero[next_y];
                     let prev_nz = row_nonzero[prev_y];
                     match (next_nz, prev_nz) {
-                        (false, false) => {}
+                        (false, false) => {
+                            row_unchanged = true;
+                        }
                         (true, false) => {
                             let next_row = &src[next_y * width + x0..][..len];
-                            if !zero_alpha_row(next_row) {
+                            if zero_alpha_row(next_row) {
+                                row_unchanged = true;
+                            } else {
                                 tile_nonzero = true;
+                                row_unchanged = false;
                                 for (a, &n) in acc_slice.iter_mut().zip(next_row) {
                                     *a += u16::from(n);
                                 }
                             }
                         }
                         (false, true) => {
-                            if tile_nonzero {
+                            if !tile_nonzero {
+                                row_unchanged = true;
+                            } else {
                                 let prev_row = &src[prev_y * width + x0..][..len];
-                                let mut any = 0_u16;
-                                for (a, &p) in acc_slice.iter_mut().zip(prev_row) {
-                                    *a -= u16::from(p);
-                                    any |= *a;
+                                if zero_alpha_row(prev_row) {
+                                    row_unchanged = true;
+                                } else {
+                                    let mut any = 0_u16;
+                                    for (a, &p) in acc_slice.iter_mut().zip(prev_row) {
+                                        *a -= u16::from(p);
+                                        any |= *a;
+                                    }
+                                    tile_nonzero = any != 0;
+                                    row_unchanged = false;
                                 }
-                                tile_nonzero = any != 0;
                             }
                         }
                         (true, true) => {
                             let next_row = &src[next_y * width + x0..][..len];
                             let prev_row = &src[prev_y * width + x0..][..len];
-                            if !tile_nonzero && zero_alpha_row(next_row) {
-                                continue;
+                            if next_y == prev_y
+                                || next_row == prev_row
+                                || (!tile_nonzero && zero_alpha_row(next_row))
+                            {
+                                row_unchanged = true;
+                            } else {
+                                let mut any = 0_u16;
+                                for ((a, &n), &p) in
+                                    acc_slice.iter_mut().zip(next_row).zip(prev_row)
+                                {
+                                    *a = *a + u16::from(n) - u16::from(p);
+                                    any |= *a;
+                                }
+                                tile_nonzero = any != 0;
+                                row_unchanged = false;
                             }
-                            let mut any = 0_u16;
-                            for ((a, &n), &p) in acc_slice.iter_mut().zip(next_row).zip(prev_row) {
-                                *a = *a + u16::from(n) - u16::from(p);
-                                any |= *a;
-                            }
-                            tile_nonzero = any != 0;
                         }
                     }
                 }
@@ -1234,15 +1272,22 @@ fn shadow_blur_v_row_band(
                     }
                 }
             }
+            let mut row_unchanged = false;
             for local_y in 0..active_h {
                 let y = active_y0 + local_y;
-                let dst_row = &mut active_dst[local_y * width + x0..][..len];
-                if tile_nonzero {
-                    for (out, &sum) in dst_row.iter_mut().zip(acc_slice.iter()) {
-                        *out = shadow_div_round_u8(sum, mult, half);
-                    }
+                if row_unchanged {
+                    let prev_off = (local_y - 1) * width + x0;
+                    let cur_off = local_y * width + x0;
+                    active_dst.copy_within(prev_off..prev_off + len, cur_off);
                 } else {
-                    dst_row.fill(0);
+                    let dst_row = &mut active_dst[local_y * width + x0..][..len];
+                    if tile_nonzero {
+                        for (out, &sum) in dst_row.iter_mut().zip(acc_slice.iter()) {
+                            *out = shadow_div_round_u8(sum, mult, half);
+                        }
+                    } else {
+                        dst_row.fill(0);
+                    }
                 }
                 if local_y + 1 < active_h {
                     let next_y = (y + radius + 1).min(height_bound);
@@ -1250,39 +1295,58 @@ fn shadow_blur_v_row_band(
                     let next_nz = row_nonzero[next_y];
                     let prev_nz = row_nonzero[prev_y];
                     match (next_nz, prev_nz) {
-                        (false, false) => {}
+                        (false, false) => {
+                            row_unchanged = true;
+                        }
                         (true, false) => {
                             let next_row = &src[next_y * width + x0..][..len];
-                            if !zero_alpha_row(next_row) {
+                            if zero_alpha_row(next_row) {
+                                row_unchanged = true;
+                            } else {
                                 tile_nonzero = true;
+                                row_unchanged = false;
                                 for (a, &n) in acc_slice.iter_mut().zip(next_row) {
                                     *a += u32::from(n);
                                 }
                             }
                         }
                         (false, true) => {
-                            if tile_nonzero {
+                            if !tile_nonzero {
+                                row_unchanged = true;
+                            } else {
                                 let prev_row = &src[prev_y * width + x0..][..len];
-                                let mut any = 0_u32;
-                                for (a, &p) in acc_slice.iter_mut().zip(prev_row) {
-                                    *a -= u32::from(p);
-                                    any |= *a;
+                                if zero_alpha_row(prev_row) {
+                                    row_unchanged = true;
+                                } else {
+                                    let mut any = 0_u32;
+                                    for (a, &p) in acc_slice.iter_mut().zip(prev_row) {
+                                        *a -= u32::from(p);
+                                        any |= *a;
+                                    }
+                                    tile_nonzero = any != 0;
+                                    row_unchanged = false;
                                 }
-                                tile_nonzero = any != 0;
                             }
                         }
                         (true, true) => {
                             let next_row = &src[next_y * width + x0..][..len];
                             let prev_row = &src[prev_y * width + x0..][..len];
-                            if !tile_nonzero && zero_alpha_row(next_row) {
-                                continue;
+                            if next_y == prev_y
+                                || next_row == prev_row
+                                || (!tile_nonzero && zero_alpha_row(next_row))
+                            {
+                                row_unchanged = true;
+                            } else {
+                                let mut any = 0_u32;
+                                for ((a, &n), &p) in
+                                    acc_slice.iter_mut().zip(next_row).zip(prev_row)
+                                {
+                                    *a = *a + u32::from(n) - u32::from(p);
+                                    any |= *a;
+                                }
+                                tile_nonzero = any != 0;
+                                row_unchanged = false;
                             }
-                            let mut any = 0_u32;
-                            for ((a, &n), &p) in acc_slice.iter_mut().zip(next_row).zip(prev_row) {
-                                *a = *a + u32::from(n) - u32::from(p);
-                                any |= *a;
-                            }
-                            tile_nonzero = any != 0;
                         }
                     }
                 }
@@ -2125,6 +2189,69 @@ pub fn render_with_shadows_owned(
     render_validated(output, document.crop, &document.layers, shadows)
 }
 
+fn crop_rgba_rows(source: &RgbaImage, crop: PixelRect) -> RgbaImage {
+    let src_stride = source.width() as usize * 4;
+    let dst_stride = crop.width as usize * 4;
+    let src_x = crop.x as usize * 4;
+    let mut raw = vec![0_u8; dst_stride * crop.height as usize];
+    let src = source.as_raw();
+    for (row, dst_row) in raw.chunks_exact_mut(dst_stride).enumerate() {
+        let offset = (crop.y as usize + row) * src_stride + src_x;
+        dst_row.copy_from_slice(&src[offset..offset + dst_stride]);
+    }
+    RgbaImage::from_raw(crop.width, crop.height, raw)
+        .expect("cropped RGBA row buffer matches target dimensions")
+}
+
+/// Exact `image::Rgba::blend` fast path when the destination pixel is opaque
+/// (`dst[3] == 255`), avoiding per-pixel divisions by precomputing the exact
+/// IEEE-754 `f32` alpha weights and `255.0 / (1.0 + fg_a - fg_a)` reciprocals.
+struct OpaqueDstBlendLut {
+    fg_a: [f32; 256],
+    one_minus_fg_a: [f32; 256],
+    scale: [f32; 256],
+    alpha_out: [u8; 256],
+}
+
+static OPAQUE_DST_BLEND_LUT: LazyLock<OpaqueDstBlendLut> = LazyLock::new(|| {
+    let mut fg_a = [0.0_f32; 256];
+    let mut one_minus_fg_a = [0.0_f32; 256];
+    let mut scale = [0.0_f32; 256];
+    let mut alpha_out = [255_u8; 256];
+    for a in 0..256 {
+        let fa = a as f32 / 255.0;
+        let bg_a = 1.0_f32 - fa;
+        let alpha_final = bg_a + fa;
+        fg_a[a] = fa;
+        one_minus_fg_a[a] = bg_a;
+        scale[a] = 255.0 / alpha_final;
+        alpha_out[a] = (255.0 * alpha_final) as u8;
+    }
+    OpaqueDstBlendLut {
+        fg_a,
+        one_minus_fg_a,
+        scale,
+        alpha_out,
+    }
+});
+
+#[inline]
+fn blend_onto_pixel(source: &mut Rgba<u8>, src: Rgba<u8>, lut: &OpaqueDstBlendLut) {
+    if source.0[3] == 255 {
+        let a = src.0[3] as usize;
+        let fa = lut.fg_a[a];
+        let ba = lut.one_minus_fg_a[a];
+        let scale = lut.scale[a];
+        for c in 0..3 {
+            let mixed = lut.fg_a[source.0[c] as usize] * ba + lut.fg_a[src.0[c] as usize] * fa;
+            source.0[c] = (mixed * scale) as u8;
+        }
+        source.0[3] = lut.alpha_out[a];
+    } else {
+        source.blend(&src);
+    }
+}
+
 /// Fast paths that never read `source` pixels, avoiding a 33 MB 4K clone when
 /// `source` is borrowed or shared:
 /// 1. Empty layer list with a crop: crop directly from `&source`.
@@ -2138,10 +2265,7 @@ fn render_without_source_clone(
 ) -> Result<Option<RgbaImage>, String> {
     if layers.is_empty() {
         if let Some(crop) = crop {
-            return Ok(Some(
-                image::imageops::crop_imm(source, crop.x, crop.y, crop.width, crop.height)
-                    .to_image(),
-            ));
+            return Ok(Some(crop_rgba_rows(source, crop)));
         }
         return Ok(None);
     }
@@ -2171,8 +2295,7 @@ fn render_without_source_clone(
         RgbaImage::from_raw(width, height, raw).ok_or("Source image is too large")?
     };
     if let Some(crop) = crop {
-        output =
-            image::imageops::crop_imm(&output, crop.x, crop.y, crop.width, crop.height).to_image();
+        output = crop_rgba_rows(&output, crop);
     }
     Ok(Some(output))
 }
@@ -2393,6 +2516,7 @@ static TRANSPARENT_BACKDROP: LazyLock<TransparentBackdrop> =
 
 fn composite_normal(output: &mut RgbaImage, canvas: &Pixmap) {
     let channels = &*DEMULTIPLY_CHANNELS;
+    let opaque_blend = &*OPAQUE_DST_BLEND_LUT;
     let first_bg = *output.get_pixel(0, 0);
     let large = canvas.pixels().len() > 256 * 256;
     let transparent_bg = first_bg == Rgba([0, 0, 0, 0]);
@@ -2430,7 +2554,11 @@ fn composite_normal(output: &mut RgbaImage, canvas: &Pixmap) {
                                 if *source == Rgba([0, 0, 0, 0]) {
                                     *source = transparent.pixel(*rendered);
                                 } else {
-                                    source.blend(&demultiply_cached(*rendered, channels));
+                                    blend_onto_pixel(
+                                        source,
+                                        demultiply_cached(*rendered, channels),
+                                        opaque_blend,
+                                    );
                                 }
                             }
                         }
@@ -2504,7 +2632,11 @@ fn composite_normal(output: &mut RgbaImage, canvas: &Pixmap) {
                                 {
                                     *source = backdrop.pixel(*rendered);
                                 } else {
-                                    source.blend(&demultiply_cached(*rendered, channels));
+                                    blend_onto_pixel(
+                                        source,
+                                        demultiply_cached(*rendered, channels),
+                                        opaque_blend,
+                                    );
                                 }
                             }
                         }
@@ -2569,11 +2701,19 @@ fn composite_normal(output: &mut RgbaImage, canvas: &Pixmap) {
                                     });
                                     *source = backdrop.pixel(*rendered);
                                 } else {
-                                    source.blend(&demultiply_cached(*rendered, channels));
+                                    blend_onto_pixel(
+                                        source,
+                                        demultiply_cached(*rendered, channels),
+                                        opaque_blend,
+                                    );
                                 }
                             }
                         } else {
-                            source.blend(&demultiply_cached(*rendered, channels));
+                            blend_onto_pixel(
+                                source,
+                                demultiply_cached(*rendered, channels),
+                                opaque_blend,
+                            );
                         }
                     }
                 }
@@ -2749,8 +2889,7 @@ fn render_validated(
         }
     }
     if let Some(crop) = crop {
-        output =
-            image::imageops::crop_imm(&output, crop.x, crop.y, crop.width, crop.height).to_image();
+        output = crop_rgba_rows(&output, crop);
     }
     Ok(output)
 }

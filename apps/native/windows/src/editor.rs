@@ -1042,23 +1042,46 @@ fn convert(src: &RgbaImage, (x, y, w, h): (u32, u32, u32, u32)) -> Vec<u8> {
 /// The rectangle where two equally sized images differ, if any.
 fn diff(old: &RgbaImage, new: &RgbaImage) -> Option<(u32, u32, u32, u32)> {
     let width = new.width() as usize;
+    let height = new.height() as usize;
+    if width == 0 || height == 0 {
+        return None;
+    }
     let stride = width * 4;
     let (a, b) = (old.as_raw(), new.as_raw());
-    let rows: Vec<usize> = (0..new.height() as usize)
-        .filter(|&row| a[row * stride..(row + 1) * stride] != b[row * stride..(row + 1) * stride])
-        .collect();
-    let (&top, &bottom) = (rows.first()?, rows.last()?);
+    let top = (0..height).find(|&row| {
+        let span = row * stride..(row + 1) * stride;
+        a[span.clone()] != b[span]
+    })?;
+    let bottom = (top..height)
+        .rev()
+        .find(|&row| {
+            let span = row * stride..(row + 1) * stride;
+            a[span.clone()] != b[span]
+        })
+        .unwrap_or(top);
     let (mut left, mut right) = (width, 0);
-    for &row in &rows {
+    for row in top..=bottom {
+        if left == 0 && right + 1 == width {
+            break;
+        }
         let span = row * stride..(row + 1) * stride;
         let (la, lb) = (&a[span.clone()], &b[span]);
-        if let Some(first) = (0..width).find(|&x| la[x * 4..x * 4 + 4] != lb[x * 4..x * 4 + 4]) {
-            left = left.min(first);
-            let last = (first..width)
+        if left > 0
+            && la[..left * 4] != lb[..left * 4]
+            && let Some(first) = (0..left).find(|&x| la[x * 4..x * 4 + 4] != lb[x * 4..x * 4 + 4])
+        {
+            left = first;
+            right = right.max(first);
+        }
+        let r_start = right + 1;
+        if r_start < width
+            && la[r_start * 4..] != lb[r_start * 4..]
+            && let Some(last) = (r_start..width)
                 .rev()
                 .find(|&x| la[x * 4..x * 4 + 4] != lb[x * 4..x * 4 + 4])
-                .unwrap_or(first);
-            right = right.max(last);
+        {
+            right = last;
+            left = left.min(last);
         }
     }
     Some((

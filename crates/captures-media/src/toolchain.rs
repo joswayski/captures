@@ -788,12 +788,40 @@ impl MediaToolchain {
                     }
                     master
                 };
-                self.create_gif(
+                let total_duration_ms: u64 = segments.iter().map(|s| s.duration_ms).sum();
+                let estimated_buffer_bytes = if total_duration_ms > 0 && total_duration_ms <= 30_000
+                {
+                    if cancel.is_cancelled() {
+                        return Err(MediaToolError::Cancelled);
+                    }
+                    self.probe_with_cancel(&master, cancel)
+                        .ok()
+                        .and_then(|probe| {
+                            let iw = u64::from(probe.metadata.width);
+                            let ih = u64::from(probe.metadata.height);
+                            if iw == 0 || ih == 0 {
+                                return None;
+                            }
+                            let out_w = iw.min(u64::from(max_width));
+                            let out_h = (ih.saturating_mul(out_w) / iw).max(2);
+                            total_duration_ms
+                                .div_ceil(1_000)
+                                .checked_add(1)?
+                                .checked_mul(u64::from(frames_per_second))?
+                                .checked_mul(out_w)?
+                                .checked_mul(out_h)?
+                                .checked_mul(4)
+                        })
+                } else {
+                    None
+                };
+                self.create_gif_with_estimate(
                     &master,
                     destination,
                     frames_per_second,
                     max_width,
                     max_colors,
+                    estimated_buffer_bytes,
                     cancel,
                 )?;
             }
@@ -1420,6 +1448,28 @@ impl MediaToolchain {
         max_colors: u16,
         cancel: &CancelToken,
     ) -> Result<(), MediaToolError> {
+        self.create_gif_with_estimate(
+            input,
+            destination,
+            frames_per_second,
+            max_width,
+            max_colors,
+            None,
+            cancel,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn create_gif_with_estimate(
+        &self,
+        input: &Path,
+        destination: &Path,
+        frames_per_second: u16,
+        max_width: u32,
+        max_colors: u16,
+        estimated_buffer_bytes: Option<u64>,
+        cancel: &CancelToken,
+    ) -> Result<(), MediaToolError> {
         let temporary = temporary_output_path(destination, "gif");
         let frames = gif_filter(frames_per_second, max_width);
         let result = self
@@ -1429,7 +1479,7 @@ impl MediaToolchain {
                 },
                 &frames,
                 max_colors,
-                None,
+                estimated_buffer_bytes,
                 &temporary,
                 cancel,
             )
@@ -2807,20 +2857,44 @@ impl MediaToolchain {
         } else {
             output.to_path_buf()
         };
-        let result = self
-            .encode_openh264_video(input, &encoded_video, probe, edit, spec, attempt, cancel)
-            .and_then(|()| {
-                if attempt.has_audio {
-                    self.mux_openh264_audio(input, &encoded_video, output, edit, attempt, cancel)
-                } else {
-                    Ok(())
-                }
+        let encoded_audio = attempt
+            .has_audio
+            .then(|| temporary_output_path(output, "openh264-audio"));
+        let result = if let Some(encoded_audio) = encoded_audio.as_deref() {
+            // Overlap AAC audio transcoding with OpenH264 video encoding, then
+            // stream-copy both tracks into the final +faststart MP4.
+            let (video_res, audio_res) = std::thread::scope(|scope| {
+                let audio_handle = scope.spawn(|| {
+                    self.encode_openh264_audio(input, encoded_audio, edit, attempt, cancel)
+                });
+                let video_res = self.encode_openh264_video(
+                    input,
+                    &encoded_video,
+                    probe,
+                    edit,
+                    spec,
+                    attempt,
+                    cancel,
+                );
+                let audio_res = audio_handle.join().unwrap_or_else(|_| {
+                    Err(MediaToolError::Process("audio worker panicked".into()))
+                });
+                (video_res, audio_res)
             });
+            video_res.and(audio_res).and_then(|()| {
+                self.mux_openh264_streams(&encoded_video, encoded_audio, output, cancel)
+            })
+        } else {
+            self.encode_openh264_video(input, &encoded_video, probe, edit, spec, attempt, cancel)
+        };
         if result.is_err() {
             let _ = fs::remove_file(output);
         }
         if attempt.has_audio {
             let _ = fs::remove_file(encoded_video);
+        }
+        if let Some(encoded_audio) = encoded_audio {
+            let _ = fs::remove_file(encoded_audio);
         }
         result
     }
@@ -3005,11 +3079,10 @@ impl MediaToolchain {
     }
 
     #[cfg(any(target_os = "windows", target_os = "linux"))]
-    fn mux_openh264_audio(
+    fn encode_openh264_audio(
         &self,
         input: &Path,
-        encoded_video: &Path,
-        output: &Path,
+        encoded_audio: &Path,
         edit: &EditSpec,
         attempt: &VideoAttempt,
         cancel: &CancelToken,
@@ -3019,13 +3092,7 @@ impl MediaToolchain {
         if edit.trim_start_ms > 0 {
             command.args(["-ss", &seconds(edit.trim_start_ms)]);
         }
-        command
-            .args(["-vn", "-sn", "-dn"])
-            .arg("-i")
-            .arg(input)
-            .args(["-an", "-sn", "-dn"])
-            .arg("-i")
-            .arg(encoded_video);
+        command.args(["-vn", "-sn", "-dn"]).arg("-i").arg(input);
         if let Some(trim_end_ms) = edit.trim_end_ms {
             command.args([
                 "-t",
@@ -3033,23 +3100,42 @@ impl MediaToolchain {
             ]);
         }
         let audio_filter = audio_filter(edit, attempt)?;
-        command.args([
-            "-filter_complex",
-            &audio_filter,
-            "-map",
-            "1:v:0",
-            "-map",
-            "[audio_out]",
-            "-c:v",
-            "copy",
-        ]);
+        command.args(["-filter_complex", &audio_filter, "-map", "[audio_out]"]);
         apply_aac_encoder(
             &mut command,
             &attempt.audio_bitrate.to_string(),
             edit.audio.mono_output || attempt.force_mono,
         );
-        command.args(["-movflags", "+faststart"]);
-        command.arg(output);
+        command.arg(encoded_audio);
+        run_command(&mut command, cancel, "FFmpeg")
+    }
+
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
+    fn mux_openh264_streams(
+        &self,
+        encoded_video: &Path,
+        encoded_audio: &Path,
+        output: &Path,
+        cancel: &CancelToken,
+    ) -> Result<(), MediaToolError> {
+        let mut command = media_command(&self.ffmpeg);
+        command
+            .args(["-hide_banner", "-loglevel", "error", "-y"])
+            .args(["-an", "-sn", "-dn", "-i"])
+            .arg(encoded_video)
+            .args(["-vn", "-sn", "-dn", "-i"])
+            .arg(encoded_audio)
+            .args([
+                "-map",
+                "0:v:0",
+                "-map",
+                "1:a:0",
+                "-c",
+                "copy",
+                "-movflags",
+                "+faststart",
+            ])
+            .arg(output);
         run_command(&mut command, cancel, "FFmpeg")
     }
 

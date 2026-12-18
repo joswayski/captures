@@ -187,7 +187,7 @@ pub unsafe extern "C" fn captures_editor_frame_encode_v1(
     frame: *const Arc<RgbaImage>,
     options_json: *const c_char,
     output: *mut *mut c_char,
-) -> *mut Vec<u8> {
+) -> *mut crate::editor::EditorExport {
     if output.is_null() {
         return ptr::null_mut();
     }
@@ -196,13 +196,16 @@ pub unsafe extern "C" fn captures_editor_frame_encode_v1(
         let options = serde_json::from_str::<ExportOptions>(unsafe { text(options_json) }?)
             .map_err(|error| error.to_string())?;
         let frame = unsafe { frame.as_ref() }.ok_or("editor frame is null")?;
-        captures_app::compression_compare::encode_arc(frame, options)
+        captures_app::compression_compare::encode_arc_shared(frame, options)
     }))
     .unwrap_or_else(|_| Err("internal panic".into()));
     let (handle, value) = match result {
         Ok(bytes) => {
             let value = json!({"ok":true,"result":{"length":bytes.len()}});
-            (Box::into_raw(Box::new(bytes)), value)
+            (
+                Box::into_raw(Box::new(crate::editor::EditorExport(bytes))),
+                value,
+            )
         }
         Err(error) => (ptr::null_mut(), json!({"ok":false,"error":error})),
     };

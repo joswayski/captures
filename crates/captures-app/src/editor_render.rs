@@ -5,7 +5,11 @@
 //! shapes, curved lines, tapered arrows, and freehand paths are rendered. Text
 //! and plates additionally require explicit fonts and family mapping.
 
-use std::{borrow::Cow, collections::BTreeMap, sync::Arc};
+use std::{
+    borrow::Cow,
+    collections::BTreeMap,
+    sync::{Arc, LazyLock, Mutex, Weak},
+};
 
 use captures_image::{
     BlendMode, DROP_SHADOW_BLUR_MAX, DROP_SHADOW_OFFSET_MAX, DropShadow, Layer, Point, Shape,
@@ -21,6 +25,42 @@ use crate::editor::{
 
 pub const MAX_RENDER_DIMENSION: u32 = 16_384;
 pub const MAX_RENDER_PIXELS: u64 = 100_000_000;
+
+/// Bounded cache of full-image opacity keyed by `Weak<RgbaImage>` pointer
+/// identity so repeated editor frames do not rescan 33 MB base assets.
+static ASSET_OPACITY_CACHE: LazyLock<Mutex<Vec<(Weak<RgbaImage>, bool)>>> =
+    LazyLock::new(|| Mutex::new(Vec::with_capacity(16)));
+
+fn asset_is_opaque(asset: &Arc<RgbaImage>) -> bool {
+    {
+        let cache = ASSET_OPACITY_CACHE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for (weak, opaque) in cache.iter().rev() {
+            if weak
+                .upgrade()
+                .is_some_and(|strong| Arc::ptr_eq(&strong, asset))
+            {
+                return *opaque;
+            }
+        }
+    }
+    let opaque = captures_history::is_opaque(asset.as_raw());
+    let mut cache = ASSET_OPACITY_CACHE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    cache.retain(|(weak, _)| weak.strong_count() > 0);
+    if !cache.iter().any(|(weak, _)| {
+        weak.upgrade()
+            .is_some_and(|strong| Arc::ptr_eq(&strong, asset))
+    }) {
+        if cache.len() >= 16 {
+            cache.remove(0);
+        }
+        cache.push((Arc::downgrade(asset), opaque));
+    }
+    opaque
+}
 
 /// Render supported visible layers in document order through `captures-image`.
 ///
@@ -143,7 +183,7 @@ pub(crate) fn paints_layer_by_layer(
         && asset_h == height
         && rotation == 0.
         && alpha == 255
-        && captures_history::is_opaque(asset.as_raw()))
+        && asset_is_opaque(asset))
 }
 
 /// Paint `elements` (in document paint order) onto `frame` at their canvas
@@ -286,13 +326,13 @@ fn render_inner_arc(
         && pixels.width() == width
         && pixels.height() == height
         && if background.0 == [0; 4] {
-            captures_history::is_opaque(pixels.as_raw())
+            asset_is_opaque(pixels)
                 || pixels
                     .as_raw()
                     .chunks_exact(4)
                     .all(|px| px[3] == 255 || px == [0, 0, 0, 0])
         } else {
-            captures_history::is_opaque(pixels.as_raw())
+            asset_is_opaque(pixels)
         }
     {
         return Ok(Arc::clone(pixels));
@@ -316,7 +356,7 @@ fn render_inner_arc(
                         && *layer_w == width as f32
                         && *layer_h == height as f32
                         && pixels.dimensions() == (width, height)
-                        && captures_history::is_opaque(pixels.as_raw())
+                        && asset_is_opaque(pixels)
                 )
         });
     if opaque_first_layer
@@ -485,12 +525,14 @@ pub(crate) fn measured_text_bounds(
 
 /// Validate property edits even on hidden text, using the same fonts and Canvas
 /// normalization as paint. Content/type edits refit; color/alignment edits do not.
+/// Also returns the measured interaction bounds so callers avoid re-shaping the
+/// same text immediately afterwards.
 pub(crate) fn prepare_text_edit(
     element: &TextElement,
     refit: bool,
     renderer: &mut TextRenderer,
     families: &BTreeMap<String, String>,
-) -> Result<TextElement, String> {
+) -> Result<(TextElement, crate::editor::Rect), String> {
     validate_text(element, families)?;
     let style = TextStyle {
         family: &families[&element.font_family],
@@ -509,13 +551,20 @@ pub(crate) fn prepare_text_edit(
     } else {
         element.clone()
     };
-    crate::editor_text::layout(&fitted, measure)?;
+    let layout = crate::editor_text::layout(&fitted, measure)?;
     if fitted.outlined && !fitted.base.visible {
         // Visible text is checked by the candidate document render. Hidden text
         // must still reject unsupported outline glyphs before accepting an edit.
         text_layers(0, &fitted, renderer, families, &mut 16_777_216)?;
     }
-    Ok(fitted)
+    let pad = crate::editor_text::interaction_pad(&fitted, fitted.font_size);
+    let bounds = crate::editor::Rect {
+        x: layout.content.x - pad.x,
+        y: layout.content.y - pad.y,
+        width: layout.content.width + 2. * pad.x,
+        height: layout.content.height + 2. * pad.y,
+    };
+    Ok((fitted, bounds))
 }
 
 fn text_layers(

@@ -858,26 +858,94 @@ fn verify_tree(
     if found.len() != wanted.len() {
         return Err(Error::Package);
     }
+    let mut files_to_hash: Vec<(&Path, &[u8; 32])> = Vec::new();
     for (path, node) in wanted {
         let actual = found.get(path).ok_or(Error::Package)?;
-        let matches = match node {
-            Node::Dir => actual.directory,
-            Node::Link { target } => actual.link.as_ref() == Some(target),
+        match node {
+            Node::Dir => {
+                if !actual.directory {
+                    return Err(Error::Package);
+                }
+            }
+            Node::Link { target } => {
+                if actual.link.as_ref() != Some(target) {
+                    return Err(Error::Package);
+                }
+            }
             Node::File {
                 size,
                 sha256,
                 executable,
             } => {
-                !actual.directory
-                    && actual.link.is_none()
-                    && actual.size == *size
-                    && (!cfg!(unix) || actual.mode == if *executable { 0o700 } else { 0o600 })
-                    && hash_file(&actual.path, cancel)? == *sha256
+                if actual.directory
+                    || actual.link.is_some()
+                    || actual.size != *size
+                    || (cfg!(unix) && actual.mode != if *executable { 0o700 } else { 0o600 })
+                {
+                    return Err(Error::Package);
+                }
+                files_to_hash.push((&actual.path, sha256));
             }
-        };
-        if !matches {
-            return Err(Error::Package);
         }
+    }
+    if files_to_hash.len() <= 2 {
+        for (path, expected) in files_to_hash {
+            if hash_file(path, cancel)? != *expected {
+                return Err(Error::Package);
+            }
+        }
+        return Ok(());
+    }
+    let workers = std::thread::available_parallelism()
+        .map_or(1, |n| n.get().min(4))
+        .min(files_to_hash.len());
+    let next_idx = std::sync::atomic::AtomicUsize::new(0);
+    let failed = std::sync::atomic::AtomicBool::new(false);
+    let first_err: std::sync::Mutex<Option<Error>> = std::sync::Mutex::new(None);
+    let files_ref = &files_to_hash;
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            let next_idx = &next_idx;
+            let failed = &failed;
+            let first_err = &first_err;
+            scope.spawn(move || {
+                while !failed.load(std::sync::atomic::Ordering::Acquire) {
+                    let idx = next_idx.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                    let Some(&(path, expected)) = files_ref.get(idx) else {
+                        break;
+                    };
+                    match hash_file(path, cancel) {
+                        Ok(digest) if digest == *expected => {}
+                        Ok(_) => {
+                            failed.store(true, std::sync::atomic::Ordering::Release);
+                            let mut slot = first_err
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            if slot.is_none() {
+                                *slot = Some(Error::Package);
+                            }
+                            break;
+                        }
+                        Err(err) => {
+                            failed.store(true, std::sync::atomic::Ordering::Release);
+                            let mut slot = first_err
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            if slot.is_none() {
+                                *slot = Some(err);
+                            }
+                            break;
+                        }
+                    }
+                }
+            });
+        }
+    });
+    if let Some(err) = first_err
+        .into_inner()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+    {
+        return Err(err);
     }
     Ok(())
 }

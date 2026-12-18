@@ -2946,10 +2946,14 @@ final class RecordingEditorController: NSObject, NSWindowDelegate, NSTextFieldDe
               pixels.width < CGFloat(image.width), pixels.height < CGFloat(image.height)
         else { return showSource() }
         guard pixels != previewDisplayPixels else { return }
+        let opaque = image.alphaInfo == .noneSkipLast
+            || image.alphaInfo == .noneSkipFirst
+            || image.alphaInfo == .none
+        let bitmapInfo = (opaque ? CGImageAlphaInfo.noneSkipLast : CGImageAlphaInfo.premultipliedLast).rawValue
         guard let context = CGContext(data: nil, width: Int(pixels.width), height: Int(pixels.height),
                                       bitsPerComponent: 8, bytesPerRow: 0,
                                       space: image.colorSpace ?? CGColorSpace(name: CGColorSpace.sRGB)!,
-                                      bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
+                                      bitmapInfo: bitmapInfo)
         else { return showSource() }
         context.interpolationQuality = .high
         context.draw(image, in: CGRect(origin: .zero, size: pixels))

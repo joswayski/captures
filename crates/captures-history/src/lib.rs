@@ -153,16 +153,14 @@ fn find_recording_media_candidates(directory: &Path, candidates: [&str; 3]) -> O
         .map(|n| directory.join(n))
         .find(|p| p.is_file())
         .or_else(|| {
-            fs::read_dir(directory)
-                .ok()?
-                .flatten()
-                .map(|e| e.path())
-                .find(|p| {
-                    p.is_file()
-                        && p.file_name()
-                            .and_then(|n| n.to_str())
-                            .is_some_and(|n| n.starts_with("media."))
-                })
+            fs::read_dir(directory).ok()?.flatten().find_map(|entry| {
+                let name = entry.file_name();
+                if !name.to_str().is_some_and(|n| n.starts_with("media.")) {
+                    return None;
+                }
+                let path = entry.path();
+                path.is_file().then_some(path)
+            })
         })
 }
 
@@ -699,6 +697,19 @@ fn resize_region(
     resize_region_with_opacity(image, crop, width, height, None)
 }
 
+fn crop_rgba_rows(image: &RgbaImage, x: u32, y: u32, cw: u32, ch: u32) -> RgbaImage {
+    let src_stride = image.width() as usize * 4;
+    let dst_stride = cw as usize * 4;
+    let src_x = x as usize * 4;
+    let mut raw = vec![0_u8; dst_stride * ch as usize];
+    let src = image.as_raw();
+    for (row, dst_row) in raw.chunks_exact_mut(dst_stride).enumerate() {
+        let offset = (y as usize + row) * src_stride + src_x;
+        dst_row.copy_from_slice(&src[offset..offset + dst_stride]);
+    }
+    RgbaImage::from_raw(cw, ch, raw).expect("cropped RGBA row buffer matches target dimensions")
+}
+
 fn resize_region_with_opacity(
     image: &RgbaImage,
     crop: Option<(f64, f64, f64, f64)>,
@@ -720,6 +731,73 @@ fn resize_region_with_opacity(
     }
     let opaque = known_opaque.unwrap_or_else(|| region_is_opaque(image, crop, width, height));
     let mut dst_buf = vec![0_u8; width as usize * height as usize * 4];
+    let src_pixels = u64::from(image.width()) * u64::from(image.height());
+    static CPUS: std::sync::LazyLock<usize> = std::sync::LazyLock::new(|| {
+        std::thread::available_parallelism().map_or(1, |n| n.get().min(4))
+    });
+    let workers = if src_pixels >= 1_000_000 && height >= 64 {
+        (*CPUS).min(height as usize / 32).max(1)
+    } else {
+        1
+    };
+    if workers > 1
+        && let Ok(src) = ImageRef::new(
+            image.width(),
+            image.height(),
+            image.as_raw(),
+            PixelType::U8x4,
+        )
+    {
+        let (crop_left, crop_top, crop_w, crop_h) = crop.unwrap_or((
+            0.0,
+            0.0,
+            f64::from(image.width()),
+            f64::from(image.height()),
+        ));
+        let dst_stride = width as usize * 4;
+        let rows_per = (height as usize).div_ceil(workers);
+        let ok = std::sync::atomic::AtomicBool::new(true);
+        let ok_ref = &ok;
+        let src_ref = &src;
+        let run_band = |band_idx: usize, band_buf: &mut [u8]| {
+            let band_y0 = band_idx * rows_per;
+            let band_h = (band_buf.len() / dst_stride) as u32;
+            let sub_top = crop_top + crop_h * (band_y0 as f64 / f64::from(height));
+            let sub_bottom = if band_y0 + band_h as usize == height as usize {
+                crop_top + crop_h
+            } else {
+                crop_top + crop_h * ((band_y0 + band_h as usize) as f64 / f64::from(height))
+            };
+            let sub_h = (sub_bottom - sub_top).max(0.0);
+            let options = ResizeOptions::new()
+                .resize_alg(ResizeAlg::Convolution(ResizeFilter::CatmullRom))
+                .use_alpha(!opaque)
+                .crop(crop_left, sub_top, crop_w, sub_h);
+            let res = Image::from_slice_u8(width, band_h, band_buf, PixelType::U8x4)
+                .ok()
+                .and_then(|mut dst| Resizer::new().resize(src_ref, &mut dst, &options).ok());
+            if res.is_none() {
+                ok_ref.store(false, std::sync::atomic::Ordering::Relaxed);
+            }
+        };
+        std::thread::scope(|scope| {
+            let mut iter = dst_buf.chunks_mut(rows_per * dst_stride).enumerate();
+            let first = iter.next();
+            for (band_idx, band_buf) in iter {
+                scope.spawn(move || run_band(band_idx, band_buf));
+            }
+            if let Some((band_idx, band_buf)) = first {
+                run_band(band_idx, band_buf);
+            }
+        });
+        if ok.load(std::sync::atomic::Ordering::Relaxed)
+            && let Some(out) = RgbaImage::from_raw(width, height, dst_buf)
+        {
+            return out;
+        }
+        // Fallback buffer if a parallel band unexpectedly failed.
+        dst_buf = vec![0_u8; width as usize * height as usize * 4];
+    }
     if let (Ok(src), Ok(mut dst)) = (
         ImageRef::new(
             image.width(),
@@ -752,7 +830,7 @@ fn resize_region_with_opacity(
         let y = (top.floor().max(0.0) as u32).min(sh.saturating_sub(1));
         let cw = (crop_w.round().max(1.0) as u32).min(sw - x);
         let ch = (crop_h.round().max(1.0) as u32).min(sh - y);
-        let cropped = image::imageops::crop_imm(image, x, y, cw, ch).to_image();
+        let cropped = crop_rgba_rows(image, x, y, cw, ch);
         return image::imageops::thumbnail(&cropped, width, height);
     }
     image::imageops::thumbnail(image, width, height)
@@ -818,7 +896,7 @@ pub fn cover_thumbnail(image: &RgbaImage, target_w: u32, target_h: u32) -> RgbaI
         if (x, y, crop_w, crop_h) == (0, 0, sw, sh) {
             return image.clone();
         }
-        return image::imageops::crop_imm(image, x, y, crop_w, crop_h).to_image();
+        return crop_rgba_rows(image, x, y, crop_w, crop_h);
     }
     resize_region(
         image,

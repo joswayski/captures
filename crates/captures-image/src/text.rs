@@ -97,6 +97,8 @@ pub struct TextRenderer {
     platform_outline_bytes: usize,
     /// Exact supplied family names for O(1) lookup in `shape_line`.
     supplied_families: HashSet<String>,
+    /// Reused single-line shaping scratch buffer (avoids per-line heap allocs).
+    scratch_buffer: Buffer,
     /// [`TextRenderer::measure_line`] results grouped by style so cache hits
     /// look up `&str` without allocating. Wrapping measures every word and
     /// candidate line of every text layer on each editor frame, and the faces
@@ -207,6 +209,9 @@ impl TextRenderer {
             }
             db.push_face_info(face);
         }
+        let mut scratch_buffer = Buffer::new_empty(Metrics::new(16.0, 20.0));
+        scratch_buffer.set_wrap(Wrap::None);
+        scratch_buffer.set_size(None, None);
         Ok(Self {
             fonts: FontSystem::new_with_locale_and_db_and_fallback(LOCALE.into(), db, SuppliedOnly),
             raster: SwashCache::new(),
@@ -222,6 +227,7 @@ impl TextRenderer {
             platform_outline_cache: HashMap::new(),
             platform_outline_bytes: 0,
             supplied_families,
+            scratch_buffer,
             measured: Vec::new(),
             measured_count: 0,
             rendered_lines: Vec::new(),
@@ -399,8 +405,13 @@ impl TextRenderer {
         {
             return Ok(advance);
         }
-        let (buffer, _) = self.shape_line(text, style)?;
-        let advance = buffer.layout_runs().next().expect("validated line").line_w;
+        self.shape_line(text, style)?;
+        let advance = self
+            .scratch_buffer
+            .layout_runs()
+            .next()
+            .expect("validated line")
+            .line_w;
         if self.measured_count >= MAX_MEASURED {
             self.measured.clear();
             self.measured_count = 0;
@@ -428,10 +439,10 @@ impl TextRenderer {
         Ok(advance)
     }
 
-    /// Shapes with the supplied faces; only a line with a glyph none of them
-    /// covers is reshaped with the platform faces. The flag says which font
-    /// system owns the buffer's font IDs.
-    fn shape_line(&mut self, text: &str, style: &TextStyle<'_>) -> Result<(Buffer, bool), String> {
+    /// Shapes with the supplied faces into `self.scratch_buffer`; only a line
+    /// with a glyph none of them covers is reshaped with the platform faces.
+    /// Returns whether the platform font system owns the buffer's font IDs.
+    fn shape_line(&mut self, text: &str, style: &TextStyle<'_>) -> Result<bool, String> {
         if text.len() > MAX_LINE_BYTES
             || text.contains([
                 '\r', '\n', '\u{000b}', '\u{000c}', '\u{0085}', '\u{2028}', '\u{2029}',
@@ -445,13 +456,14 @@ impl TextRenderer {
         if !self.supplied_families.contains(style.family) {
             return Err("Requested text family was not supplied.".into());
         }
-        let buffer = shape(&mut self.fonts, text, style)?;
-        let covered = buffer
+        shape_into(&mut self.scratch_buffer, &mut self.fonts, text, style)?;
+        let covered = self
+            .scratch_buffer
             .layout_runs()
             .next()
             .is_some_and(|run| run.glyphs.iter().all(|glyph| glyph.glyph_id != 0));
         if covered || matches!(self.platform, PlatformFonts::None) {
-            return Ok((buffer, false));
+            return Ok(false);
         }
         if self.platform_fonts.is_none() {
             self.platform_fonts = self.build_platform_fonts();
@@ -460,7 +472,8 @@ impl TextRenderer {
             .platform_fonts
             .as_mut()
             .expect("platform fonts were requested");
-        Ok((shape(fonts, text, style)?, true))
+        shape_into(&mut self.scratch_buffer, fonts, text, style)?;
+        Ok(true)
     }
     fn outline_image(
         raster: &mut SwashCache,
@@ -517,7 +530,7 @@ impl TextRenderer {
         style: &TextStyle<'_>,
         outline_width: Option<f32>,
     ) -> Result<TextLine, String> {
-        let (buffer, platform) = self.shape_line(text, style)?;
+        let platform = self.shape_line(text, style)?;
         let Self {
             fonts,
             raster,
@@ -531,6 +544,7 @@ impl TextRenderer {
             platform_raster_bytes,
             platform_outline_cache,
             platform_outline_bytes,
+            scratch_buffer,
             ..
         } = self;
         let (fonts, raster, tracked_len, tracked_bytes, outlines, tracked_outline_bytes) =
@@ -569,7 +583,7 @@ impl TextRenderer {
                 *tracked_outline_bytes = 0;
             }
         }
-        let run = buffer.layout_runs().next().expect("validated line");
+        let run = scratch_buffer.layout_runs().next().expect("validated line");
         if run.line_w > MAX_EXTENT {
             return Err("Text line exceeds the raster bounds limit.".into());
         }
@@ -720,8 +734,13 @@ impl TextRenderer {
         // Opacity belongs to the line, not to individual overlapping glyphs.
         if style.color[3] < 255 {
             let opacity = u16::from(style.color[3]);
+            let alpha_lut: [u8; 256] =
+                std::array::from_fn(|a| ((a as u16 * opacity + 127) / 255) as u8);
             for pixel in pixels.as_mut().chunks_exact_mut(4) {
-                pixel[3] = ((u16::from(pixel[3]) * opacity + 127) / 255) as u8;
+                let a = pixel[3];
+                if a != 0 {
+                    pixel[3] = alpha_lut[a as usize];
+                }
             }
         }
         Ok(TextLine {
@@ -738,7 +757,12 @@ impl TextRenderer {
     }
 }
 
-fn shape(fonts: &mut FontSystem, text: &str, style: &TextStyle<'_>) -> Result<Buffer, String> {
+fn shape_into(
+    buffer: &mut Buffer,
+    fonts: &mut FontSystem,
+    text: &str,
+    style: &TextStyle<'_>,
+) -> Result<(), String> {
     let attrs = Attrs::new()
         .family(Family::Name(style.family))
         .weight(if style.bold {
@@ -751,9 +775,7 @@ fn shape(fonts: &mut FontSystem, text: &str, style: &TextStyle<'_>) -> Result<Bu
         } else {
             Style::Normal
         });
-    let mut buffer = Buffer::new_empty(Metrics::new(style.size, style.size * 1.25));
-    buffer.set_wrap(Wrap::None);
-    buffer.set_size(None, None);
+    buffer.set_metrics(Metrics::new(style.size, style.size * 1.25));
     buffer.set_text(text, &attrs, Shaping::Advanced, Some(Align::Left));
     buffer.shape_until_scroll(fonts, false);
     let run = buffer
@@ -763,5 +785,5 @@ fn shape(fonts: &mut FontSystem, text: &str, style: &TextStyle<'_>) -> Result<Bu
     if !run.line_w.is_finite() || run.line_w < 0. {
         return Err("Text line has an invalid advance.".into());
     }
-    Ok(buffer)
+    Ok(())
 }

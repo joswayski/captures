@@ -1855,6 +1855,13 @@ impl EditorSession {
         crate::editor_export::export_bytes(&self.frame.pixels, options)
     }
 
+    /// Encode the current rendered frame on the session worker, sharing cached
+    /// bytes without cloning on cache hits.
+    pub fn encode_export_shared(&self, options: ExportOptions) -> Result<Arc<[u8]>, String> {
+        self.require_finished_text_input()?;
+        crate::editor_export::export_bytes_shared(&self.frame.pixels, options)
+    }
+
     /// Import one decoded image as a single undoable edit. Asset ownership,
     /// document history, and rendered pixels are published atomically.
     pub fn import_image(&mut self, request: ImportImage) -> Result<String, String> {
@@ -2639,17 +2646,12 @@ impl EditorSession {
             .as_mut()
             .ok_or("Text requires explicit font bytes.")?;
         let (renderer, families) = fonts.renderer_and_families()?;
-        let updated_text = prepare_text_edit(element, true, renderer, families)?;
-        let measured = fonts.bounds(&updated_text);
-        let relative_bounds = match measured {
-            Ok(bounds) => Some(Rect {
-                x: bounds.x - updated_text.base.x,
-                y: bounds.y - updated_text.base.y,
-                ..bounds
-            }),
-            Err(error) if updated_text.base.visible => return Err(error),
-            Err(_) => None,
-        };
+        let (updated_text, bounds) = prepare_text_edit(element, true, renderer, families)?;
+        let relative_bounds = Some(Rect {
+            x: bounds.x - updated_text.base.x,
+            y: bounds.y - updated_text.base.y,
+            ..bounds
+        });
         *element = updated_text;
         // Only the edited layer changed, and the preview hides it; every other
         // mutation waits for this input to finish. Update only this layer's
@@ -3504,7 +3506,8 @@ impl EditorSession {
                     self.persisted_fonts.clear();
                 }
                 let (renderer, families) = fonts.renderer_and_families()?;
-                *element = prepare_text_edit(element, refit, renderer, families)?;
+                let (fitted, _) = prepare_text_edit(element, refit, renderer, families)?;
+                *element = fitted;
                 HistoryAction::Commit(document)
             }
             Request::Layer { id, edit } => {
@@ -3941,13 +3944,20 @@ fn prepare_text_create(
         ));
     }
     let (renderer, families) = fonts.renderer_and_families()?;
-    let element = Element::Text(prepare_text_edit(&element, true, renderer, families)?);
+    let (fitted, created_bounds) = prepare_text_edit(&element, true, renderer, families)?;
+    let element = Element::Text(fitted);
     // Shipping: fully off-canvas text still grows the document so the label
     // is not lost, as new shapes, strokes and imports do.
-    let bounds = element.painted_bounds_with(&mut |text| fonts.bounds(text))?;
+    let bounds = element.painted_bounds_with(&mut |_| Ok(created_bounds))?;
     document.elements.push(element);
     if fully_outside_canvas(bounds, document.width, document.height) {
-        document.expand_canvas_to_fit_with(&id, &mut |text| fonts.bounds(text))?;
+        document.expand_canvas_to_fit_with(&id, &mut |text| {
+            if text.base.id == id {
+                Ok(created_bounds)
+            } else {
+                fonts.bounds(text)
+            }
+        })?;
     }
     Ok(id)
 }

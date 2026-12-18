@@ -7,6 +7,9 @@ use captures_app::recording_timeline::{
 
 use super::*;
 
+type RulerCacheKey = (u64, u64, u64, u32);
+type CachedRulerTicks = Vec<(f64, bool, Option<gfx::Text>)>;
+
 pub(super) struct Timeline {
     pub start: u64,
     pub end: u64,
@@ -21,6 +24,9 @@ pub(super) struct Timeline {
     pub zoom_strip: Option<(u64, u64, ID2D1Bitmap1)>,
     pub zoom_strip_generation: u64,
     pub pan_drag: Option<(f32, f64)>,
+    cached_summary: std::cell::RefCell<Option<(String, u32, gfx::Text)>>,
+    cached_playhead: std::cell::RefCell<Option<(String, gfx::Text)>>,
+    cached_ruler: std::cell::RefCell<Option<(RulerCacheKey, CachedRulerTicks)>>,
 }
 
 impl Default for Timeline {
@@ -39,6 +45,9 @@ impl Default for Timeline {
             zoom_strip: None,
             zoom_strip_generation: 0,
             pan_drag: None,
+            cached_summary: std::cell::RefCell::new(None),
+            cached_playhead: std::cell::RefCell::new(None),
+            cached_ruler: std::cell::RefCell::new(None),
         }
     }
 }
@@ -611,20 +620,49 @@ impl Recording {
         let summary = ui::trim_summary(self.timeline.start, self.timeline.end, precision_span);
         let pad = t.n("s-6");
         let line = Rect::new(pad, t.n("s-5"), r.w - 2. * pad, 20.);
-        self.draw_text(dc, Style::Strong, &summary.range, line, "text", false)?;
-        let playhead_text = self.g.text(
-            t,
-            Style::Control,
-            &format_precise_time(self.preview.position_ms),
-            160.,
-        )?;
-        gfx::text(
-            dc,
-            &playhead_text,
-            r.w - pad - playhead_text.width,
-            t.n("s-5") + (20. - playhead_text.height) / 2.,
-            t.color("text-subtle"),
-        )?;
+        {
+            let mut cached = self.timeline.cached_summary.borrow_mut();
+            let line_w_bits = line.w.to_bits();
+            let hit = cached
+                .as_ref()
+                .is_some_and(|(text, w_bits, _)| *text == summary.range && *w_bits == line_w_bits);
+            if !hit {
+                let layout = self
+                    .g
+                    .text(t, Style::Strong, &summary.range, line.w.max(1.))?;
+                self.g.ellipsis(&layout, line.w)?;
+                *cached = Some((summary.range, line_w_bits, layout));
+            }
+            if let Some((_, _, layout)) = cached.as_ref() {
+                gfx::text(
+                    dc,
+                    layout,
+                    line.x,
+                    line.y + (line.h - layout.height) / 2.,
+                    t.color("text"),
+                )?;
+            }
+        }
+        {
+            let playhead_label = format_precise_time(self.preview.position_ms);
+            let mut cached = self.timeline.cached_playhead.borrow_mut();
+            let hit = cached
+                .as_ref()
+                .is_some_and(|(text, _)| *text == playhead_label);
+            if !hit {
+                let layout = self.g.text(t, Style::Control, &playhead_label, 160.)?;
+                *cached = Some((playhead_label, layout));
+            }
+            if let Some((_, playhead_text)) = cached.as_ref() {
+                gfx::text(
+                    dc,
+                    playhead_text,
+                    r.w - pad - playhead_text.width,
+                    t.n("s-5") + (20. - playhead_text.height) / 2.,
+                    t.color("text-subtle"),
+                )?;
+            }
+        }
 
         // Time ruler directly above the filmstrip track.
         let ruler = self.timeline_ruler();
@@ -633,19 +671,42 @@ impl Recording {
         let ry = ruler.y - r.y;
         let major_color = t.color_alpha("text-muted", 0.45);
         let minor_color = t.color_alpha("text-muted", 0.24);
-        for tick in timeline_ticks(vp, f64::from(ruler.w)) {
-            let tx = (rx + tick.ratio as f32 * ruler.w).round();
-            let tick_h = if tick.major { 5. } else { 3. };
-            gfx::fill(
-                dc,
-                gfx::rect(tx - 0.5, ry + ruler.h - tick_h, tx + 0.5, ry + ruler.h),
-                if tick.major { major_color } else { minor_color },
-            )?;
-            if let Some(label) = tick.label {
-                let text = self.g.text(t, Style::Tiny, &label, 120.)?;
-                let lx = (tx - text.width / 2.).clamp(rx, (rx + ruler.w - text.width).max(rx));
-                let ly = ry + ((ruler.h - 6. - text.height) / 2.).max(0.);
-                gfx::text(dc, &text, lx, ly, t.color("text-muted"))?;
+        {
+            let key: RulerCacheKey = (
+                vp.start_ms.to_bits(),
+                vp.span_ms.to_bits(),
+                vp.duration_ms.to_bits(),
+                ruler.w.to_bits(),
+            );
+            let mut cached = self.timeline.cached_ruler.borrow_mut();
+            let hit = cached.as_ref().is_some_and(|(k, _)| *k == key);
+            if !hit {
+                let mut built = Vec::new();
+                for tick in timeline_ticks(vp, f64::from(ruler.w)) {
+                    let text = match tick.label {
+                        Some(label) => Some(self.g.text(t, Style::Tiny, &label, 120.)?),
+                        None => None,
+                    };
+                    built.push((tick.ratio, tick.major, text));
+                }
+                *cached = Some((key, built));
+            }
+            if let Some((_, ticks)) = cached.as_ref() {
+                for (ratio, major, label_text) in ticks {
+                    let tx = (rx + *ratio as f32 * ruler.w).round();
+                    let tick_h = if *major { 5. } else { 3. };
+                    gfx::fill(
+                        dc,
+                        gfx::rect(tx - 0.5, ry + ruler.h - tick_h, tx + 0.5, ry + ruler.h),
+                        if *major { major_color } else { minor_color },
+                    )?;
+                    if let Some(text) = label_text {
+                        let lx =
+                            (tx - text.width / 2.).clamp(rx, (rx + ruler.w - text.width).max(rx));
+                        let ly = ry + ((ruler.h - 6. - text.height) / 2.).max(0.);
+                        gfx::text(dc, text, lx, ly, t.color("text-muted"))?;
+                    }
+                }
             }
         }
 

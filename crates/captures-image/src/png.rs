@@ -6,8 +6,8 @@ use image::{
 };
 use quantette::{
     ImageBuf, PaletteSize, Pipeline,
-    color_space::{oklab_to_srgb8, srgb8_to_oklab_par},
-    deps::palette::Oklab,
+    color_space::{oklab_to_srgb8, srgb8_to_oklab},
+    deps::palette::{Oklab, Srgb},
     dither::FloydSteinberg,
     wu::{BinnerF32x3, WuF32x3},
 };
@@ -194,20 +194,45 @@ struct QuantettePrepared {
 
 impl QuantettePrepared {
     fn from_image(image: &RgbaImage, pool: Option<&rayon::ThreadPool>) -> Result<Self, String> {
-        let rgb = prepare_quantette_rgb_image(image)?;
+        // Convert RGBA directly into `ImageBuf<Oklab>` without allocating an
+        // intermediate 24-bit RGB buffer (~25 MB at 4K).
+        let (width, height) = image.dimensions();
+        let pixel_count = (width as usize)
+            .checked_mul(height as usize)
+            .ok_or_else(|| "PNG quantization image dimensions overflowed".to_owned())?;
+        let (rgba_pixels, _) = image.as_raw().as_chunks::<4>();
+        let mut oklab_vec = vec![Oklab::new(0.0, 0.0, 0.0); pixel_count];
+        let convert_chunk = |dst: &mut [Oklab], src: &[[u8; 4]]| {
+            const TILE: usize = 2048;
+            let mut rgb_tile = [Srgb::new(0_u8, 0, 0); TILE];
+            for (dst_tile, src_tile) in dst.chunks_mut(TILE).zip(src.chunks(TILE)) {
+                for (rgb, px) in rgb_tile.iter_mut().zip(src_tile) {
+                    *rgb = Srgb::new(px[0], px[1], px[2]);
+                }
+                let converted = srgb8_to_oklab(&rgb_tile[..src_tile.len()]);
+                dst_tile.copy_from_slice(&converted);
+            }
+        };
         let (oklab, wu) = match pool {
             Some(pool) => pool.install(|| {
-                let oklab = rgb.as_ref().map_ref(srgb8_to_oklab_par);
+                use rayon::prelude::*;
+                oklab_vec
+                    .par_chunks_mut(16_384)
+                    .zip(rgba_pixels.par_chunks(16_384))
+                    .for_each(|(dst, src)| convert_chunk(dst, src));
+                let oklab =
+                    ImageBuf::new(width, height, oklab_vec).map_err(|error| error.to_string())?;
                 let wu = WuF32x3::run_image_par(oklab.as_ref(), BinnerF32x3::oklab_from_srgb8());
-                (oklab, wu)
-            }),
+                Ok::<_, String>((oklab, wu))
+            })?,
             None => {
-                let oklab = rgb.as_ref().map_ref(quantette::color_space::srgb8_to_oklab);
+                convert_chunk(&mut oklab_vec, rgba_pixels);
+                let oklab =
+                    ImageBuf::new(width, height, oklab_vec).map_err(|error| error.to_string())?;
                 let wu = WuF32x3::run_image(oklab.as_ref(), BinnerF32x3::oklab_from_srgb8());
                 (oklab, wu)
             }
         };
-        drop(rgb);
         let wu = wu.ok_or_else(|| "PNG color quantization produced an empty palette".to_owned())?;
         Ok(Self { oklab, wu })
     }

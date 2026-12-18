@@ -100,18 +100,71 @@ pub(crate) fn capture_display(x: i32, y: i32, width: u32, height: u32) -> Captur
     }
 }
 
-fn bgra_to_opaque_rgba(bgra: &[u8], rgba: &mut [std::mem::MaybeUninit<u8>]) {
-    let (src_pixels, _) = bgra.as_chunks::<4>();
-    let (dst_pixels, _) = rgba.as_chunks_mut::<4>();
+#[inline]
+fn swizzle_bgra_block<const OPAQUE: bool>(src: &[u8], dst: &mut [std::mem::MaybeUninit<u8>]) {
+    let (src_blocks, src_tail) = src.as_chunks::<32>();
+    let (dst_blocks, dst_tail) = dst.as_chunks_mut::<32>();
+    for (o_block, i_block) in dst_blocks.iter_mut().zip(src_blocks) {
+        let mut out = [0_u8; 32];
+        for lane in 0..8 {
+            let off = lane * 4;
+            let px = u32::from_le_bytes([
+                i_block[off],
+                i_block[off + 1],
+                i_block[off + 2],
+                i_block[off + 3],
+            ]);
+            let mut swizzled = (px & 0x00ff_00ff).rotate_left(16) | (px & 0xff00_ff00);
+            if OPAQUE {
+                swizzled |= 0xff00_0000;
+            }
+            let bytes = swizzled.to_le_bytes();
+            out[off] = bytes[0];
+            out[off + 1] = bytes[1];
+            out[off + 2] = bytes[2];
+            out[off + 3] = bytes[3];
+        }
+        for (dst_byte, src_byte) in o_block.iter_mut().zip(out) {
+            dst_byte.write(src_byte);
+        }
+    }
+    let (src_pixels, _) = src_tail.as_chunks::<4>();
+    let (dst_pixels, _) = dst_tail.as_chunks_mut::<4>();
     for (o, i) in dst_pixels.iter_mut().zip(src_pixels) {
         let px = u32::from_le_bytes(*i);
-        let swizzled = ((px & 0x00ff_00ff).rotate_left(16) | (px & 0xff00_ff00)) | 0xff00_0000;
+        let mut swizzled = (px & 0x00ff_00ff).rotate_left(16) | (px & 0xff00_ff00);
+        if OPAQUE {
+            swizzled |= 0xff00_0000;
+        }
         let bytes = swizzled.to_le_bytes();
         o[0].write(bytes[0]);
         o[1].write(bytes[1]);
         o[2].write(bytes[2]);
         o[3].write(bytes[3]);
     }
+}
+
+fn bgra_to_opaque_rgba(bgra: &[u8], rgba: &mut [std::mem::MaybeUninit<u8>]) {
+    let workers = if bgra.len() >= 262_144 * 4 {
+        std::thread::available_parallelism().map_or(1, |n| n.get().min(8))
+    } else {
+        1
+    };
+    if workers <= 1 {
+        swizzle_bgra_block::<true>(bgra, rgba);
+        return;
+    }
+    let chunk_bytes = ((bgra.len() / 4).div_ceil(workers) * 4).max(4);
+    std::thread::scope(|scope| {
+        let mut pairs = bgra.chunks(chunk_bytes).zip(rgba.chunks_mut(chunk_bytes));
+        let first = pairs.next();
+        for (src_chunk, dst_chunk) in pairs {
+            scope.spawn(move || swizzle_bgra_block::<true>(src_chunk, dst_chunk));
+        }
+        if let Some((src_chunk, dst_chunk)) = first {
+            swizzle_bgra_block::<true>(src_chunk, dst_chunk);
+        }
+    });
 }
 
 /// The window xcap identifies as `id` (its `HWND`), through WGC: its
@@ -282,22 +335,41 @@ fn wgc_window(
                 let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
                 context.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?;
                 let base = mapped.pData.cast::<u8>().cast_const();
+                let pitch = mapped.RowPitch as usize;
                 let spare = &mut rgba.spare_capacity_mut()[..len];
-                for (y, out) in spare.chunks_exact_mut(row_bytes).enumerate() {
-                    let row = std::slice::from_raw_parts(
-                        base.add(y * mapped.RowPitch as usize),
-                        row_bytes,
-                    );
-                    let (src_pixels, _) = row.as_chunks::<4>();
-                    let (dst_pixels, _) = out.as_chunks_mut::<4>();
-                    for (o, i) in dst_pixels.iter_mut().zip(src_pixels) {
-                        let px = u32::from_le_bytes(*i);
-                        let swizzled = (px & 0x00ff_00ff).rotate_left(16) | (px & 0xff00_ff00);
-                        let bytes = swizzled.to_le_bytes();
-                        o[0].write(bytes[0]);
-                        o[1].write(bytes[1]);
-                        o[2].write(bytes[2]);
-                        o[3].write(bytes[3]);
+                if width > 0 && height > 0 {
+                    let src_total =
+                        std::slice::from_raw_parts(base, (height as usize - 1) * pitch + row_bytes);
+                    let workers = if width as usize * height as usize >= 262_144 && height >= 64 {
+                        std::thread::available_parallelism().map_or(1, |n| n.get().min(8))
+                    } else {
+                        1
+                    };
+                    let swizzle_band =
+                        |start_y: usize, dst_band: &mut [std::mem::MaybeUninit<u8>]| {
+                            for (offset, out) in dst_band.chunks_exact_mut(row_bytes).enumerate() {
+                                let row_start = (start_y + offset) * pitch;
+                                swizzle_bgra_block::<false>(
+                                    &src_total[row_start..row_start + row_bytes],
+                                    out,
+                                );
+                            }
+                        };
+                    if workers <= 1 {
+                        swizzle_band(0, spare);
+                    } else {
+                        let rows_per = (height as usize).div_ceil(workers).max(1);
+                        std::thread::scope(|scope| {
+                            let mut bands = spare.chunks_mut(rows_per * row_bytes).enumerate();
+                            let first = bands.next();
+                            for (band_idx, band) in bands {
+                                let start_y = band_idx * rows_per;
+                                scope.spawn(move || swizzle_band(start_y, band));
+                            }
+                            if let Some((band_idx, band)) = first {
+                                swizzle_band(band_idx * rows_per, band);
+                            }
+                        });
                     }
                 }
                 rgba.set_len(len);

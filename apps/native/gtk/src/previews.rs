@@ -1484,19 +1484,20 @@ impl State {
             .then(|| directory.join(captures_history::HISTORY_IMAGE_FILE));
         let weak = Rc::downgrade(card);
         glib::spawn_future_local(async move {
-            let image = gio::spawn_blocking(move || {
-                captures_history::load_mini_preview_image(
+            let loaded = gio::spawn_blocking(move || {
+                let image = captures_history::load_mini_preview_image(
                     &directory.join(captures_history::HISTORY_PREVIEW_FILE),
                     original.as_deref(),
                 )
-                .ok()
+                .ok()?;
+                let opaque = captures_history::is_opaque(image.as_raw());
+                Some((image, opaque))
             })
             .await
             .ok()
             .flatten();
-            if let (Some(card), Some(image)) = (weak.upgrade(), image) {
+            if let (Some(card), Some((image, opaque))) = (weak.upgrade(), loaded) {
                 let (width, height) = image.dimensions();
-                let opaque = image.as_raw().chunks_exact(4).all(|px| px[3] == 255);
                 let format = if opaque {
                     gdk::MemoryFormat::R8g8b8a8Premultiplied
                 } else {

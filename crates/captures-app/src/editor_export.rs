@@ -440,6 +440,29 @@ pub(crate) fn encoded_export(
 }
 
 /// `captures_image::encode_export(image, options)`, taken from the last
+/// estimate when it encoded this frame with these options, returning shared
+/// bytes without copying on cache hits.
+pub(crate) fn export_bytes_shared(
+    image: &RgbaImage,
+    options: ExportOptions,
+) -> Result<std::sync::Arc<[u8]>, String> {
+    if let Some(bytes) = encoded_export(image, options) {
+        return Ok(bytes);
+    }
+    if options.format == ExportFormat::Png
+        && at_full_size(image, options)
+        && let Some(lossless) = cached_lossless_png(image)
+    {
+        if options.quality == ExportQuality::Preserve && options.max_size_bytes.is_none() {
+            return Ok(lossless);
+        }
+        return captures_image::encode_export_with_lossless_png(image, options, &lossless)
+            .map(std::sync::Arc::from);
+    }
+    captures_image::encode_export(image, options).map(std::sync::Arc::from)
+}
+
+/// `captures_image::encode_export(image, options)`, taken from the last
 /// estimate when it encoded this frame with these options.
 pub(crate) fn export_bytes(image: &RgbaImage, options: ExportOptions) -> Result<Vec<u8>, String> {
     if let Some(bytes) = encoded_export(image, options) {
@@ -449,6 +472,9 @@ pub(crate) fn export_bytes(image: &RgbaImage, options: ExportOptions) -> Result<
         && at_full_size(image, options)
         && let Some(lossless) = cached_lossless_png(image)
     {
+        if options.quality == ExportQuality::Preserve && options.max_size_bytes.is_none() {
+            return Ok(lossless.to_vec());
+        }
         return captures_image::encode_export_with_lossless_png(image, options, &lossless);
     }
     captures_image::encode_export(image, options)

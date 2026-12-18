@@ -152,38 +152,44 @@ final class DustTextures {
                     let sourceColumn = Int(x)
                     guard coverage > 0, sourceColumn >= 0, sourceColumn < width else { continue }
                     let from = (sourceRow * width + sourceColumn) * 4, to = (row * chipWidth + column) * 4
-                    for channel in 0..<4 {
-                        chip[to + channel] = UInt8((CGFloat(pixels[from + channel]) * coverage).rounded())
+                    if coverage >= 1.0 {
+                        chip[to] = pixels[from]
+                        chip[to + 1] = pixels[from + 1]
+                        chip[to + 2] = pixels[from + 2]
+                        chip[to + 3] = pixels[from + 3]
+                    } else {
+                        for channel in 0..<4 {
+                            chip[to + channel] = UInt8((CGFloat(pixels[from + channel]) * coverage).rounded())
+                        }
                     }
                 }
             }
             var across = [UInt8](repeating: 0, count: chip.count)
-            var blurred = [UInt8](repeating: 0, count: chip.count)
+            // Pass 1 convolves `chip -> across`; pass 2 writes `across -> chip`,
+            // avoiding a third buffer allocation per chip.
             let error = chip.withUnsafeMutableBytes { input in
                 across.withUnsafeMutableBytes { middle in
-                    blurred.withUnsafeMutableBytes { output in
-                        let buffer = { (bytes: UnsafeMutableRawBufferPointer) in
-                            vImage_Buffer(data: bytes.baseAddress, height: vImagePixelCount(chipHeight),
-                                          width: vImagePixelCount(chipWidth), rowBytes: chipWidth * 4)
-                        }
-                        var source = buffer(input), between = buffer(middle), destination = buffer(output)
-                        let flags = vImage_Flags(kvImageBackgroundColorFill)
-                        let first = vImageConvolve_ARGB8888(&source, &between, nil, 0, 0, kernel,
-                            1, UInt32(kernel.count), divisor, clear, flags)
-                        guard first == kvImageNoError else { return first }
-                        return vImageConvolve_ARGB8888(&between, &destination, nil, 0, 0, kernel,
-                            UInt32(kernel.count), 1, divisor, clear, flags)
+                    let buffer = { (bytes: UnsafeMutableRawBufferPointer) in
+                        vImage_Buffer(data: bytes.baseAddress, height: vImagePixelCount(chipHeight),
+                                      width: vImagePixelCount(chipWidth), rowBytes: chipWidth * 4)
                     }
+                    var source = buffer(input), between = buffer(middle)
+                    let flags = vImage_Flags(kvImageBackgroundColorFill)
+                    let first = vImageConvolve_ARGB8888(&source, &between, nil, 0, 0, kernel,
+                        1, UInt32(kernel.count), divisor, clear, flags)
+                    guard first == kvImageNoError else { return first }
+                    return vImageConvolve_ARGB8888(&between, &source, nil, 0, 0, kernel,
+                        UInt32(kernel.count), 1, divisor, clear, flags)
                 }
             }
             guard error == kvImageNoError else { throw NativeError.renderFailed }
             // `CIColorMatrix` halves red, green and blue and keeps alpha.
-            for index in stride(from: 0, to: darken ? blurred.count : 0, by: 4) {
-                blurred[index] = UInt8((Int(blurred[index]) + 1) / 2)
-                blurred[index + 1] = UInt8((Int(blurred[index + 1]) + 1) / 2)
-                blurred[index + 2] = UInt8((Int(blurred[index + 2]) + 1) / 2)
+            for index in stride(from: 0, to: darken ? chip.count : 0, by: 4) {
+                chip[index] = UInt8((Int(chip[index]) + 1) / 2)
+                chip[index + 1] = UInt8((Int(chip[index + 1]) + 1) / 2)
+                chip[index + 2] = UInt8((Int(chip[index + 2]) + 1) / 2)
             }
-            guard let provider = CGDataProvider(data: Data(blurred) as CFData),
+            guard let provider = CGDataProvider(data: Data(chip) as CFData),
                   let image = CGImage(width: chipWidth, height: chipHeight, bitsPerComponent: 8,
                       bitsPerPixel: 32, bytesPerRow: chipWidth * 4, space: space,
                       bitmapInfo: CGBitmapInfo(rawValue: info), provider: provider, decode: nil,

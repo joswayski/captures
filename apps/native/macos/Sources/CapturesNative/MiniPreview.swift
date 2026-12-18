@@ -4436,7 +4436,10 @@ final class MiniPreviewController {
         }
         let srgb = CGColorSpace(name: CGColorSpace.sRGB)!
         let renderSpace = (cropped.colorSpace?.model == .rgb ? cropped.colorSpace : nil) ?? srgb
-        let bitmapInfo = CGImageAlphaInfo.premultipliedLast.rawValue
+        let opaque = cropped.alphaInfo == .noneSkipLast
+            || cropped.alphaInfo == .noneSkipFirst
+            || cropped.alphaInfo == .none
+        let bitmapInfo = (opaque ? CGImageAlphaInfo.noneSkipLast : CGImageAlphaInfo.premultipliedLast).rawValue
         let context = CGContext(data: nil, width: targetW, height: targetH, bitsPerComponent: 8,
                                 bytesPerRow: 0, space: renderSpace, bitmapInfo: bitmapInfo)
             ?? CGContext(data: nil, width: targetW, height: targetH, bitsPerComponent: 8,

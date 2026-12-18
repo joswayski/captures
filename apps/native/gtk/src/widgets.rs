@@ -916,17 +916,33 @@ fn dim_and_blur_pixels(
     let box_width = (12.0 * sigma * sigma / passes + 1.0).sqrt();
     let radius = ((box_width - 1.0) / 2.0).round().max(0.0) as usize;
     if radius > 0 {
+        let averages = box_averages(radius);
         let mut scratch = vec![0u8; pixels.len()];
         for _ in 0..3 {
-            box_pass(&pixels, &mut scratch, (width, height), radius, true);
-            box_pass(&scratch, &mut pixels, (width, height), radius, !vertical);
+            box_pass_with_lut(
+                &pixels,
+                &mut scratch,
+                (width, height),
+                radius,
+                true,
+                &averages,
+            );
+            box_pass_with_lut(
+                &scratch,
+                &mut pixels,
+                (width, height),
+                radius,
+                !vertical,
+                &averages,
+            );
         }
     }
     if (brightness - 1.).abs() > f32::EPSILON {
+        let lut: [u8; 256] = std::array::from_fn(|value| (value as f32 * brightness).round() as u8);
         for pixel in pixels.chunks_exact_mut(4) {
-            for channel in &mut pixel[..3] {
-                *channel = (f32::from(*channel) * brightness).round() as u8;
-            }
+            pixel[0] = lut[usize::from(pixel[0])];
+            pixel[1] = lut[usize::from(pixel[1])];
+            pixel[2] = lut[usize::from(pixel[2])];
         }
     }
     gtk::gdk::MemoryTexture::new(
@@ -939,22 +955,32 @@ fn dim_and_blur_pixels(
     .upcast()
 }
 
+fn box_averages(radius: usize) -> Vec<u8> {
+    let span = (2 * radius + 1) as u32;
+    let half = span / 2;
+    (0..=255 * span)
+        .map(|sum| ((sum + half) / span) as u8)
+        .collect()
+}
+
 /// One sliding-window box blur along rows or columns, clamped at the edges.
 /// Columns run a row of window sums down the image, so both directions read
 /// memory in order, and each sum's rounded average comes from a table built
-/// once per pass instead of a division per channel.
-fn box_pass(
+/// once per radius instead of a division per channel.
+#[cfg_attr(not(test), allow(dead_code))]
+fn box_pass(src: &[u8], dst: &mut [u8], size: (usize, usize), radius: usize, rows: bool) {
+    let averages = box_averages(radius);
+    box_pass_with_lut(src, dst, size, radius, rows, &averages);
+}
+
+fn box_pass_with_lut(
     src: &[u8],
     dst: &mut [u8],
     (width, height): (usize, usize),
     radius: usize,
     rows: bool,
+    averages: &[u8],
 ) {
-    let span = (2 * radius + 1) as u32;
-    let half = span / 2;
-    let averages: Vec<u8> = (0..=255 * span)
-        .map(|sum| ((sum + half) / span) as u8)
-        .collect();
     let stride = width * 4;
     if rows {
         let last = width as isize - 1;

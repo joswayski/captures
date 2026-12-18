@@ -167,22 +167,25 @@ pub fn save_with_verified_fonts(
     let assets_dir = root.join(ASSETS_DIR);
     let fonts_dir = root.join(FONTS_DIR);
     let mut total_bytes = 0usize;
+    let mut missing_fonts: Vec<&str> = Vec::new();
     if let Some(fonts) = fonts {
         fonts.validate()?;
         total_bytes += fonts.notices.len();
         for (id, bytes) in &fonts.files {
             total_bytes += bytes.len();
             let path = fonts_dir.join(format!("{id}.font"));
-            if let Ok(metadata) = fs::metadata(&path)
-                && metadata.is_file()
-            {
-                let already_verified = verified_fonts.is_some_and(|set| set.contains(id))
-                    && metadata.len() == bytes.len() as u64;
-                if !already_verified && !file_matches_bytes(&path, bytes.as_ref())? {
-                    return Err(Error::Invalid(
-                        "A draft font ID cannot change its bytes.".into(),
-                    ));
+            if let Ok(metadata) = fs::metadata(&path) {
+                if metadata.is_file() {
+                    let already_verified = verified_fonts.is_some_and(|set| set.contains(id))
+                        && metadata.len() == bytes.len() as u64;
+                    if !already_verified && !file_matches_bytes(&path, bytes.as_ref())? {
+                        return Err(Error::Invalid(
+                            "A draft font ID cannot change its bytes.".into(),
+                        ));
+                    }
                 }
+            } else {
+                missing_fonts.push(id.as_str());
             }
         }
     }
@@ -211,11 +214,13 @@ pub fn save_with_verified_fonts(
         }
     }
 
-    if let Some(fonts) = fonts {
+    if let Some(fonts) = fonts
+        && !missing_fonts.is_empty()
+    {
         fs::create_dir_all(&fonts_dir)?;
-        for (id, bytes) in &fonts.files {
-            let path = fonts_dir.join(format!("{id}.font"));
-            if !path.exists() {
+        for id in &missing_fonts {
+            if let Some(bytes) = fonts.files.get(*id) {
+                let path = fonts_dir.join(format!("{id}.font"));
                 let mut temporary = tempfile::NamedTempFile::new_in(&fonts_dir)?;
                 temporary.write_all(bytes)?;
                 temporary.as_file().sync_all()?;
@@ -232,8 +237,13 @@ pub fn save_with_verified_fonts(
         .map(|asset| asset_path(&assets_dir, &asset.id))
         .collect();
     for entry in fs::read_dir(&assets_dir)? {
-        let path = entry?.path();
-        if path.is_file() && !keep.contains(&path) {
+        let entry = entry?;
+        let path = entry.path();
+        let is_file = entry
+            .file_type()
+            .map(|kind| kind.is_file() || (kind.is_symlink() && path.is_file()))
+            .unwrap_or_else(|_| path.is_file());
+        if is_file && !keep.contains(&path) {
             let _ = fs::remove_file(path);
         }
     }
@@ -250,10 +260,7 @@ pub fn save_with_verified_fonts(
         document: request.document,
         fonts: fonts.map(font_manifest),
     };
-    write_atomically(
-        &root.join(MANIFEST_FILE),
-        &serde_json::to_vec_pretty(&manifest)?,
-    )?;
+    write_atomically(&root.join(MANIFEST_FILE), &serde_json::to_vec(&manifest)?)?;
     if let Ok(entries) = fs::read_dir(&fonts_dir) {
         let keep: HashSet<_> = fonts
             .into_iter()
@@ -261,8 +268,13 @@ pub fn save_with_verified_fonts(
             .map(|id| fonts_dir.join(format!("{id}.font")))
             .collect();
         for entry in entries.flatten() {
-            if entry.path().is_file() && !keep.contains(&entry.path()) {
-                let _ = fs::remove_file(entry.path());
+            let path = entry.path();
+            let is_file = entry
+                .file_type()
+                .map(|kind| kind.is_file() || (kind.is_symlink() && path.is_file()))
+                .unwrap_or_else(|_| path.is_file());
+            if is_file && !keep.contains(&path) {
+                let _ = fs::remove_file(path);
             }
         }
     }

@@ -229,8 +229,7 @@ impl WindowSession {
             .find(|d| d.id == self.display.id)
             .ok_or(CaptureError::TargetUnavailable)?;
         validate_display(&self.display, &current)?;
-        captures_session::dismiss_transient_shell_ui_before_capture();
-        let (image, mode) = self.image_cow(target, after_countdown, &XcapBackend)?;
+        let (image, mode) = self.image_cow(target, after_countdown, &XcapBackend, true)?;
         ensure_active(self.generation)?;
         if !capture_flow::commit(self.generation) {
             return Err(Error::Cancelled);
@@ -245,7 +244,7 @@ impl WindowSession {
         after_countdown: bool,
         source: &impl Source,
     ) -> Result<(RgbaImage, CaptureMode), Error> {
-        let (image, mode) = self.image_cow(target, after_countdown, source)?;
+        let (image, mode) = self.image_cow(target, after_countdown, source, false)?;
         Ok((image.into_owned(), mode))
     }
 
@@ -254,6 +253,7 @@ impl WindowSession {
         target: &Target,
         after_countdown: bool,
         source: &impl Source,
+        dismiss_shell_ui: bool,
     ) -> Result<(Cow<'_, RgbaImage>, CaptureMode), Error> {
         let frozen = self.frozen.as_ref().filter(|_| !after_countdown);
         if let Target::Region { rect } = target {
@@ -266,6 +266,9 @@ impl WindowSession {
                     self.cursor.as_ref().filter(|_| self.include_cursor),
                 )?
             } else {
+                if dismiss_shell_ui {
+                    captures_session::dismiss_transient_shell_ui_before_capture();
+                }
                 let cursor = self.include_cursor.then(|| source.cursor()).flatten();
                 let frame = source.display(&self.display.id)?;
                 validate_display(&self.display, &frame.descriptor)?;
@@ -292,6 +295,9 @@ impl WindowSession {
                 }
                 (image, self.cursor.clone())
             } else {
+                if dismiss_shell_ui {
+                    captures_session::dismiss_transient_shell_ui_before_capture();
+                }
                 let cursor = self.include_cursor.then(|| source.cursor()).flatten();
                 let frame = source.display(&self.display.id)?;
                 validate_display(&self.display, &frame.descriptor)?;
@@ -316,9 +322,17 @@ impl WindowSession {
             resolve_window_capture(
                 window_display_crop_is_safe(selected, &self.stack),
                 || self.crop(frame, self.patch.as_ref(), selected, self.cursor.as_ref()),
-                || self.native(source, selected, self.cursor.as_ref()),
+                || {
+                    if dismiss_shell_ui {
+                        captures_session::dismiss_transient_shell_ui_before_capture();
+                    }
+                    self.native(source, selected, self.cursor.as_ref())
+                },
             )?
         } else {
+            if dismiss_shell_ui {
+                captures_session::dismiss_transient_shell_ui_before_capture();
+            }
             // Unlike a frozen snapshot, a live selection must still exist on its
             // selected display. Do not guess old bounds after enumeration fails.
             let stack = source.windows()?;

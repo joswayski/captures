@@ -179,11 +179,11 @@ struct HistoryGridLayout: Equatable {
     // height of its tallest card (`history_view::RowExtras`), and every card
     // in the row stretches, as shipping's CSS grid rows do.
     func rowTop(_ row: Int, extras: [Int: CGFloat]) -> CGFloat {
-        CGFloat(row) * rowStride + extras.filter { $0.key < row }.values.reduce(0, +)
+        CGFloat(row) * rowStride + extras.reduce(0) { $1.key < row ? $0 + $1.value : $0 }
     }
     func contentHeight(_ count: Int, extras: [Int: CGFloat]) -> CGFloat {
         let rows = rows(count)
-        return contentHeight(count) + extras.filter { $0.key < rows }.values.reduce(0, +)
+        return contentHeight(count) + extras.reduce(0) { $1.key < rows ? $0 + $1.value : $0 }
     }
     func frame(_ index: Int, extras: [Int: CGFloat]) -> NSRect {
         let row = index / columns
@@ -1007,6 +1007,7 @@ final class HistoryGridView: NSView {
         didSet { if oldValue != compact { layoutCache = nil; tile(force: true) } }
     }
     private var cards: [String: HistoryCardView] = [:]
+    private var rowByID: [String: Int] = [:]
     private var observing = false
     /// While the window is closed, keep no card views (or their layers); the
     /// next show tiles again from `items`.
@@ -1064,6 +1065,12 @@ final class HistoryGridView: NSView {
 
     func reload(_ items: [HistoryGridItem]) {
         self.items = items
+        var indexByID: [String: Int] = [:]
+        indexByID.reserveCapacity(items.count)
+        for (index, item) in items.enumerated() {
+            indexByID[item.id] = index
+        }
+        rowByID = indexByID
         itemsRevision &+= 1
         rowExtrasCache = nil
         if selectedRow >= items.count { selectedRow = -1 }
@@ -1222,7 +1229,7 @@ final class HistoryGridView: NSView {
         if membershipChanged { onKeyViewsChanged() }
     }
 
-    private func row(for id: String) -> Int? { items.firstIndex { $0.id == id } }
+    private func row(for id: String) -> Int? { rowByID[id] }
 
     private func userSelect(_ id: String) {
         guard let row = row(for: id) else { return }

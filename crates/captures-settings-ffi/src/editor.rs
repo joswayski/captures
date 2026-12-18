@@ -1407,7 +1407,13 @@ pub unsafe extern "C" fn captures_editor_request_v1(
         let request = serde_json::from_str::<Request>(unsafe { text(request_json) }?)
             .map_err(|error| error.to_string())?;
         let session = unsafe { handle.as_mut() }.ok_or("editor handle is null")?;
-        let skip_thumbnails = matches!(request, Request::AutosaveDraft { .. });
+        let skip_thumbnails = matches!(
+            request,
+            Request::AutosaveDraft { .. }
+                | Request::SaveDraft { .. }
+                | Request::Snapshot
+                | Request::CopyLayer { .. }
+        );
         session.execute(request)?;
         if !skip_thumbnails {
             session.refresh_layer_thumbnails();
@@ -1499,6 +1505,11 @@ pub unsafe extern "C" fn captures_editor_paste_layer_v1(
     }
 }
 
+/// Opaque FFI handle holding shared encoded export bytes (`Arc<[u8]>`) so
+/// cached Copy Image and compression comparison exports avoid cloning multi-MB
+/// buffers across the FFI boundary.
+pub struct EditorExport(pub(crate) Arc<[u8]>);
+
 /// Encode on the session worker without changing editor state or doing I/O.
 /// Returns independently owned bytes and an owned metadata/error JSON response.
 ///
@@ -1511,7 +1522,7 @@ pub unsafe extern "C" fn captures_editor_encode_v1(
     session: *const EditorSession,
     options_json: *const c_char,
     output: *mut *mut c_char,
-) -> *mut Vec<u8> {
+) -> *mut EditorExport {
     if output.is_null() {
         return ptr::null_mut();
     }
@@ -1520,13 +1531,13 @@ pub unsafe extern "C" fn captures_editor_encode_v1(
         let options = serde_json::from_str::<ExportOptions>(unsafe { text(options_json) }?)
             .map_err(|error| error.to_string())?;
         let session = unsafe { session.as_ref() }.ok_or("editor handle is null")?;
-        session.encode_export(options)
+        session.encode_export_shared(options)
     }))
     .unwrap_or_else(|_| Err("internal panic".into()));
     let (handle, value) = match result {
         Ok(bytes) => {
             let value = json!({"ok":true,"result":{"length":bytes.len()}});
-            (Box::into_raw(Box::new(bytes)), value)
+            (Box::into_raw(Box::new(EditorExport(bytes))), value)
         }
         Err(error) => (ptr::null_mut(), json!({"ok":false,"error":error})),
     };
@@ -1549,7 +1560,7 @@ pub struct EditorBytes {
 /// Never mutate/free the data pointer. The handle may outlive the editor session.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn captures_editor_export_bytes_v1(
-    export: *const Vec<u8>,
+    export: *const EditorExport,
     output: *mut EditorBytes,
 ) -> bool {
     crate::ffi_catch(false, || {
@@ -1557,7 +1568,7 @@ pub unsafe extern "C" fn captures_editor_export_bytes_v1(
             return false;
         }
         // SAFETY: caller retains live export storage and aligned writable output.
-        let bytes = unsafe { &*export };
+        let bytes = unsafe { &(*export).0 };
         unsafe {
             output.write(EditorBytes {
                 data: bytes.as_ptr(),
@@ -1572,7 +1583,7 @@ pub unsafe extern "C" fn captures_editor_export_bytes_v1(
 /// Null or a live export from captures_editor_encode_v1, released exactly once
 /// after all byte borrows end. May run on a different thread from the session.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn captures_editor_export_free_v1(export: *mut Vec<u8>) {
+pub unsafe extern "C" fn captures_editor_export_free_v1(export: *mut EditorExport) {
     crate::ffi_catch((), || {
         if !export.is_null() {
             // SAFETY: caller transfers unique ownership after all reads finish.
