@@ -50,8 +50,9 @@ impl Startup {
         }
         let root = root()?;
         fs::create_dir_all(&root)?;
-        prune_completed(&root);
-        let directory = tempfile::Builder::new().prefix("watch-").tempdir_in(root)?;
+        let directory = tempfile::Builder::new()
+            .prefix("watch-")
+            .tempdir_in(&root)?;
         let lifetime = new_file(&directory.path().join("host.lock"))?;
         lifetime.try_lock().map_err(|_| Error::Package)?;
         let health = match health {
@@ -63,21 +64,20 @@ impl Startup {
             }
         };
         let installation = InstallTarget::current()?;
+        // Defer hashing the installed executable to the detached helper after
+        // it signals `watching`, keeping full-binary SHA-256 off the GUI launch path.
         let request = Request {
             version: version.into(),
-            fingerprint: fingerprint(&installation)?,
+            fingerprint: None,
             installation,
             health: health.clone(),
         };
         let request_path = directory.path().join("watch.json");
         write_json(&request_path, &request)?;
-        let name = if cfg!(windows) {
-            "native_preview_update_helper.exe"
-        } else {
-            "native_preview_update_helper"
-        };
-        let helper = directory.path().join(name);
-        fs::copy(std::env::current_exe()?.with_file_name(name), &helper)?;
+        let helper = cached_helper(&root, version)?;
+        let keep_helper = helper.file_name().map(|name| name.to_os_string());
+        let prune_root = root.clone();
+        std::thread::spawn(move || prune_completed(&prune_root, keep_helper.as_deref()));
         let log = new_file(&directory.path().join("recovery.log"))?;
         let mut child = spawn_fresh(
             Command::new(helper)
@@ -90,13 +90,15 @@ impl Startup {
         // Confirm the separate process has retained the original lock/ready
         // handles before allowing migration to fail or the GUI to crash.
         let started = Instant::now();
+        let mut poll_delay = Duration::from_millis(1);
         while !directory.path().join("watching").is_file() {
             if child.try_wait()?.is_some() || started.elapsed() > Duration::from_secs(5) {
                 let _ = child.kill();
                 let _ = child.wait();
                 return Err(Error::Installation("startup recovery helper did not start"));
             }
-            std::thread::sleep(Duration::from_millis(10));
+            std::thread::sleep(poll_delay);
+            poll_delay = (poll_delay * 2).min(Duration::from_millis(10));
         }
         std::thread::spawn(move || {
             let _ = child.wait();
@@ -146,14 +148,76 @@ fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T, Error> {
     serde_json::from_slice(&bytes).map_err(|_| Error::Manifest)
 }
 
-fn prune_completed(root: &Path) {
+/// Reuses a copied helper binary across launches of the same installed build
+/// instead of copying a multi-MB executable on every startup.
+fn cached_helper(root: &Path, version: &str) -> Result<PathBuf, Error> {
+    let name = if cfg!(windows) {
+        "native_preview_update_helper.exe"
+    } else {
+        "native_preview_update_helper"
+    };
+    let source = std::env::current_exe()?.with_file_name(name);
+    let meta = fs::metadata(&source)?;
+    let modified = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or((0_u64, 0_u32), |d| (d.as_secs(), d.subsec_nanos()));
+    let safe_version: String = version
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let suffix = if cfg!(windows) { ".exe" } else { "" };
+    let cached = root.join(format!(
+        "helper-{safe_version}-{}-{}-{}{suffix}",
+        meta.len(),
+        modified.0,
+        modified.1,
+    ));
+    if fs::symlink_metadata(&cached)
+        .is_ok_and(|existing| existing.is_file() && existing.len() == meta.len())
+    {
+        return Ok(cached);
+    }
+    let staged = root.join(format!(
+        ".helper-{}-{}{suffix}",
+        std::process::id(),
+        uuid::Uuid::new_v4()
+    ));
+    fs::copy(&source, &staged)?;
+    if let Err(error) = fs::rename(&staged, &cached) {
+        let _ = fs::remove_file(&staged);
+        if fs::symlink_metadata(&cached)
+            .is_ok_and(|existing| existing.is_file() && existing.len() == meta.len())
+        {
+            return Ok(cached);
+        }
+        return Err(error.into());
+    }
+    Ok(cached)
+}
+
+fn prune_completed(root: &Path, keep_helper: Option<&std::ffi::OsStr>) {
     if let Ok(entries) = fs::read_dir(root) {
         for entry in entries.flatten() {
-            if entry.file_name().to_string_lossy().starts_with("watch-")
+            let name = entry.file_name();
+            let lossy = name.to_string_lossy();
+            if lossy.starts_with("watch-")
                 && entry.file_type().is_ok_and(|kind| kind.is_dir())
                 && entry.path().join("completed").is_file()
             {
                 let _ = fs::remove_dir_all(entry.path());
+            } else if (lossy.starts_with("helper-") || lossy.starts_with(".helper-"))
+                && keep_helper != Some(name.as_os_str())
+                && entry.file_type().is_ok_and(|kind| kind.is_file())
+            {
+                let _ = fs::remove_file(entry.path());
             }
         }
     }
@@ -220,7 +284,7 @@ impl Monitor {
 /// Helper entry point, separate from the application and copied out of its
 /// install directory. Configuration never accepts an alternate endpoint/key.
 pub fn watch(request_path: &Path) -> Result<(), Error> {
-    let request: Request = read_json(request_path)?;
+    let mut request: Request = read_json(request_path)?;
     if Some(request.version.as_str()) != crate::preview_channel::version() {
         return Err(Error::Version);
     }
@@ -228,12 +292,22 @@ pub fn watch(request_path: &Path) -> Result<(), Error> {
     let mut monitor = Monitor::open(directory, &request.health)?;
     fs::write(directory.join("watching"), b"watching\n")?;
     let started = Instant::now();
+    let mut fingerprinted = request.fingerprint.is_some();
     loop {
         match monitor.state()? {
             State::Finished => return healthy(&request, directory),
             State::Failed => break,
-            State::Starting if started.elapsed() < STARTUP_TIMEOUT => {}
+            State::Starting if started.elapsed() < STARTUP_TIMEOUT => {
+                if !fingerprinted {
+                    request.fingerprint = fingerprint(&request.installation)?;
+                    fingerprinted = true;
+                }
+            }
             State::Starting => {
+                if !fingerprinted {
+                    request.fingerprint = fingerprint(&request.installation)?;
+                    fingerprinted = true;
+                }
                 notice(
                     "Captures has not finished starting.\n\nQuit or Force Quit Captures to let automatic repair continue.\nYour captures will not be deleted.",
                 );
@@ -241,6 +315,9 @@ pub fn watch(request_path: &Path) -> Result<(), Error> {
             }
         }
         std::thread::sleep(Duration::from_millis(100));
+    }
+    if !fingerprinted {
+        request.fingerprint = fingerprint(&request.installation)?;
     }
     let result = repair(&request, &mut monitor, directory);
     if let Err(error) = &result {

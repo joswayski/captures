@@ -284,12 +284,60 @@ fn take_over_macos(ids: &[u32], runner: &mut impl Runner) -> Result<(), String> 
     Ok(())
 }
 
-fn clear_gsettings_key(binding: GnomeBinding, runner: &mut impl Runner) -> Result<(), String> {
+const GNOME_GSETTINGS_VALUES: [&str; 2] = ["[]", "['']"];
+
+#[derive(Default)]
+struct GnomeRunnerState {
+    missing_binaries: [bool; GNOME_GSETTINGS_BINARIES.len()],
+    preferred: Option<(usize, usize)>,
+}
+
+fn clear_gsettings_key(
+    binding: GnomeBinding,
+    runner: &mut impl Runner,
+    state: &mut GnomeRunnerState,
+) -> Result<(), String> {
     let mut last_error = String::new();
-    for binary in GNOME_GSETTINGS_BINARIES {
-        for value in ["[]", "['']"] {
+    if let Some((bin_idx, val_idx)) = state.preferred
+        && !state.missing_binaries[bin_idx]
+    {
+        match runner.run(
+            GNOME_GSETTINGS_BINARIES[bin_idx],
+            &[
+                "set",
+                binding.schema,
+                binding.key,
+                GNOME_GSETTINGS_VALUES[val_idx],
+            ],
+        ) {
+            Ok(()) => return Ok(()),
+            Err(RunError::Spawn(message)) => {
+                state.missing_binaries[bin_idx] = true;
+                last_error = message;
+            }
+            Err(error) => last_error = error.message(),
+        }
+    }
+    for (bin_idx, binary) in GNOME_GSETTINGS_BINARIES.iter().enumerate() {
+        if state.missing_binaries[bin_idx] {
+            continue;
+        }
+        for (val_idx, value) in GNOME_GSETTINGS_VALUES.iter().enumerate() {
+            if state.preferred == Some((bin_idx, val_idx)) {
+                continue;
+            }
             match runner.run(binary, &["set", binding.schema, binding.key, value]) {
-                Ok(()) => return Ok(()),
+                Ok(()) => {
+                    state.preferred = Some((bin_idx, val_idx));
+                    return Ok(());
+                }
+                Err(RunError::Spawn(message)) => {
+                    // A missing binary will not appear mid-call; skip the
+                    // second value and remaining bindings for it.
+                    state.missing_binaries[bin_idx] = true;
+                    last_error = message;
+                    break;
+                }
                 Err(error) => last_error = error.message(),
             }
         }
@@ -362,9 +410,10 @@ pub fn take_over(
             }
         }
         ShortcutPlatform::Linux => {
+            let mut gnome_state = GnomeRunnerState::default();
             let errors: Vec<String> = gnome_conflicts(settings)
                 .into_iter()
-                .filter_map(|binding| clear_gsettings_key(binding, runner).err())
+                .filter_map(|binding| clear_gsettings_key(binding, runner, &mut gnome_state).err())
                 .collect();
             if !errors.is_empty() {
                 takeover.errors.push(format!(
@@ -405,7 +454,44 @@ pub fn take_over_current_os(settings: &AppSettings) -> Takeover {
     if std::env::var_os(SKIP_ENV).is_some_and(|value| value == "1") {
         return Takeover::default();
     }
-    take_over(settings, current_platform(), &mut SystemRunner)
+    #[cfg(windows)]
+    {
+        take_over_windows_native(settings)
+    }
+    #[cfg(not(windows))]
+    {
+        take_over(settings, current_platform(), &mut SystemRunner)
+    }
+}
+
+#[cfg(windows)]
+fn take_over_windows_native(settings: &AppSettings) -> Takeover {
+    use winreg::{RegKey, enums::HKEY_CURRENT_USER};
+
+    let mut takeover = Takeover::default();
+    if !uses_print_screen(settings) {
+        return takeover;
+    }
+    const VALUE: &str = "PrintScreenKeyForSnippingEnabled";
+    const SUBKEYS: [&str; 2] = [r"Control Panel\Keyboard", r"Control Panel\Accessibility"];
+    let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+    for subkey in SUBKEYS {
+        if let Ok(existing) = hkcu.open_subkey(subkey)
+            && existing.get_value::<u32, _>(VALUE).ok() == Some(0)
+        {
+            continue;
+        }
+        let result = hkcu
+            .create_subkey(subkey)
+            .and_then(|(key, _)| key.set_value(VALUE, &0_u32));
+        if let Err(error) = result {
+            takeover.errors.push(format!(
+                "could not disable Windows Print Screen snipping: {error}"
+            ));
+            break;
+        }
+    }
+    takeover
 }
 
 #[cfg(test)]

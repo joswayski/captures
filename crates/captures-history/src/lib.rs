@@ -452,6 +452,83 @@ pub fn load_with_media_status(
         .collect())
 }
 
+/// Finds the newest valid, unexpired History entry whose `saved_path` resolves
+/// to `canonical_source`, reading only `metadata.json` files without scanning
+/// recording subdirectories or sorting every entry. Unlike `load`, this never
+/// prunes expired/invalid entries.
+pub fn find_by_saved_path(
+    root: &Path,
+    canonical_source: &Path,
+    screenshot_only: bool,
+    now: DateTime<Utc>,
+) -> Result<Option<HistoryEntry>, Error> {
+    if !root.exists() {
+        return Ok(None);
+    }
+    let cutoff = now - Duration::days(HISTORY_RETENTION_DAYS);
+    let source_name = canonical_source.file_name();
+    let mut best: Option<(DateTime<Utc>, HistoryEntry)> = None;
+    for entry in fs::read_dir(root)? {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(_) => continue,
+        };
+        let path = entry.path();
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.starts_with('.') {
+            continue;
+        }
+        let is_dir = entry
+            .file_type()
+            .map(|kind| kind.is_dir())
+            .unwrap_or_else(|_| path.is_dir());
+        if !is_dir || Uuid::parse_str(&name).is_err() {
+            continue;
+        }
+        let Ok(bytes) = fs::read(path.join(HISTORY_METADATA_FILE)) else {
+            continue;
+        };
+        let Ok(candidate_entry) = serde_json::from_slice::<HistoryEntry>(&bytes) else {
+            continue;
+        };
+        if candidate_entry.id != name {
+            continue;
+        }
+        if screenshot_only && candidate_entry.kind != ArtifactKind::Screenshot {
+            continue;
+        }
+        let Some(saved) = candidate_entry.saved_path.as_deref() else {
+            continue;
+        };
+        let saved_path = Path::new(saved);
+        let matches = saved_path == canonical_source
+            || (saved_path.file_name() == source_name
+                && saved_path
+                    .canonicalize()
+                    .is_ok_and(|p| p == canonical_source));
+        if !matches {
+            continue;
+        }
+        let Ok(created) = DateTime::parse_from_rfc3339(&candidate_entry.created_at) else {
+            continue;
+        };
+        let created = created.with_timezone(&Utc);
+        if created < cutoff {
+            continue;
+        }
+        if best
+            .as_ref()
+            .is_some_and(|(best_time, _)| created <= *best_time)
+        {
+            continue;
+        }
+        if let EntryCheck::Valid(valid) = classify_entry(&path, &name, cutoff) {
+            best = Some((valid.0, valid.1));
+        }
+    }
+    Ok(best.map(|(_, entry)| entry))
+}
+
 /// One entry as `load` would list it, without reading the rest of History.
 /// `None` when it is missing, expired or invalid; unlike `load`, this never
 /// deletes anything (the next full load cleans up).

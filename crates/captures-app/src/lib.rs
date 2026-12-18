@@ -383,18 +383,7 @@ fn open_image(root: &Path, path: &Path, open_artifact_ids: &[String]) -> Result<
     if !source.is_file() {
         return Err(Error::Missing);
     }
-    let source_name = source.file_name();
-    let previous = captures_history::load(root, Utc::now())?
-        .into_iter()
-        .find(|entry| {
-            entry.kind == ArtifactKind::Screenshot
-                && entry.saved_path.as_deref().is_some_and(|saved| {
-                    let candidate = Path::new(saved);
-                    candidate == source
-                        || (candidate.file_name() == source_name
-                            && candidate.canonicalize().is_ok_and(|p| p == source))
-                })
-        });
+    let previous = captures_history::find_by_saved_path(root, &source, true, Utc::now())?;
     open_image_with_previous(root, &source, previous, open_artifact_ids)
 }
 
@@ -470,17 +459,7 @@ fn open_media(
     if !source.is_file() {
         return Err(Error::Missing);
     }
-    let source_name = source.file_name();
-    let previous = captures_history::load(root, Utc::now())?
-        .into_iter()
-        .find(|entry| {
-            entry.saved_path.as_deref().is_some_and(|saved| {
-                let candidate = Path::new(saved);
-                candidate == source
-                    || (candidate.file_name() == source_name
-                        && candidate.canonicalize().is_ok_and(|p| p == source))
-            })
-        });
+    let previous = captures_history::find_by_saved_path(root, &source, false, Utc::now())?;
     if let Some(entry) = previous.as_ref()
         && open_artifact_ids.contains(&entry.id)
     {
@@ -842,7 +821,7 @@ fn save_screenshot(
     fs::create_dir_all(directory)?;
     let mut temporary = tempfile::NamedTempFile::new_in(directory)?;
     if format == ScreenshotFormat::Png {
-        std::io::copy(&mut fs::File::open(source_path)?, &mut temporary)?;
+        copy_file_fast(&mut fs::File::open(source_path)?, temporary.as_file_mut())?;
     } else {
         let decoded = image::open(source_path).map_err(|e| Error::Image(e.to_string()))?;
         let bytes = match format {
@@ -895,8 +874,33 @@ fn save_recording(root: &Path, id: &str, directory: &Path) -> Result<Response, E
         });
     fs::create_dir_all(directory)?;
     let mut temporary = tempfile::NamedTempFile::new_in(directory)?;
-    std::io::copy(&mut fs::File::open(&source)?, &mut temporary)?;
+    copy_file_fast(&mut fs::File::open(&source)?, temporary.as_file_mut())?;
     publish_export(root, item, temporary, directory, extension)
+}
+
+/// Copies a file using `File -> File` (`copy_file_range` on Linux) or a
+/// 256 KiB transfer buffer on other OSes instead of `std::io::copy`'s 8 KiB
+/// fallback loop through `NamedTempFile`.
+fn copy_file_fast(source: &mut fs::File, dest: &mut fs::File) -> std::io::Result<u64> {
+    #[cfg(target_os = "linux")]
+    {
+        std::io::copy(source, dest)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let mut buffer = vec![0_u8; 256 * 1024];
+        let mut total = 0_u64;
+        loop {
+            let count = match source.read(&mut buffer) {
+                Ok(0) => return Ok(total),
+                Ok(count) => count,
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(error) => return Err(error),
+            };
+            dest.write_all(&buffer[..count])?;
+            total += count as u64;
+        }
+    }
 }
 
 /// Atomically publish prepared bytes without overwriting another file, then

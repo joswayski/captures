@@ -18,11 +18,30 @@ const TRANSIENT_SHELL_HOSTS: &[&str] = &[
     "ShellExperienceHost.exe",
 ];
 
+#[cfg(test)]
 pub(crate) fn process_is_transient_shell_host(image_path: &str) -> bool {
     image_path.rsplit(['\\', '/']).next().is_some_and(|name| {
         TRANSIENT_SHELL_HOSTS
             .iter()
             .any(|host| name.eq_ignore_ascii_case(host))
+    })
+}
+
+/// Allocation-free UTF-16 equivalent of [`process_is_transient_shell_host`] for
+/// Windows `QueryFullProcessImageNameW` stack buffers.
+#[cfg(any(windows, test))]
+pub(crate) fn process_is_transient_shell_host_utf16(units: &[u16]) -> bool {
+    let start = units
+        .iter()
+        .rposition(|&unit| unit == u16::from(b'\\') || unit == u16::from(b'/'))
+        .map_or(0, |idx| idx + 1);
+    let name = &units[start..];
+    TRANSIENT_SHELL_HOSTS.iter().any(|host| {
+        let expected = host.as_bytes();
+        name.len() == expected.len()
+            && name.iter().zip(expected).all(|(&unit, &byte)| {
+                u8::try_from(unit).is_ok_and(|ascii| ascii.eq_ignore_ascii_case(&byte))
+            })
     })
 }
 
@@ -70,6 +89,27 @@ mod tests {
         assert!(!process_is_transient_shell_host(
             r"C:\Program Files\Captures\captures.exe"
         ));
+        for path in [
+            r"C:\Windows\SystemApps\Microsoft.Windows.StartMenuExperienceHost_cw5n1h2txyewy\StartMenuExperienceHost.exe",
+            r"C:\Windows\SystemApps\SearchHost.exe",
+            "/Windows/SystemApps/shellexperiencehost.exe",
+        ] {
+            let utf16: Vec<u16> = path.encode_utf16().collect();
+            assert!(
+                super::process_is_transient_shell_host_utf16(&utf16),
+                "{path}"
+            );
+        }
+        for path in [
+            r"C:\Windows\explorer.exe",
+            r"C:\Program Files\Captures\captures.exe",
+        ] {
+            let utf16: Vec<u16> = path.encode_utf16().collect();
+            assert!(
+                !super::process_is_transient_shell_host_utf16(&utf16),
+                "{path}"
+            );
+        }
     }
 
     #[test]

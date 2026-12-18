@@ -7,7 +7,10 @@ use global_hotkey::{
 use std::{
     marker::PhantomData,
     rc::Rc,
-    sync::atomic::{AtomicU64, Ordering},
+    sync::{
+        Arc, Condvar, Mutex, OnceLock,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -83,6 +86,7 @@ impl Gate {
         let _ = self
             .child
             .compare_exchange(generation, 0, Ordering::AcqRel, Ordering::Acquire);
+        notify_session_watcher();
     }
     fn escape(&self) {
         let child = self.child.load(Ordering::Acquire);
@@ -144,6 +148,12 @@ impl Gate {
                 )
                 .is_ok()
     }
+    fn active_generations(&self) -> (u64, u64) {
+        (
+            self.current.load(Ordering::Acquire) & !STATE_BITS,
+            self.child.load(Ordering::Acquire) & !STATE_BITS,
+        )
+    }
     fn finish(&self, generation: u64) {
         self.cancel(generation);
         let _ = self.child.compare_exchange(
@@ -158,6 +168,7 @@ impl Gate {
             Ordering::AcqRel,
             Ordering::Acquire,
         );
+        notify_session_watcher();
     }
 }
 
@@ -167,18 +178,73 @@ static GATE: Gate = Gate {
     child: AtomicU64::new(0),
 };
 
-fn watch_session(generation: u64) {
-    // Session queries can block on D-Bus. Only this generation is cancelled,
-    // and its watcher stops when the owning event-loop guard ends.
-    std::thread::spawn(move || {
-        while GATE.is_current(generation) {
-            if !captures_session::capture_session_available() {
-                GATE.cancel(generation);
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(250));
-        }
+struct SessionWatcher {
+    state: Mutex<u64>,
+    wake: Condvar,
+}
+
+static SESSION_WATCHER: OnceLock<Arc<SessionWatcher>> = OnceLock::new();
+
+fn notify_session_watcher() {
+    if let Some(watcher) = SESSION_WATCHER.get() {
+        let mut seq = watcher.state.lock().unwrap_or_else(|e| e.into_inner());
+        *seq = seq.wrapping_add(1);
+        watcher.wake.notify_one();
+    }
+}
+
+fn watch_session(_generation: u64) {
+    // Session queries can block on D-Bus. Share one lazily started watcher
+    // thread across all captures (and recording-screenshot child generations):
+    // it parks indefinitely while idle and wakes immediately when a capture
+    // starts or ends.
+    let watcher = SESSION_WATCHER.get_or_init(|| {
+        let watcher = Arc::new(SessionWatcher {
+            state: Mutex::new(0),
+            wake: Condvar::new(),
+        });
+        let thread_watcher = Arc::clone(&watcher);
+        let _ = std::thread::Builder::new()
+            .name("captures-session-watch".into())
+            .spawn(move || {
+                loop {
+                    let (current, child) = GATE.active_generations();
+                    if current == 0 && child == 0 {
+                        let guard = thread_watcher
+                            .state
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        let (c, ch) = GATE.active_generations();
+                        if c == 0 && ch == 0 {
+                            drop(thread_watcher.wake.wait(guard));
+                        }
+                        continue;
+                    }
+                    if !captures_session::capture_session_available() {
+                        if current != 0 {
+                            GATE.cancel(current);
+                        }
+                        if child != 0 {
+                            GATE.cancel(child);
+                        }
+                        continue;
+                    }
+                    let guard = thread_watcher
+                        .state
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    drop(
+                        thread_watcher
+                            .wake
+                            .wait_timeout(guard, Duration::from_millis(250)),
+                    );
+                }
+            });
+        watcher
     });
+    let mut seq = watcher.state.lock().unwrap_or_else(|e| e.into_inner());
+    *seq = seq.wrapping_add(1);
+    watcher.wake.notify_one();
 }
 
 pub fn is_current(generation: u64) -> bool {

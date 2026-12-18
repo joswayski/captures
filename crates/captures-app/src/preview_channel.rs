@@ -144,19 +144,22 @@ pub fn startup() -> Result<Option<Startup>, String> {
     let data = captures_settings::shipping_data_directory()
         .ok_or("Could not locate the previous Captures data directory")?;
     let imported = prepare_profile(&settings, &data, &destination, ensure_previous_app_stopped)?;
-    if let Ok(entries) = fs::read_dir(destination.join("updates")) {
-        for entry in entries.flatten() {
-            if entry
-                .file_name()
-                .to_string_lossy()
-                .starts_with("captures-preview-")
-                && entry.file_type().is_ok_and(|kind| kind.is_dir())
-                && entry.path().join("completed").is_file()
-            {
-                let _ = fs::remove_dir_all(entry.path());
+    let updates_dir = destination.join("updates");
+    std::thread::spawn(move || {
+        if let Ok(entries) = fs::read_dir(updates_dir) {
+            for entry in entries.flatten() {
+                if entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with("captures-preview-")
+                    && entry.file_type().is_ok_and(|kind| kind.is_dir())
+                    && entry.path().join("completed").is_file()
+                {
+                    let _ = fs::remove_dir_all(entry.path());
+                }
             }
         }
-    }
+    });
     Ok(Some(Startup {
         version: version.into(),
         settings_file: destination.join("settings.json"),
@@ -278,15 +281,23 @@ fn prepare_profile(
 /// Whether the previous app's settings or data changed after `profile` was
 /// imported. Only that app writes them, so a change means it ran since.
 fn previous_app_used_since_import(settings: &Path, data: &Path, profile: &Path) -> bool {
-    fn newest(path: &Path) -> Option<std::time::SystemTime> {
-        let metadata = fs::symlink_metadata(path).ok()?;
-        let mut latest = metadata.modified().ok();
-        if metadata.is_dir() {
-            for entry in fs::read_dir(path).ok()?.flatten() {
-                latest = latest.max(newest(&entry.path()));
+    fn any_newer_than(path: &Path, cutoff: std::time::SystemTime) -> bool {
+        let Ok(metadata) = fs::symlink_metadata(path) else {
+            return false;
+        };
+        if metadata.modified().is_ok_and(|modified| modified > cutoff) {
+            return true;
+        }
+        if metadata.is_dir()
+            && let Ok(entries) = fs::read_dir(path)
+        {
+            for entry in entries.flatten() {
+                if any_newer_than(&entry.path(), cutoff) {
+                    return true;
+                }
             }
         }
-        latest
+        false
     }
     let Some(imported) = fs::metadata(profile.join("import-receipt.json"))
         .and_then(|metadata| metadata.modified())
@@ -294,14 +305,15 @@ fn previous_app_used_since_import(settings: &Path, data: &Path, profile: &Path) 
     else {
         return false;
     };
-    std::iter::once(settings.to_owned())
-        .chain(
-            crate::profile_import::ROOTS
-                .iter()
-                .map(|(root, _)| data.join(root)),
-        )
-        .filter_map(|path| newest(&path))
-        .any(|modified| modified > imported)
+    if any_newer_than(settings, imported) {
+        return true;
+    }
+    if fs::symlink_metadata(data).is_err() {
+        return false;
+    }
+    crate::profile_import::ROOTS
+        .iter()
+        .any(|(root, _)| any_newer_than(&data.join(root), imported))
 }
 
 fn validate_profile(root: &Path) -> Result<(), String> {
@@ -325,11 +337,15 @@ fn validate_profile(root: &Path) -> Result<(), String> {
     {
         return Err("Captures profile belongs to a different location or application".into());
     }
-    regular_or_absent(&root.join("settings.json"))?;
-    if !root.join("settings.json").is_file() {
-        return Err("Captures settings are missing".into());
+    let settings_path = root.join("settings.json");
+    match fs::symlink_metadata(&settings_path) {
+        Ok(metadata) if metadata.is_file() && !metadata.file_type().is_symlink() => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            Err("Captures settings are missing".into())
+        }
+        Err(error) => Err(error.to_string()),
+        Ok(_) => Err("Captures profile metadata must be a regular file, not a link".into()),
     }
-    Ok(())
 }
 
 fn ensure_previous_app_stopped() -> Result<(), String> {

@@ -1,6 +1,6 @@
 //! Serialized-worker recording editor and independently retained preview frames.
 
-use super::region::{RegionPixels, response, text};
+use super::region::{RegionPixels, err_response, ok_response, response, text};
 use captures_app::recording_editor::{
     RecordingEditorOpenRequest, RecordingEditorRequest, RecordingEditorRequestV2,
     RecordingEditorSession, RecordingExportComparison, RecordingPlayback, RecordingSaveRequest,
@@ -8,7 +8,7 @@ use captures_app::recording_editor::{
 };
 use captures_media::{CancelToken, ExportProgress, MediaToolchain};
 use image::RgbaImage;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::{
     ffi::{CString, c_char, c_void},
@@ -274,22 +274,25 @@ pub unsafe extern "C" fn captures_recording_editor_source_frame_v1(
             .map(|frame| (position_ms, frame))
     }))
     .unwrap_or_else(|_| Err("internal panic".into()));
-    let (handle, value) = match result {
+    let (handle, json_ptr) = match result {
         Ok((position_ms, frame)) => {
-            let value = json!({
-                "ok": true,
-                "result": {
-                    "position_ms": position_ms,
-                    "width": frame.width(),
-                    "height": frame.height(),
-                },
-            });
-            (RecordingEditorFrame::shared(frame), value)
+            #[derive(Serialize)]
+            struct SourceFrameResult {
+                position_ms: u64,
+                width: u32,
+                height: u32,
+            }
+            let payload = SourceFrameResult {
+                position_ms,
+                width: frame.width(),
+                height: frame.height(),
+            };
+            (RecordingEditorFrame::shared(frame), ok_response(&payload))
         }
-        Err(error) => (ptr::null_mut(), json!({"ok":false,"error":error})),
+        Err(error) => (ptr::null_mut(), err_response(&error)),
     };
     // SAFETY: caller supplies aligned writable output storage.
-    unsafe { output.write(response(value)) };
+    unsafe { output.write(json_ptr) };
     handle
 }
 
@@ -458,27 +461,32 @@ pub unsafe extern "C" fn captures_recording_editor_playback_open_v2(
         session.playback_with_audio(position_ms, cancel)
     }))
     .unwrap_or_else(|_| Err("internal panic".into()));
-    let (handle, value) = match result {
+    let (handle, json_ptr) = match result {
         Ok(playback) => {
-            let value = json!({
-                "ok": true,
-                "result": {
-                    "start_position_ms": playback.start_position_ms(),
-                    "width": playback.width(),
-                    "height": playback.height(),
-                    "frames_per_second": playback.frames_per_second(),
-                    "audio_enabled": playback.audio_enabled(),
-                },
-            });
+            #[derive(Serialize)]
+            struct PlaybackOpenV3Result {
+                start_position_ms: u64,
+                width: u32,
+                height: u32,
+                frames_per_second: u16,
+                audio_enabled: bool,
+            }
+            let payload = PlaybackOpenV3Result {
+                start_position_ms: playback.start_position_ms(),
+                width: playback.width(),
+                height: playback.height(),
+                frames_per_second: playback.frames_per_second(),
+                audio_enabled: playback.audio_enabled(),
+            };
             (
                 Box::into_raw(Box::new(RecordingEditorPlayback(playback))),
-                value,
+                ok_response(&payload),
             )
         }
-        Err(error) => (ptr::null_mut(), json!({"ok":false,"error":error})),
+        Err(error) => (ptr::null_mut(), err_response(&error)),
     };
     // SAFETY: caller supplies aligned writable output storage.
-    unsafe { output.write(response(value)) };
+    unsafe { output.write(json_ptr) };
     handle
 }
 
@@ -573,27 +581,32 @@ pub unsafe extern "C" fn captures_recording_editor_playback_open_v3(
         session.looping_playback(position_ms, sound, looping.0.clone(), cancel)
     }))
     .unwrap_or_else(|_| Err("internal panic".into()));
-    let (handle, value) = match result {
+    let (handle, json_ptr) = match result {
         Ok(playback) => {
-            let value = json!({
-                "ok": true,
-                "result": {
-                    "start_position_ms": playback.start_position_ms(),
-                    "width": playback.width(),
-                    "height": playback.height(),
-                    "frames_per_second": playback.frames_per_second(),
-                    "audio_enabled": playback.audio_enabled(),
-                },
-            });
+            #[derive(Serialize)]
+            struct PlaybackOpenV3Result {
+                start_position_ms: u64,
+                width: u32,
+                height: u32,
+                frames_per_second: u16,
+                audio_enabled: bool,
+            }
+            let payload = PlaybackOpenV3Result {
+                start_position_ms: playback.start_position_ms(),
+                width: playback.width(),
+                height: playback.height(),
+                frames_per_second: playback.frames_per_second(),
+                audio_enabled: playback.audio_enabled(),
+            };
             (
                 Box::into_raw(Box::new(RecordingEditorPlayback(playback))),
-                value,
+                ok_response(&payload),
             )
         }
-        Err(error) => (ptr::null_mut(), json!({"ok":false,"error":error})),
+        Err(error) => (ptr::null_mut(), err_response(&error)),
     };
     // SAFETY: caller supplies aligned writable output storage.
-    unsafe { output.write(response(value)) };
+    unsafe { output.write(json_ptr) };
     handle
 }
 
@@ -630,28 +643,34 @@ pub unsafe extern "C" fn captures_recording_editor_playback_open_v4(
         )
     }))
     .unwrap_or_else(|_| Err("internal panic".into()));
-    let (handle, value) = match result {
+    let (handle, json_ptr) = match result {
         Ok(playback) => {
-            let value = json!({
-                "ok": true,
-                "result": {
-                    "start_position_ms": playback.start_position_ms(),
-                    "width": playback.width(),
-                    "height": playback.height(),
-                    "frames_per_second": playback.frames_per_second(),
-                    "audio_enabled": playback.audio_enabled(),
-                    "playback_rate": playback.playback_rate(),
-                },
-            });
+            #[derive(Serialize)]
+            struct PlaybackOpenV4Result {
+                start_position_ms: u64,
+                width: u32,
+                height: u32,
+                frames_per_second: u16,
+                audio_enabled: bool,
+                playback_rate: f64,
+            }
+            let payload = PlaybackOpenV4Result {
+                start_position_ms: playback.start_position_ms(),
+                width: playback.width(),
+                height: playback.height(),
+                frames_per_second: playback.frames_per_second(),
+                audio_enabled: playback.audio_enabled(),
+                playback_rate: playback.playback_rate(),
+            };
             (
                 Box::into_raw(Box::new(RecordingEditorPlayback(playback))),
-                value,
+                ok_response(&payload),
             )
         }
-        Err(error) => (ptr::null_mut(), json!({"ok":false,"error":error})),
+        Err(error) => (ptr::null_mut(), err_response(&error)),
     };
     // SAFETY: caller supplies aligned writable output storage.
-    unsafe { output.write(response(value)) };
+    unsafe { output.write(json_ptr) };
     handle
 }
 
@@ -680,19 +699,32 @@ pub unsafe extern "C" fn captures_recording_editor_playback_next_v1(
             .map(|frame| frame.map(|frame| (frame, recycler)))
     }))
     .unwrap_or_else(|_| Err("internal panic".into()));
-    let (handle, value) = match result {
+    // Hot 60 FPS playback path: format the fixed JSON envelope straight into a
+    // CString without building a `serde_json::Value` map tree on every frame.
+    let (handle, json_ptr) = match result {
         Ok(Some((frame, recycler))) => {
             let position_ms = frame.position_ms;
+            let raw = format!(
+                "{{\"ok\":true,\"result\":{{\"eof\":false,\"position_ms\":{position_ms}}}}}"
+            );
+            let json_ptr = CString::new(raw)
+                .expect("formatted playback frame JSON never contains NUL")
+                .into_raw();
             (
                 RecordingEditorFrame::recycled(frame.into_pixels(), recycler),
-                json!({"ok":true,"result":{"eof":false,"position_ms":position_ms}}),
+                json_ptr,
             )
         }
-        Ok(None) => (ptr::null_mut(), json!({"ok":true,"result":{"eof":true}})),
-        Err(error) => (ptr::null_mut(), json!({"ok":false,"error":error})),
+        Ok(None) => (
+            ptr::null_mut(),
+            CString::new(r#"{"ok":true,"result":{"eof":true}}"#)
+                .expect("static EOF JSON never contains NUL")
+                .into_raw(),
+        ),
+        Err(error) => (ptr::null_mut(), err_response(&error)),
     };
     // SAFETY: caller supplies aligned writable output storage.
-    unsafe { output.write(response(value)) };
+    unsafe { output.write(json_ptr) };
     handle
 }
 
@@ -734,27 +766,32 @@ pub unsafe extern "C" fn captures_recording_editor_thumbnails_v1(
         session.timeline_thumbnails(cancel)
     }))
     .unwrap_or_else(|_| Err("internal panic".into()));
-    let (handle, value) = match result {
+    let (handle, json_ptr) = match result {
         Ok(thumbnails) => {
-            let value = json!({
-                "ok": true,
-                "result": {
-                    "frame_count": thumbnails.frame_count,
-                    "frame_width": thumbnails.frame_width,
-                    "frame_height": thumbnails.frame_height,
-                    "sprite_width": thumbnails.sprite_width,
-                    "sprite_height": thumbnails.sprite_height,
-                },
-            });
+            #[derive(Serialize)]
+            struct ThumbnailsResult {
+                frame_count: u32,
+                frame_width: u32,
+                frame_height: u32,
+                sprite_width: u32,
+                sprite_height: u32,
+            }
+            let payload = ThumbnailsResult {
+                frame_count: thumbnails.frame_count,
+                frame_width: thumbnails.frame_width,
+                frame_height: thumbnails.frame_height,
+                sprite_width: thumbnails.sprite_width,
+                sprite_height: thumbnails.sprite_height,
+            };
             (
                 Box::into_raw(Box::new(RecordingEditorThumbnails(thumbnails))),
-                value,
+                ok_response(&payload),
             )
         }
-        Err(error) => (ptr::null_mut(), json!({"ok":false,"error":error})),
+        Err(error) => (ptr::null_mut(), err_response(&error)),
     };
     // SAFETY: caller supplies aligned writable output storage.
-    unsafe { output.write(response(value)) };
+    unsafe { output.write(json_ptr) };
     handle
 }
 

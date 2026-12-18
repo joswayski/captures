@@ -34,7 +34,7 @@ use windows_sys::{
 };
 
 use crate::shell_ui::{
-    SHELL_UI_FADE_SETTLE, SHELL_UI_POLL_INTERVAL, process_is_transient_shell_host,
+    SHELL_UI_FADE_SETTLE, SHELL_UI_POLL_INTERVAL, process_is_transient_shell_host_utf16,
     shell_ui_dismiss_timed_out, should_send_second_escape, window_qualifies_as_shell_flyout,
 };
 
@@ -210,14 +210,20 @@ fn session_allows_capture(active: Option<bool>, default_desktop: bool) -> bool {
 }
 
 pub(super) fn dismiss_transient_shell_ui_before_capture() {
-    if !transient_shell_ui_is_visible() {
+    let mut state = ShellFlyoutEnumState {
+        found: ptr::null_mut(),
+        checked_pids: std::collections::HashMap::new(),
+    };
+    if !transient_shell_ui_is_visible(&mut state) {
         return;
     }
 
     send_escape();
     let started = Instant::now();
     let mut resent = false;
-    while transient_shell_ui_is_visible() && !shell_ui_dismiss_timed_out(started.elapsed()) {
+    while transient_shell_ui_is_visible(&mut state)
+        && !shell_ui_dismiss_timed_out(started.elapsed())
+    {
         if should_send_second_escape(started.elapsed(), resent) {
             send_escape();
             resent = true;
@@ -228,8 +234,8 @@ pub(super) fn dismiss_transient_shell_ui_before_capture() {
     thread::sleep(SHELL_UI_FADE_SETTLE);
 }
 
-fn transient_shell_ui_is_visible() -> bool {
-    launcher_visible_via_com() == Some(true) || shell_host_flyout_is_visible()
+fn transient_shell_ui_is_visible(state: &mut ShellFlyoutEnumState) -> bool {
+    launcher_visible_via_com() == Some(true) || shell_host_flyout_is_visible(state)
 }
 
 fn launcher_visible_via_com() -> Option<bool> {
@@ -302,27 +308,29 @@ fn ensure_com() {
 }
 
 struct ShellFlyoutEnumState {
-    found: bool,
+    found: HWND,
     checked_pids: std::collections::HashMap<u32, bool>,
 }
 
-fn shell_host_flyout_is_visible() -> bool {
-    let mut state = ShellFlyoutEnumState {
-        found: false,
-        checked_pids: std::collections::HashMap::new(),
-    };
+fn shell_host_flyout_is_visible(state: &mut ShellFlyoutEnumState) -> bool {
+    if !state.found.is_null() {
+        if window_is_visible_shell_flyout(state.found, &mut state.checked_pids) {
+            return true;
+        }
+        state.found = ptr::null_mut();
+    }
     // SAFETY: `enum_shell_flyout` is a valid EnumWindows callback and `state`
     // outlives the synchronous EnumWindows call.
     unsafe {
-        EnumWindows(Some(enum_shell_flyout), &raw mut state as LPARAM);
+        EnumWindows(Some(enum_shell_flyout), ptr::from_mut(state) as LPARAM);
     }
-    state.found
+    !state.found.is_null()
 }
 
 unsafe extern "system" fn enum_shell_flyout(hwnd: HWND, lparam: LPARAM) -> BOOL {
     let state = unsafe { &mut *(lparam as *mut ShellFlyoutEnumState) };
     if window_is_visible_shell_flyout(hwnd, &mut state.checked_pids) {
-        state.found = true;
+        state.found = hwnd;
         return 0;
     }
     1
@@ -369,9 +377,9 @@ fn window_is_visible_shell_flyout(
     if pid == 0 {
         return false;
     }
-    *checked_pids.entry(pid).or_insert_with(|| {
-        process_image_path(pid).is_some_and(|path| process_is_transient_shell_host(&path))
-    })
+    *checked_pids
+        .entry(pid)
+        .or_insert_with(|| process_pid_is_transient_shell_host(pid))
 }
 
 fn window_is_cloaked(hwnd: HWND) -> bool {
@@ -388,11 +396,11 @@ fn window_is_cloaked(hwnd: HWND) -> bool {
     queried >= 0 && cloaked != 0
 }
 
-fn process_image_path(pid: u32) -> Option<String> {
+fn process_pid_is_transient_shell_host(pid: u32) -> bool {
     // SAFETY: the handle is either null or a process handle we close below.
     let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
     if handle.is_null() {
-        return None;
+        return false;
     }
     let mut buffer = [0_u16; 512];
     let mut size = buffer.len() as u32;
@@ -401,9 +409,9 @@ fn process_image_path(pid: u32) -> Option<String> {
     let read = unsafe { QueryFullProcessImageNameW(handle, 0, buffer.as_mut_ptr(), &mut size) };
     unsafe { CloseHandle(handle) };
     if read == 0 || size == 0 {
-        return None;
+        return false;
     }
-    String::from_utf16(&buffer[..size as usize]).ok()
+    process_is_transient_shell_host_utf16(&buffer[..size as usize])
 }
 
 fn send_escape() {

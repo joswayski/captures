@@ -589,7 +589,7 @@ impl Pending {
             .write(true)
             .create_new(true)
             .open(tempdir.path().join(file_name))?;
-        let mut hasher = Sha256::new();
+        let mut hasher = aws_lc_rs::digest::Context::new(&aws_lc_rs::digest::SHA256);
         let mut written = 0_u64;
         let mut buffer = [0u8; 64 * 1024];
         loop {
@@ -615,7 +615,7 @@ impl Pending {
             verifying();
         }
         verifier.finalize().map_err(|_| Error::Signature)?;
-        let sha256 = format!("{:x}", hasher.finalize());
+        let sha256 = sha256_hex(hasher.finish().as_ref());
         let mldsa65_signature =
             self.verify_mldsa_sidecar_digest(http, &url, &sha256, signed_filename, cancel)?;
         file.sync_all()?;
@@ -805,8 +805,95 @@ fn decode_mldsa_seed(encoded: &str) -> Result<[u8; MLDSA65_SEED_BYTES], Error> {
         .map_err(|_| Error::Signature)
 }
 
+fn sha256_hex(digest: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(digest.len() * 2);
+    for &byte in digest {
+        out.push(HEX[usize::from(byte >> 4)] as char);
+        out.push(HEX[usize::from(byte & 0x0f)] as char);
+    }
+    out
+}
+
+fn sha256_bytes_hex(bytes: &[u8]) -> String {
+    let digest = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, bytes);
+    sha256_hex(digest.as_ref())
+}
+
+fn decode_named_signature(signature: &str, filename: &str) -> Result<Signature, Error> {
+    let decoded = decode_envelope(signature)?;
+    let parsed = Signature::decode(std::str::from_utf8(&decoded).map_err(|_| Error::Signature)?)
+        .map_err(|_| Error::Signature)?;
+    let expected = format!("file:{filename}");
+    if !parsed
+        .trusted_comment()
+        .split('\t')
+        .any(|field| field == expected)
+    {
+        return Err(Error::Signature);
+    }
+    Ok(parsed)
+}
+
+/// Streams `source` once in 256 KiB chunks through minisign and optional
+/// ML-DSA-65 SHA-256 verification while writing a private verified copy in
+/// `directory`. Avoids buffering 50–150 MB installers in RAM while preserving
+/// the TOCTOU guarantee that installation reads only verified bytes.
+fn stream_verify_to_temp(
+    source: &Path,
+    directory: &Path,
+    key: &PublicKey,
+    signature: &str,
+    mldsa_key: Option<&MldsaPublicKey>,
+    mldsa_signature: Option<&str>,
+    filename: &str,
+) -> Result<tempfile::NamedTempFile, Error> {
+    if fs::metadata(source)?.len() > MAX_ARTIFACT_BYTES {
+        return Err(Error::Size);
+    }
+    let mldsa_sig = match mldsa_key {
+        Some(_) => Some(mldsa_signature.ok_or(Error::Signature)?),
+        None => None,
+    };
+    let parsed = decode_named_signature(signature, filename)?;
+    let mut verifier = key.verify_stream(&parsed).map_err(|_| Error::Signature)?;
+    let mut hasher = mldsa_key
+        .is_some()
+        .then(|| aws_lc_rs::digest::Context::new(&aws_lc_rs::digest::SHA256));
+    let mut input = fs::File::open(source)?;
+    let mut verified = tempfile::NamedTempFile::new_in(directory)?;
+    let mut buffer = vec![0_u8; 256 * 1024];
+    let mut total = 0_u64;
+    loop {
+        let count = match input.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(count) => count,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error.into()),
+        };
+        total = total.checked_add(count as u64).ok_or(Error::Size)?;
+        if total > MAX_ARTIFACT_BYTES {
+            return Err(Error::Size);
+        }
+        let chunk = &buffer[..count];
+        verifier.update(chunk);
+        if let Some(hasher) = hasher.as_mut() {
+            hasher.update(chunk);
+        }
+        verified.write_all(chunk)?;
+    }
+    verifier.finalize().map_err(|_| Error::Signature)?;
+    if let (Some(mldsa_key), Some(mldsa_sig), Some(hasher)) = (mldsa_key, mldsa_sig, hasher) {
+        let digest = sha256_hex(hasher.finish().as_ref());
+        verify_mldsa_digest(mldsa_key, mldsa_sig, &digest, filename)?;
+    }
+    verified.as_file().sync_all()?;
+    verified.as_file_mut().seek(SeekFrom::Start(0))?;
+    Ok(verified)
+}
+
 fn mldsa_message(filename: &str, bytes: &[u8]) -> Vec<u8> {
-    let digest = format!("{:x}", Sha256::digest(bytes));
+    let digest = sha256_bytes_hex(bytes);
     mldsa_message_from_digest(filename, &digest)
 }
 
@@ -899,7 +986,7 @@ fn verify_mldsa_named(
     bytes: &[u8],
     filename: &str,
 ) -> Result<(), Error> {
-    let digest = format!("{:x}", Sha256::digest(bytes));
+    let digest = sha256_bytes_hex(bytes);
     verify_mldsa_digest(key, signature, &digest, filename)
 }
 
@@ -1009,19 +1096,19 @@ fn install_with_mldsa(
         }
         Ok(fs::read(path)?)
     };
-    let (payload, patch) = match &request.patch {
+    let (mut verified_artifact, patch) = match &request.patch {
         None => {
-            let payload = read("artifact")?;
             let filename = artifact_name(request.target, &request.version);
-            verify_named(key, &request.signature, &payload, &filename)?;
-            if let Some(mldsa_key) = mldsa_key {
-                let mldsa_sig = request
-                    .mldsa65_signature
-                    .as_deref()
-                    .ok_or(Error::Signature)?;
-                verify_mldsa_named(mldsa_key, mldsa_sig, &payload, &filename)?;
-            }
-            (Some(payload), None)
+            let verified = stream_verify_to_temp(
+                &directory.join("artifact"),
+                directory,
+                key,
+                &request.signature,
+                mldsa_key,
+                request.mldsa65_signature.as_deref(),
+                &filename,
+            )?;
+            (Some(verified), None)
         }
         Some(from) => {
             let from = Version::parse(from).map_err(|_| Error::Version)?;
@@ -1086,15 +1173,12 @@ fn install_with_mldsa(
             {
                 return Err(Error::Package);
             }
-            if let Some(payload) = &payload {
+            if let Some(verified) = verified_artifact.take() {
                 let installer = directory.join("verified-setup.exe");
-                let mut file = fs::File::options()
-                    .create_new(true)
-                    .write(true)
-                    .open(&installer)?;
-                file.write_all(payload)?;
-                file.sync_all()?;
-                drop(file);
+                let persisted = verified
+                    .persist_noclobber(&installer)
+                    .map_err(|error| Error::Io(error.error))?;
+                drop(persisted);
                 if request.on_quit {
                     // Held through the install, so a launch meanwhile waits
                     // instead of racing the installer.
@@ -1143,10 +1227,10 @@ fn install_with_mldsa(
             }
             let parent = path.parent().ok_or(Error::Package)?;
             let mut replacement = tempfile::NamedTempFile::new_in(parent)?;
-            match payload {
-                Some(payload) => {
-                    replacement.write_all(&payload)?;
-                    drop(payload);
+            match verified_artifact.take() {
+                Some(mut verified) => {
+                    io::copy(verified.as_file_mut(), replacement.as_file_mut())?;
+                    drop(verified);
                 }
                 // The app rebuilt the AppDir from its own mount; stream-pack
                 // directly into `replacement`, rechecking every file against
@@ -1198,9 +1282,12 @@ fn install_with_mldsa(
             let stage = tempfile::Builder::new()
                 .prefix(".captures-preview-")
                 .tempdir_in(parent)?;
-            let replacement = match &payload {
-                Some(payload) => {
-                    extract_app(payload, stage.path())?;
+            let replacement = match verified_artifact.take() {
+                Some(mut verified) => {
+                    extract_app(
+                        io::BufReader::with_capacity(256 * 1024, verified.as_file_mut()),
+                        stage.path(),
+                    )?;
                     stage.path().join(crate::preview_channel::APP_BUNDLE)
                 }
                 None => {
@@ -1697,7 +1784,7 @@ fn windows_installer_command(
     Ok(command)
 }
 
-fn extract_app(payload: &[u8], destination: &Path) -> Result<(), Error> {
+fn extract_app(payload: impl io::Read, destination: &Path) -> Result<(), Error> {
     use std::path::Component;
     let mut archive = tar::Archive::new(flate2::read::GzDecoder::new(payload));
     let mut size = 0u64;
@@ -2270,7 +2357,10 @@ mod tests {
             archive.append_data(&mut header, path, bytes).unwrap();
             let bytes = archive.into_inner().unwrap().finish().unwrap();
             let stage = tempfile::tempdir().unwrap();
-            assert_eq!(extract_app(&bytes, stage.path()).is_ok(), accepted);
+            assert_eq!(
+                extract_app(bytes.as_slice(), stage.path()).is_ok(),
+                accepted
+            );
             if accepted {
                 assert_eq!(fs::read(stage.path().join(path)).unwrap(), b"native");
             } else {
