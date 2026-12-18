@@ -84,12 +84,14 @@ impl LinuxRecorder {
     }
 }
 
+type Subrect = (u32, u32, u32, u32);
+
 pub(crate) struct X11Recorder {
     stop: Arc<AtomicBool>,
     /// The encoder's start and the time between its frames, once it starts.
     encoder: Arc<OnceLock<(Instant, Duration)>>,
     /// Optional `(x, y, width, height)` sub-rectangle within the display to grab.
-    crop: Arc<Mutex<Option<(u32, u32, u32, u32)>>>,
+    crop: Arc<Mutex<Option<Subrect>>>,
     bgra: bool,
     thread: Option<JoinHandle<()>>,
 }
@@ -189,7 +191,7 @@ fn run(
     grabber: &X11OutputGrabber,
     output: u32,
     first: RgbaImage,
-    crop: &Mutex<Option<(u32, u32, u32, u32)>>,
+    crop: &Mutex<Option<Subrect>>,
     mut pace: Pace<'_>,
     sender: &SyncSender<Frame>,
     stop: &AtomicBool,

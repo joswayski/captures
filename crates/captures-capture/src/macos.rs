@@ -187,7 +187,7 @@ fn image_to_srgb(source: &CGImage) -> CaptureResult<RgbaImage> {
             let mut table = [0_u32; 256];
             let mut a = 1_usize;
             while a < 256 {
-                table[a] = ((255_u32 << 16) + (a as u32) - 1) / (a as u32);
+                table[a] = (255_u32 << 16).div_ceil(a as u32);
                 a += 1;
             }
             table
