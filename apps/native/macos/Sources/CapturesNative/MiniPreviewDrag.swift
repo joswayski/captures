@@ -387,32 +387,41 @@ final class MiniPreviewDragDemoView: NSView {
     }
 
     private static func blurScreenshot(_ image: NSImage, radius: CGFloat, scale: CGFloat) -> NSImage? {
-        let width = Int(ceil(image.size.width * scale))
-        let height = Int(ceil(image.size.height * scale))
+        let fullWidth = Int(ceil(image.size.width * scale))
+        let fullHeight = Int(ceil(image.size.height * scale))
+        let downsample: CGFloat = (radius * scale >= 4.0 && fullWidth >= 64 && fullHeight >= 64) ? 0.5 : 1.0
+        let effScale = scale * downsample
+        let width = Int(ceil(image.size.width * effScale))
+        let height = Int(ceil(image.size.height * effScale))
         guard width > 0, height > 0,
               let space = CGColorSpace(name: CGColorSpace.sRGB),
               let context = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8,
                                       bytesPerRow: width * 4, space: space,
                                       bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
         else { return nil }
-        context.scaleBy(x: scale, y: scale)
+        context.scaleBy(x: effScale, y: effScale)
         NSGraphicsContext.saveGraphicsState()
         NSGraphicsContext.current = NSGraphicsContext(cgContext: context, flipped: false)
         NSGraphicsContext.current?.imageInterpolation = .high
         image.draw(in: NSRect(origin: .zero, size: image.size), from: .zero, operation: .copy, fraction: 1)
         NSGraphicsContext.restoreGraphicsState()
         guard let data = context.data else { return nil }
-        let sigma = radius * scale
+        let sigma = radius * effScale
         let box = UInt32(max(1, Int((4 * sigma * sigma + 1).squareRoot().rounded()) | 1))
         var source = vImage_Buffer(data: data, height: vImagePixelCount(height), width: vImagePixelCount(width),
                                    rowBytes: width * 4)
         guard let scratch = malloc(width * height * 4) else { return nil }
         defer { free(scratch) }
         var other = vImage_Buffer(data: scratch, height: source.height, width: source.width, rowBytes: width * 4)
+        let tempBytes = vImageBoxConvolve_ARGB8888(&source, &other, nil, 0, 0, box, box, nil,
+                                                   vImage_Flags(kvImageEdgeExtend | kvImageGetTempBufferSize))
+        guard tempBytes >= 0 else { return nil }
+        let tempBuffer = tempBytes > 0 ? malloc(tempBytes) : nil
+        defer { if let tempBuffer { free(tempBuffer) } }
         for pass in 0..<3 {
             let error = pass % 2 == 0
-                ? vImageBoxConvolve_ARGB8888(&source, &other, nil, 0, 0, box, box, nil, vImage_Flags(kvImageEdgeExtend))
-                : vImageBoxConvolve_ARGB8888(&other, &source, nil, 0, 0, box, box, nil, vImage_Flags(kvImageEdgeExtend))
+                ? vImageBoxConvolve_ARGB8888(&source, &other, tempBuffer, 0, 0, box, box, nil, vImage_Flags(kvImageEdgeExtend))
+                : vImageBoxConvolve_ARGB8888(&other, &source, tempBuffer, 0, 0, box, box, nil, vImage_Flags(kvImageEdgeExtend))
             guard error == kvImageNoError else { return nil }
         }
         memcpy(data, scratch, width * height * 4)

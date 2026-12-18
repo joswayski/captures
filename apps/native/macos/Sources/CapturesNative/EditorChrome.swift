@@ -70,11 +70,13 @@ enum EditorChrome {
     static func layerGeometry(_ key: String) -> String { text("layer_geometry", key) }
 
     static func headerLayout(width: CGFloat) -> HeaderLayout {
-        let result = request(["operation": "header_layout", "width": Double(width)]) as? [String: Any]
+        // Matches `captures_app::editor_chrome::header_layout` (`COMPACT_WIDTH = 1040`)
+        // directly in Swift to avoid JSON FFI round-trips on every resize frame.
+        let compact = Double(width) <= 1040.0
         return HeaderLayout(
-            showHistory: result?["show_history"] as? Bool ?? true,
-            sliderWidth: CGFloat((result?["zoom_slider_width"] as? NSNumber)?.doubleValue ?? 92),
-            presetWidth: CGFloat((result?["zoom_preset_width"] as? NSNumber)?.doubleValue ?? 76))
+            showHistory: !compact,
+            sliderWidth: compact ? 72 : 92,
+            presetWidth: compact ? 72 : 76)
     }
 
     static func shapesTooltip(_ current: String) -> String {
@@ -93,10 +95,19 @@ enum EditorChrome {
 
     /// Shipping shows Recenter only while pan leaves the canvas mostly off screen.
     static func canvasOffscreen(viewport: NSRect, canvas: NSRect) -> Bool {
-        func array(_ rect: NSRect) -> [Double] {
-            [Double(rect.minX), Double(rect.minY), Double(rect.width), Double(rect.height)]
-        }
-        return request(["operation": "canvas_offscreen", "viewport": array(viewport),
-                        "canvas": array(canvas)]) as? Bool ?? false
+        // Matches `captures_app::editor_chrome::canvas_mostly_offscreen` directly
+        // in Swift to avoid JSON FFI round-trips at 60–120 Hz during pan/zoom.
+        let vx = Double(viewport.minX), vy = Double(viewport.minY)
+        let vw = Double(viewport.width), vh = Double(viewport.height)
+        let cx = Double(canvas.minX), cy = Double(canvas.minY)
+        let cw = Double(canvas.width), ch = Double(canvas.height)
+        guard vx.isFinite, vy.isFinite, vw.isFinite, vh.isFinite,
+              cx.isFinite, cy.isFinite, cw.isFinite, ch.isFinite,
+              vw >= 0, vh >= 0, cw >= 0, ch >= 0 else { return false }
+        let overlapX = max(min(cx + cw, vx + vw) - max(cx, vx), 0)
+        let overlapY = max(min(cy + ch, vy + vh) - max(cy, vy), 0)
+        let area = overlapX * overlapY
+        if area <= 0 { return true }
+        return area < min(48.0 * 48.0, max(cw * ch, 1.0) * 0.04)
     }
 }

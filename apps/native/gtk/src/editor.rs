@@ -4813,15 +4813,19 @@ impl State {
         self.card_thumb_busy.set(true);
         let me = self.me.clone();
         glib::spawn_future_local(async move {
-            let result =
-                gtk::gio::spawn_blocking(move || captures_history::live_thumbnail(&pixels)).await;
+            let result = gtk::gio::spawn_blocking(move || {
+                let thumb = captures_history::live_thumbnail(&pixels);
+                let opaque = captures_history::is_opaque(thumb.as_raw());
+                (thumb, opaque)
+            })
+            .await;
             let Some(state) = me.upgrade() else { return };
             state.card_thumb_busy.set(false);
-            if let Ok(thumb) = result
+            if let Ok((thumb, opaque)) = result
                 && state.card_thumb_generation.get() == generation
                 && (state.card_shown.borrow())()
             {
-                (state.canvas_changed.borrow())(&texture_of(thumb));
+                (state.canvas_changed.borrow())(&texture_with(Arc::new(thumb), opaque));
             }
             state.pump_card_thumbnail();
         });

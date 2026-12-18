@@ -8,6 +8,40 @@ struct Tokens: Decodable {
     /// `box-shadow` tokens (`shadow-*`, `glass-shadow`, `thumbnail-card-shadow`),
     /// first layer on top.
     let shadows: [String: [BoxShadowLayer]]?
+    /// Pre-built `NSColor` instances so hot `draw(_:)` paths avoid allocating
+    /// a fresh `NSColor` on every lookup.
+    private let resolvedColors: [String: NSColor]
+
+    private enum CodingKeys: String, CodingKey {
+        case colors, numbers, easings, shadows
+    }
+
+    init(colors: [String: [Double]], numbers: [String: Double],
+         easings: [String: [Double]]?, shadows: [String: [BoxShadowLayer]]?) {
+        self.colors = colors
+        self.numbers = numbers
+        self.easings = easings
+        self.shadows = shadows
+        self.resolvedColors = Self.resolveColors(colors)
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        let colors = try container.decode([String: [Double]].self, forKey: .colors)
+        let numbers = try container.decode([String: Double].self, forKey: .numbers)
+        let easings = try container.decodeIfPresent([String: [Double]].self, forKey: .easings)
+        let shadows = try container.decodeIfPresent([String: [BoxShadowLayer]].self, forKey: .shadows)
+        self.init(colors: colors, numbers: numbers, easings: easings, shadows: shadows)
+    }
+
+    private static func resolveColors(_ colors: [String: [Double]]) -> [String: NSColor] {
+        var resolved: [String: NSColor] = [:]
+        resolved.reserveCapacity(colors.count)
+        for (name, c) in colors where c.count == 4 {
+            resolved[name] = NSColor(srgbRed: c[0], green: c[1], blue: c[2], alpha: c[3])
+        }
+        return resolved
+    }
 
     static let variants: [String: Tokens] = {
         let url = NativeResources.bundle.url(forResource: "tokens", withExtension: "json")!
@@ -15,11 +49,11 @@ struct Tokens: Decodable {
     }()
 
     func color(_ name: String) -> NSColor {
-        guard let c = colors[name], c.count == 4 else {
-            assertionFailure("Missing color \(name)")
-            return .clear
+        if let cached = resolvedColors[name] {
+            return cached
         }
-        return NSColor(srgbRed: c[0], green: c[1], blue: c[2], alpha: c[3])
+        assertionFailure("Missing color \(name)")
+        return .clear
     }
 
     func number(_ name: String) -> CGFloat {

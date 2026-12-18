@@ -2092,7 +2092,19 @@ impl Overlay {
                         } else {
                             t.rgba("capture-shade-window")
                         };
-                        shade_around(snapshot, &surface, &rect, &shade);
+                        let texture_ref = self.texture.borrow();
+                        match texture_ref.as_ref() {
+                            // Mirror Region: keep one constant full-screen shade
+                            // node and redraw the frozen still inside `rect` so
+                            // window hover changes only damage old/new windows.
+                            Some(texture) => {
+                                snapshot.append_color(&shade, &surface);
+                                snapshot.push_clip(&rect);
+                                snapshot.append_texture(texture, &surface);
+                                snapshot.pop();
+                            }
+                            None => shade_around(snapshot, &surface, &rect, &shade),
+                        }
                         let mut fill = accent;
                         fill.set_alpha(fill.alpha() * 0.14);
                         snapshot.append_color(&fill, &rect);

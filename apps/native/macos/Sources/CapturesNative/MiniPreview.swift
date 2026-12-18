@@ -4463,7 +4463,8 @@ final class MiniPreviewController {
     }
 
     private static func decodeForCardThumbnail(path: String) throws -> CGImage {
-        guard let source = CGImageSourceCreateWithURL(URL(fileURLWithPath: path) as CFURL, nil) else {
+        guard let source = CGImageSourceCreateWithURL(URL(fileURLWithPath: path) as CFURL,
+                                                      [kCGImageSourceShouldCache: false] as CFDictionary) else {
             throw AppBridgeError.invalidResponse
         }
         let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any]
@@ -4777,15 +4778,23 @@ enum MiniPreviewBackdrop {
     /// stays in encoded sRGB, as browsers filter it.
     static func render(image: NSImage, mediaFrame: NSRect, cardSize: NSSize, radius: CGFloat,
                        hovered: Bool, scale: CGFloat) -> NSImage? {
-        let width = Int(ceil(cardSize.width * scale)), height = Int(ceil(cardSize.height * scale))
+        let hover = captures_preview_hover_media_v1()
+        // The media's own hover blur and this blur compose as Gaussians; three
+        // box passes approximate one (each adds variance (w² − 1) / 12).
+        // When sigma >= 4 px on a >= 64 px canvas, blurring at 0.5x scale uses
+        // 4x fewer pixels and 2x smaller box radius with visually identical output.
+        let fullWidth = Int(ceil(cardSize.width * scale)), fullHeight = Int(ceil(cardSize.height * scale))
+        let baseRadius = hovered ? (radius * radius + CGFloat(hover.blur * hover.blur)).squareRoot() : radius
+        let downsample: CGFloat = (baseRadius * scale >= 4.0 && fullWidth >= 64 && fullHeight >= 64) ? 0.5 : 1.0
+        let effScale = scale * downsample
+        let width = Int(ceil(cardSize.width * effScale)), height = Int(ceil(cardSize.height * effScale))
         guard width > 0, height > 0, image.size.width > 0, image.size.height > 0,
               let space = CGColorSpace(name: CGColorSpace.sRGB),
               let context = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8,
                                       bytesPerRow: width * 4, space: space,
                                       bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
         else { return nil }
-        context.scaleBy(x: scale, y: scale)
-        let hover = captures_preview_hover_media_v1()
+        context.scaleBy(x: effScale, y: effScale)
         // The media's aspect fill (MiniPreviewImageView), scaled on hover about
         // its centre; `mediaFrame` is in the card's flipped coordinates.
         let fit = max(mediaFrame.width / image.size.width, mediaFrame.height / image.size.height)
@@ -4807,19 +4816,22 @@ enum MiniPreviewBackdrop {
         }
         NSGraphicsContext.restoreGraphicsState()
         guard let data = context.data else { return nil }
-        // The media's own hover blur and this blur compose as Gaussians; three
-        // box passes approximate one (each adds variance (w² − 1) / 12).
-        let sigma = (hovered ? (radius * radius + CGFloat(hover.blur * hover.blur)).squareRoot() : radius) * scale
+        let sigma = baseRadius * effScale
         let box = UInt32(max(1, Int((4 * sigma * sigma + 1).squareRoot().rounded()) | 1))
         var source = vImage_Buffer(data: data, height: vImagePixelCount(height), width: vImagePixelCount(width),
                                    rowBytes: width * 4)
         guard let scratch = malloc(width * height * 4) else { return nil }
         defer { free(scratch) }
         var other = vImage_Buffer(data: scratch, height: source.height, width: source.width, rowBytes: width * 4)
+        let tempBytes = vImageBoxConvolve_ARGB8888(&source, &other, nil, 0, 0, box, box, nil,
+                                                   vImage_Flags(kvImageEdgeExtend | kvImageGetTempBufferSize))
+        guard tempBytes >= 0 else { return nil }
+        let tempBuffer = tempBytes > 0 ? malloc(tempBytes) : nil
+        defer { if let tempBuffer { free(tempBuffer) } }
         for pass in 0..<3 {
             let error = pass % 2 == 0
-                ? vImageBoxConvolve_ARGB8888(&source, &other, nil, 0, 0, box, box, nil, vImage_Flags(kvImageEdgeExtend))
-                : vImageBoxConvolve_ARGB8888(&other, &source, nil, 0, 0, box, box, nil, vImage_Flags(kvImageEdgeExtend))
+                ? vImageBoxConvolve_ARGB8888(&source, &other, tempBuffer, 0, 0, box, box, nil, vImage_Flags(kvImageEdgeExtend))
+                : vImageBoxConvolve_ARGB8888(&other, &source, tempBuffer, 0, 0, box, box, nil, vImage_Flags(kvImageEdgeExtend))
             guard error == kvImageNoError else { return nil }
         }
         // Three passes end in `other`; copy back into the context's bitmap.

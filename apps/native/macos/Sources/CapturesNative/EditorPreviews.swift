@@ -217,10 +217,23 @@ struct NativeWandLoupe: Equatable {
     /// Top-left of the loupe circle beside `cursor` (y-down points inside a
     /// viewport of `size`), flipped near the edges as shipping does.
     static func position(cursor: CGPoint, viewport size: CGSize) -> CGPoint? {
-        let result = EditorChrome.request(["operation": "wand_loupe_position",
-                                           "cursor": [Double(cursor.x), Double(cursor.y)],
-                                           "viewport": [Double(size.width), Double(size.height)]])
-        return previewPoint(result)
+        // Matches `captures_app::editor_image_background::wand_loupe_position`
+        // directly in Swift to avoid JSON FFI round-trips at 120 Hz wand hover.
+        let cx = Double(cursor.x), cy = Double(cursor.y)
+        let vw = Double(size.width), vh = Double(size.height)
+        guard cx.isFinite, cy.isFinite, vw.isFinite, vh.isFinite else { return nil }
+        let loupeSize = 84.0, offset = 18.0, margin = 8.0
+        var left = cx + offset
+        var top = cy + offset
+        if left + loupeSize > vw - margin {
+            left = cx - offset - loupeSize
+        }
+        if top + loupeSize > vh - margin {
+            top = cy - offset - loupeSize
+        }
+        return CGPoint(
+            x: max(min(left, vw - loupeSize - margin), margin),
+            y: max(min(top, vh - loupeSize - margin), margin))
     }
 }
 

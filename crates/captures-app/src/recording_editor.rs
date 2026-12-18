@@ -161,6 +161,13 @@ impl RecordingTimelineThumbnails {
     pub fn pixels(&self) -> &RgbaImage {
         &self.pixels
     }
+
+    /// Cheap `Arc` handle to the immutable sprite pixels so native hosts can
+    /// wrap them directly in a zero-copy GPU texture.
+    #[must_use]
+    pub fn pixels_arc(&self) -> Arc<RgbaImage> {
+        Arc::clone(&self.pixels)
+    }
 }
 
 /// A retained playback frame independent of the editor session and stream.

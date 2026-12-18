@@ -110,7 +110,7 @@ final class EditorTextQuickBar: NSView {
         guard let layer, bounds.width > 0 else { return }
         layer.masksToBounds = false
         BoxShadowLayers.install(tokens.shadow("shadow-md"), on: layer, bounds: bounds,
-                                radius: tokens.number("r-md"))
+                                radius: tokens.number("r-md"), maskInterior: false)
     }
 
     override func draw(_ dirtyRect: NSRect) {
@@ -230,7 +230,7 @@ final class EditorLayerQuickBar: NSView {
         guard let layer, bounds.width > 0 else { return }
         layer.masksToBounds = false
         BoxShadowLayers.install(tokens.shadow("shadow-md"), on: layer, bounds: bounds,
-                                radius: tokens.number("r-md"))
+                                radius: tokens.number("r-md"), maskInterior: false)
     }
 
     override func draw(_ dirtyRect: NSRect) {

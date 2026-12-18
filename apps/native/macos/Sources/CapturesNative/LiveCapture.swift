@@ -1446,7 +1446,8 @@ final class LiveCaptureController: NSObject {
         thumbnailRequests.insert(id)
         Self.thumbnailQueue.async {
             var image: NSImage?
-            if let source = CGImageSourceCreateWithURL(URL(fileURLWithPath: path) as CFURL, nil),
+            if let source = CGImageSourceCreateWithURL(URL(fileURLWithPath: path) as CFURL,
+                                                       [kCGImageSourceShouldCache: false] as CFDictionary),
                let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, [
                    kCGImageSourceCreateThumbnailFromImageAlways: true,
                    kCGImageSourceCreateThumbnailWithTransform: true,

@@ -198,18 +198,6 @@ pub fn media_tools() -> (PathBuf, PathBuf) {
     )
 }
 
-fn texture_of(pixels: &RgbaImage, opaque: bool) -> gdk::Texture {
-    let (width, height) = pixels.dimensions();
-    gdk::MemoryTexture::new(
-        width as i32,
-        height as i32,
-        frame_format(opaque),
-        &glib::Bytes::from(pixels.as_raw().as_slice()),
-        width as usize * 4,
-    )
-    .upcast()
-}
-
 /// Decoded video frames are opaque; GIF frames may be transparent.
 fn opaque_frames(mime_type: &str) -> bool {
     !mime_type.contains("gif")
@@ -2245,8 +2233,10 @@ impl State {
                 }
             }
             Outcome::Thumbnails(thumbnails) => {
-                *self.filmstrip.borrow_mut() =
-                    Some(texture_of(thumbnails.pixels(), self.opaque_frames()));
+                *self.filmstrip.borrow_mut() = Some(shared_texture_of(
+                    thumbnails.pixels_arc(),
+                    self.opaque_frames(),
+                ));
                 self.w.track.queue_draw();
             }
             Outcome::ZoomThumbnails(generation, thumbnails) => {
@@ -2255,7 +2245,7 @@ impl State {
                     *self.zoom_filmstrip.borrow_mut() = Some((
                         thumbnails.start_ms,
                         thumbnails.span_ms,
-                        texture_of(thumbnails.pixels(), self.opaque_frames()),
+                        shared_texture_of(thumbnails.pixels_arc(), self.opaque_frames()),
                     ));
                     self.w.track.queue_draw();
                 }

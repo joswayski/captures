@@ -1880,7 +1880,24 @@ final class ScreenshotEditorController: NSObject, NSWindowDelegate, NSTableViewD
     private let preview = EditorCanvasImageView()
     /// `.screenshot-canvas-surface`: a 1px `--border` ring and `--shadow-lg`.
     private let canvasSurface = NSView()
+    private struct LayerRowKey: Equatable {
+        let id: String
+        let rowName: String
+        let rowKind: String
+        let name: String
+        let kind: NativeEditorLayer.Kind
+        let rowIcon: String
+        let visible: Bool
+        let locked: Bool
+        let thumbnail: String?
+        let renaming: Bool
+        let menuOpen: Bool
+        let controlsEnabled: Bool
+    }
+
     private var canvasSurfaceShadowSize = NSSize.zero
+    private var canvasSurfaceShadowMasked = true
+    private var lastLayerRowKeys: [LayerRowKey] = []
     private var lastZoomPresetState: (Double, Double)?
     private let viewportInput = EditorViewportGestureView()
     private(set) var viewport = NativeEditorViewport()
@@ -7267,15 +7284,19 @@ final class ScreenshotEditorController: NSObject, NSWindowDelegate, NSTableViewD
             && presentedImageRect.minY < vp.minY - 64
             && presentedImageRect.maxX > vp.maxX + 64
             && presentedImageRect.maxY > vp.maxY + 64
+        let maskInterior = !(state.snapshot?.hasOpaqueBackground == true)
         if let layer = canvasSurface.layer {
             if allEdgesOffscreen {
                 if canvasSurfaceShadowSize != .zero {
                     canvasSurfaceShadowSize = .zero
                     BoxShadowLayers.remove(from: layer)
                 }
-            } else if canvasSurface.bounds.size != canvasSurfaceShadowSize {
+            } else if canvasSurface.bounds.size != canvasSurfaceShadowSize
+                || canvasSurfaceShadowMasked != maskInterior {
                 canvasSurfaceShadowSize = canvasSurface.bounds.size
-                BoxShadowLayers.install(tokens.shadow("shadow-lg"), on: layer, bounds: canvasSurface.bounds, radius: 0)
+                canvasSurfaceShadowMasked = maskInterior
+                BoxShadowLayers.install(tokens.shadow("shadow-lg"), on: layer, bounds: canvasSurface.bounds,
+                                        radius: 0, maskInterior: maskInterior)
             }
         }
         recenterButton?.isHidden = editedImage == nil
@@ -8464,14 +8485,45 @@ final class ScreenshotEditorController: NSObject, NSWindowDelegate, NSTableViewD
         }
         reconcilingLayerSelection = true
         defer { reconcilingLayerSelection = false }
-        layerTable?.reloadData()
+        let controlsEnabled = state.snapshot != nil && !state.busy && inlineTextInput == nil && !draining
+        let nextKeys = layers.map { layer in
+            LayerRowKey(
+                id: layer.id,
+                rowName: layer.rowName,
+                rowKind: layer.rowKind,
+                name: layer.name,
+                kind: layer.kind,
+                rowIcon: layer.rowIcon,
+                visible: layer.visible,
+                locked: layer.locked,
+                thumbnail: layer.thumbnail,
+                renaming: renamingLayerID == layer.id,
+                menuOpen: layerMenuID == layer.id,
+                controlsEnabled: controlsEnabled)
+        }
+        if let layerTable,
+           lastLayerRowKeys.count == nextKeys.count,
+           layerTable.numberOfRows == nextKeys.count {
+            var changed = IndexSet()
+            for idx in nextKeys.indices where lastLayerRowKeys[idx] != nextKeys[idx] {
+                changed.insert(idx)
+            }
+            if !changed.isEmpty {
+                layerTable.reloadData(forRowIndexes: changed, columnIndexes: IndexSet(integer: 0))
+            }
+        } else {
+            layerTable?.reloadData()
+        }
+        lastLayerRowKeys = nextKeys
         if let selectedLayerID,
            let index = layers.firstIndex(where: { $0.id == selectedLayerID }) {
             selectedLayerIndex = index
             layerTable?.selectRowIndexes(IndexSet(integer: index), byExtendingSelection: false)
             layerTable?.scrollRowToVisible(index)
+            refreshLayerRowSelection()
         } else {
             layerTable?.deselectAll(nil)
+            refreshLayerRowSelection()
         }
         publishSelectedLayerFields()
     }
@@ -8793,6 +8845,7 @@ final class ScreenshotEditorController: NSObject, NSWindowDelegate, NSTableViewD
                                               mergeDownButton, mergeVisibleButton, flattenButton,
                                               duplicateButton, deleteButton]
         for control in menuControls.compactMap({ $0 }) { control.tokens = tokens; control.needsDisplay = true }
+        lastLayerRowKeys = []
         layerTable?.reloadData()
         let controls: [CaptureButton?] = [trimButton, backgroundButton, undoButton, redoButton, fitButton,
                                           zoomOutButton, zoomInButton, addImagesButton,

@@ -26,9 +26,11 @@ use crate::editor::{
 pub const MAX_RENDER_DIMENSION: u32 = 16_384;
 pub const MAX_RENDER_PIXELS: u64 = 100_000_000;
 
+type AssetOpacityEntry = (Weak<RgbaImage>, bool);
+
 /// Bounded cache of full-image opacity keyed by `Weak<RgbaImage>` pointer
 /// identity so repeated editor frames do not rescan 33 MB base assets.
-static ASSET_OPACITY_CACHE: LazyLock<Mutex<Vec<(Weak<RgbaImage>, bool)>>> =
+static ASSET_OPACITY_CACHE: LazyLock<Mutex<Vec<AssetOpacityEntry>>> =
     LazyLock::new(|| Mutex::new(Vec::with_capacity(16)));
 
 fn asset_is_opaque(asset: &Arc<RgbaImage>) -> bool {

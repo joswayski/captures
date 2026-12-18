@@ -1017,19 +1017,18 @@ fn shadow_blur_h_band(
 
     let mut prev_src_row: Option<&[u8]> = None;
     let mut prev_nz = false;
-    for row_idx in 0..(src.len() / width) {
+    for (row_idx, nz) in row_nonzero.iter_mut().enumerate().take(src.len() / width) {
         let row_start = row_idx * width;
         let src_row = &src[row_start..row_start + width];
         if let Some(prev) = prev_src_row
             && src_row == prev
         {
             dst.copy_within(row_start - width..row_start, row_start);
-            row_nonzero[row_idx] = prev_nz;
+            *nz = prev_nz;
             continue;
         }
         prev_src_row = Some(src_row);
         let dst_row = &mut dst[row_start..row_start + width];
-        let nz = &mut row_nonzero[row_idx];
         if zero_alpha_row(src_row) {
             dst_row.fill(0);
             *nz = false;
