@@ -21,7 +21,10 @@ use std::time::{Duration, Instant};
 
 use captures_capture::X11OutputGrabber;
 use image::RgbaImage;
+use parking_lot::Mutex;
 use xcap::{Frame, Monitor, VideoRecorder, XCapError};
+
+use crate::transform::FrameRect;
 
 /// How long to wait before grabbing again after a failed grab, as xcap.
 const RETRY: Duration = Duration::from_millis(10);
@@ -54,6 +57,22 @@ impl LinuxRecorder {
         }
     }
 
+    /// Source-crop subsequent X11 grabs to `rect` so region/window recordings
+    /// transfer only the recorded area over the X11 socket instead of the full
+    /// monitor.
+    pub(crate) fn crop_to(&self, rect: FrameRect) {
+        if let Self::X11(recorder) = self {
+            *recorder.crop.lock() = Some((rect.x, rect.y, rect.width, rect.height));
+        }
+    }
+
+    pub(crate) fn is_bgra(&self) -> bool {
+        match self {
+            Self::X11(recorder) => recorder.bgra,
+            Self::Xcap(_) => false,
+        }
+    }
+
     pub(crate) fn stop(&self) -> Result<(), XCapError> {
         match self {
             Self::X11(recorder) => {
@@ -69,6 +88,9 @@ pub(crate) struct X11Recorder {
     stop: Arc<AtomicBool>,
     /// The encoder's start and the time between its frames, once it starts.
     encoder: Arc<OnceLock<(Instant, Duration)>>,
+    /// Optional `(x, y, width, height)` sub-rectangle within the display to grab.
+    crop: Arc<Mutex<Option<(u32, u32, u32, u32)>>>,
+    bgra: bool,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -79,23 +101,24 @@ impl X11Recorder {
         let output = display_id.parse().ok()?;
         let grabber = X11OutputGrabber::connect()?;
         let started = Instant::now();
-        let first = grabber.grab(output)?;
+        let (first, bgra) = grabber.grab_subrect_native(output, None)?;
         let grab_time = started.elapsed();
         let min_gap = Duration::from_secs_f64(0.75 / f64::from(frames_per_second.max(1)));
         let (sender, receiver) = sync_channel(1);
         let stop = Arc::new(AtomicBool::new(false));
         let encoder = Arc::new(OnceLock::new());
+        let crop = Arc::new(Mutex::new(None));
         let thread = thread::Builder::new()
             .name("captures-x11-recorder".into())
             .spawn({
-                let (stop, encoder) = (stop.clone(), encoder.clone());
+                let (stop, encoder, crop) = (stop.clone(), encoder.clone(), crop.clone());
                 move || {
                     let pace = Pace {
                         min_gap,
                         encoder: &encoder,
                         grab_time,
                     };
-                    run(&grabber, output, first, pace, &sender, &stop);
+                    run(&grabber, output, first, &crop, pace, &sender, &stop);
                 }
             })
             .ok()?;
@@ -103,6 +126,8 @@ impl X11Recorder {
             Self {
                 stop,
                 encoder,
+                crop,
+                bgra,
                 thread: Some(thread),
             },
             receiver,
@@ -164,6 +189,7 @@ fn run(
     grabber: &X11OutputGrabber,
     output: u32,
     first: RgbaImage,
+    crop: &Mutex<Option<(u32, u32, u32, u32)>>,
     mut pace: Pace<'_>,
     sender: &SyncSender<Frame>,
     stop: &AtomicBool,
@@ -196,7 +222,10 @@ fn run(
         }
         tick = next_tick;
         last = Instant::now();
-        image = grabber.grab(output);
+        let subrect = *crop.lock();
+        image = grabber
+            .grab_subrect_native(output, subrect)
+            .map(|(img, _)| img);
         if image.is_some() {
             pace.grab_time = last.elapsed().max(pace.grab_time.mul_f64(0.95));
         } else {

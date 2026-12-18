@@ -380,6 +380,14 @@ impl XcapRecordingSegment {
             let _ = recorder.stop();
             return Err(XcapRecordingError::InvalidTarget);
         };
+        #[cfg(not(target_os = "windows"))]
+        if frame_rect.width < first_image.width() || frame_rect.height < first_image.height() {
+            recorder.crop_to(frame_rect);
+        }
+        #[cfg(target_os = "windows")]
+        let bgra = true;
+        #[cfg(not(target_os = "windows"))]
+        let bgra = recorder.is_bgra();
         let (width, height) = transform.dimensions();
         let source_is_overlay_space = matches!(options.target, RecordingTarget::Region { .. });
         let pointer_overlay = (options.show_cursor || options.highlight_clicks).then(|| {
@@ -419,7 +427,7 @@ impl XcapRecordingSegment {
                 receiver,
                 first_image,
                 transform,
-                bgra: false,
+                bgra,
                 #[cfg(target_os = "windows")]
                 hardware,
             },
@@ -1211,7 +1219,7 @@ fn encode_frame(
         }
         return Ok(current_state);
     }
-    overlay.draw_rgba_into(rgba, stride, sample, cursor.as_deref(), now, patch);
+    overlay.draw_pixels_into(rgba, stride, bgra, sample, cursor.as_ref(), now, patch);
     let encoded = writer.encode_strided(rgba, stride, bgra, elapsed_ms);
     patch.restore_in_place(rgba);
     let _ = encoded?;

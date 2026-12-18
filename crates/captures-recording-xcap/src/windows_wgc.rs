@@ -205,12 +205,8 @@ impl WgcRecorder {
             BindFlags: (D3D11_BIND_SHADER_RESOURCE.0 | D3D11_BIND_RENDER_TARGET.0) as u32,
             ..Default::default()
         };
-        let mut bgra = first.as_raw().clone();
-        for pixel in bgra.chunks_exact_mut(4) {
-            pixel.swap(0, 2);
-        }
         let initial = D3D11_SUBRESOURCE_DATA {
-            pSysMem: bgra.as_ptr().cast(),
+            pSysMem: first.as_raw().as_ptr().cast(),
             SysMemPitch: width * 4,
             SysMemSlicePitch: 0,
         };
@@ -359,42 +355,25 @@ impl Reader {
             .ok_or_else(windows::core::Error::empty)?
             .texture;
         let row_bytes = desc.Width as usize * 4;
-        let mut rgba = frame_buffer(row_bytes * desc.Height as usize);
+        let total_bytes = row_bytes * desc.Height as usize;
+        let mut bgra = frame_buffer(total_bytes);
         unsafe {
             self.context.CopyResource(texture, &source);
             let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
             self.context
                 .Map(texture, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?;
             let base = mapped.pData.cast::<u8>().cast_const();
-            for (y, out) in rgba.chunks_exact_mut(row_bytes).enumerate() {
-                let row =
-                    std::slice::from_raw_parts(base.add(y * mapped.RowPitch as usize), row_bytes);
-                bgra_to_rgba(row, out);
+            let pitch = mapped.RowPitch as usize;
+            if pitch == row_bytes {
+                bgra.copy_from_slice(std::slice::from_raw_parts(base, total_bytes));
+            } else {
+                for (y, out) in bgra.chunks_exact_mut(row_bytes).enumerate() {
+                    out.copy_from_slice(std::slice::from_raw_parts(base.add(y * pitch), row_bytes));
+                }
             }
             self.context.Unmap(texture, 0);
         }
-        Ok(Frame::new(desc.Width, desc.Height, rgba))
-    }
-}
-
-/// Swaps red and blue, keeping alpha. Four pixels per step as `u32`s, which
-/// the compiler vectorizes: 3.6 ms at 4K against 6.9 ms byte by byte.
-fn bgra_to_rgba(bgra: &[u8], rgba: &mut [u8]) {
-    fn swap(i: &[u8], o: &mut [u8]) {
-        let p = u32::from_le_bytes([i[0], i[1], i[2], i[3]]);
-        let q = (p & 0xFF00_FF00) | ((p >> 16) & 0xFF) | ((p & 0xFF) << 16);
-        o.copy_from_slice(&q.to_le_bytes());
-    }
-    let mut out = rgba.chunks_exact_mut(16);
-    let mut pixels = bgra.chunks_exact(16);
-    for (o, i) in (&mut out).zip(&mut pixels) {
-        for k in 0..4 {
-            swap(&i[k * 4..k * 4 + 4], &mut o[k * 4..k * 4 + 4]);
-        }
-    }
-    let rest = pixels.remainder().chunks_exact(4);
-    for (o, i) in out.into_remainder().chunks_exact_mut(4).zip(rest) {
-        swap(i, o);
+        Ok(Frame::new(desc.Width, desc.Height, bgra))
     }
 }
 
@@ -455,20 +434,4 @@ fn find_monitor(display_id: &str) -> Option<HMONITOR> {
         );
     }
     found.1
-}
-
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn swizzle_matches_a_byte_swap_for_every_length() {
-        // 17 pixels: four vectorized steps plus a one-pixel remainder.
-        let bgra: Vec<u8> = (0..68u8).map(|v| v.wrapping_mul(37)).collect();
-        let mut out = vec![0; bgra.len()];
-        super::bgra_to_rgba(&bgra, &mut out);
-        let expected: Vec<u8> = bgra
-            .chunks_exact(4)
-            .flat_map(|p| [p[2], p[1], p[0], p[3]])
-            .collect();
-        assert_eq!(out, expected);
-    }
 }

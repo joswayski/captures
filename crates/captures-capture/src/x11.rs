@@ -368,8 +368,73 @@ impl X11OutputGrabber {
     /// The output xcap identifies by `output` (its `Monitor::id`), or `None`
     /// for formats other than 32 bits per pixel and on any error.
     pub fn grab(&self, output: u32) -> Option<RgbaImage> {
+        self.grab_subrect(output, None)
+    }
+
+    /// Grab `output` or a sub-rectangle `(x, y, width, height)` within it as
+    /// RGBA, falling back to the full monitor when `subrect` no longer fits.
+    pub fn grab_subrect(
+        &self,
+        output: u32,
+        subrect: Option<(u32, u32, u32, u32)>,
+    ) -> Option<RgbaImage> {
+        let (width, height, packet, data_len, lsb_first) =
+            self.grab_subrect_packet(output, subrect)?;
+        // xcap reads the byte order from the bitmap bit order; keep it so the
+        // pixels stay identical on every server. Fuse the 32-byte header shift
+        // and BGRA->RGBA swizzle into one forward pass (source is always 32
+        // bytes ahead of destination), halving 4K RAM traffic.
+        let pixels = image_reply_rgba(packet, data_len, lsb_first);
+        RgbaImage::from_raw(width, height, pixels)
+    }
+
+    /// Grab `output` or a sub-rectangle within it preserving native BGRA byte
+    /// order on LSB-first servers (`is_bgra == true`), skipping the 8.3M-pixel
+    /// BGRA->RGBA swizzle when feeding `encode_bgra_strided` directly.
+    pub fn grab_subrect_native(
+        &self,
+        output: u32,
+        subrect: Option<(u32, u32, u32, u32)>,
+    ) -> Option<(RgbaImage, bool)> {
+        let (width, height, mut packet, data_len, lsb_first) =
+            self.grab_subrect_packet(output, subrect)?;
+        let pixels = if lsb_first {
+            let expected = width as usize * height as usize * 4;
+            packet.copy_within(IMAGE_REPLY_HEADER..IMAGE_REPLY_HEADER + expected, 0);
+            packet.truncate(expected);
+            packet
+        } else {
+            image_reply_rgba(packet, data_len, false)
+        };
+        let image = RgbaImage::from_raw(width, height, pixels)?;
+        Some((image, lsb_first))
+    }
+
+    fn grab_subrect_packet(
+        &self,
+        output: u32,
+        subrect: Option<(u32, u32, u32, u32)>,
+    ) -> Option<(u32, u32, Vec<u8>, usize, bool)> {
         let conn = &self.conn;
-        let mut rect = self.monitor_rect(output, false)?;
+        let resolve = |rect: (i16, i16, u16, u16)| -> (i16, i16, u16, u16) {
+            if let Some((sx, sy, sw, sh)) = subrect
+                && sw > 0
+                && sh > 0
+                && sx.saturating_add(sw) <= u32::from(rect.2)
+                && sy.saturating_add(sh) <= u32::from(rect.3)
+                && let (Ok(dx), Ok(dy), Ok(w), Ok(h)) = (
+                    i16::try_from(sx),
+                    i16::try_from(sy),
+                    u16::try_from(sw),
+                    u16::try_from(sh),
+                )
+                && let (Some(x), Some(y)) = (rect.0.checked_add(dx), rect.1.checked_add(dy))
+            {
+                return (x, y, w, h);
+            }
+            rect
+        };
+        let mut rect = resolve(self.monitor_rect(output, false)?);
         // The raw reply, not the parsed one: parsing copies the pixels into
         // a second buffer, a fresh 33 MB allocation per 4K grab, up to 80
         // times a second while recording.
@@ -388,7 +453,7 @@ impl X11OutputGrabber {
         {
             Some(packet) => packet,
             None => {
-                rect = self.monitor_rect(output, true)?;
+                rect = resolve(self.monitor_rect(output, true)?);
                 conn.get_image(
                     ImageFormat::Z_PIXMAP,
                     self.root,
@@ -413,16 +478,17 @@ impl X11OutputGrabber {
         if !matches!(depth, 24 | 32) || bits_per_pixel != 32 {
             return None;
         }
-        // xcap reads the byte order from the bitmap bit order; keep it so the
-        // pixels stay identical on every server. Fuse the 32-byte header shift
-        // and BGRA->RGBA swizzle into one forward pass (source is always 32
-        // bytes ahead of destination), halving 4K RAM traffic.
-        let pixels = image_reply_rgba(
+        let expected = usize::from(rect.2) * usize::from(rect.3) * 4;
+        if data_len < expected {
+            return None;
+        }
+        Some((
+            rect.2.into(),
+            rect.3.into(),
             packet,
             data_len,
             setup.bitmap_format_bit_order == ImageOrder::LSB_FIRST,
-        );
-        RgbaImage::from_raw(rect.2.into(), rect.3.into(), pixels)
+        ))
     }
 }
 

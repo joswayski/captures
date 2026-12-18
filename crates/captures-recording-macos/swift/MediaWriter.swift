@@ -311,9 +311,11 @@ private final class CapturesMediaWriter {
             // The screen has been still for a while. Repeat a copy instead of
             // holding a ScreenCaptureKit surface for as long as it stays still.
             if latestVideoBufferIsCaptureSurface, let surface = latestVideoBuffer {
-                guard let copied = copyVideoBuffer(surface) else { return }
-                latestVideoBuffer = copied
-                latestVideoBufferIsCaptureSurface = false
+                guard let copied = unlockedCopyVideoBuffer(surface) else { return }
+                if latestVideoBufferIsCaptureSurface, let current = latestVideoBuffer, current === surface {
+                    latestVideoBuffer = copied
+                    latestVideoBufferIsCaptureSurface = false
+                }
             }
             appended = appendLatestVideoFrame(
                 preferredTimestamp: timestamp,
@@ -345,25 +347,50 @@ private final class CapturesMediaWriter {
         return elapsed >= (hasActiveRipple ? videoFrameIntervalSeconds : 0.25)
     }
 
-    private func copyVideoBuffer(
+    private struct CopyError: Error {
+        let message: String
+    }
+
+    /// Runs the 12+ MB 4K NV12 pixel copy and click-ripple rendering outside
+    /// `self.lock` so the dedicated audio queue never stalls behind video work.
+    /// Always re-acquires `self.lock` before returning.
+    private func unlockedCopyVideoBuffer(
         _ source: CVPixelBuffer,
         ripples: [CapturesClickRipple] = [],
         uptime: TimeInterval = 0
     ) -> CVPixelBuffer? {
+        let pool = videoAdaptor.pixelBufferPool
+        lock.unlock()
+        let result = copyVideoBufferUnlocked(source, pool: pool, ripples: ripples, uptime: uptime)
+        lock.lock()
+        guard !finished, failure == nil else { return nil }
+        switch result {
+        case .success(let buffer):
+            return buffer
+        case .failure(let error):
+            failure = error.message
+            return nil
+        }
+    }
+
+    private func copyVideoBufferUnlocked(
+        _ source: CVPixelBuffer,
+        pool: CVPixelBufferPool?,
+        ripples: [CapturesClickRipple],
+        uptime: TimeInterval
+    ) -> Result<CVPixelBuffer, CopyError> {
         guard
             isExpectedVideoBuffer(source)
         else {
-            failure = "ScreenCaptureKit delivered an unexpected video frame format"
-            return nil
+            return .failure(CopyError(message: "ScreenCaptureKit delivered an unexpected video frame format"))
         }
 
         var destination: CVPixelBuffer?
-        if let pool = videoAdaptor.pixelBufferPool {
+        if let pool {
             guard
                 CVPixelBufferPoolCreatePixelBuffer(nil, pool, &destination) == kCVReturnSuccess
             else {
-                failure = "Apple's H.264 writer could not allocate a video frame"
-                return nil
+                return .failure(CopyError(message: "Apple's H.264 writer could not allocate a video frame"))
             }
         } else {
             let attributes: [String: Any] = [
@@ -379,36 +406,34 @@ private final class CapturesMediaWriter {
                     &destination
                 ) == kCVReturnSuccess
             else {
-                failure = "Apple's H.264 writer could not allocate a video frame"
-                return nil
+                return .failure(CopyError(message: "Apple's H.264 writer could not allocate a video frame"))
             }
         }
-        guard let destination else { return nil }
+        guard let destination else {
+            return .failure(CopyError(message: "Apple's H.264 writer could not allocate a video frame"))
+        }
 
         guard CVPixelBufferLockBaseAddress(source, .readOnly) == kCVReturnSuccess else {
-            failure = "ScreenCaptureKit's video frame could not be read"
-            return nil
+            return .failure(CopyError(message: "ScreenCaptureKit's video frame could not be read"))
         }
         defer { CVPixelBufferUnlockBaseAddress(source, .readOnly) }
         guard CVPixelBufferLockBaseAddress(destination, []) == kCVReturnSuccess else {
-            failure = "Apple's H.264 video frame could not be written"
-            return nil
+            return .failure(CopyError(message: "Apple's H.264 video frame could not be written"))
         }
         defer { CVPixelBufferUnlockBaseAddress(destination, []) }
         guard CVPixelBufferGetPlaneCount(destination) == 2 else {
-            failure = "Apple's H.264 writer allocated an unexpected video frame"
-            return nil
+            return .failure(CopyError(message: "Apple's H.264 writer allocated an unexpected video frame"))
         }
 
         // Luma plane, then the interleaved half-size chroma plane.
         var planes: [(base: UnsafeMutableRawPointer, bytesPerRow: Int)] = []
+        planes.reserveCapacity(2)
         for plane in 0..<2 {
             guard
                 let sourceBase = CVPixelBufferGetBaseAddressOfPlane(source, plane),
                 let destinationBase = CVPixelBufferGetBaseAddressOfPlane(destination, plane)
             else {
-                failure = "A recording video frame did not expose pixel data"
-                return nil
+                return .failure(CopyError(message: "A recording video frame did not expose pixel data"))
             }
             let sourceBytesPerRow = CVPixelBufferGetBytesPerRowOfPlane(source, plane)
             let destinationBytesPerRow = CVPixelBufferGetBytesPerRowOfPlane(destination, plane)
@@ -435,7 +460,7 @@ private final class CapturesMediaWriter {
         if !ripples.isEmpty {
             drawClickRipples(ripples, luma: planes[0], chroma: planes[1], uptime: uptime)
         }
-        return destination
+        return .success(destination)
     }
 
     private func isExpectedVideoBuffer(_ buffer: CVPixelBuffer) -> Bool {
@@ -522,9 +547,22 @@ private final class CapturesMediaWriter {
 
             // Process 2×2 luma blocks together with their shared chroma sample so
             // `alpha(x, y)` is evaluated once per pixel instead of twice.
+            // Skip blocks outside the row's outer ring span and (once the
+            // center flash has faded) inside the empty interior hole.
+            let minChromaX = minimumX / 2
+            let maxChromaX = maximumX / 2
             for chromaY in (minimumY / 2)...(maximumY / 2) {
                 let y0 = chromaY * 2
                 let y1 = y0 + 1
+                let dy0 = (Double(y0) + 0.5) - centerY
+                let dy1 = (Double(y1) + 0.5) - centerY
+                let minDySq = min(dy0 * dy0, dy1 * dy1)
+                if minDySq >= outerRadiusSq { continue }
+                let outerHalfX = (outerRadiusSq - minDySq).squareRoot()
+                let rowMinCX = max(minChromaX, Int(floor(centerX - outerHalfX - 1.5)) / 2)
+                let rowMaxCX = min(maxChromaX, Int(ceil(centerX + outerHalfX + 0.5)) / 2)
+                if rowMinCX > rowMaxCX { continue }
+
                 let row0 = luma.base.advanced(by: y0 * luma.bytesPerRow)
                     .assumingMemoryBound(to: UInt8.self)
                 let row1 = y1 < outputHeight
@@ -533,7 +571,20 @@ private final class CapturesMediaWriter {
                     : nil
                 let chromaRow = chroma.base.advanced(by: chromaY * chroma.bytesPerRow)
                     .assumingMemoryBound(to: UInt8.self)
-                for chromaX in (minimumX / 2)...(maximumX / 2) {
+
+                let maxDySq = max(dy0 * dy0, dy1 * dy1)
+                let holeMinCX: Int
+                let holeMaxCX: Int
+                if centerFade == 0 && maxDySq < innerZeroRadiusSq {
+                    let innerHalfX = (innerZeroRadiusSq - maxDySq).squareRoot()
+                    holeMinCX = Int(ceil((centerX - innerHalfX - 0.5) * 0.5))
+                    holeMaxCX = Int(floor((centerX + innerHalfX - 1.5) * 0.5))
+                } else {
+                    holeMinCX = 1
+                    holeMaxCX = 0
+                }
+
+                func paintBlock(_ chromaX: Int) {
                     let x0 = chromaX * 2
                     let x1 = x0 + 1
                     let a00 = alpha(x0, y0)
@@ -558,6 +609,25 @@ private final class CapturesMediaWriter {
                     if chromaAlpha > 0.002 {
                         chromaRow[chromaX * 2] = blend(chromaRow[chromaX * 2], rippleCb, chromaAlpha)
                         chromaRow[chromaX * 2 + 1] = blend(chromaRow[chromaX * 2 + 1], rippleCr, chromaAlpha)
+                    }
+                }
+
+                if holeMinCX <= holeMaxCX {
+                    let leftEnd = min(rowMaxCX, holeMinCX - 1)
+                    if rowMinCX <= leftEnd {
+                        for chromaX in rowMinCX...leftEnd {
+                            paintBlock(chromaX)
+                        }
+                    }
+                    let rightStart = max(rowMinCX, holeMaxCX + 1)
+                    if rightStart <= rowMaxCX {
+                        for chromaX in rightStart...rowMaxCX {
+                            paintBlock(chromaX)
+                        }
+                    }
+                } else {
+                    for chromaX in rowMinCX...rowMaxCX {
+                        paintBlock(chromaX)
                     }
                 }
             }
@@ -613,10 +683,9 @@ private final class CapturesMediaWriter {
             // The BGRA frames recordings used to encode left the H.264 colour
             // description unspecified. Keep it that way: the YCbCr surface's
             // BT.709 tags would otherwise be written into the stream.
-            for key in [kCVImageBufferColorPrimariesKey, kCVImageBufferTransferFunctionKey,
-                        kCVImageBufferYCbCrMatrixKey] {
-                CVBufferRemoveAttachment(imageBuffer, key)
-            }
+            CVBufferRemoveAttachment(imageBuffer, kCVImageBufferColorPrimariesKey)
+            CVBufferRemoveAttachment(imageBuffer, kCVImageBufferTransferFunctionKey)
+            CVBufferRemoveAttachment(imageBuffer, kCVImageBufferYCbCrMatrixKey)
             latestVideoBuffer = imageBuffer
             latestVideoBufferIsCaptureSurface = true
             latestVideoTimestamp = timestamp
@@ -627,7 +696,8 @@ private final class CapturesMediaWriter {
                 generation: isIdleFrame ? nil : latestVideoGeneration,
                 waitUntilReady: videoFramesWritten == 0
             ) else {
-                failure = writer.error?.localizedDescription
+                failure = failure
+                    ?? writer.error?.localizedDescription
                     ?? "AVAssetWriter rejected a video frame"
                 return false
             }
@@ -686,22 +756,35 @@ private final class CapturesMediaWriter {
         let uptime = ProcessInfo.processInfo.systemUptime
         let ripples = activeClickRipples(at: uptime)
         let outputBuffer: CVPixelBuffer
+        var finalTimestamp = presentationTimestamp
         if ripples.isEmpty {
             outputBuffer = imageBuffer
         } else {
-            guard let rendered = copyVideoBuffer(
+            guard let rendered = unlockedCopyVideoBuffer(
                 imageBuffer,
                 ripples: ripples,
                 uptime: uptime
-            ) else { return false }
+            ) else { return finished && failure == nil }
+            guard videoInput.isReadyForMoreMediaData else {
+                if latestVideoGeneration > appendedVideoGeneration {
+                    setVideoDrainFast(true)
+                }
+                return !waitUntilReady
+            }
+            if lastTimestamp.isValid && CMTimeCompare(finalTimestamp, lastTimestamp) <= 0 {
+                finalTimestamp = CMTimeAdd(
+                    lastTimestamp,
+                    CMTime(value: 1, timescale: 600_000)
+                )
+            }
             outputBuffer = rendered
         }
 
-        guard videoAdaptor.append(outputBuffer, withPresentationTime: presentationTimestamp) else {
+        guard videoAdaptor.append(outputBuffer, withPresentationTime: finalTimestamp) else {
             return false
         }
 
-        lastTimestamp = presentationTimestamp
+        lastTimestamp = finalTimestamp
         if let generation {
             appendedVideoGeneration = max(appendedVideoGeneration, generation)
         }

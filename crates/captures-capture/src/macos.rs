@@ -181,11 +181,24 @@ fn image_to_srgb(source: &CGImage) -> CaptureResult<RgbaImage> {
         alpha_info,
         K_CG_IMAGE_ALPHA_NONE | K_CG_IMAGE_ALPHA_NONE_SKIP_LAST | K_CG_IMAGE_ALPHA_NONE_SKIP_FIRST
     ) {
-        for pixel in pixels.chunks_exact_mut(4) {
-            let alpha = u32::from(pixel[3]);
+        // Exact 16-bit fixed-point reciprocal table matching
+        // `((c * 255 + alpha / 2) / alpha).min(255)` for every `(alpha, c)` pair.
+        const RECIP: [u32; 256] = {
+            let mut table = [0_u32; 256];
+            let mut a = 1_usize;
+            while a < 256 {
+                table[a] = ((255_u32 << 16) + (a as u32) - 1) / (a as u32);
+                a += 1;
+            }
+            table
+        };
+        let (px_chunks, _) = pixels.as_chunks_mut::<4>();
+        for pixel in px_chunks {
+            let alpha = pixel[3];
             if alpha > 0 && alpha < 255 {
+                let scale = RECIP[usize::from(alpha)];
                 for channel in &mut pixel[..3] {
-                    *channel = ((u32::from(*channel) * 255 + alpha / 2) / alpha).min(255) as u8;
+                    *channel = ((u32::from(*channel) * scale + 0x8000) >> 16).min(255) as u8;
                 }
             }
         }

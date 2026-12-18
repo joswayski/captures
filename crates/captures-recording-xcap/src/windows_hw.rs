@@ -307,7 +307,7 @@ impl HardwareEncoder {
                     canvas,
                     overlay,
                     sample,
-                    cursor.as_deref(),
+                    cursor.as_ref(),
                     now,
                 )?;
             }
@@ -615,10 +615,10 @@ impl Gpu {
         canvas: &mut OverlayCanvas,
         overlay: &mut PointerOverlay,
         sample: Option<PointerSample>,
-        cursor: Option<&CursorImage>,
+        cursor: Option<&Arc<CursorImage>>,
         now: Instant,
     ) -> Result<()> {
-        let regions = overlay.prepare_regions(sample, cursor, now);
+        let regions = overlay.prepare_regions(sample, cursor.map(Arc::as_ref), now);
 
         canvas.region_spans.clear();
         let texture = {
@@ -638,16 +638,17 @@ impl Gpu {
             )?;
             let texture = target.texture.clone();
             if !regions.is_empty() {
-                let mut total_rgb = 0usize;
+                let mut total_bgra = 0usize;
                 for &bounds in &regions {
-                    let len = (bounds.2 - bounds.0) as usize * (bounds.3 - bounds.1) as usize * 3;
-                    canvas.region_spans.push((bounds, total_rgb, len));
-                    total_rgb += len;
+                    let len = (bounds.2 - bounds.0) as usize * (bounds.3 - bounds.1) as usize * 4;
+                    canvas.region_spans.push((bounds, total_bgra, len));
+                    total_bgra += len;
                 }
-                canvas.rgb.resize(total_rgb, 0);
-                for &(bounds, offset, len) in &canvas.region_spans {
-                    self.read_region(&texture, bounds, &mut canvas.rgb[offset..offset + len])?;
-                }
+                canvas.bgra.resize(total_bgra, 0);
+                // Pack all disjoint overlay regions horizontally into the staging
+                // texture with N CopySubresourceRegion calls and issue a single
+                // Map(D3D11_MAP_READ) per frame instead of N GPU-CPU stalls.
+                self.read_regions_bgra(&texture, &canvas.region_spans, &mut canvas.bgra)?;
             } else {
                 let (_, convert) = self
                     .convert
@@ -668,27 +669,14 @@ impl Gpu {
             texture
         };
 
-        canvas.upload.clear();
-        canvas.upload_spans.clear();
-        let total_bgra = (canvas.rgb.len() / 3) * 4;
-        canvas.upload.reserve(total_bgra);
         for &(bounds, offset, len) in &canvas.region_spans {
-            let rgb = &mut canvas.rgb[offset..offset + len];
-            overlay.draw_region(rgb, bounds, sample, cursor, now);
-            let upload_start = canvas.upload.len();
-            for pixel in rgb.chunks_exact(3) {
-                canvas
-                    .upload
-                    .extend_from_slice(&[pixel[2], pixel[1], pixel[0], 255]);
-            }
-            canvas
-                .upload_spans
-                .push((bounds, upload_start, canvas.upload.len()));
+            let bgra = &mut canvas.bgra[offset..offset + len];
+            overlay.draw_region_bgra(bgra, bounds, sample, cursor, now);
         }
 
         let _lock = self.lock();
-        for &(bounds, start, end) in &canvas.upload_spans {
-            self.upload_region(&texture, bounds, &canvas.upload[start..end]);
+        for &(bounds, offset, len) in &canvas.region_spans {
+            self.upload_region(&texture, bounds, &canvas.bgra[offset..offset + len]);
         }
         let (_, convert) = self
             .convert
@@ -706,22 +694,31 @@ impl Gpu {
         )
     }
 
-    /// Copies `bounds` of the BGRA canvas texture into a tight RGB sub-buffer.
-    fn read_region(
+    /// Copies all disjoint `region_spans` of the BGRA canvas texture into tight
+    /// BGRA sub-buffers in a single GPU->CPU `Map(D3D11_MAP_READ)` round-trip.
+    fn read_regions_bgra(
         &mut self,
         texture: &ID3D11Texture2D,
-        (left, top, right, bottom): (u32, u32, u32, u32),
-        rgb: &mut [u8],
+        spans: &[OverlaySpan],
+        bgra_out: &mut [u8],
     ) -> Result<()> {
-        let (width, height) = (right - left, bottom - top);
+        let mut total_w = 0_u32;
+        let mut max_h = 0_u32;
+        for &(bounds, _, _) in spans {
+            total_w = total_w.saturating_add(bounds.2 - bounds.0);
+            max_h = max_h.max(bounds.3 - bounds.1);
+        }
+        if total_w == 0 || max_h == 0 {
+            return Ok(());
+        }
         if !self
             .staging
             .as_ref()
-            .is_some_and(|(_, w, h)| *w >= width && *h >= height)
+            .is_some_and(|(_, w, h)| *w >= total_w && *h >= max_h)
         {
             let device = unsafe { self.context.GetDevice()? };
             let (prev_w, prev_h) = self.staging.as_ref().map_or((64, 64), |(_, w, h)| (*w, *h));
-            let size = (width.max(prev_w), height.max(prev_h));
+            let size = (total_w.max(prev_w), max_h.max(prev_h));
             let desc = D3D11_TEXTURE2D_DESC {
                 Width: size.0,
                 Height: size.1,
@@ -741,31 +738,46 @@ impl Gpu {
             self.staging = Some((staging.ok_or_else(Error::empty)?, size.0, size.1));
         }
         let (staging, _, _) = self.staging.as_ref().ok_or_else(Error::empty)?;
-        let region = D3D11_BOX {
-            left,
-            top,
-            front: 0,
-            right,
-            bottom,
-            back: 1,
-        };
-        let row_bytes = width as usize * 3;
         unsafe {
-            self.context
-                .CopySubresourceRegion(staging, 0, 0, 0, 0, texture, 0, Some(&region));
+            let mut dst_x = 0_u32;
+            for &((left, top, right, bottom), _, _) in spans {
+                let region = D3D11_BOX {
+                    left,
+                    top,
+                    front: 0,
+                    right,
+                    bottom,
+                    back: 1,
+                };
+                self.context.CopySubresourceRegion(
+                    staging,
+                    0,
+                    dst_x,
+                    0,
+                    0,
+                    texture,
+                    0,
+                    Some(&region),
+                );
+                dst_x += right - left;
+            }
             let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
             self.context
                 .Map(staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?;
             let base = mapped.pData.cast::<u8>().cast_const();
-            for row in 0..height as usize {
-                let bgra = std::slice::from_raw_parts(
-                    base.add(row * mapped.RowPitch as usize),
-                    width as usize * 4,
-                );
-                let out = &mut rgb[row * row_bytes..(row + 1) * row_bytes];
-                for (pixel, out) in bgra.chunks_exact(4).zip(out.chunks_exact_mut(3)) {
-                    out.copy_from_slice(&[pixel[2], pixel[1], pixel[0]]);
+            let pitch = mapped.RowPitch as usize;
+            let mut src_x = 0_usize;
+            for &((left, top, right, bottom), offset, len) in spans {
+                let width = (right - left) as usize;
+                let height = (bottom - top) as usize;
+                let row_bytes = width * 4;
+                let out_slice = &mut bgra_out[offset..offset + len];
+                for row in 0..height {
+                    let src =
+                        std::slice::from_raw_parts(base.add(row * pitch + src_x * 4), row_bytes);
+                    out_slice[row * row_bytes..(row + 1) * row_bytes].copy_from_slice(src);
                 }
+                src_x += width;
             }
             self.context.Unmap(staging, 0);
         }
@@ -803,22 +815,18 @@ impl Gpu {
 
 type OverlaySpan = ((u32, u32, u32, u32), usize, usize);
 
-/// Reusable scratch buffers for compositing the pointer/click sub-region on CPU
-/// without allocating a full-frame RGB buffer.
+/// Reusable scratch buffers for compositing pointer/click sub-regions directly
+/// in BGRA on CPU without allocating a full-frame buffer or converting via RGB24.
 struct OverlayCanvas {
-    rgb: Vec<u8>,
-    upload: Vec<u8>,
+    bgra: Vec<u8>,
     region_spans: Vec<OverlaySpan>,
-    upload_spans: Vec<OverlaySpan>,
 }
 
 impl OverlayCanvas {
     fn new() -> Self {
         Self {
-            rgb: Vec::new(),
-            upload: Vec::new(),
+            bgra: Vec::new(),
             region_spans: Vec::new(),
-            upload_spans: Vec::new(),
         }
     }
 }

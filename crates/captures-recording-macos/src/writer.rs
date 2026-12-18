@@ -47,6 +47,24 @@ pub(crate) fn hevc_frame_rate(width: u32, height: u32) -> f64 {
     if let Some((_, rate)) = measured.iter().find(|(size, _)| *size == (width, height)) {
         return *rate;
     }
+    // Reuse a cached measurement when the requested region is subsumed by a
+    // larger passing benchmark (at least 256x256 so encoder minimum-size rules
+    // stay compatible) or when a smaller >=256x256 size already reported no
+    // hardware HEVC support (0.0).
+    if width >= 256 && height >= 256 {
+        if let Some((_, rate)) = measured
+            .iter()
+            .filter(|((pw, ph), rate)| *rate > 0.0 && *pw >= width && *ph >= height)
+            .min_by_key(|((pw, ph), _)| u64::from(*pw) * u64::from(*ph))
+        {
+            return *rate;
+        }
+        if measured.iter().any(|((pw, ph), rate)| {
+            *rate == 0.0 && *pw >= 256 && *ph >= 256 && *pw <= width && *ph <= height
+        }) {
+            return 0.0;
+        }
+    }
     // SAFETY: plain values in and out; the Swift side owns its session.
     let rate = unsafe { captures_hevc_encode_rate(width, height) };
     measured.push(((width, height), rate));
