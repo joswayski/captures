@@ -511,9 +511,6 @@ jobs:
           role-session-name: captures-release-${{ github.run_id }}
           allowed-account-ids: "395451633568"
           aws-region: us-east-1
-      - uses: ./release-tools/.github/actions/setup-sccache
-        with:
-          repo-prefix: captures
       - name: Load optional ML-DSA-65 updater key
         shell: bash
         run: |
@@ -577,6 +574,9 @@ jobs:
             echo "$delimiter"
           } >> "$GITHUB_ENV"
           rm -f "$secret"
+      - uses: ./release-tools/.github/actions/setup-sccache
+        with:
+          repo-prefix: captures
       - name: Prepare the release-only version and Apple credentials
         if: runner.os == 'macOS'
         run: node scripts/prepare-release-build.mjs "${{ needs.prepare.outputs.app_version }}"

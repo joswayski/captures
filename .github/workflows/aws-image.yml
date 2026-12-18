@@ -58,17 +58,35 @@ jobs:
           else
             printf 'exists=false\n' >> "$GITHUB_OUTPUT"
           fi
-      - name: Check S3 BuildKit cache
-        id: s3cache
+      - name: Resolve remote BuildKit cache (R2 or S3)
+        id: buildcache
         if: steps.existing.outputs.exists != 'true' && github.event_name == 'push' && github.ref == 'refs/heads/main'
         run: |
+          set -euo pipefail
+          if r2_json="$(aws ssm get-parameter --name /production/ci/r2-cache --with-decryption --query Parameter.Value --output text 2>/dev/null)" && [[ -n "$r2_json" ]]; then
+            bucket="$(jq -r '.bucket // empty' <<<"$r2_json")"
+            endpoint="$(jq -r '.endpoint // empty' <<<"$r2_json")"
+            akid="$(jq -r '.access_key_id // empty' <<<"$r2_json")"
+            secret="$(jq -r '.secret_access_key // empty' <<<"$r2_json")"
+            if [[ -n "$bucket" && -n "$endpoint" && -n "$akid" && -n "$secret" ]]; then
+              echo "::add-mask::$akid"
+              echo "::add-mask::$secret"
+              spec="type=s3,region=auto,bucket=${bucket},endpoint_url=${endpoint},use_path_style=true,prefix=captures/buildkit,name=web,access_key_id=${akid},secret_access_key=${secret}"
+              echo "from=${spec}" >> "$GITHUB_OUTPUT"
+              echo "to=${spec},mode=max" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          fi
           if aws s3api list-objects-v2 --bucket production-valerio-ci-build-cache --prefix "captures/" --max-keys 1 >/dev/null 2>&1; then
-            echo "ready=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "ready=false" >> "$GITHUB_OUTPUT"
+            spec="type=s3,region=us-east-1,bucket=production-valerio-ci-build-cache,prefix=captures/buildkit,name=web"
+            echo "from=${spec}" >> "$GITHUB_OUTPUT"
+            echo "to=${spec},mode=max" >> "$GITHUB_OUTPUT"
+          elif [[ "${RUNNER_ENVIRONMENT:-}" == "github-hosted" ]]; then
+            echo "from=type=gha" >> "$GITHUB_OUTPUT"
+            echo "to=type=gha,mode=max" >> "$GITHUB_OUTPUT"
           fi
       # GitHub-hosted runners start empty, so they build in a BuildKit container
-      # backed by S3 (when provisioned) or GitHub's layer cache.
+      # backed by R2 (when configured), S3, or GitHub's layer cache.
       - if: steps.existing.outputs.exists != 'true' && runner.environment == 'github-hosted'
         uses: docker/setup-buildx-action@v3
         with:
@@ -84,8 +102,8 @@ jobs:
             GIT_COMMIT_SHA=${{ github.sha }}
           secrets: |
             github_token=${{ github.token }}
-          cache-from: ${{ steps.s3cache.outputs.ready == 'true' && 'type=s3,region=us-east-1,bucket=production-valerio-ci-build-cache,prefix=captures/buildkit,name=web' || (runner.environment == 'github-hosted' && 'type=gha' || '') }}
-          cache-to: ${{ steps.s3cache.outputs.ready == 'true' && 'type=s3,region=us-east-1,bucket=production-valerio-ci-build-cache,prefix=captures/buildkit,name=web,mode=max' || (runner.environment == 'github-hosted' && 'type=gha,mode=max' || '') }}
+          cache-from: ${{ steps.buildcache.outputs.from }}
+          cache-to: ${{ steps.buildcache.outputs.to }}
       - name: Assert linux/arm64 image
         if: steps.existing.outputs.exists != 'true'
         run: |
