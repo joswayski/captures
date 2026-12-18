@@ -152,22 +152,33 @@ fn encode_outputs(
     // PNG Compress/Maximum compares against the lossless PNG; encode it once
     // (or reuse the cached one) instead of encoding two lossless PNGs in parallel.
     if options.format == ExportFormat::Png {
-        let history_png = match cached_lossless {
-            Some(png) => png,
-            None => std::sync::Arc::from(encode_lossless_png_for_export(image)?),
-        };
-        let (output, preview_png) = std::thread::scope(|scope| {
+        if let Some(history_png) = cached_lossless {
+            let (output, preview_png) = std::thread::scope(|scope| {
+                let thumbnail = scope.spawn(|| captures_history::encode_thumbnail_png(image));
+                let output =
+                    captures_image::encode_export_with_lossless_png(image, options, &history_png);
+                let thumbnail = thumbnail
+                    .join()
+                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+                Ok::<_, Error>((output.map_err(Error::Image)?, thumbnail?))
+            })?;
+            return Ok(Encoded {
+                output: Some(std::sync::Arc::from(output)),
+                history_png,
+                preview_png,
+            });
+        }
+        let ((output, history_png), preview_png) = std::thread::scope(|scope| {
             let thumbnail = scope.spawn(|| captures_history::encode_thumbnail_png(image));
-            let output =
-                captures_image::encode_export_with_lossless_png(image, options, &history_png);
+            let pair = captures_image::encode_png_export_with_baseline(image, options);
             let thumbnail = thumbnail
                 .join()
                 .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
-            Ok::<_, Error>((output.map_err(Error::Image)?, thumbnail?))
+            Ok::<_, Error>((pair.map_err(Error::Image)?, thumbnail?))
         })?;
         return Ok(Encoded {
             output: Some(std::sync::Arc::from(output)),
-            history_png,
+            history_png: std::sync::Arc::from(history_png),
             preview_png,
         });
     }

@@ -567,27 +567,35 @@ impl ColdAsset {
         let (x, y, width, height) = rect.unwrap_or_default();
         let stride = image.width() as usize * 4;
         let columns = x as usize * 4..(x + width) as usize * 4;
-        let mut encoder = zstd::stream::write::Encoder::new(Vec::new(), 1)?;
+        let zstd_encoder = zstd::stream::write::Encoder::new(Vec::new(), 1)?;
+        let mut encoder = std::io::BufWriter::with_capacity(64 * 1024, zstd_encoder);
         let mut mask = vec![0_u8; width as usize];
         let mut changed = Vec::new();
         for line in y as usize..(y + height) as usize {
             let row = &image.as_raw()[line * stride..][columns.clone()];
             let base_row = &base_pixels.as_raw()[line * stride..][columns.clone()];
+            if row == base_row {
+                mask.fill(0);
+                encoder.write_all(&mask)?;
+                continue;
+            }
             changed.clear();
-            for ((pixel, base_pixel), differs) in row
-                .chunks_exact(4)
-                .zip(base_row.chunks_exact(4))
-                .zip(&mut mask)
-            {
-                *differs = u8::from(pixel != base_pixel);
-                if *differs != 0 {
+            let (row_px, _) = row.as_chunks::<4>();
+            let (base_px, _) = base_row.as_chunks::<4>();
+            for ((pixel, base_pixel), differs) in row_px.iter().zip(base_px).zip(&mut mask) {
+                let d = u8::from(pixel != base_pixel);
+                *differs = d;
+                if d != 0 {
                     changed.extend_from_slice(pixel);
                 }
             }
             encoder.write_all(&mask)?;
-            encoder.write_all(&changed)?;
+            if !changed.is_empty() {
+                encoder.write_all(&changed)?;
+            }
         }
-        let mut compressed = encoder.finish()?;
+        let zstd_encoder = encoder.into_inner().map_err(|e| e.into_error())?;
+        let mut compressed = zstd_encoder.finish()?;
         compressed.shrink_to_fit();
         Ok(Self {
             base,
@@ -605,23 +613,30 @@ impl ColdAsset {
 
         let stride = image.width() as usize * 4;
         let columns = self.x as usize * 4..(self.x + self.width) as usize * 4;
-        let mut decoder = zstd::stream::read::Decoder::new(&self.compressed[..]).ok()?;
+        let zstd_decoder = zstd::stream::read::Decoder::new(&self.compressed[..]).ok()?;
+        let mut decoder = std::io::BufReader::with_capacity(64 * 1024, zstd_decoder);
         let mut mask = vec![0_u8; self.width as usize];
         let mut changed = Vec::new();
         for line in self.y as usize..(self.y + self.height) as usize {
             decoder.read_exact(&mut mask).ok()?;
-            changed.resize(mask.iter().filter(|differs| **differs != 0).count() * 4, 0);
+            let count = mask.iter().filter(|differs| **differs != 0).count();
+            if count == 0 {
+                continue;
+            }
+            changed.resize(count * 4, 0);
             decoder.read_exact(&mut changed).ok()?;
             let row = image
                 .as_mut()
                 .get_mut(line * stride..)?
                 .get_mut(columns.clone())?;
-            let differing = row
-                .chunks_exact_mut(4)
+            let (row_px, _) = row.as_chunks_mut::<4>();
+            let (changed_px, _) = changed.as_chunks::<4>();
+            let differing = row_px
+                .iter_mut()
                 .zip(&mask)
                 .filter(|(_, differs)| **differs != 0);
-            for ((pixel, _), value) in differing.zip(changed.chunks_exact(4)) {
-                pixel.copy_from_slice(value);
+            for ((pixel, _), &value) in differing.zip(changed_px) {
+                *pixel = value;
             }
         }
         Some(image)
@@ -2665,14 +2680,52 @@ impl EditorSession {
         let Element::Text(text) = &document.elements[index] else {
             unreachable!("active text input layer remains text")
         };
-        if crate::editor_text::is_blank(&text.text) {
+        let is_blank = crate::editor_text::is_blank(&text.text);
+        if is_blank {
             document.elements.remove(index);
         }
 
         let frame = if &document == self.history.current() {
             input.original_frame.clone()
         } else {
-            prepare_frame(&document, &self.assets, self.fonts.as_mut())?
+            let can_incremental = input.is_new
+                && !is_blank
+                && index + 1 == document.elements.len()
+                && document.width == f64::from(self.frame.pixels.width())
+                && document.height == f64::from(self.frame.pixels.height())
+                && document.background == self.history.current().background
+                && {
+                    let text_ctx = self
+                        .fonts
+                        .as_mut()
+                        .map(|fonts| fonts.renderer_and_families())
+                        .transpose()?;
+                    crate::editor_render::paints_layer_by_layer(&document, &self.assets, text_ctx)?
+                };
+            if can_incremental {
+                // Newly placed text sits on top of the already-rendered frame;
+                // paint just the new layer over the existing canvas pixels.
+                let text_ctx = self
+                    .fonts
+                    .as_mut()
+                    .map(|fonts| fonts.renderer_and_families())
+                    .transpose()?;
+                let pixels = crate::editor_render::paint_elements_over(
+                    &document.elements[index..],
+                    (*self.frame.pixels).clone(),
+                    &self.assets,
+                    text_ctx,
+                )?;
+                DrawingPreview {
+                    pixels: Arc::new(pixels),
+                    text_bounds: self.frame.text_bounds.clone(),
+                    selection_outlines: self.frame.selection_outlines.clone(),
+                    guides: Vec::new(),
+                    damage: None,
+                }
+            } else {
+                prepare_frame(&document, &self.assets, self.fonts.as_mut())?
+            }
         };
         let mut history = self.history.clone();
         history.commit(document);
@@ -2929,23 +2982,92 @@ impl EditorSession {
                     width: f64::from(dw),
                     height: f64::from(dh),
                 };
-                // A layer above that paints into the dirty area has to be
-                // painted over it again. Painting is not clipped, so the
-                // frame then restarts from `below` with every layer above.
-                let mut overlapped = false;
-                for upper in &document.elements[active_index + 1..] {
+                // Find upper layers whose paint reach intersects the dirty
+                // area (transitively). When they cover < 50% of the canvas,
+                // restore only that union rect from `below` and repaint only
+                // `[active] + overlapping_upper`, avoiding a 33 MB full-frame
+                // copy and untouched upper layers/shadows on every pointer move.
+                let upper_slice = &document.elements[active_index + 1..];
+                let mut upper_reaches: Vec<Option<Option<crate::editor::Rect>>> =
+                    Vec::with_capacity(upper_slice.len());
+                let mut any_unbounded = false;
+                for upper in upper_slice {
                     if !upper.base().visible {
+                        upper_reaches.push(None);
                         continue;
                     }
-                    if paint_reach(upper, self.fonts.as_mut())?
-                        .is_none_or(|reach| rects_intersect(reach, dirty_f))
-                    {
-                        overlapped = true;
+                    let reach = paint_reach(upper, self.fonts.as_mut())?;
+                    if reach.is_none() {
+                        any_unbounded = true;
                         break;
                     }
+                    upper_reaches.push(Some(reach));
                 }
-                let painted = if overlapped {
+                let mut union_f = dirty_f;
+                let mut selected_upper: Vec<bool> = vec![false; upper_slice.len()];
+                let mut has_upper = false;
+                if !any_unbounded {
+                    loop {
+                        let mut grew = false;
+                        for (i, reach_opt) in upper_reaches.iter().enumerate() {
+                            if selected_upper[i] {
+                                continue;
+                            }
+                            if let Some(Some(reach)) = reach_opt
+                                && rects_intersect(*reach, union_f)
+                            {
+                                selected_upper[i] = true;
+                                has_upper = true;
+                                let min_x = union_f.x.min(reach.x);
+                                let min_y = union_f.y.min(reach.y);
+                                let max_x = (union_f.x + union_f.width).max(reach.x + reach.width);
+                                let max_y =
+                                    (union_f.y + union_f.height).max(reach.y + reach.height);
+                                union_f = crate::editor::Rect {
+                                    x: min_x,
+                                    y: min_y,
+                                    width: max_x - min_x,
+                                    height: max_y - min_y,
+                                };
+                                grew = true;
+                            }
+                        }
+                        if !grew {
+                            break;
+                        }
+                    }
+                }
+                let (ux, uy, uw, uh) = if !any_unbounded && has_upper {
+                    let x0 = (union_f.x.floor() as i64).clamp(0, i64::from(canvas_w)) as u32;
+                    let y0 = (union_f.y.floor() as i64).clamp(0, i64::from(canvas_h)) as u32;
+                    let x1 = ((union_f.x + union_f.width).ceil() as i64)
+                        .clamp(i64::from(x0), i64::from(canvas_w))
+                        as u32;
+                    let y1 = ((union_f.y + union_f.height).ceil() as i64)
+                        .clamp(i64::from(y0), i64::from(canvas_h))
+                        as u32;
+                    (x0, y0, x1 - x0, y1 - y0)
+                } else {
+                    (dx, dy, dw, dh)
+                };
+                let full_restart = any_unbounded
+                    || (has_upper
+                        && u64::from(uw) * u64::from(uh) * 2
+                            >= u64::from(canvas_w) * u64::from(canvas_h));
+                let local_painted: Vec<Element>;
+                let painted: &[Element] = if full_restart {
                     &document.elements[active_index..]
+                } else if has_upper {
+                    let mut list =
+                        Vec::with_capacity(1 + selected_upper.iter().filter(|&&used| used).count());
+                    list.push(active_element.clone());
+                    for (upper, &used) in upper_slice.iter().zip(&selected_upper) {
+                        if used {
+                            list.push(upper.clone());
+                        }
+                    }
+                    local_painted = list;
+                    &local_painted
                 } else {
                     std::slice::from_ref(active_element)
                 };
@@ -2964,7 +3086,7 @@ impl EditorSession {
                 let since = Arc::downgrade(&working);
                 let mut pixels = if is_first {
                     // The committed frame stays as it is.
-                    (*if overlapped { &below } else { &working })
+                    (*if full_restart { &below } else { &working })
                         .as_ref()
                         .clone()
                 } else {
@@ -2976,24 +3098,24 @@ impl EditorSession {
                         }
                         // It still shows it: paint over the frame before,
                         // brought up to date, and keep this one as the next
-                        // spare. An overlapped frame starts from `below`.
+                        // spare. A full restart starts from `below`.
                         Err(working) => {
-                            let pixels = reuse_spare(spare.take(), &working, overlapped);
-                            spare = Some((working, (!overlapped).then_some((dx, dy, dw, dh))));
+                            let pixels = reuse_spare(spare.take(), &working, full_restart);
+                            spare = Some((working, (!full_restart).then_some((ux, uy, uw, uh))));
                             pixels
                         }
                     }
                 };
-                if overlapped {
+                if full_restart {
                     if !is_first {
                         pixels.as_mut().copy_from_slice(below.as_raw());
                     }
                 } else {
-                    // Only the changed layer paints here: take its last paint
-                    // out of the dirty area and paint it where it is now.
-                    let row_bytes = dw as usize * 4;
-                    for row in dy..dy + dh {
-                        let start = (row as usize * canvas_w as usize + dx as usize) * 4;
+                    // Restore only the affected rect from `below` and repaint
+                    // the active layer (plus any transitively overlapping upper layers).
+                    let row_bytes = uw as usize * 4;
+                    for row in uy..uy + uh {
+                        let start = (row as usize * canvas_w as usize + ux as usize) * 4;
                         pixels.as_mut()[start..start + row_bytes]
                             .copy_from_slice(&below.as_raw()[start..start + row_bytes]);
                     }
@@ -3008,7 +3130,7 @@ impl EditorSession {
                     Arc::new(pixels),
                     Some(PreviewDamage {
                         since,
-                        rect: (dx, dy, dw, dh),
+                        rect: (ux, uy, uw, uh),
                     }),
                 )
             }
@@ -4095,6 +4217,38 @@ fn read_bounded(path: &Path, maximum: u64) -> Result<Vec<u8>, String> {
 
 fn decode_png(path: &Path, remaining_pixels: &mut u64) -> Result<RgbaImage, String> {
     let bytes = read_bounded(path, editor_draft::MAX_IMAGE_BYTES as u64)?;
+    let mut decoder = png::Decoder::new(Cursor::new(&bytes));
+    decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::ALPHA);
+    if let Ok(mut reader) = decoder.read_info() {
+        let (width, height) = (reader.info().width, reader.info().height);
+        let pixels = u64::from(width) * u64::from(height);
+        if width == 0
+            || height == 0
+            || width > MAX_RENDER_DIMENSION
+            || height > MAX_RENDER_DIMENSION
+            || pixels > *remaining_pixels
+        {
+            return Err("Editor images exceed the dimension or total decoded-pixel limit.".into());
+        }
+        if reader.info().bit_depth == png::BitDepth::Eight
+            && matches!(
+                reader.info().color_type,
+                png::ColorType::Rgb | png::ColorType::Rgba | png::ColorType::Indexed
+            )
+            && reader.output_color_type() == (png::ColorType::Rgba, png::BitDepth::Eight)
+            && let Some(size) = reader.output_buffer_size()
+        {
+            let mut buf = vec![0_u8; size];
+            let info = reader
+                .next_frame(&mut buf)
+                .map_err(|error| error.to_string())?;
+            buf.truncate(info.buffer_size());
+            let image = RgbaImage::from_raw(info.width, info.height, buf)
+                .ok_or_else(|| "Editor PNG dimensions did not match decoded pixels.".to_owned())?;
+            *remaining_pixels -= pixels;
+            return Ok(image);
+        }
+    }
     let reader = || ImageReader::with_format(Cursor::new(&bytes), ImageFormat::Png);
     let (width, height) = reader()
         .into_dimensions()

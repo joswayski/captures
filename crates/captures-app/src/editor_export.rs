@@ -553,8 +553,7 @@ pub(crate) fn encode_with_baseline_for_epoch(
         return Ok((bytes, baseline));
     }
     if options.format == ExportFormat::Png && at_full_size(image, options) {
-        let lossless = captures_history::encode_png(image).map_err(|error| error.to_string())?;
-        let encoded = captures_image::encode_export_with_lossless_png(image, options, &lossless)?;
+        let (encoded, lossless) = captures_image::encode_png_export_with_baseline(image, options)?;
         let baseline = lossless.len() as u64;
         store_lossless_png_for_epoch(image, lossless, epoch);
         let bytes: std::sync::Arc<[u8]> = encoded.into();

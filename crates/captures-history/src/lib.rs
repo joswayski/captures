@@ -737,11 +737,82 @@ pub fn load_mini_preview_image(
             None => Err(error),
         })
         .map_err(|error| Error::Image(error.to_string()))?;
-    Ok(cover_thumbnail(
-        &opened.into_rgba8(),
-        MINI_PREVIEW_WIDTH,
-        MINI_PREVIEW_HEIGHT,
-    ))
+    match opened {
+        image::DynamicImage::ImageRgb8(rgb) => Ok(cover_thumbnail_rgb(
+            &rgb,
+            MINI_PREVIEW_WIDTH,
+            MINI_PREVIEW_HEIGHT,
+        )),
+        other => Ok(cover_thumbnail(
+            &other.into_rgba8(),
+            MINI_PREVIEW_WIDTH,
+            MINI_PREVIEW_HEIGHT,
+        )),
+    }
+}
+
+/// Centered `object-fit: cover` crop directly from 24-bit RGB without
+/// expanding the full source image to RGBA before downscaling.
+fn cover_thumbnail_rgb(image: &image::RgbImage, target_w: u32, target_h: u32) -> RgbaImage {
+    use fast_image_resize::{
+        FilterType as ResizeFilter, PixelType, ResizeAlg, ResizeOptions, Resizer,
+        images::{Image, ImageRef},
+    };
+    let target_w = target_w.max(1);
+    let target_h = target_h.max(1);
+    let (sw, sh) = image.dimensions();
+    if sw == 0 || sh == 0 {
+        return RgbaImage::new(target_w, target_h);
+    }
+    let wratio = f64::from(target_w) / f64::from(sw);
+    let hratio = f64::from(target_h) / f64::from(sh);
+    let (left, top, exact_w, exact_h) = if wratio > hratio {
+        let h = (f64::from(sw) * f64::from(target_h) / f64::from(target_w)).min(f64::from(sh));
+        (0.0, (f64::from(sh) - h) / 2.0, f64::from(sw), h)
+    } else {
+        let w = (f64::from(sh) * f64::from(target_w) / f64::from(target_h)).min(f64::from(sw));
+        ((f64::from(sw) - w) / 2.0, 0.0, w, f64::from(sh))
+    };
+    let rgb_to_rgba = |width: u32, height: u32, rgb: &[u8]| {
+        let mut rgba = vec![255_u8; width as usize * height as usize * 4];
+        let (src_px, _) = rgb.as_chunks::<3>();
+        let (dst_px, _) = rgba.as_chunks_mut::<4>();
+        for (dst, src) in dst_px.iter_mut().zip(src_px) {
+            dst[0] = src[0];
+            dst[1] = src[1];
+            dst[2] = src[2];
+        }
+        RgbaImage::from_raw(width, height, rgba).expect("exact thumbnail dimensions")
+    };
+    if exact_w <= f64::from(target_w) && exact_h <= f64::from(target_h) {
+        let crop_w = (exact_w.ceil() as u32).clamp(1, sw);
+        let crop_h = (exact_h.ceil() as u32).clamp(1, sh);
+        let x = (sw - crop_w) / 2;
+        let y = (sh - crop_h) / 2;
+        if (x, y, crop_w, crop_h) == (0, 0, sw, sh) {
+            return rgb_to_rgba(sw, sh, image.as_raw());
+        }
+        let cropped = image::imageops::crop_imm(image, x, y, crop_w, crop_h).to_image();
+        return rgb_to_rgba(crop_w, crop_h, cropped.as_raw());
+    }
+    let mut dst_rgb = vec![0_u8; target_w as usize * target_h as usize * 3];
+    if let (Ok(src), Ok(mut dst)) = (
+        ImageRef::new(sw, sh, image.as_raw(), PixelType::U8x3),
+        Image::from_slice_u8(target_w, target_h, &mut dst_rgb, PixelType::U8x3),
+    ) {
+        let options = ResizeOptions::new()
+            .resize_alg(ResizeAlg::Convolution(ResizeFilter::CatmullRom))
+            .use_alpha(false)
+            .crop(left, top, exact_w, exact_h);
+        if Resizer::new().resize(&src, &mut dst, &options).is_ok() {
+            return rgb_to_rgba(target_w, target_h, &dst_rgb);
+        }
+    }
+    cover_thumbnail(
+        &image::DynamicImage::ImageRgb8(image.clone()).into_rgba8(),
+        target_w,
+        target_h,
+    )
 }
 
 /// A live image, such as an open editor's canvas, cover-cropped to the mini
@@ -798,21 +869,18 @@ pub fn encode_png_with_quality(
         });
         encoder.set_depth(png::BitDepth::Eight);
         encoder.set_compression(match compression {
-            CompressionType::Best => png::Compression::Best,
-            CompressionType::Default => png::Compression::Default,
+            CompressionType::Best => png::Compression::High,
+            CompressionType::Default => png::Compression::Balanced,
             _ => png::Compression::Fast,
         });
-        match filter {
-            FilterType::Adaptive => {
-                encoder.set_adaptive_filter(png::AdaptiveFilterType::Adaptive);
-                encoder.set_filter(png::FilterType::Paeth)
-            }
-            FilterType::Sub => encoder.set_filter(png::FilterType::Sub),
-            FilterType::NoFilter => encoder.set_filter(png::FilterType::NoFilter),
-            FilterType::Up => encoder.set_filter(png::FilterType::Up),
-            FilterType::Avg => encoder.set_filter(png::FilterType::Avg),
-            _ => encoder.set_filter(png::FilterType::Paeth),
-        };
+        encoder.set_filter(match filter {
+            FilterType::Adaptive => png::Filter::Adaptive,
+            FilterType::Sub => png::Filter::Sub,
+            FilterType::NoFilter => png::Filter::NoFilter,
+            FilterType::Up => png::Filter::Up,
+            FilterType::Avg => png::Filter::Avg,
+            _ => png::Filter::Paeth,
+        });
         mark_png_as_srgb(&mut encoder);
         let mut writer = encoder
             .write_header()
@@ -821,11 +889,14 @@ pub fn encode_png_with_quality(
             // Stream 64 rows at a time into a small RGB strip (~737 KB at 4K)
             // instead of allocating a full 25 MB RGB copy, cutting bytes sent
             // through PNG filter, Adler32, deflate, CRC32, and disk by 25%.
+            // Use a 256 KiB IDAT buffer (instead of the 4 KiB default) to avoid
+            // thousands of tiny IDAT chunks on 4K captures while using png 0.18's
+            // streaming fdeflate backend for Compression::Fast.
             let width = image.width() as usize;
             let chunk_rows = (image.height() as usize).clamp(1, 64);
             let mut strip = vec![0_u8; width * chunk_rows * 3];
             let mut stream = writer
-                .stream_writer()
+                .stream_writer_with_size(256 * 1024)
                 .map_err(|e| Error::Image(e.to_string()))?;
             for src_chunk in raw.chunks(width * chunk_rows * 4) {
                 let pixel_count = src_chunk.len() / 4;

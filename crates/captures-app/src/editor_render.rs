@@ -1296,7 +1296,7 @@ pub(crate) fn oriented_asset(
     oriented
 }
 
-fn orient_rgba_image(asset: &RgbaImage, orientation: ImageOrientation) -> RgbaImage {
+pub(crate) fn orient_rgba_image(asset: &RgbaImage, orientation: ImageOrientation) -> RgbaImage {
     let width = asset.width() as usize;
     let height = asset.height() as usize;
     let src = asset.as_raw();
@@ -1316,44 +1316,98 @@ fn orient_rgba_image(asset: &RgbaImage, orientation: ImageOrientation) -> RgbaIm
         return RgbaImage::new(out_w as u32, out_h as u32);
     }
     let mut dst = vec![0_u8; out_w * out_h * 4];
+    let workers = if out_w * out_h >= 262_144 && out_h >= 128 {
+        std::thread::available_parallelism()
+            .map_or(1, |n| n.get().min(8))
+            .min(out_h / 64)
+            .max(1)
+    } else {
+        1
+    };
     match orientation {
         ImageOrientation::Normal => unreachable!(),
         ImageOrientation::FlipVertical => {
             let row_bytes = width * 4;
-            for (y, dst_row) in dst.chunks_exact_mut(row_bytes).enumerate() {
-                let src_y = height - 1 - y;
-                dst_row.copy_from_slice(&src[src_y * row_bytes..(src_y + 1) * row_bytes]);
+            let run_band = |start_y: usize, dst_band: &mut [u8]| {
+                for (offset, dst_row) in dst_band.chunks_exact_mut(row_bytes).enumerate() {
+                    let src_y = height - 1 - (start_y + offset);
+                    dst_row.copy_from_slice(&src[src_y * row_bytes..(src_y + 1) * row_bytes]);
+                }
+            };
+            if workers <= 1 {
+                run_band(0, &mut dst);
+            } else {
+                let rows_per = height.div_ceil(workers).max(1);
+                std::thread::scope(|scope| {
+                    let mut iter = dst.chunks_mut(rows_per * row_bytes).enumerate();
+                    let first = iter.next();
+                    for (band_idx, band) in iter {
+                        let start_y = band_idx * rows_per;
+                        scope.spawn(move || run_band(start_y, band));
+                    }
+                    if let Some((band_idx, band)) = first {
+                        run_band(band_idx * rows_per, band);
+                    }
+                });
             }
         }
         ImageOrientation::FlipHorizontal => {
             let row_bytes = width * 4;
-            for (src_row, dst_row) in src
-                .chunks_exact(row_bytes)
-                .zip(dst.chunks_exact_mut(row_bytes))
-            {
-                for (s, d) in src_row
-                    .chunks_exact(4)
-                    .rev()
-                    .zip(dst_row.chunks_exact_mut(4))
-                {
-                    d.copy_from_slice(s);
+            let run_band = |start_y: usize, dst_band: &mut [u8]| {
+                for (offset, dst_row) in dst_band.chunks_exact_mut(row_bytes).enumerate() {
+                    let y = start_y + offset;
+                    let (src_px, _) = src[y * row_bytes..(y + 1) * row_bytes].as_chunks::<4>();
+                    let (dst_px, _) = dst_row.as_chunks_mut::<4>();
+                    for (d, &s) in dst_px.iter_mut().zip(src_px.iter().rev()) {
+                        *d = s;
+                    }
                 }
+            };
+            if workers <= 1 {
+                run_band(0, &mut dst);
+            } else {
+                let rows_per = height.div_ceil(workers).max(1);
+                std::thread::scope(|scope| {
+                    let mut iter = dst.chunks_mut(rows_per * row_bytes).enumerate();
+                    let first = iter.next();
+                    for (band_idx, band) in iter {
+                        let start_y = band_idx * rows_per;
+                        scope.spawn(move || run_band(start_y, band));
+                    }
+                    if let Some((band_idx, band)) = first {
+                        run_band(band_idx * rows_per, band);
+                    }
+                });
             }
         }
         ImageOrientation::Rotate180 => {
             let row_bytes = width * 4;
-            for (src_row, dst_row) in src
-                .chunks_exact(row_bytes)
-                .rev()
-                .zip(dst.chunks_exact_mut(row_bytes))
-            {
-                for (s, d) in src_row
-                    .chunks_exact(4)
-                    .rev()
-                    .zip(dst_row.chunks_exact_mut(4))
-                {
-                    d.copy_from_slice(s);
+            let run_band = |start_y: usize, dst_band: &mut [u8]| {
+                for (offset, dst_row) in dst_band.chunks_exact_mut(row_bytes).enumerate() {
+                    let src_y = height - 1 - (start_y + offset);
+                    let (src_px, _) =
+                        src[src_y * row_bytes..(src_y + 1) * row_bytes].as_chunks::<4>();
+                    let (dst_px, _) = dst_row.as_chunks_mut::<4>();
+                    for (d, &s) in dst_px.iter_mut().zip(src_px.iter().rev()) {
+                        *d = s;
+                    }
                 }
+            };
+            if workers <= 1 {
+                run_band(0, &mut dst);
+            } else {
+                let rows_per = height.div_ceil(workers).max(1);
+                std::thread::scope(|scope| {
+                    let mut iter = dst.chunks_mut(rows_per * row_bytes).enumerate();
+                    let first = iter.next();
+                    for (band_idx, band) in iter {
+                        let start_y = band_idx * rows_per;
+                        scope.spawn(move || run_band(start_y, band));
+                    }
+                    if let Some((band_idx, band)) = first {
+                        run_band(band_idx * rows_per, band);
+                    }
+                });
             }
         }
         ImageOrientation::Rotate90
@@ -1361,18 +1415,11 @@ fn orient_rgba_image(asset: &RgbaImage, orientation: ImageOrientation) -> RgbaIm
         | ImageOrientation::Transpose
         | ImageOrientation::Transverse => {
             const TILE: usize = 32;
-            let src_stride = width * 4;
+            let (src_px, _) = src.as_chunks::<4>();
             let dst_stride = out_w * 4;
-            let workers = if out_h >= 256 && out_w > 0 {
-                std::thread::available_parallelism()
-                    .map_or(1, |n| n.get().min(8))
-                    .min(out_h / 64)
-                    .max(1)
-            } else {
-                1
-            };
             let run_band = |start_y: usize, dst_band: &mut [u8]| {
-                let band_h = dst_band.len() / dst_stride;
+                let (dst_px, _) = dst_band.as_chunks_mut::<4>();
+                let band_h = dst_px.len() / out_w;
                 let end_y = start_y + band_h;
                 match orientation {
                     ImageOrientation::Rotate90 => {
@@ -1381,11 +1428,9 @@ fn orient_rgba_image(asset: &RgbaImage, orientation: ImageOrientation) -> RgbaIm
                             for tile_x in (0..out_w).step_by(TILE) {
                                 let x_end = (tile_x + TILE).min(out_w);
                                 for y in tile_y..y_end {
-                                    let dst_row = (y - start_y) * dst_stride;
+                                    let dst_row = (y - start_y) * out_w;
                                     for x in tile_x..x_end {
-                                        let s = (height - 1 - x) * src_stride + y * 4;
-                                        let d = dst_row + x * 4;
-                                        dst_band[d..d + 4].copy_from_slice(&src[s..s + 4]);
+                                        dst_px[dst_row + x] = src_px[(height - 1 - x) * width + y];
                                     }
                                 }
                             }
@@ -1397,12 +1442,10 @@ fn orient_rgba_image(asset: &RgbaImage, orientation: ImageOrientation) -> RgbaIm
                             for tile_x in (0..out_w).step_by(TILE) {
                                 let x_end = (tile_x + TILE).min(out_w);
                                 for y in tile_y..y_end {
-                                    let dst_row = (y - start_y) * dst_stride;
+                                    let dst_row = (y - start_y) * out_w;
                                     let sx = width - 1 - y;
                                     for x in tile_x..x_end {
-                                        let s = x * src_stride + sx * 4;
-                                        let d = dst_row + x * 4;
-                                        dst_band[d..d + 4].copy_from_slice(&src[s..s + 4]);
+                                        dst_px[dst_row + x] = src_px[x * width + sx];
                                     }
                                 }
                             }
@@ -1414,11 +1457,9 @@ fn orient_rgba_image(asset: &RgbaImage, orientation: ImageOrientation) -> RgbaIm
                             for tile_x in (0..out_w).step_by(TILE) {
                                 let x_end = (tile_x + TILE).min(out_w);
                                 for y in tile_y..y_end {
-                                    let dst_row = (y - start_y) * dst_stride;
+                                    let dst_row = (y - start_y) * out_w;
                                     for x in tile_x..x_end {
-                                        let s = x * src_stride + y * 4;
-                                        let d = dst_row + x * 4;
-                                        dst_band[d..d + 4].copy_from_slice(&src[s..s + 4]);
+                                        dst_px[dst_row + x] = src_px[x * width + y];
                                     }
                                 }
                             }
@@ -1430,12 +1471,10 @@ fn orient_rgba_image(asset: &RgbaImage, orientation: ImageOrientation) -> RgbaIm
                             for tile_x in (0..out_w).step_by(TILE) {
                                 let x_end = (tile_x + TILE).min(out_w);
                                 for y in tile_y..y_end {
-                                    let dst_row = (y - start_y) * dst_stride;
+                                    let dst_row = (y - start_y) * out_w;
                                     let sx = width - 1 - y;
                                     for x in tile_x..x_end {
-                                        let s = (height - 1 - x) * src_stride + sx * 4;
-                                        let d = dst_row + x * 4;
-                                        dst_band[d..d + 4].copy_from_slice(&src[s..s + 4]);
+                                        dst_px[dst_row + x] = src_px[(height - 1 - x) * width + sx];
                                     }
                                 }
                             }
@@ -1449,11 +1488,14 @@ fn orient_rgba_image(asset: &RgbaImage, orientation: ImageOrientation) -> RgbaIm
             } else {
                 let rows_per_band = out_h.div_ceil(workers).div_ceil(TILE) * TILE;
                 std::thread::scope(|scope| {
-                    for (band_idx, dst_band) in
-                        dst.chunks_mut(rows_per_band * dst_stride).enumerate()
-                    {
+                    let mut iter = dst.chunks_mut(rows_per_band * dst_stride).enumerate();
+                    let first = iter.next();
+                    for (band_idx, dst_band) in iter {
                         let start_y = band_idx * rows_per_band;
                         scope.spawn(move || run_band(start_y, dst_band));
+                    }
+                    if let Some((band_idx, dst_band)) = first {
+                        run_band(band_idx * rows_per_band, dst_band);
                     }
                 });
             }

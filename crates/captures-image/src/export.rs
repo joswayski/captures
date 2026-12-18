@@ -206,10 +206,10 @@ fn resize_workers(rows: usize) -> usize {
     }
 }
 
-/// Two-pass separable opaque sRGB Lanczos3 resizer directly from `&[u8]` into
-/// `RgbaImage`. Parallelizes both passes with scoped OS threads (avoiding
-/// Rayon's permanent global thread pool) and flips the vertical pass so every
-/// tap streams sequentially over contiguous row memory.
+/// Separable opaque sRGB Lanczos3 resizer using a per-worker L2-resident ring
+/// buffer of horizontally filtered rows, eliminating the full-frame ~75-150 MB
+/// `f32` intermediate allocation and its DRAM write/read round-trip while staying
+/// bit-exact with the two-pass `f32` filter.
 fn resize_opaque_lanczos3(image: &RgbaImage, dst_w: u32, dst_h: u32) -> RgbaImage {
     let src_w = image.width() as usize;
     let src_h = image.height() as usize;
@@ -219,70 +219,72 @@ fn resize_opaque_lanczos3(image: &RgbaImage, dst_w: u32, dst_h: u32) -> RgbaImag
     let v_kernel = build_lanczos3_kernel(src_h, dst_h_u);
     let src_raw = image.as_raw();
     let src_stride = src_w * 4;
+    let horiz_stride = dst_w_u * 4;
 
-    let horiz_stride = dst_w_u * 3;
-    let mut horiz = vec![0.0_f32; src_h * horiz_stride];
-    let h_workers = resize_workers(src_h);
-    let h_rows_per_band = src_h.div_ceil(h_workers).max(1);
-    let horiz_band = |start_y: usize, out_band: &mut [f32]| {
-        for (offset, out_row) in out_band.chunks_exact_mut(horiz_stride).enumerate() {
-            let y = start_y + offset;
-            let src_row = &src_raw[y * src_stride..(y + 1) * src_stride];
-            for (x, out_px) in out_row.chunks_exact_mut(3).enumerate() {
-                let start = h_kernel.starts[x];
-                let ws = &h_kernel.weights[h_kernel.offsets[x]..h_kernel.offsets[x + 1]];
-                let mut r = 0.0_f32;
-                let mut g = 0.0_f32;
-                let mut b = 0.0_f32;
-                let tap_pixels = &src_row[start * 4..(start + ws.len()) * 4];
-                for (px, &w) in tap_pixels.chunks_exact(4).zip(ws) {
-                    r += f32::from(px[0]) * w;
-                    g += f32::from(px[1]) * w;
-                    b += f32::from(px[2]) * w;
-                }
-                out_px[0] = r;
-                out_px[1] = g;
-                out_px[2] = b;
-            }
-        }
-    };
-    if h_workers <= 1 {
-        horiz_band(0, &mut horiz);
-    } else {
-        std::thread::scope(|scope| {
-            for (band_idx, out_band) in horiz.chunks_mut(h_rows_per_band * horiz_stride).enumerate()
-            {
-                let start_y = band_idx * h_rows_per_band;
-                scope.spawn(move || horiz_band(start_y, out_band));
-            }
-        });
-    }
+    let max_v_taps = (0..dst_h_u)
+        .map(|y| v_kernel.offsets[y + 1] - v_kernel.offsets[y])
+        .max()
+        .unwrap_or(1)
+        .max(1);
+    let ring_rows = max_v_taps.next_power_of_two();
+    let ring_mask = ring_rows - 1;
 
     let mut output = vec![0_u8; dst_w_u * dst_h_u * 4];
     let dst_stride = dst_w_u * 4;
     const TILE: usize = 64;
-    let v_workers = resize_workers(dst_h_u);
-    let v_rows_per_band = dst_h_u.div_ceil(v_workers).max(1);
-    let horiz_ref = &horiz;
-    let vert_band = |start_y: usize, out_band: &mut [u8]| {
-        let mut acc = [0.0_f32; TILE * 3];
+    let workers = resize_workers(dst_h_u);
+    let rows_per_band = dst_h_u.div_ceil(workers).max(1);
+    let h_kernel_ref = &h_kernel;
+    let v_kernel_ref = &v_kernel;
+
+    let run_band = |start_y: usize, out_band: &mut [u8]| {
+        let mut ring = vec![0.0_f32; ring_rows * horiz_stride];
+        let mut ring_tag = vec![usize::MAX; ring_rows];
+        let mut acc = [0.0_f32; TILE * 4];
         for (offset, out_row) in out_band.chunks_exact_mut(dst_stride).enumerate() {
             let y = start_y + offset;
-            let start = v_kernel.starts[y];
-            let ws = &v_kernel.weights[v_kernel.offsets[y]..v_kernel.offsets[y + 1]];
+            let start = v_kernel_ref.starts[y];
+            let ws = &v_kernel_ref.weights[v_kernel_ref.offsets[y]..v_kernel_ref.offsets[y + 1]];
+            for sy in start..start + ws.len() {
+                let slot = sy & ring_mask;
+                if ring_tag[slot] != sy {
+                    ring_tag[slot] = sy;
+                    let src_row = &src_raw[sy * src_stride..(sy + 1) * src_stride];
+                    let dst_hrow = &mut ring[slot * horiz_stride..(slot + 1) * horiz_stride];
+                    for (x, out_px) in dst_hrow.chunks_exact_mut(4).enumerate() {
+                        let hstart = h_kernel_ref.starts[x];
+                        let hws = &h_kernel_ref.weights
+                            [h_kernel_ref.offsets[x]..h_kernel_ref.offsets[x + 1]];
+                        let mut r = 0.0_f32;
+                        let mut g = 0.0_f32;
+                        let mut b = 0.0_f32;
+                        let tap_pixels = &src_row[hstart * 4..(hstart + hws.len()) * 4];
+                        for (px, &w) in tap_pixels.chunks_exact(4).zip(hws) {
+                            r += f32::from(px[0]) * w;
+                            g += f32::from(px[1]) * w;
+                            b += f32::from(px[2]) * w;
+                        }
+                        out_px[0] = r;
+                        out_px[1] = g;
+                        out_px[2] = b;
+                        out_px[3] = 0.0;
+                    }
+                }
+            }
             let mut x0 = 0;
             while x0 < dst_w_u {
                 let len = (dst_w_u - x0).min(TILE);
-                let acc_slice = &mut acc[..len * 3];
+                let acc_slice = &mut acc[..len * 4];
                 acc_slice.fill(0.0);
                 for (i, &w) in ws.iter().enumerate() {
-                    let row_slice = &horiz_ref[(start + i) * horiz_stride + x0 * 3..][..len * 3];
+                    let slot = (start + i) & ring_mask;
+                    let row_slice = &ring[slot * horiz_stride + x0 * 4..][..len * 4];
                     for (a, &p) in acc_slice.iter_mut().zip(row_slice) {
                         *a += p * w;
                     }
                 }
                 let out_tile = &mut out_row[x0 * 4..(x0 + len) * 4];
-                for (out_px, a) in out_tile.chunks_exact_mut(4).zip(acc_slice.chunks_exact(3)) {
+                for (out_px, a) in out_tile.chunks_exact_mut(4).zip(acc_slice.chunks_exact(4)) {
                     out_px[0] = round_to_u8(a[0]);
                     out_px[1] = round_to_u8(a[1]);
                     out_px[2] = round_to_u8(a[2]);
@@ -292,14 +294,19 @@ fn resize_opaque_lanczos3(image: &RgbaImage, dst_w: u32, dst_h: u32) -> RgbaImag
             }
         }
     };
-    if v_workers <= 1 {
-        vert_band(0, &mut output);
+
+    if workers <= 1 {
+        run_band(0, &mut output);
     } else {
         std::thread::scope(|scope| {
-            for (band_idx, out_band) in output.chunks_mut(v_rows_per_band * dst_stride).enumerate()
-            {
-                let start_y = band_idx * v_rows_per_band;
-                scope.spawn(move || vert_band(start_y, out_band));
+            let mut iter = output.chunks_mut(rows_per_band * dst_stride).enumerate();
+            let first = iter.next();
+            for (band_idx, out_band) in iter {
+                let start_y = band_idx * rows_per_band;
+                scope.spawn(move || run_band(start_y, out_band));
+            }
+            if let Some((band_idx, out_band)) = first {
+                run_band(band_idx * rows_per_band, out_band);
             }
         });
     }
@@ -307,9 +314,9 @@ fn resize_opaque_lanczos3(image: &RgbaImage, dst_w: u32, dst_h: u32) -> RgbaImag
     RgbaImage::from_raw(dst_w, dst_h, output).expect("exact output dimensions")
 }
 
-/// Two-pass separable premultiplied sRGB Lanczos3 resizer directly from `&[u8]`
-/// into `RgbaImage`, avoiding the full-size input and output `Rgba32FImage`
-/// allocations (~260 MB saved at 4K) while running both passes across rows.
+/// Separable premultiplied sRGB Lanczos3 resizer using a per-worker L2-resident
+/// ring buffer of horizontally filtered rows, eliminating the ~100 MB `f32`
+/// intermediate allocation while preserving full `f32` precision for low-alpha pixels.
 fn resize_premultiplied_lanczos3(image: &RgbaImage, dst_w: u32, dst_h: u32) -> RgbaImage {
     let src_w = image.width() as usize;
     let src_h = image.height() as usize;
@@ -319,71 +326,69 @@ fn resize_premultiplied_lanczos3(image: &RgbaImage, dst_w: u32, dst_h: u32) -> R
     let v_kernel = build_lanczos3_kernel(src_h, dst_h_u);
     let src_raw = image.as_raw();
     let src_stride = src_w * 4;
-
-    // Accumulate `pixel * alpha * w` and `alpha * w` directly in [0..255] units
-    // into a flat SIMD-friendly buffer so the inner horizontal tap loop skips
-    // `inv_255` multiplies while preserving full f32 precision for low-alpha pixels.
     let horiz_stride = dst_w_u * 4;
-    let mut horiz = vec![0.0_f32; src_h * horiz_stride];
-    let h_workers = resize_workers(src_h);
-    let h_rows_per_band = src_h.div_ceil(h_workers).max(1);
-    let horiz_band = |start_y: usize, out_band: &mut [f32]| {
-        for (offset, out_row) in out_band.chunks_exact_mut(horiz_stride).enumerate() {
-            let y = start_y + offset;
-            let src_row = &src_raw[y * src_stride..(y + 1) * src_stride];
-            for (x, out_px) in out_row.chunks_exact_mut(4).enumerate() {
-                let start = h_kernel.starts[x];
-                let ws = &h_kernel.weights[h_kernel.offsets[x]..h_kernel.offsets[x + 1]];
-                let mut r = 0.0_f32;
-                let mut g = 0.0_f32;
-                let mut b = 0.0_f32;
-                let mut a = 0.0_f32;
-                let tap_pixels = &src_row[start * 4..(start + ws.len()) * 4];
-                for (px, &w) in tap_pixels.chunks_exact(4).zip(ws) {
-                    let wa = w * f32::from(px[3]);
-                    r += f32::from(px[0]) * wa;
-                    g += f32::from(px[1]) * wa;
-                    b += f32::from(px[2]) * wa;
-                    a += wa;
-                }
-                out_px[0] = r;
-                out_px[1] = g;
-                out_px[2] = b;
-                out_px[3] = a;
-            }
-        }
-    };
-    if h_workers <= 1 {
-        horiz_band(0, &mut horiz);
-    } else {
-        std::thread::scope(|scope| {
-            for (band_idx, out_band) in horiz.chunks_mut(h_rows_per_band * horiz_stride).enumerate()
-            {
-                let start_y = band_idx * h_rows_per_band;
-                scope.spawn(move || horiz_band(start_y, out_band));
-            }
-        });
-    }
+
+    let max_v_taps = (0..dst_h_u)
+        .map(|y| v_kernel.offsets[y + 1] - v_kernel.offsets[y])
+        .max()
+        .unwrap_or(1)
+        .max(1);
+    let ring_rows = max_v_taps.next_power_of_two();
+    let ring_mask = ring_rows - 1;
 
     let mut output = vec![0_u8; dst_w_u * dst_h_u * 4];
     let dst_stride = dst_w_u * 4;
     const TILE: usize = 64;
-    let v_workers = resize_workers(dst_h_u);
-    let v_rows_per_band = dst_h_u.div_ceil(v_workers).max(1);
-    let horiz_ref = &horiz;
-    let vert_band = |start_y: usize, out_band: &mut [u8]| {
+    let workers = resize_workers(dst_h_u);
+    let rows_per_band = dst_h_u.div_ceil(workers).max(1);
+    let h_kernel_ref = &h_kernel;
+    let v_kernel_ref = &v_kernel;
+
+    let run_band = |start_y: usize, out_band: &mut [u8]| {
+        let mut ring = vec![0.0_f32; ring_rows * horiz_stride];
+        let mut ring_tag = vec![usize::MAX; ring_rows];
         let mut acc = [0.0_f32; TILE * 4];
         for (offset, out_row) in out_band.chunks_exact_mut(dst_stride).enumerate() {
             let y = start_y + offset;
-            let start = v_kernel.starts[y];
-            let ws = &v_kernel.weights[v_kernel.offsets[y]..v_kernel.offsets[y + 1]];
+            let start = v_kernel_ref.starts[y];
+            let ws = &v_kernel_ref.weights[v_kernel_ref.offsets[y]..v_kernel_ref.offsets[y + 1]];
+            for sy in start..start + ws.len() {
+                let slot = sy & ring_mask;
+                if ring_tag[slot] != sy {
+                    ring_tag[slot] = sy;
+                    let src_row = &src_raw[sy * src_stride..(sy + 1) * src_stride];
+                    let dst_hrow = &mut ring[slot * horiz_stride..(slot + 1) * horiz_stride];
+                    for (x, out_px) in dst_hrow.chunks_exact_mut(4).enumerate() {
+                        let hstart = h_kernel_ref.starts[x];
+                        let hws = &h_kernel_ref.weights
+                            [h_kernel_ref.offsets[x]..h_kernel_ref.offsets[x + 1]];
+                        let mut r = 0.0_f32;
+                        let mut g = 0.0_f32;
+                        let mut b = 0.0_f32;
+                        let mut a = 0.0_f32;
+                        let tap_pixels = &src_row[hstart * 4..(hstart + hws.len()) * 4];
+                        for (px, &w) in tap_pixels.chunks_exact(4).zip(hws) {
+                            let wa = w * f32::from(px[3]);
+                            r += f32::from(px[0]) * wa;
+                            g += f32::from(px[1]) * wa;
+                            b += f32::from(px[2]) * wa;
+                            a += wa;
+                        }
+                        out_px[0] = r;
+                        out_px[1] = g;
+                        out_px[2] = b;
+                        out_px[3] = a;
+                    }
+                }
+            }
             let mut x0 = 0;
             while x0 < dst_w_u {
                 let len = (dst_w_u - x0).min(TILE);
                 let acc_slice = &mut acc[..len * 4];
                 acc_slice.fill(0.0);
                 for (i, &w) in ws.iter().enumerate() {
-                    let row_slice = &horiz_ref[(start + i) * horiz_stride + x0 * 4..][..len * 4];
+                    let slot = (start + i) & ring_mask;
+                    let row_slice = &ring[slot * horiz_stride + x0 * 4..][..len * 4];
                     for (sum, &p) in acc_slice.iter_mut().zip(row_slice) {
                         *sum += p * w;
                     }
@@ -406,14 +411,19 @@ fn resize_premultiplied_lanczos3(image: &RgbaImage, dst_w: u32, dst_h: u32) -> R
             }
         }
     };
-    if v_workers <= 1 {
-        vert_band(0, &mut output);
+
+    if workers <= 1 {
+        run_band(0, &mut output);
     } else {
         std::thread::scope(|scope| {
-            for (band_idx, out_band) in output.chunks_mut(v_rows_per_band * dst_stride).enumerate()
-            {
-                let start_y = band_idx * v_rows_per_band;
-                scope.spawn(move || vert_band(start_y, out_band));
+            let mut iter = output.chunks_mut(rows_per_band * dst_stride).enumerate();
+            let first = iter.next();
+            for (band_idx, out_band) in iter {
+                let start_y = band_idx * rows_per_band;
+                scope.spawn(move || run_band(start_y, out_band));
+            }
+            if let Some((band_idx, out_band)) = first {
+                run_band(band_idx * rows_per_band, out_band);
             }
         });
     }
@@ -436,6 +446,55 @@ pub fn encode_export_with_lossless_png(
     lossless: &[u8],
 ) -> Result<Vec<u8>, String> {
     encode_export_with(image, options, Some(lossless))
+}
+
+/// Encode an original-size PNG export together with its Preserve lossless PNG
+/// baseline in parallel when the export does not need the baseline up front
+/// (e.g., `ExportQuality::Compress` without a hard size cap). Returns
+/// `(encoded, lossless)` byte-identical to encoding both separately.
+pub fn encode_png_export_with_baseline(
+    image: &RgbaImage,
+    options: ExportOptions,
+) -> Result<(Vec<u8>, Vec<u8>), String> {
+    if options.format == ExportFormat::Png
+        && options.max_size_bytes.is_none()
+        && options.quality == ExportQuality::Compress
+        && matches!(resize_for_export(image, options.size)?, Cow::Borrowed(_))
+    {
+        let colors = options
+            .png
+            .max_colors
+            .or_else(|| png_palette_colors_for_quality(options.quality_value));
+        let (candidate, lossless) = std::thread::scope(|scope| {
+            let lossless_handle =
+                scope.spawn(|| captures_history::encode_png(image).map_err(|e| e.to_string()));
+            let candidate = if let Some(colors) = colors.filter(|count| *count > 0) {
+                crate::png::encode_png_quantized_fresh(image, colors, true)
+            } else {
+                captures_history::encode_png_with_quality(
+                    image,
+                    image::codecs::png::CompressionType::Best,
+                    image::codecs::png::FilterType::Adaptive,
+                )
+                .map_err(|e| e.to_string())
+            };
+            let lossless = lossless_handle
+                .join()
+                .unwrap_or_else(|_| Err("lossless PNG encoder panicked".to_owned()));
+            (candidate, lossless)
+        });
+        let candidate = candidate?;
+        let lossless = lossless?;
+        let encoded = if colors.is_some_and(|c| c > 0) && lossless.len() < candidate.len() {
+            lossless.clone()
+        } else {
+            candidate
+        };
+        return Ok((encoded, lossless));
+    }
+    let lossless = captures_history::encode_png(image).map_err(|e| e.to_string())?;
+    let encoded = encode_export_with_lossless_png(image, options, &lossless)?;
+    Ok((encoded, lossless))
 }
 
 fn encode_export_with(
@@ -465,11 +524,53 @@ fn encode_export_with(
             Some(rgb) => encode_jpeg(rgb, quality),
             None => encode_jpeg_opaque_rgba(image, quality),
         };
+        let maximum_quality = quality_ceiling.clamp(40, 100);
+        let search_high = maximum_quality.min(99);
+        let parallel_search = image.width() as usize * image.height() as usize >= 262_144;
+        let allow_parallel =
+            parallel_search && std::thread::available_parallelism().map_or(1, |n| n.get()) >= 3;
+        if allow_parallel {
+            let first_mid = (41 <= search_high).then(|| 41 + (search_high - 41) / 2);
+            let (preserve, minimum, mid0) = std::thread::scope(|scope| {
+                let min_handle = scope.spawn(|| encode_q(40));
+                let mid_handle = first_mid.map(|q| scope.spawn(move || encode_q(q)));
+                let preserve = encode_q(100);
+                let minimum = min_handle
+                    .join()
+                    .unwrap_or_else(|_| Err("export worker panicked".to_owned()));
+                let mid0 = mid_handle.map(|h| {
+                    h.join()
+                        .unwrap_or_else(|_| Err("export worker panicked".to_owned()))
+                });
+                (preserve, minimum, mid0)
+            });
+            let preserve = preserve?;
+            if encoded_len(&preserve) <= maximum {
+                return Ok(preserve);
+            }
+            let minimum = minimum?;
+            if encoded_len(&minimum) > maximum {
+                return Err(
+                    "JPEG cannot meet the requested maximum at the supported quality range; reduce the output size or raise the limit"
+                        .to_owned(),
+                );
+            }
+            let (mut best, mut low, mut high) = (minimum, 41_u8, search_high);
+            if let (Some(mid), Some(mid_res)) = (first_mid, mid0) {
+                let mid_bytes = mid_res?;
+                if encoded_len(&mid_bytes) <= maximum {
+                    best = mid_bytes;
+                    low = mid.saturating_add(1);
+                } else {
+                    high = mid - 1;
+                }
+            }
+            return binary_search_quality(best, low, high, maximum, true, &encode_q);
+        }
         let preserve = encode_q(100)?;
         if encoded_len(&preserve) <= maximum {
             return Ok(preserve);
         }
-        let maximum_quality = quality_ceiling.clamp(40, 100);
         let minimum = encode_q(40)?;
         if encoded_len(&minimum) > maximum {
             return Err(
@@ -478,14 +579,80 @@ fn encode_export_with(
             );
         }
 
-        let parallel_search = image.width() as usize * image.height() as usize >= 262_144;
         return binary_search_quality(
             minimum,
             41,
-            maximum_quality.min(99),
+            search_high,
             maximum,
             parallel_search,
             &encode_q,
+        );
+    }
+
+    if options.format == ExportFormat::Webp {
+        let search_high = quality_ceiling.clamp(1, 100);
+        let parallel_search = image.width() as usize * image.height() as usize >= 65_536;
+        let allow_parallel =
+            parallel_search && std::thread::available_parallelism().map_or(1, |n| n.get()) >= 3;
+        if allow_parallel {
+            let first_mid = (2 <= search_high).then(|| 2 + (search_high - 2) / 2);
+            let (preserve, minimum, mid0) = std::thread::scope(|scope| {
+                let min_handle = scope.spawn(|| encode_webp(image, Some(1)));
+                let mid_handle =
+                    first_mid.map(|q| scope.spawn(move || encode_webp(image, Some(q))));
+                let preserve = encode_webp(image, None);
+                let minimum = min_handle
+                    .join()
+                    .unwrap_or_else(|_| Err("export worker panicked".to_owned()));
+                let mid0 = mid_handle.map(|h| {
+                    h.join()
+                        .unwrap_or_else(|_| Err("export worker panicked".to_owned()))
+                });
+                (preserve, minimum, mid0)
+            });
+            let preserve = preserve?;
+            if encoded_len(&preserve) <= maximum {
+                return Ok(preserve);
+            }
+            let minimum = minimum?;
+            if encoded_len(&minimum) > maximum {
+                return Err(
+                    "WebP cannot meet the requested maximum at the supported quality range; reduce the output size or raise the limit"
+                        .to_owned(),
+                );
+            }
+            let (mut best, mut low, mut high) = (minimum, 2_u8, search_high);
+            if let (Some(mid), Some(mid_res)) = (first_mid, mid0) {
+                let mid_bytes = mid_res?;
+                if encoded_len(&mid_bytes) <= maximum {
+                    best = mid_bytes;
+                    low = mid.saturating_add(1);
+                } else {
+                    high = mid - 1;
+                }
+            }
+            return binary_search_quality(best, low, high, maximum, true, &|quality| {
+                encode_webp(image, Some(quality))
+            });
+        }
+        let preserve = encode_webp(image, None)?;
+        if encoded_len(&preserve) <= maximum {
+            return Ok(preserve);
+        }
+        let minimum = encode_webp(image, Some(1))?;
+        if encoded_len(&minimum) > maximum {
+            return Err(
+                "WebP cannot meet the requested maximum at the supported quality range; reduce the output size or raise the limit"
+                    .to_owned(),
+            );
+        }
+        return binary_search_quality(
+            minimum,
+            2,
+            search_high,
+            maximum,
+            parallel_search,
+            &|quality| encode_webp(image, Some(quality)),
         );
     }
 
@@ -595,24 +762,7 @@ fn encode_export_with(
                 )
             }
         }
-        ExportFormat::Webp => {
-            let minimum = encode_webp(image, Some(1))?;
-            if encoded_len(&minimum) > maximum {
-                return Err(
-                    "WebP cannot meet the requested maximum at the supported quality range; reduce the output size or raise the limit"
-                        .to_owned(),
-                );
-            }
-            let parallel_search = image.width() as usize * image.height() as usize >= 65_536;
-            binary_search_quality(
-                minimum,
-                2,
-                quality_ceiling.clamp(1, 100),
-                maximum,
-                parallel_search,
-                &|quality| encode_webp(image, Some(quality)),
-            )
-        }
+        ExportFormat::Webp => unreachable!("handled above"),
     }
 }
 

@@ -114,9 +114,10 @@ pub fn decode_clipboard_dib(mut bytes: Vec<u8>) -> Result<RgbaImage, String> {
     header[..2].copy_from_slice(b"BM");
     header[2..6].copy_from_slice(&((bytes.len() + 14) as u32).to_le_bytes());
     header[10..14].copy_from_slice(&((pixel_start + 14) as u32).to_le_bytes());
-    bytes.reserve_exact(header.len());
-    bytes.splice(..0, header);
-    decode_import_bytes(&bytes, "Clipboard image")
+    let mut bmp = Vec::with_capacity(header.len() + bytes.len());
+    bmp.extend_from_slice(&header);
+    bmp.extend_from_slice(&bytes);
+    decode_import_bytes(&bmp, "Clipboard image")
 }
 
 /// Decode a complete import batch, bounding retained pixels before any edit.
@@ -248,19 +249,48 @@ fn decode_image(bytes: &[u8], name: &str, import: bool) -> Result<RgbaImage, Str
         .map(|profile| ColorProfile::new_from_slice(&profile))
         .transpose()
         .map_err(|error| color_error(error.to_string()))?;
+    let mut png_reader = None;
     let source = if format == ImageFormat::Png {
-        let metadata = png::Decoder::new(Cursor::new(bytes))
+        let mut png_decoder = png::Decoder::new(Cursor::new(bytes));
+        png_decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::ALPHA);
+        let metadata = png_decoder
             .read_info()
             .map_err(|error| color_error(error.to_string()))?;
-        png_source(metadata.info(), icc)
+        let source = png_source(metadata.info(), icc);
+        png_reader = Some(metadata);
+        source
     } else {
         icc.map_or(Source::Srgb, Source::Profile)
     };
 
     let pixels = match source {
-        Source::Srgb => DynamicImage::from_decoder(decoder)
-            .map_err(failed)?
-            .into_rgba8(), // Untagged files use the sRGB assumption.
+        Source::Srgb => {
+            if let Some(mut reader) = png_reader
+                && reader.info().bit_depth == png::BitDepth::Eight
+                && matches!(
+                    reader.info().color_type,
+                    png::ColorType::Rgb | png::ColorType::Rgba | png::ColorType::Indexed
+                )
+                && reader.output_color_type() == (png::ColorType::Rgba, png::BitDepth::Eight)
+                && let Some(size) = reader.output_buffer_size()
+            {
+                drop(decoder);
+                let mut buf = vec![0_u8; size];
+                let info = reader.next_frame(&mut buf).map_err(|error| {
+                    if import {
+                        not_loaded()
+                    } else {
+                        error.to_string()
+                    }
+                })?;
+                buf.truncate(info.buffer_size());
+                RgbaImage::from_raw(info.width, info.height, buf).ok_or_else(not_loaded)?
+            } else {
+                DynamicImage::from_decoder(decoder)
+                    .map_err(failed)?
+                    .into_rgba8() // Untagged files use the sRGB assumption.
+            }
+        }
         Source::Hdr { primaries, hlg } => {
             let image = DynamicImage::from_decoder(decoder).map_err(failed)?;
             hdr_to_srgb(&image, &primaries, hlg)
@@ -333,9 +363,33 @@ fn decode_image(bytes: &[u8], name: &str, import: bool) -> Result<RgbaImage, Str
             pixels
         }
     };
-    let mut image = DynamicImage::ImageRgba8(pixels);
-    image.apply_orientation(orientation);
-    Ok(image.into_rgba8())
+    use crate::editor::ImageOrientation;
+    use image::metadata::Orientation;
+    let pixels = match orientation {
+        Orientation::NoTransforms => pixels,
+        Orientation::Rotate90 => {
+            crate::editor_render::orient_rgba_image(&pixels, ImageOrientation::Rotate90)
+        }
+        Orientation::Rotate180 => {
+            crate::editor_render::orient_rgba_image(&pixels, ImageOrientation::Rotate180)
+        }
+        Orientation::Rotate270 => {
+            crate::editor_render::orient_rgba_image(&pixels, ImageOrientation::Rotate270)
+        }
+        Orientation::FlipHorizontal => {
+            crate::editor_render::orient_rgba_image(&pixels, ImageOrientation::FlipHorizontal)
+        }
+        Orientation::FlipVertical => {
+            crate::editor_render::orient_rgba_image(&pixels, ImageOrientation::FlipVertical)
+        }
+        Orientation::Rotate90FlipH => {
+            crate::editor_render::orient_rgba_image(&pixels, ImageOrientation::Transpose)
+        }
+        Orientation::Rotate270FlipH => {
+            crate::editor_render::orient_rgba_image(&pixels, ImageOrientation::Transverse)
+        }
+    };
+    Ok(pixels)
 }
 
 const UNSUPPORTED_COLOR_SPACE: &str =
@@ -452,19 +506,28 @@ fn decode_svg(bytes: &[u8], not_loaded: &str) -> Result<RgbaImage, String> {
             &mut Vec::new(),
         )?;
     }
-    let mut database = resvg::usvg::fontdb::Database::new();
-    // Skip parsing all 16 bundled TTFs (~6 MB) when the SVG contains no text nodes.
-    if has_text {
-        for bytes in crate::editor_fonts::bundled().files.values() {
-            database.load_font_source(resvg::usvg::fontdb::Source::Binary(Arc::new(bytes.clone())));
-        }
-        database.set_sans_serif_family("Liberation Sans");
-        database.set_serif_family("Liberation Serif");
-        database.set_monospace_family("Liberation Mono");
-    }
+    static EMPTY_SVG_FONTS: std::sync::OnceLock<Arc<resvg::usvg::fontdb::Database>> =
+        std::sync::OnceLock::new();
+    static BUNDLED_SVG_FONTS: std::sync::OnceLock<Arc<resvg::usvg::fontdb::Database>> =
+        std::sync::OnceLock::new();
+    let fontdb = if has_text {
+        Arc::clone(BUNDLED_SVG_FONTS.get_or_init(|| {
+            let mut database = resvg::usvg::fontdb::Database::new();
+            for bytes in crate::editor_fonts::bundled().files.values() {
+                database
+                    .load_font_source(resvg::usvg::fontdb::Source::Binary(Arc::new(bytes.clone())));
+            }
+            database.set_sans_serif_family("Liberation Sans");
+            database.set_serif_family("Liberation Serif");
+            database.set_monospace_family("Liberation Mono");
+            Arc::new(database)
+        }))
+    } else {
+        Arc::clone(EMPTY_SVG_FONTS.get_or_init(|| Arc::new(resvg::usvg::fontdb::Database::new())))
+    };
     let mut options = resvg::usvg::Options {
         font_family: "Liberation Sans".into(),
-        fontdb: Arc::new(database),
+        fontdb,
         ..Default::default()
     };
     // Neither resolver may inherit usvg's filesystem-reading defaults.
@@ -962,6 +1025,13 @@ fn srgb_oetf(value: f32) -> f32 {
     }
 }
 
+#[inline]
+fn round_f32_nonneg_u8(value: f32) -> u8 {
+    let clamped = value.clamp(0.0, 255.0);
+    let whole = clamped as u8;
+    whole + u8::from(clamped - f32::from(whole) >= 0.5)
+}
+
 /// Fast 8-bit sRGB OETF for linear values (clamped to `[0, 1]`). Uses the exact
 /// linear slope for dark values and a 16 KiB L1-resident LUT above the knee,
 /// avoiding millions of `powf()` calls per HDR frame.
@@ -970,7 +1040,7 @@ fn linear_to_srgb_u8(linear: f32) -> u8 {
     static LUT: std::sync::OnceLock<Box<[u8; LUT_MAX + 1]>> = std::sync::OnceLock::new();
     let v = linear.clamp(0.0, 1.0);
     if v <= 0.003_130_8 {
-        return (v * (12.92 * 255.0)).round() as u8;
+        return round_f32_nonneg_u8(v * (12.92 * 255.0));
     }
     let lut = LUT.get_or_init(|| {
         let mut table = Box::new([0_u8; LUT_MAX + 1]);
@@ -980,7 +1050,9 @@ fn linear_to_srgb_u8(linear: f32) -> u8 {
         }
         table
     });
-    lut[(v * LUT_MAX as f32).round() as usize]
+    let scaled = v * LUT_MAX as f32;
+    let whole = scaled as usize;
+    lut[whole + usize::from(scaled - whole as f32 >= 0.5)]
 }
 
 /// Original CMYK JPEG samples as ICC ink amounts (0 = no ink). Adobe CMYK
@@ -1001,23 +1073,52 @@ fn jpeg_inks(bytes: &[u8]) -> Result<Vec<u8>, String> {
         .ok_or(UNSUPPORTED_COLOR_SPACE)?;
     decoder.set_options(decoder.options().jpeg_set_out_colorspace(input));
     let mut samples = decoder.decode().map_err(|error| error.to_string())?;
-    for pixel in samples.chunks_exact_mut(4) {
+    let convert_band = |band: &mut [u8]| {
+        let (pixels, _) = band.as_chunks_mut::<4>();
         if input == ColorSpace::YCCK {
-            let (luma, cb, cr) = (
-                f32::from(pixel[0]),
-                f32::from(pixel[1]) - 128.,
-                f32::from(pixel[2]) - 128.,
-            );
-            let channel = |value: f32| value.round().clamp(0., 255.) as u8;
-            pixel[0] = channel(luma + 1.402 * cr);
-            pixel[1] = channel(luma - 0.344_136 * cb - 0.714_136 * cr);
-            pixel[2] = channel(luma + 1.772 * cb);
+            for pixel in pixels {
+                let (luma, cb, cr) = (
+                    f32::from(pixel[0]),
+                    f32::from(pixel[1]) - 128.,
+                    f32::from(pixel[2]) - 128.,
+                );
+                pixel[0] = round_f32_nonneg_u8(luma + 1.402 * cr);
+                pixel[1] = round_f32_nonneg_u8(luma - 0.344_136 * cb - 0.714_136 * cr);
+                pixel[2] = round_f32_nonneg_u8(luma + 1.772 * cb);
+                pixel[3] = 255 - pixel[3];
+            }
         } else {
-            for sample in &mut pixel[..3] {
-                *sample = 255 - *sample;
+            for pixel in pixels {
+                pixel[0] = 255 - pixel[0];
+                pixel[1] = 255 - pixel[1];
+                pixel[2] = 255 - pixel[2];
+                pixel[3] = 255 - pixel[3];
             }
         }
-        pixel[3] = 255 - pixel[3];
+    };
+    let pixel_count = samples.len() / 4;
+    let workers = if pixel_count >= 262_144 {
+        std::thread::available_parallelism()
+            .map_or(1, |n| n.get().min(8))
+            .min(pixel_count / 65_536)
+            .max(1)
+    } else {
+        1
+    };
+    if workers <= 1 {
+        convert_band(&mut samples);
+    } else {
+        let px_per = pixel_count.div_ceil(workers);
+        std::thread::scope(|scope| {
+            let mut iter = samples.chunks_mut(px_per * 4);
+            let first = iter.next();
+            for band in iter {
+                scope.spawn(move || convert_band(band));
+            }
+            if let Some(band) = first {
+                convert_band(band);
+            }
+        });
     }
     Ok(samples)
 }

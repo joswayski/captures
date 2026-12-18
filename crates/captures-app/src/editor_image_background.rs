@@ -113,6 +113,13 @@ pub fn paint_stroke_from(
     Ok(changed)
 }
 
+#[inline]
+fn round_u8_nonneg(value: f64) -> u8 {
+    let clamped = value.clamp(0.0, 255.0);
+    let whole = clamped as u8;
+    whole + u8::from(clamped - f64::from(whole) >= 0.5)
+}
+
 fn stamp(
     working: &mut RgbaImage,
     original: Option<&RgbaImage>,
@@ -186,18 +193,20 @@ fn stamp(
                 changed += 1;
                 continue;
             }
-            let distance = distance_squared.sqrt();
-            let strength = (1.0 - (distance - soft_start) * inv_feather).clamp(0.0, 1.0);
-            if strength <= 0.0 {
-                continue;
-            }
+            // Skip already-erased or already-restored pixels before computing sqrt/strength
+            // (~78% of pixels overlap between consecutive stroke stamps).
             match mode {
                 BrushMode::Erase => {
                     let before = pixel[3];
                     if before == 0 {
                         continue;
                     }
-                    let alpha = (f64::from(before) * (1.0 - strength)).round() as u8;
+                    let distance = distance_squared.sqrt();
+                    let strength = (1.0 - (distance - soft_start) * inv_feather).clamp(0.0, 1.0);
+                    if strength <= 0.0 {
+                        continue;
+                    }
+                    let alpha = round_u8_nonneg(f64::from(before) * (1.0 - strength));
                     if alpha == before {
                         continue;
                     }
@@ -209,12 +218,21 @@ fn stamp(
                 }
                 BrushMode::Restore => {
                     let source = &src_row.expect("restore source validated")[off..off + 4];
+                    if pixel == source {
+                        continue;
+                    }
+                    let distance = distance_squared.sqrt();
+                    let strength = (1.0 - (distance - soft_start) * inv_feather).clamp(0.0, 1.0);
+                    if strength <= 0.0 {
+                        continue;
+                    }
                     let mut modified = false;
                     for channel in 0..4 {
                         let before = pixel[channel];
-                        let next = (f64::from(before)
-                            + (f64::from(source[channel]) - f64::from(before)) * strength)
-                            .round() as u8;
+                        let next = round_u8_nonneg(
+                            f64::from(before)
+                                + (f64::from(source[channel]) - f64::from(before)) * strength,
+                        );
                         if next != before {
                             pixel[channel] = next;
                             modified = true;
@@ -260,14 +278,48 @@ pub fn remove_color(
             && px[2].abs_diff(target[2]) <= tolerance
     };
     if !contiguous {
-        let mut changed = 0;
-        for px in raw.chunks_exact_mut(4) {
-            if matches(px) {
-                px.copy_from_slice(&[0; 4]);
-                changed += 1;
+        let total_px = width * height;
+        let workers = if total_px >= 262_144 {
+            std::thread::available_parallelism()
+                .map_or(1, |n| n.get().min(8))
+                .min(total_px / 65_536)
+                .max(1)
+        } else {
+            1
+        };
+        let clear_band = |band: &mut [u8]| -> u64 {
+            let mut count = 0_u64;
+            let (pixels, _) = band.as_chunks_mut::<4>();
+            for px in pixels {
+                if px[3] != 0
+                    && px[0].abs_diff(target[0]) <= tolerance
+                    && px[1].abs_diff(target[1]) <= tolerance
+                    && px[2].abs_diff(target[2]) <= tolerance
+                {
+                    *px = [0; 4];
+                    count += 1;
+                }
             }
+            count
+        };
+        if workers <= 1 {
+            return clear_band(raw);
         }
-        return changed;
+        let px_per_band = total_px.div_ceil(workers);
+        return std::thread::scope(|scope| {
+            let mut iter = raw.chunks_mut(px_per_band * 4);
+            let first = iter.next();
+            let handles: Vec<_> = iter
+                .map(|band| scope.spawn(move || clear_band(band)))
+                .collect();
+            let mut total = first.map_or(0, clear_band);
+            for handle in handles {
+                total += handle
+                    .join()
+                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+            }
+            total
+        });
     }
 
     // Scanline flood fill operating on flat RGBA rows: clears each matching

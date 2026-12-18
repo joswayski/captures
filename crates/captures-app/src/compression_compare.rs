@@ -178,13 +178,48 @@ pub fn encode_arc_shared(
     Ok(bytes)
 }
 
+/// Decode exported PNG/JPEG/WebP bytes straight into RGBA without intermediate
+/// 24-bit RGB buffers for opaque PNGs and JPEGs.
+fn decode_compare_rgba(bytes: &[u8]) -> Result<RgbaImage, String> {
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        let mut decoder = png::Decoder::new(std::io::Cursor::new(bytes));
+        decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::ALPHA);
+        if let Ok(mut reader) = decoder.read_info()
+            && reader.output_color_type() == (png::ColorType::Rgba, png::BitDepth::Eight)
+            && let Some(size) = reader.output_buffer_size()
+        {
+            let mut buf = vec![0_u8; size];
+            if let Ok(info) = reader.next_frame(&mut buf) {
+                buf.truncate(info.buffer_size());
+                if let Some(img) = RgbaImage::from_raw(info.width, info.height, buf) {
+                    return Ok(img);
+                }
+            }
+        }
+    } else if bytes.starts_with(&[0xff, 0xd8]) {
+        use zune_core::{bytestream::ZCursor, colorspace::ColorSpace, options::DecoderOptions};
+        let options = DecoderOptions::default()
+            .set_strict_mode(false)
+            .jpeg_set_out_colorspace(ColorSpace::RGBA);
+        let mut decoder = zune_jpeg::JpegDecoder::new_with_options(ZCursor::new(bytes), options);
+        if let Ok(buf) = decoder.decode()
+            && let Some(info) = decoder.info()
+            && let Some(img) =
+                RgbaImage::from_raw(u32::from(info.width), u32::from(info.height), buf)
+        {
+            return Ok(img);
+        }
+    }
+    Ok(image::load_from_memory(bytes)
+        .map_err(|error| error.to_string())?
+        .into_rgba8())
+}
+
 /// [`encode`], decoded back to pixels for hosts that draw with their own
 /// textures, plus the encoded length.
 pub fn encode_after(image: &RgbaImage, options: ExportOptions) -> Result<(RgbaImage, u64), String> {
     let bytes = encode(image, options)?;
-    let decoded = image::load_from_memory(&bytes)
-        .map_err(|error| error.to_string())?
-        .into_rgba8();
+    let decoded = decode_compare_rgba(&bytes)?;
     Ok((decoded, bytes.len() as u64))
 }
 
@@ -194,6 +229,17 @@ pub fn encode_after_and_estimate(
     image: &std::sync::Arc<RgbaImage>,
     options: ExportOptions,
 ) -> Result<(RgbaImage, editor_export::ExportEstimate), String> {
+    let (after, estimate) = encode_after_and_estimate_arc(image, options)?;
+    let owned = std::sync::Arc::try_unwrap(after).unwrap_or_else(|shared| (*shared).clone());
+    Ok((owned, estimate))
+}
+
+/// [`encode_after_and_estimate`] returning `Arc<RgbaImage>` so unmodified
+/// lossless PNG hits share the source pixels without a 33 MB clone.
+pub fn encode_after_and_estimate_arc(
+    image: &std::sync::Arc<RgbaImage>,
+    options: ExportOptions,
+) -> Result<(std::sync::Arc<RgbaImage>, editor_export::ExportEstimate), String> {
     let epoch = editor_export::encode_epoch();
     let (bytes, baseline) = editor_export::encode_with_baseline_for_epoch(image, options, epoch)?;
     // When a lossless PNG fallback or Preserve PNG was chosen at Original size,
@@ -205,11 +251,9 @@ pub fn encode_after_and_estimate(
             std::sync::Arc::ptr_eq(&lossless, &bytes) || lossless.as_ref() == bytes.as_ref()
         });
     let after = if is_unmodified_lossless {
-        (**image).clone()
+        std::sync::Arc::clone(image)
     } else {
-        image::load_from_memory(&bytes)
-            .map_err(|error| error.to_string())?
-            .into_rgba8()
+        std::sync::Arc::new(decode_compare_rgba(&bytes)?)
     };
     let estimate = editor_export::ExportEstimate {
         bytes: bytes.len() as u64,

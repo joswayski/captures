@@ -58,6 +58,14 @@ pub fn encode_png_export_dithered(
     encode_png_export_with(image, compact, max_colors, dither, None)
 }
 
+pub(crate) fn encode_png_quantized_fresh(
+    image: &RgbaImage,
+    max_colors: u16,
+    dither: bool,
+) -> Result<Vec<u8>, String> {
+    encode_png_quantized(image, max_colors, dither, &mut PngQuantizeCache::new(&[]))
+}
+
 /// [`encode_png_export_dithered`], given `image`'s Preserve PNG when the
 /// caller already has it (`captures_history::encode_png`, the same encode).
 pub(crate) fn encode_png_export_with(
@@ -638,12 +646,40 @@ fn prepare_quantette_rgb_image(
 ) -> Result<ImageBuf<quantette::deps::palette::Srgb<u8>>, String> {
     let pixel_count = image.as_raw().len() / 4;
     let mut raw = vec![0_u8; pixel_count * 3];
-    let (src_pixels, _) = image.as_raw().as_chunks::<4>();
-    let (dst_pixels, _) = raw.as_chunks_mut::<3>();
-    for (dst, src) in dst_pixels.iter_mut().zip(src_pixels) {
-        dst[0] = src[0];
-        dst[1] = src[1];
-        dst[2] = src[2];
+    let src_raw = image.as_raw();
+    let workers = if pixel_count >= 262_144 {
+        std::thread::available_parallelism()
+            .map_or(1, |n| n.get().min(8))
+            .min(pixel_count / 65_536)
+            .max(1)
+    } else {
+        1
+    };
+    let strip_band = |dst_bytes: &mut [u8], src_bytes: &[u8]| {
+        let (src_pixels, _) = src_bytes.as_chunks::<4>();
+        let (dst_pixels, _) = dst_bytes.as_chunks_mut::<3>();
+        for (dst, src) in dst_pixels.iter_mut().zip(src_pixels) {
+            dst[0] = src[0];
+            dst[1] = src[1];
+            dst[2] = src[2];
+        }
+    };
+    if workers <= 1 {
+        strip_band(&mut raw, src_raw);
+    } else {
+        let px_per_band = pixel_count.div_ceil(workers);
+        std::thread::scope(|scope| {
+            let mut iter = raw
+                .chunks_mut(px_per_band * 3)
+                .zip(src_raw.chunks(px_per_band * 4));
+            let first = iter.next();
+            for (dst_band, src_band) in iter {
+                scope.spawn(move || strip_band(dst_band, src_band));
+            }
+            if let Some((dst_band, src_band)) = first {
+                strip_band(dst_band, src_band);
+            }
+        });
     }
     let rgb = RgbImage::from_raw(image.width(), image.height(), raw)
         .ok_or("could not prepare image for PNG compression")?;
@@ -1232,11 +1268,11 @@ fn encode_indexed_png(
         let mut encoder = png::Encoder::new(&mut bytes, width, height);
         encoder.set_color(png::ColorType::Indexed);
         encoder.set_depth(depth);
-        encoder.set_compression(png::Compression::Best);
+        encoder.set_compression(png::Compression::High);
         // Palette indices are categorical, not intensities: byte-difference
         // filters like Paeth add noise and inflate the deflate stream, which
         // could make a "compressed" PNG larger than the original.
-        encoder.set_filter(png::FilterType::NoFilter);
+        encoder.set_filter(png::Filter::NoFilter);
         mark_png_as_srgb(&mut encoder);
         encoder.set_palette(palette);
         if has_transparency {
