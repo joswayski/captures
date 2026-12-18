@@ -1113,15 +1113,21 @@ impl CubicBezier {
         Self::new(*x1, *y1, *x2, *y2)
     }
 
+    #[inline]
     fn sample(a1: f64, a2: f64, t: f64) -> f64 {
-        // Bernstein form with P0 = 0 and P3 = 1.
-        let u = 1. - t;
-        3. * u * u * t * a1 + 3. * u * t * t * a2 + t * t * t
+        // Horner form with P0 = 0 and P3 = 1.
+        let c = 3. * a1;
+        let b = 3. * (a2 - a1) - c;
+        let a = 1. - c - b;
+        ((a * t + b) * t + c) * t
     }
 
+    #[inline]
     fn slope(a1: f64, a2: f64, t: f64) -> f64 {
-        let u = 1. - t;
-        3. * u * u * a1 + 6. * u * t * (a2 - a1) + 3. * t * t * (1. - a2)
+        let c = 3. * a1;
+        let b = 3. * (a2 - a1) - c;
+        let a = 1. - c - b;
+        (3. * a * t + 2. * b) * t + c
     }
 
     /// Eased output for input progress `x` in 0...1.
@@ -1131,6 +1137,9 @@ impl CubicBezier {
         }
         if x >= 1. {
             return 1.;
+        }
+        if self.x1 == self.y1 && self.x2 == self.y2 {
+            return x;
         }
         // Newton's method, falling back to bisection, as browsers do.
         let mut t = x;

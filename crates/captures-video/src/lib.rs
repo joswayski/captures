@@ -74,8 +74,8 @@ pub struct H264Mp4Writer {
     encoder: Encoder,
     /// I420 planes, lazily allocated and reused when encoding RGB frames.
     yuv: Option<[Vec<u8>; 3]>,
-    /// Recording-scoped Rayon pool for YUV conversion; initialized lazily on
-    /// first RGB/RGBA encode so `encode_i420` callers spawn no idle threads.
+    /// Recording-scoped Rayon pool for YUV conversion; initialized lazily when
+    /// encoding RGB/RGBA/BGRA frames (skipped for `encode_i420`) and dropped on stop.
     pool: Option<rayon::ThreadPool>,
     pool_initialized: bool,
     /// Reusable NAL assembly buffer reclaimed from `PendingSample` after each
@@ -182,10 +182,15 @@ impl H264Mp4Writer {
         self.ensure_pool();
         let (width, height) = (self.width as usize, self.height as usize);
         let pixels = width * height;
+        if !self.pool_initialized {
+            self.pool = build_i420_pool();
+            self.pool_initialized = true;
+        }
+        let pool = self.pool.as_ref();
         let [y, u, v] = self
             .yuv
             .get_or_insert_with(|| [vec![0; pixels], vec![0; pixels / 4], vec![0; pixels / 4]]);
-        rgb_to_i420(rgb, width, y, u, v, self.pool.as_ref());
+        rgb_to_i420(rgb, width, y, u, v, pool);
         let yuv = YUVSlices::new((y, u, v), (width, height), (width, width / 2, width / 2));
         let bitstream = self
             .encoder
@@ -206,6 +211,26 @@ impl H264Mp4Writer {
         stride: usize,
         timestamp_ms: u64,
     ) -> Result<bool, H264Mp4Error> {
+        self.encode_rgba_or_bgra_strided::<0, 1, 2>(rgba, stride, timestamp_ms)
+    }
+
+    /// Encode a strided BGRA/BGRx frame directly into BT.601 limited-range
+    /// I420, skipping both RGBA swizzling and intermediate RGB24 packing.
+    pub fn encode_bgra_strided(
+        &mut self,
+        bgra: &[u8],
+        stride: usize,
+        timestamp_ms: u64,
+    ) -> Result<bool, H264Mp4Error> {
+        self.encode_rgba_or_bgra_strided::<2, 1, 0>(bgra, stride, timestamp_ms)
+    }
+
+    fn encode_rgba_or_bgra_strided<const R: usize, const G: usize, const B: usize>(
+        &mut self,
+        pixels_buf: &[u8],
+        stride: usize,
+        timestamp_ms: u64,
+    ) -> Result<bool, H264Mp4Error> {
         let (width, height) = (self.width as usize, self.height as usize);
         let row_bytes = width.checked_mul(4).ok_or(H264Mp4Error::InvalidFrame)?;
         let required = height
@@ -213,16 +238,21 @@ impl H264Mp4Writer {
             .and_then(|rows| rows.checked_mul(stride))
             .and_then(|offset| offset.checked_add(row_bytes))
             .ok_or(H264Mp4Error::InvalidFrame)?;
-        if stride < row_bytes || rgba.len() < required {
+        if stride < row_bytes || pixels_buf.len() < required {
             return Err(H264Mp4Error::InvalidFrame);
         }
 
         self.ensure_pool();
         let pixels = width * height;
+        if !self.pool_initialized {
+            self.pool = build_i420_pool();
+            self.pool_initialized = true;
+        }
+        let pool = self.pool.as_ref();
         let [y, u, v] = self
             .yuv
             .get_or_insert_with(|| [vec![0; pixels], vec![0; pixels / 4], vec![0; pixels / 4]]);
-        rgba_to_i420_strided(rgba, width, height, stride, y, u, v, self.pool.as_ref());
+        rgba_or_bgra_to_i420_strided::<R, G, B>(pixels_buf, width, height, stride, y, u, v, pool);
         let yuv = YUVSlices::new((y, u, v), (width, height), (width, width / 2, width / 2));
         let bitstream = self
             .encoder
@@ -710,6 +740,7 @@ fn i420_luma(row: &[u8], y: &mut [u8]) {
 /// BT.601 limited-range I420 directly from strided RGBA with even dimensions,
 /// byte-identical to [`rgb_to_i420`] while keeping 4-byte pixel alignment and
 /// skipping any intermediate RGBA-to-RGB24 packing pass.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn rgba_to_i420_strided(
     rgba: &[u8],
@@ -721,8 +752,37 @@ pub(crate) fn rgba_to_i420_strided(
     v: &mut [u8],
     pool: Option<&rayon::ThreadPool>,
 ) {
+    rgba_or_bgra_to_i420_strided::<0, 1, 2>(rgba, width, height, stride, y, u, v, pool);
+}
+
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn bgra_to_i420_strided(
+    bgra: &[u8],
+    width: usize,
+    height: usize,
+    stride: usize,
+    y: &mut [u8],
+    u: &mut [u8],
+    v: &mut [u8],
+    pool: Option<&rayon::ThreadPool>,
+) {
+    rgba_or_bgra_to_i420_strided::<2, 1, 0>(bgra, width, height, stride, y, u, v, pool);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn rgba_or_bgra_to_i420_strided<const R: usize, const G: usize, const B: usize>(
+    rgba: &[u8],
+    width: usize,
+    height: usize,
+    stride: usize,
+    y: &mut [u8],
+    u: &mut [u8],
+    v: &mut [u8],
+    pool: Option<&rayon::ThreadPool>,
+) {
     let pairs = height / 2;
-    rgba_i420_bands(
+    rgba_i420_bands::<R, G, B>(
         rgba,
         width,
         stride,
@@ -735,7 +795,7 @@ pub(crate) fn rgba_to_i420_strided(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn rgba_i420_bands(
+fn rgba_i420_bands<const R: usize, const G: usize, const B: usize>(
     rgba: &[u8],
     width: usize,
     stride: usize,
@@ -748,7 +808,7 @@ fn rgba_i420_bands(
     use rayon::prelude::*;
 
     if bands <= 1 {
-        rgba_i420_rows(rgba, width, stride, 0, y, u, v);
+        rgba_i420_rows::<R, G, B>(rgba, width, stride, 0, y, u, v);
         return;
     }
     let pairs = y.len() / width.max(1) / 2;
@@ -761,16 +821,77 @@ fn rgba_i420_bands(
                 .zip(v.par_chunks_mut(per_band * half))
                 .enumerate()
                 .for_each(|(band, ((y, u), v))| {
-                    rgba_i420_rows(rgba, width, stride, band * per_band, y, u, v);
+                    rgba_i420_rows::<R, G, B>(rgba, width, stride, band * per_band, y, u, v);
                 });
         });
     } else {
-        rgba_i420_rows(rgba, width, stride, 0, y, u, v);
+        rgba_i420_rows::<R, G, B>(rgba, width, stride, 0, y, u, v);
     }
 }
 
+/// Fused 16-pixel (8-chroma-block) single-pass BT.601 luma + chroma kernel.
+/// Processes `top` and `bottom` sequentially so only one row's `[u16; 16]`
+/// channel arrays are live at a time (halving vector register pressure while
+/// keeping a single read of each input row and auto-vectorizing the arithmetic).
+#[inline(always)]
 #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
-fn rgba_i420_rows(
+fn rgba_block16_to_yuv<const R: usize, const G: usize, const B: usize>(
+    top: &[u8; 64],
+    bottom: &[u8; 64],
+    y_top: &mut [u8; 16],
+    y_bottom: &mut [u8; 16],
+) -> ([u8; 8], [u8; 8]) {
+    let mut r = [0_u16; 16];
+    let mut g = [0_u16; 16];
+    let mut b = [0_u16; 16];
+    for i in 0..16 {
+        let o = i * 4;
+        r[i] = u16::from(top[o + R]);
+        g[i] = u16::from(top[o + G]);
+        b[i] = u16::from(top[o + B]);
+    }
+    for i in 0..16 {
+        y_top[i] = (((66 * r[i] + 129 * g[i] + 25 * b[i]) >> 8) + 16) as u8;
+    }
+    let mut cr = [0_u16; 8];
+    let mut cg = [0_u16; 8];
+    let mut cb = [0_u16; 8];
+    for k in 0..8 {
+        let i = k * 2;
+        cr[k] = r[i] + r[i + 1];
+        cg[k] = g[i] + g[i + 1];
+        cb[k] = b[i] + b[i + 1];
+    }
+
+    for i in 0..16 {
+        let o = i * 4;
+        r[i] = u16::from(bottom[o + R]);
+        g[i] = u16::from(bottom[o + G]);
+        b[i] = u16::from(bottom[o + B]);
+    }
+    for i in 0..16 {
+        y_bottom[i] = (((66 * r[i] + 129 * g[i] + 25 * b[i]) >> 8) + 16) as u8;
+    }
+    let mut ar = [0_i16; 8];
+    let mut ag = [0_i16; 8];
+    let mut ab = [0_i16; 8];
+    for k in 0..8 {
+        let i = k * 2;
+        ar[k] = ((cr[k] + r[i] + r[i + 1] + 2) >> 2) as i16;
+        ag[k] = ((cg[k] + g[i] + g[i + 1] + 2) >> 2) as i16;
+        ab[k] = ((cb[k] + b[i] + b[i + 1] + 2) >> 2) as i16;
+    }
+    let mut u_out = [0_u8; 8];
+    let mut v_out = [0_u8; 8];
+    for k in 0..8 {
+        u_out[k] = (((-38 * ar[k] + 112 * ab[k] - 74 * ag[k]) >> 8) + 128) as u8;
+        v_out[k] = (((112 * ar[k] - 18 * ab[k] - 94 * ag[k]) >> 8) + 128) as u8;
+    }
+    (u_out, v_out)
+}
+
+#[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+fn rgba_i420_rows<const R: usize, const G: usize, const B: usize>(
     rgba: &[u8],
     width: usize,
     stride: usize,
@@ -792,47 +913,59 @@ fn rgba_i420_rows(
         let top = &rgba[top_start..top_start + row_bytes];
         let bottom = &rgba[bottom_start..bottom_start + row_bytes];
         let (y_top, y_bottom) = y_pair.split_at_mut(width);
-        rgba_luma(top, y_top);
-        rgba_luma(bottom, y_bottom);
-        let (top, _) = top.as_chunks::<8>();
-        let (bottom, _) = bottom.as_chunks::<8>();
-        for (((top, bottom), u), v) in top
+
+        let (top_blocks, top_rem) = top.as_chunks::<64>();
+        let (bot_blocks, bot_rem) = bottom.as_chunks::<64>();
+        let (yt_blocks, yt_rem) = y_top.as_chunks_mut::<16>();
+        let (yb_blocks, yb_rem) = y_bottom.as_chunks_mut::<16>();
+        let (u_blocks, u_rem) = u_row.as_chunks_mut::<8>();
+        let (v_blocks, v_rem) = v_row.as_chunks_mut::<8>();
+
+        for (((((tb, bb), yt), yb), ub), vb) in top_blocks
             .iter()
-            .zip(bottom)
-            .zip(u_row.iter_mut())
-            .zip(v_row.iter_mut())
+            .zip(bot_blocks)
+            .zip(yt_blocks.iter_mut())
+            .zip(yb_blocks.iter_mut())
+            .zip(u_blocks.iter_mut())
+            .zip(v_blocks.iter_mut())
         {
-            let t = u64::from_le_bytes(*top);
-            let b = u64::from_le_bytes(*bottom);
-            let t0 = t as u32;
-            let t1 = (t >> 32) as u32;
-            let b0 = b as u32;
-            let b1 = (b >> 32) as u32;
-            let rb = (t0 & 0x00ff_00ff)
-                + (t1 & 0x00ff_00ff)
-                + (b0 & 0x00ff_00ff)
-                + (b1 & 0x00ff_00ff)
-                + 0x0002_0002;
-            let r = ((rb >> 2) & 0xff) as i32;
-            let bl = ((rb >> 18) & 0xff) as i32;
-            let g = ((((t0 >> 8) & 0xff)
-                + ((t1 >> 8) & 0xff)
-                + ((b0 >> 8) & 0xff)
-                + ((b1 >> 8) & 0xff)
-                + 2)
-                >> 2) as i32;
-            *u = (((-38 * r + 112 * bl - 74 * g) >> 8) + 128) as u8;
-            *v = (((112 * r - 18 * bl - 94 * g) >> 8) + 128) as u8;
+            let (u_out, v_out) = rgba_block16_to_yuv::<R, G, B>(tb, bb, yt, yb);
+            *ub = u_out;
+            *vb = v_out;
+        }
+
+        if !top_rem.is_empty() {
+            rgba_luma::<R, G, B>(top_rem, yt_rem);
+            rgba_luma::<R, G, B>(bot_rem, yb_rem);
+            let (top_pairs, _) = top_rem.as_chunks::<8>();
+            let (bot_pairs, _) = bot_rem.as_chunks::<8>();
+            for (((t, b), u), v) in top_pairs
+                .iter()
+                .zip(bot_pairs)
+                .zip(u_rem.iter_mut())
+                .zip(v_rem.iter_mut())
+            {
+                let average = |channel: usize| {
+                    ((u16::from(t[channel])
+                        + u16::from(t[channel + 4])
+                        + u16::from(b[channel])
+                        + u16::from(b[channel + 4])
+                        + 2)
+                        >> 2) as i16
+                };
+                let (r, g, b) = (average(R), average(G), average(B));
+                *u = (((-38 * r + 112 * b - 74 * g) >> 8) + 128) as u8;
+                *v = (((112 * r - 18 * b - 94 * g) >> 8) + 128) as u8;
+            }
         }
     }
 }
 
 #[allow(clippy::cast_possible_truncation)]
-fn rgba_luma(row: &[u8], y: &mut [u8]) {
+fn rgba_luma<const R: usize, const G: usize, const B: usize>(row: &[u8], y: &mut [u8]) {
     let (pixels, _) = row.as_chunks::<4>();
     for (pixel, y) in pixels.iter().zip(y.iter_mut()) {
-        let p = u32::from_le_bytes(*pixel);
-        let sum = 66 * (p & 0xff) + 129 * ((p >> 8) & 0xff) + 25 * ((p >> 16) & 0xff);
+        let sum = 66 * u16::from(pixel[R]) + 129 * u16::from(pixel[G]) + 25 * u16::from(pixel[B]);
         *y = ((sum >> 8) + 16) as u8;
     }
 }
@@ -850,8 +983,34 @@ pub(crate) fn rgba_to_nv12_strided(
     uv: &mut [u8],
     pool: Option<&rayon::ThreadPool>,
 ) {
+    rgba_or_bgra_to_nv12_strided::<0, 1, 2>(rgba, width, height, stride, y, uv, pool);
+}
+
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn bgra_to_nv12_strided(
+    bgra: &[u8],
+    width: usize,
+    height: usize,
+    stride: usize,
+    y: &mut [u8],
+    uv: &mut [u8],
+    pool: Option<&rayon::ThreadPool>,
+) {
+    rgba_or_bgra_to_nv12_strided::<2, 1, 0>(bgra, width, height, stride, y, uv, pool);
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn rgba_or_bgra_to_nv12_strided<const R: usize, const G: usize, const B: usize>(
+    rgba: &[u8],
+    width: usize,
+    height: usize,
+    stride: usize,
+    y: &mut [u8],
+    uv: &mut [u8],
+    pool: Option<&rayon::ThreadPool>,
+) {
     let pairs = height / 2;
-    rgba_nv12_bands(
+    rgba_nv12_bands::<R, G, B>(
         rgba,
         width,
         stride,
@@ -863,7 +1022,7 @@ pub(crate) fn rgba_to_nv12_strided(
 }
 
 #[cfg(any(target_os = "linux", test))]
-fn rgba_nv12_bands(
+fn rgba_nv12_bands<const R: usize, const G: usize, const B: usize>(
     rgba: &[u8],
     width: usize,
     stride: usize,
@@ -875,7 +1034,7 @@ fn rgba_nv12_bands(
     use rayon::prelude::*;
 
     if bands <= 1 {
-        rgba_nv12_rows(rgba, width, stride, 0, y, uv);
+        rgba_nv12_rows::<R, G, B>(rgba, width, stride, 0, y, uv);
         return;
     }
     let pairs = y.len() / width.max(1) / 2;
@@ -886,17 +1045,17 @@ fn rgba_nv12_bands(
                 .zip(uv.par_chunks_mut(per_band * width))
                 .enumerate()
                 .for_each(|(band, (y, uv))| {
-                    rgba_nv12_rows(rgba, width, stride, band * per_band, y, uv);
+                    rgba_nv12_rows::<R, G, B>(rgba, width, stride, band * per_band, y, uv);
                 });
         });
     } else {
-        rgba_nv12_rows(rgba, width, stride, 0, y, uv);
+        rgba_nv12_rows::<R, G, B>(rgba, width, stride, 0, y, uv);
     }
 }
 
 #[cfg(any(target_os = "linux", test))]
 #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
-fn rgba_nv12_rows(
+fn rgba_nv12_rows<const R: usize, const G: usize, const B: usize>(
     rgba: &[u8],
     width: usize,
     stride: usize,
@@ -915,33 +1074,46 @@ fn rgba_nv12_rows(
         let top = &rgba[top_start..top_start + row_bytes];
         let bottom = &rgba[bottom_start..bottom_start + row_bytes];
         let (y_top, y_bottom) = y_pair.split_at_mut(width);
-        rgba_luma(top, y_top);
-        rgba_luma(bottom, y_bottom);
-        let (top, _) = top.as_chunks::<8>();
-        let (bottom, _) = bottom.as_chunks::<8>();
-        let (uv_pairs, _) = uv_row.as_chunks_mut::<2>();
-        for ((top, bottom), uv_pair) in top.iter().zip(bottom).zip(uv_pairs.iter_mut()) {
-            let t = u64::from_le_bytes(*top);
-            let b = u64::from_le_bytes(*bottom);
-            let t0 = t as u32;
-            let t1 = (t >> 32) as u32;
-            let b0 = b as u32;
-            let b1 = (b >> 32) as u32;
-            let rb = (t0 & 0x00ff_00ff)
-                + (t1 & 0x00ff_00ff)
-                + (b0 & 0x00ff_00ff)
-                + (b1 & 0x00ff_00ff)
-                + 0x0002_0002;
-            let r = ((rb >> 2) & 0xff) as i32;
-            let bl = ((rb >> 18) & 0xff) as i32;
-            let g = ((((t0 >> 8) & 0xff)
-                + ((t1 >> 8) & 0xff)
-                + ((b0 >> 8) & 0xff)
-                + ((b1 >> 8) & 0xff)
-                + 2)
-                >> 2) as i32;
-            uv_pair[0] = (((-38 * r + 112 * bl - 74 * g) >> 8) + 128) as u8;
-            uv_pair[1] = (((112 * r - 18 * bl - 94 * g) >> 8) + 128) as u8;
+
+        let (top_blocks, top_rem) = top.as_chunks::<64>();
+        let (bot_blocks, bot_rem) = bottom.as_chunks::<64>();
+        let (yt_blocks, yt_rem) = y_top.as_chunks_mut::<16>();
+        let (yb_blocks, yb_rem) = y_bottom.as_chunks_mut::<16>();
+        let (uv_blocks, uv_rem) = uv_row.as_chunks_mut::<16>();
+
+        for ((((tb, bb), yt), yb), uvb) in top_blocks
+            .iter()
+            .zip(bot_blocks)
+            .zip(yt_blocks.iter_mut())
+            .zip(yb_blocks.iter_mut())
+            .zip(uv_blocks.iter_mut())
+        {
+            let (u_out, v_out) = rgba_block16_to_yuv::<R, G, B>(tb, bb, yt, yb);
+            for k in 0..8 {
+                uvb[k * 2] = u_out[k];
+                uvb[k * 2 + 1] = v_out[k];
+            }
+        }
+
+        if !top_rem.is_empty() {
+            rgba_luma::<R, G, B>(top_rem, yt_rem);
+            rgba_luma::<R, G, B>(bot_rem, yb_rem);
+            let (top_pairs, _) = top_rem.as_chunks::<8>();
+            let (bot_pairs, _) = bot_rem.as_chunks::<8>();
+            let (uv_pairs, _) = uv_rem.as_chunks_mut::<2>();
+            for ((t, b), uv_pair) in top_pairs.iter().zip(bot_pairs).zip(uv_pairs.iter_mut()) {
+                let average = |channel: usize| {
+                    ((u16::from(t[channel])
+                        + u16::from(t[channel + 4])
+                        + u16::from(b[channel])
+                        + u16::from(b[channel + 4])
+                        + 2)
+                        >> 2) as i16
+                };
+                let (r, g, b) = (average(R), average(G), average(B));
+                uv_pair[0] = (((-38 * r + 112 * b - 74 * g) >> 8) + 128) as u8;
+                uv_pair[1] = (((112 * r - 18 * b - 94 * g) >> 8) + 128) as u8;
+            }
         }
     }
 }
@@ -1071,7 +1243,7 @@ mod tests {
 
         for bands in [1, 2, 4, 13] {
             let (mut y, mut u, mut v) = (vec![0; pixels], vec![0; pixels / 4], vec![0; pixels / 4]);
-            super::rgba_i420_bands(
+            super::rgba_i420_bands::<0, 1, 2>(
                 &rgba,
                 width,
                 stride,
@@ -1086,7 +1258,7 @@ mod tests {
             assert_eq!(v, expected_v, "RGBA I420 V with {bands} bands");
 
             let (mut nv_y, mut nv_uv) = (vec![0; pixels], vec![0; pixels / 2]);
-            super::rgba_nv12_bands(
+            super::rgba_nv12_bands::<0, 1, 2>(
                 &rgba,
                 width,
                 stride,
@@ -1128,6 +1300,50 @@ mod tests {
         super::rgb_to_nv12(&rgb, width, &mut rgb_nv_y, &mut rgb_nv_uv, pool.as_ref());
         assert_eq!(rgb_nv_y, expected_y);
         for (i, pair) in rgb_nv_uv.chunks_exact(2).enumerate() {
+            assert_eq!(pair[0], expected_u[i]);
+            assert_eq!(pair[1], expected_v[i]);
+        }
+
+        // Verify direct BGRA strided I420 and NV12 match RGBA bit-for-bit.
+        let mut bgra = vec![0xAA_u8; stride * height];
+        for row in 0..height {
+            for col in 0..width {
+                let src = (row * width + col) * 3;
+                let dst = row * stride + col * 4;
+                bgra[dst] = rgb[src + 2];
+                bgra[dst + 1] = rgb[src + 1];
+                bgra[dst + 2] = rgb[src];
+                bgra[dst + 3] = ((row + col) % 256) as u8;
+            }
+        }
+        let (mut bgra_y, mut bgra_u, mut bgra_v) =
+            (vec![0; pixels], vec![0; pixels / 4], vec![0; pixels / 4]);
+        super::bgra_to_i420_strided(
+            &bgra,
+            width,
+            height,
+            stride,
+            &mut bgra_y,
+            &mut bgra_u,
+            &mut bgra_v,
+            pool.as_ref(),
+        );
+        assert_eq!(bgra_y, expected_y);
+        assert_eq!(bgra_u, expected_u);
+        assert_eq!(bgra_v, expected_v);
+
+        let (mut bgra_nv_y, mut bgra_nv_uv) = (vec![0; pixels], vec![0; pixels / 2]);
+        super::bgra_to_nv12_strided(
+            &bgra,
+            width,
+            height,
+            stride,
+            &mut bgra_nv_y,
+            &mut bgra_nv_uv,
+            pool.as_ref(),
+        );
+        assert_eq!(bgra_nv_y, expected_y);
+        for (i, pair) in bgra_nv_uv.chunks_exact(2).enumerate() {
             assert_eq!(pair[0], expected_u[i]);
             assert_eq!(pair[1], expected_v[i]);
         }

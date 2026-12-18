@@ -171,6 +171,20 @@ private final class RecordingTimelinePlayheadView: NSView {
     }
 }
 
+/// Pass-through 1.5pt playhead line inside the zoomed pan overview bar,
+/// isolated as its own layer-backed view so zoomed playback does not redraw
+/// the filmstrip or ruler every frame.
+private final class RecordingPanPlayheadView: NSView {
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+        setAccessibilityElement(false)
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+}
+
 final class RecordingTrimTimeline: NSView {
     static let rulerHeight: CGFloat = 18
     static let panBarGap: CGFloat = 6
@@ -184,6 +198,7 @@ final class RecordingTrimTimeline: NSView {
         didSet {
             needsDisplay = true
             playheadView.tokens = tokens
+            panPlayheadView.layer?.backgroundColor = tokens.color("text").withAlphaComponent(0.65).cgColor
             startHandle.needsDisplay = true
             endHandle.needsDisplay = true
         }
@@ -221,6 +236,7 @@ final class RecordingTrimTimeline: NSView {
                               ruler: RecordingEditorCopy.TimelineRuler)?
     private(set) var thumbnailStateDescription = "Timeline not loaded"
     private let playheadView: RecordingTimelinePlayheadView
+    private let panPlayheadView = RecordingPanPlayheadView(frame: .zero)
     private lazy var startHandle = RecordingTrimHandle(edge: .start, timeline: self)
     private lazy var endHandle = RecordingTrimHandle(edge: .end, timeline: self)
 
@@ -232,7 +248,10 @@ final class RecordingTrimTimeline: NSView {
         setAccessibilityRole(.group)
         setAccessibilityLabel("Recording trim range")
         playheadView.isHidden = true
+        panPlayheadView.layer?.backgroundColor = tokens.color("text").withAlphaComponent(0.65).cgColor
+        panPlayheadView.isHidden = true
         addSubview(playheadView)
+        addSubview(panPlayheadView)
         addSubview(startHandle); addSubview(endHandle)
     }
 
@@ -390,19 +409,31 @@ final class RecordingTrimTimeline: NSView {
 
     func setPlaybackPosition(_ milliseconds: UInt64?) {
         playbackPositionMilliseconds = milliseconds
-        updatePlayhead(); if showsPanBar { needsDisplay = true }; onPlayheadChange?()
+        updatePlayhead(); onPlayheadChange?()
     }
 
     /// The accepted still's position, drawn as the playhead while not playing.
     func setAcceptedPosition(_ milliseconds: UInt64?) {
         acceptedPositionMilliseconds = milliseconds
-        updatePlayhead(); if showsPanBar { needsDisplay = true }; onPlayheadChange?()
+        updatePlayhead(); onPlayheadChange?()
     }
 
     /// Where the playhead is drawn: the playing frame, else the accepted still.
     var playheadMilliseconds: UInt64? { playbackPositionMilliseconds ?? acceptedPositionMilliseconds }
 
     private func updatePlayhead() {
+        let bar = panBarRect
+        if showsPanBar, bar.width > 0, bar.height > 0, viewport.durationMilliseconds > 0,
+           let position = playheadMilliseconds {
+            let px = bar.minX + bar.width * CGFloat(min(Double(position), viewport.durationMilliseconds)
+                                                    / viewport.durationMilliseconds)
+            let clampedX = min(max(bar.minX + 1, px - 0.75), max(bar.minX + 1, bar.maxX - 2.5))
+            let panFrame = NSRect(x: clampedX, y: bar.minY + 1, width: 1.5, height: max(1, bar.height - 2))
+            if panPlayheadView.frame != panFrame { panPlayheadView.frame = panFrame }
+            if panPlayheadView.isHidden { panPlayheadView.isHidden = false }
+        } else if !panPlayheadView.isHidden {
+            panPlayheadView.isHidden = true
+        }
         guard let position = playheadMilliseconds,
               let ratio = viewport.ratio(milliseconds: Double(min(position, durationMilliseconds))),
               ratio >= 0, ratio <= 1 else {
@@ -742,12 +773,6 @@ final class RecordingTrimTimeline: NSView {
         if trimEndX > trimStartX {
             tokens.color("theme-accent").withAlphaComponent(0.22).setFill()
             NSRect(x: trimStartX, y: bar.minY, width: trimEndX - trimStartX, height: bar.height).fill()
-        }
-        if let playhead = playheadMilliseconds {
-            let px = bar.minX + bar.width * CGFloat(min(Double(playhead), viewport.durationMilliseconds)
-                                                    / viewport.durationMilliseconds)
-            tokens.color("text").withAlphaComponent(0.65).setFill()
-            NSRect(x: px - 0.75, y: bar.minY + 1, width: 1.5, height: max(1, bar.height - 2)).fill()
         }
         NSGraphicsContext.restoreGraphicsState()
         tokens.color("border-subtle").setStroke(); trackPath.lineWidth = 1; trackPath.stroke()

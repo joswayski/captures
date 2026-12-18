@@ -100,9 +100,10 @@ struct Presented {
     trim_preview: Option<CanvasTrimPreview>,
 }
 
-/// A layer gesture's uncommitted frame: pixels, outlines and snap guides.
+/// A layer gesture's uncommitted geometry: outlines and snap guides.
+/// Pixels are uploaded separately and dropped immediately so `EditorSession`
+/// can reuse its preview buffer in place via `Arc::try_unwrap`.
 struct GestureFrame {
-    pixels: Arc<RgbaImage>,
     outlines: BTreeMap<String, [Point; 4]>,
     guides: Vec<AlignmentGuide>,
 }
@@ -166,7 +167,7 @@ enum Outcome {
     Presented(Box<Presented>),
     /// Images were imported; select the last new layer.
     Imported(Box<Presented>, String),
-    Preview(Result<GestureFrame, String>),
+    Preview(Result<(Arc<RgbaImage>, GestureFrame), String>),
     /// `Job::CardPreview`'s frame at mini preview size, if it rendered.
     Card(Option<RgbaImage>),
     Saved(
@@ -614,15 +615,17 @@ pub fn build(
                             Ok(()) => Outcome::Presented(Box::new(present(session, &id))),
                             Err(error) => Outcome::Failed(error),
                         },
-                        Job::Preview(request) => {
-                            Outcome::Preview(session.preview_drawing_with_geometry(request).map(
-                                |frame| GestureFrame {
-                                    pixels: frame.pixels,
-                                    outlines: frame.selection_outlines,
-                                    guides: frame.guides,
-                                },
-                            ))
-                        }
+                        Job::Preview(request) => Outcome::Preview(
+                            session.preview_drawing_with_geometry(request).map(|frame| {
+                                (
+                                    frame.pixels,
+                                    GestureFrame {
+                                        outlines: frame.selection_outlines,
+                                        guides: frame.guides,
+                                    },
+                                )
+                            }),
+                        ),
                         Job::Import {
                             source,
                             selected_id,
@@ -2571,7 +2574,7 @@ impl State {
                 match result {
                     // Only a gesture still in progress shows its preview; the
                     // committed result replaces it once the worker publishes.
-                    Ok(frame) if stroking => {
+                    Ok((pixels, frame)) if stroking => {
                         // A brush stroke previews the candidate, whose
                         // background the session clears to transparent.
                         let opaque = !matches!(*self.gesture.borrow(), Some(Gesture::Brush(_)))
@@ -2580,7 +2583,7 @@ impl State {
                                     &presented.document,
                                 )
                             });
-                        self.show_frame(&frame.pixels, opaque);
+                        self.show_frame(&pixels, opaque);
                         *self.gesture_frame.borrow_mut() = Some(frame);
                         self.canvas.queue_draw();
                     }
@@ -5256,7 +5259,7 @@ impl State {
         self.draw_compare(snapshot, &bounds);
 
         let accent = t.rgba("theme-accent");
-        let gesture = self.gesture.borrow().clone();
+        let gesture = self.gesture.borrow();
         // Expand canvas: the overflow tint and, while the action is hovered,
         // the ghost of the grown canvas.
         let live = self.live_expand(gesture.as_ref());

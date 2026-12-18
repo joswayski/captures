@@ -319,8 +319,10 @@ fn resize_premultiplied_lanczos3(image: &RgbaImage, dst_w: u32, dst_h: u32) -> R
     let v_kernel = build_lanczos3_kernel(src_h, dst_h_u);
     let src_raw = image.as_raw();
     let src_stride = src_w * 4;
-    let inv_255 = 1.0_f32 / 255.0;
 
+    // Accumulate `pixel * alpha * w` and `alpha * w` directly in [0..255] units
+    // into a flat SIMD-friendly buffer so the inner horizontal tap loop skips
+    // `inv_255` multiplies while preserving full f32 precision for low-alpha pixels.
     let horiz_stride = dst_w_u * 4;
     let mut horiz = vec![0.0_f32; src_h * horiz_stride];
     let h_workers = resize_workers(src_h);
@@ -338,11 +340,10 @@ fn resize_premultiplied_lanczos3(image: &RgbaImage, dst_w: u32, dst_h: u32) -> R
                 let mut a = 0.0_f32;
                 let tap_pixels = &src_row[start * 4..(start + ws.len()) * 4];
                 for (px, &w) in tap_pixels.chunks_exact(4).zip(ws) {
-                    let wa = w * (f32::from(px[3]) * inv_255);
-                    let wa_rgb = wa * inv_255;
-                    r += f32::from(px[0]) * wa_rgb;
-                    g += f32::from(px[1]) * wa_rgb;
-                    b += f32::from(px[2]) * wa_rgb;
+                    let wa = w * f32::from(px[3]);
+                    r += f32::from(px[0]) * wa;
+                    g += f32::from(px[1]) * wa;
+                    b += f32::from(px[2]) * wa;
                     a += wa;
                 }
                 out_px[0] = r;
@@ -389,15 +390,15 @@ fn resize_premultiplied_lanczos3(image: &RgbaImage, dst_w: u32, dst_h: u32) -> R
                 }
                 let out_tile = &mut out_row[x0 * 4..(x0 + len) * 4];
                 for (out_px, rgba) in out_tile.chunks_exact_mut(4).zip(acc_slice.chunks_exact(4)) {
-                    let alpha = rgba[3].clamp(0.0, 1.0);
-                    let alpha_byte = round_to_u8(alpha * 255.0);
+                    let alpha = rgba[3].clamp(0.0, 255.0);
+                    let alpha_byte = round_to_u8(alpha);
                     if alpha_byte == 0 {
                         out_px.copy_from_slice(&[0, 0, 0, 0]);
                     } else {
-                        let inv_alpha_255 = 255.0 / alpha;
-                        out_px[0] = round_to_u8(rgba[0].clamp(0.0, alpha) * inv_alpha_255);
-                        out_px[1] = round_to_u8(rgba[1].clamp(0.0, alpha) * inv_alpha_255);
-                        out_px[2] = round_to_u8(rgba[2].clamp(0.0, alpha) * inv_alpha_255);
+                        let inv_alpha = 1.0 / alpha;
+                        out_px[0] = round_to_u8(rgba[0] * inv_alpha);
+                        out_px[1] = round_to_u8(rgba[1] * inv_alpha);
+                        out_px[2] = round_to_u8(rgba[2] * inv_alpha);
                         out_px[3] = alpha_byte;
                     }
                 }
@@ -519,14 +520,16 @@ fn encode_export_with(
                 .flat_map(|colors| [(colors, true), (colors, false)])
                 .collect();
             static MAX_BATCH_THREADS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+            let cpus = *MAX_BATCH_THREADS.get_or_init(|| {
+                std::thread::available_parallelism().map_or(1, |threads| threads.get())
+            });
             let max_batch = if cache.is_partial_alpha() {
-                *MAX_BATCH_THREADS.get_or_init(|| {
-                    std::thread::available_parallelism().map_or(1, |threads| threads.get().min(4))
-                })
+                cpus.min(4)
             } else {
-                // quantette already uses rayon internally; pair dither=true/false
-                // so deflate runs in parallel without oversubscribing workers.
-                2
+                // Parallel batch steps run with single-threaded quantette (`workers = 1`),
+                // so running up to 6 steps in parallel saturates cores during the
+                // single-threaded `Compression::Best` deflate pass without oversubscribing.
+                cpus.clamp(2, 6)
             };
             let mut cursor = 0;
             while cursor < steps.len() {

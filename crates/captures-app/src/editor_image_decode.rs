@@ -595,6 +595,16 @@ fn bmp_icc(bytes: &[u8]) -> Result<Option<Vec<u8>>, String> {
     }
 }
 
+fn layout_channels(layout: Layout) -> usize {
+    match layout {
+        Layout::Gray => 1,
+        Layout::GrayAlpha => 2,
+        Layout::Rgb => 3,
+        Layout::Rgba => 4,
+        _ => 0,
+    }
+}
+
 fn transform(
     profile: &ColorProfile,
     source_layout: Layout,
@@ -602,15 +612,60 @@ fn transform(
     target_layout: Layout,
     target: &mut [u8],
 ) -> Result<(), String> {
-    profile
+    let executor = profile
         .create_transform_8bit(
             source_layout,
             &ColorProfile::new_srgb(),
             target_layout,
             TransformOptions::default(),
         )
-        .and_then(|transform| transform.transform(source, target))
-        .map_err(|error| color_error(error.to_string()))
+        .map_err(|error| color_error(error.to_string()))?;
+    let src_ch = layout_channels(source_layout);
+    let dst_ch = layout_channels(target_layout);
+    let pixels = if src_ch > 0 && dst_ch > 0 && source.len() / src_ch == target.len() / dst_ch {
+        source.len() / src_ch
+    } else {
+        0
+    };
+    let workers = if pixels >= 65_536 {
+        std::thread::available_parallelism()
+            .map_or(1, |n| n.get().min(8))
+            .min(pixels / 32_768)
+            .max(1)
+    } else {
+        1
+    };
+    if workers <= 1 {
+        return executor
+            .transform(source, target)
+            .map_err(|error| color_error(error.to_string()));
+    }
+    let chunk_pixels = pixels.div_ceil(workers).max(1);
+    let executor_ref = &executor;
+    let results: Vec<Result<(), String>> = std::thread::scope(|scope| {
+        let handles: Vec<_> = source
+            .chunks(chunk_pixels * src_ch)
+            .zip(target.chunks_mut(chunk_pixels * dst_ch))
+            .map(|(src_chunk, dst_chunk)| {
+                scope.spawn(move || {
+                    executor_ref
+                        .transform(src_chunk, dst_chunk)
+                        .map_err(|error| color_error(error.to_string()))
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| {
+                h.join()
+                    .unwrap_or_else(|_| Err(color_error("color transform panicked".into())))
+            })
+            .collect()
+    });
+    for result in results {
+        result?;
+    }
+    Ok(())
 }
 
 /// PNG 3 precedence: cICP, then iCCP, then sRGB, then cHRM/gAMA.

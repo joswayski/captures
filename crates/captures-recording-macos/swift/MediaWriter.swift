@@ -484,7 +484,15 @@ private final class CapturesMediaWriter {
             let centerFade = max(0, 1 - progress / 0.24)
             let antialiasWidth = max(1, 0.8 * visualScale)
             let centerRadius = 9 * visualScale
-            let ringSupport = thickness / 2 + max(antialiasWidth, haloWidth)
+            let halfThickness = thickness * 0.5
+            let ringEdge = halfThickness + antialiasWidth
+            let invAntialiasWidth = 1.0 / antialiasWidth
+            let invHaloSpan = 1.0 / (halfThickness + haloWidth)
+            let invCenterRadius = 1.0 / max(1, centerRadius)
+            let ringWeight = 0.92 * fade
+            let haloWeight = 0.24 * fade
+            let centerWeight = centerFade * 0.28
+            let ringSupport = halfThickness + max(antialiasWidth, haloWidth)
             let outerRadius = max(radius + ringSupport, centerFade > 0 ? centerRadius : 0)
             let outerRadiusSq = outerRadius * outerRadius
             let innerZeroRadius = max(0, radius - ringSupport)
@@ -498,24 +506,14 @@ private final class CapturesMediaWriter {
                 if centerFade == 0 && distSq <= innerZeroRadiusSq { return 0 }
                 let distance = distSq.squareRoot()
                 let distanceFromRing = abs(distance - radius)
-                let ringCoverage = min(
-                    1,
-                    max(0, (thickness / 2 + antialiasWidth - distanceFromRing)
-                        / antialiasWidth)
-                )
-                let haloCoverage = max(
-                    0,
-                    1 - distanceFromRing / (thickness / 2 + haloWidth)
-                )
-                let centerCoverage = centerFade * max(
-                    0,
-                    1 - distance / max(1, centerRadius)
-                )
+                let ringCoverage = min(1, max(0, (ringEdge - distanceFromRing) * invAntialiasWidth))
+                let haloCoverage = max(0, 1 - distanceFromRing * invHaloSpan)
+                let centerCoverage = centerFade > 0 ? max(0, 1 - distance * invCenterRadius) : 0
                 return min(
                     0.96,
-                    ringCoverage * 0.92 * fade
-                        + haloCoverage * 0.24 * fade
-                        + centerCoverage * 0.28
+                    ringCoverage * ringWeight
+                        + haloCoverage * haloWeight
+                        + centerCoverage * centerWeight
                 )
             }
             func blend(_ value: UInt8, _ target: Double, _ alpha: Double) -> UInt8 {

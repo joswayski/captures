@@ -161,6 +161,7 @@ export default defineConfig(async ({ command }) => {
       stripUnusedDesktopThemes(),
       imagetools(),
       nitro({
+        compressPublicAssets: true,
         routeRules: {
           "/**": {
             headers: {

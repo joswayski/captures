@@ -1222,7 +1222,7 @@ impl MediaToolchain {
         let result = self
             .encode_gif(
                 &|command: &mut Command| {
-                    command.arg("-i").arg(input);
+                    command.args(["-an", "-sn", "-dn"]).arg("-i").arg(input);
                 },
                 &frames,
                 max_colors,
@@ -1663,6 +1663,13 @@ impl MediaToolchain {
         let mut sample_edit = edit.clone();
         sample_edit.trim_start_ms = sample_start_ms;
         sample_edit.trim_end_ms = Some(sample_start_ms + sample_duration_ms);
+        // Comparison only extracts a video frame and discards audio. When no
+        // size cap links audio bitrate to video bitrate, mute audio to skip the
+        // extra audio mux/AAC pass without changing the video bitstream.
+        if export.max_size_bytes.is_none() {
+            sample_edit.audio.mute_system_audio = true;
+            sample_edit.audio.mute_microphone = true;
+        }
         let sample_export = sampled_export_spec(export, sample_duration_ms, trimmed_ms);
         // Comparison previews only extract one video frame (`-an`) and discard
         // the temporary sample file. When there is no max-size budget (so audio
@@ -1981,19 +1988,6 @@ impl MediaToolchain {
             && playback_rate >= MIN_AUDIO_PLAYBACK_RATE
             && accepted_audio_is_audible(edit, attempt);
         let audio_filter = audible.then(|| audio_filter(edit, attempt)).transpose()?;
-        let mut audio = if let Some(audio_filter) = audio_filter {
-            Some(self.start_playback_audio(
-                input,
-                audio_filter,
-                timing,
-                playback_rate,
-                &gate,
-                &processes,
-                cancel,
-            )?)
-        } else {
-            None
-        };
         let frame_size = usize::try_from(width)
             .ok()
             .and_then(|width| {
@@ -2004,23 +1998,38 @@ impl MediaToolchain {
             .and_then(|pixels| pixels.checked_mul(4))
             .ok_or(MediaToolError::IncompleteMetadata)?;
 
+        // Spawn the video decoder before opening the OS audio device so video
+        // seek and first-frame decode overlap audio output initialization.
         let video = PlaybackVideoCommand {
             ffmpeg: self.ffmpeg.clone(),
             input: input.to_owned(),
             filter,
             decoder_threads: playback_decoder_threads(probe.frames_per_second),
         };
-        let first = match processes.spawn(
+        let first = processes.spawn(
             &mut video.command(timing.start_ms(0), timing.duration_ms(0)),
             "FFmpeg",
             read_playback_diagnostics,
-        ) {
-            Ok(first) => first,
-            Err(error) => {
-                processes.close();
-                drop(audio.take());
-                return Err(error);
+        )?;
+        let audio = if let Some(audio_filter) = audio_filter {
+            match self.start_playback_audio(
+                input,
+                audio_filter,
+                timing,
+                playback_rate,
+                &gate,
+                &processes,
+                cancel,
+            ) {
+                Ok(audio) => Some(audio),
+                Err(error) => {
+                    processes.close();
+                    drop(first);
+                    return Err(error);
+                }
             }
+        } else {
+            None
         };
         let shared = Arc::new(PlaybackShared::default());
         let reader = PlaybackVideoReader {
@@ -2365,15 +2374,8 @@ impl MediaToolchain {
             ));
             let temporary =
                 temporary_output_path(destination, &format!("attempt-{attempt_number}"));
-            let result = self.run_export_attempt(
-                input,
-                &temporary,
-                probe.metadata.duration_ms,
-                edit,
-                spec,
-                &attempt,
-                cancel,
-            );
+            let result =
+                self.run_export_attempt(input, &temporary, probe, edit, spec, &attempt, cancel);
             if let Err(error) = result {
                 let _ = fs::remove_file(&temporary);
                 if matches!(error, MediaToolError::Cancelled) {
@@ -2415,14 +2417,21 @@ impl MediaToolchain {
         &self,
         input: &Path,
         output: &Path,
-        source_duration_ms: Option<u64>,
+        probe: &ProbeResult,
         edit: &EditSpec,
         spec: &ExportSpec,
         attempt: &VideoAttempt,
         cancel: &CancelToken,
     ) -> Result<(), MediaToolError> {
         if spec.format == ExportFormat::Gif {
-            return self.run_gif_export(input, output, source_duration_ms, edit, attempt, cancel);
+            return self.run_gif_export(
+                input,
+                output,
+                probe.metadata.duration_ms,
+                edit,
+                attempt,
+                cancel,
+            );
         }
         if spec.format == ExportFormat::WebM {
             return Err(MediaToolError::Process(
@@ -2431,19 +2440,21 @@ impl MediaToolchain {
         }
         #[cfg(any(target_os = "windows", target_os = "linux"))]
         {
-            self.run_openh264_export(input, output, edit, spec, attempt, cancel)
+            self.run_openh264_export(input, output, probe, edit, spec, attempt, cancel)
         }
         #[cfg(target_os = "macos")]
         {
-            self.run_videotoolbox_export(input, output, edit, spec, attempt, cancel)
+            self.run_videotoolbox_export(input, output, probe, edit, spec, attempt, cancel)
         }
     }
 
     #[cfg(target_os = "macos")]
+    #[allow(clippy::too_many_arguments)]
     fn run_videotoolbox_export(
         &self,
         input: &Path,
         output: &Path,
+        probe: &ProbeResult,
         edit: &EditSpec,
         spec: &ExportSpec,
         attempt: &VideoAttempt,
@@ -2452,6 +2463,7 @@ impl MediaToolchain {
         match self.run_videotoolbox_encode(
             input,
             output,
+            probe,
             edit,
             spec,
             attempt,
@@ -2470,6 +2482,7 @@ impl MediaToolchain {
                 self.run_videotoolbox_encode(
                     input,
                     output,
+                    probe,
                     edit,
                     spec,
                     attempt,
@@ -2487,6 +2500,7 @@ impl MediaToolchain {
         &self,
         input: &Path,
         output: &Path,
+        probe: &ProbeResult,
         edit: &EditSpec,
         spec: &ExportSpec,
         attempt: &VideoAttempt,
@@ -2498,7 +2512,12 @@ impl MediaToolchain {
         if edit.trim_start_ms > 0 {
             command.args(["-ss", &seconds(edit.trim_start_ms)]);
         }
-        command.args(["-an", "-sn", "-dn"]).arg("-i").arg(input);
+        if attempt.has_audio {
+            command.args(["-sn", "-dn"]);
+        } else {
+            command.args(["-an", "-sn", "-dn"]);
+        }
+        command.arg("-i").arg(input);
         if let Some(trim_end_ms) = edit.trim_end_ms {
             command.args([
                 "-to",
@@ -2506,11 +2525,14 @@ impl MediaToolchain {
             ]);
         }
         let (width, height) = mp4_attempt_dimensions(attempt);
-        let video_filter = video_filter_with_scale(
-            edit,
-            &format!("scale={width}:{height}:flags=lanczos"),
-            attempt.frames_per_second,
-        );
+        let cropped_width = edit.crop.map_or(probe.metadata.width, |crop| crop.width);
+        let cropped_height = edit.crop.map_or(probe.metadata.height, |crop| crop.height);
+        let scale = if (width, height) == (cropped_width, cropped_height) {
+            String::new()
+        } else {
+            format!("scale={width}:{height}:flags=lanczos")
+        };
+        let video_filter = video_filter_with_scale(edit, &scale, attempt.frames_per_second);
         if !video_filter.is_empty() {
             command.args(["-vf", &video_filter]);
         }
@@ -2552,10 +2574,12 @@ impl MediaToolchain {
     }
 
     #[cfg(any(target_os = "windows", target_os = "linux"))]
+    #[allow(clippy::too_many_arguments)]
     fn run_openh264_export(
         &self,
         input: &Path,
         output: &Path,
+        probe: &ProbeResult,
         edit: &EditSpec,
         spec: &ExportSpec,
         attempt: &VideoAttempt,
@@ -2567,7 +2591,7 @@ impl MediaToolchain {
             output.to_path_buf()
         };
         let result = self
-            .encode_openh264_video(input, &encoded_video, edit, spec, attempt, cancel)
+            .encode_openh264_video(input, &encoded_video, probe, edit, spec, attempt, cancel)
             .and_then(|()| {
                 if attempt.has_audio {
                     self.mux_openh264_audio(input, &encoded_video, output, edit, attempt, cancel)
@@ -2585,10 +2609,12 @@ impl MediaToolchain {
     }
 
     #[cfg(any(target_os = "windows", target_os = "linux"))]
+    #[allow(clippy::too_many_arguments)]
     fn encode_openh264_video(
         &self,
         input: &Path,
         output: &Path,
+        probe: &ProbeResult,
         edit: &EditSpec,
         spec: &ExportSpec,
         attempt: &VideoAttempt,
@@ -2628,12 +2654,19 @@ impl MediaToolchain {
                 &seconds(trim_end_ms.saturating_sub(edit.trim_start_ms)),
             ]);
         }
+        let cropped_width = edit.crop.map_or(probe.metadata.width, |crop| crop.width);
+        let cropped_height = edit.crop.map_or(probe.metadata.height, |crop| crop.height);
+        let scale_flags = if (width, height) == (cropped_width, cropped_height) {
+            "fast_bilinear"
+        } else {
+            "lanczos"
+        };
         let video_filter = format!(
             "{},format=yuv420p",
             video_filter_with_scale(
                 edit,
                 &format!(
-                    "scale={width}:{height}:flags=lanczos:out_color_matrix=bt601:out_range=tv"
+                    "scale={width}:{height}:flags={scale_flags}:out_color_matrix=bt601:out_range=tv"
                 ),
                 attempt.frames_per_second,
             )
@@ -2763,7 +2796,13 @@ impl MediaToolchain {
         if edit.trim_start_ms > 0 {
             command.args(["-ss", &seconds(edit.trim_start_ms)]);
         }
-        command.arg("-i").arg(input).arg("-i").arg(encoded_video);
+        command
+            .args(["-vn", "-sn", "-dn"])
+            .arg("-i")
+            .arg(input)
+            .args(["-an", "-sn", "-dn"])
+            .arg("-i")
+            .arg(encoded_video);
         if let Some(trim_end_ms) = edit.trim_end_ms {
             command.args([
                 "-t",
@@ -2846,7 +2885,7 @@ impl MediaToolchain {
                     &seconds(trim_end_ms.saturating_sub(edit.trim_start_ms)),
                 ]);
             }
-            command.arg("-i").arg(input);
+            command.args(["-an", "-sn", "-dn"]).arg("-i").arg(input);
         };
         let duration_ms = edit
             .trim_end_ms
@@ -2889,15 +2928,7 @@ impl MediaToolchain {
         const SINGLE_PASS_GIF_BUFFER_LIMIT: u64 = 64 * 1024 * 1024;
         if estimated_buffer_bytes.is_some_and(|bytes| bytes <= SINGLE_PASS_GIF_BUFFER_LIMIT) {
             let mut command = media_command(&self.ffmpeg);
-            command.args([
-                "-hide_banner",
-                "-loglevel",
-                "error",
-                "-y",
-                "-an",
-                "-sn",
-                "-dn",
-            ]);
+            command.args(["-hide_banner", "-loglevel", "error", "-y"]);
             input(&mut command);
             command
                 .args([
@@ -3548,7 +3579,9 @@ fn video_filter_with_scale(edit: &EditSpec, scale: &str, fps: u16) -> String {
             crop.width, crop.height, crop.x, crop.y
         ));
     }
-    filters.push(scale.to_owned());
+    if !scale.is_empty() {
+        filters.push(scale.to_owned());
+    }
     filters.join(",")
 }
 

@@ -19,13 +19,16 @@ use std::{
 };
 
 use crate::{
-    H264Mp4Error, H264Mp4Info, MAX_FRAME_RATE, build_i420_pool, rgb_to_i420, rgb_to_nv12,
-    rgba_to_i420_strided, rgba_to_nv12_strided,
+    H264Mp4Error, H264Mp4Info, MAX_FRAME_RATE, bgra_to_nv12_strided, build_i420_pool, rgb_to_nv12,
+    rgba_to_nv12_strided,
 };
+#[cfg(test)]
+use crate::{bgra_to_i420_strided, rgb_to_i420, rgba_to_i420_strided};
 
 /// Raw pixel layout written to FFmpeg's stdin pipe.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum InputPixelFormat {
+    #[cfg(test)]
     I420,
     Nv12,
 }
@@ -33,6 +36,7 @@ enum InputPixelFormat {
 impl InputPixelFormat {
     fn ffmpeg_name(self) -> &'static str {
         match self {
+            #[cfg(test)]
             Self::I420 => "yuv420p",
             Self::Nv12 => "nv12",
         }
@@ -148,7 +152,7 @@ impl FfmpegH264Writer {
             &[],
             &[],
             &nvenc_encoder_args(bitrate_bps, frame_rate),
-            InputPixelFormat::I420,
+            InputPixelFormat::Nv12,
             output_path,
             width,
             height,
@@ -169,14 +173,11 @@ impl FfmpegH264Writer {
     pub fn hardware_available_cached(width: u32, height: u32, frame_rate: u16) -> Option<bool> {
         let key = (width, height, frame_rate);
         let vaapi = VAAPI_PROBES.try_lock().ok()?;
-        match vaapi.iter().find(|(probed, _)| *probed == key)? {
-            (_, Some(_)) => Some(true),
-            (_, None) => {
+        match lookup_probe(&vaapi, key, |device| device.is_some())? {
+            Some(_) => Some(true),
+            None => {
                 let nvenc = NVENC_PROBES.try_lock().ok()?;
-                nvenc
-                    .iter()
-                    .find(|(probed, _)| *probed == key)
-                    .map(|(_, available)| *available)
+                lookup_probe(&nvenc, key, |available| *available)
             }
         }
     }
@@ -296,6 +297,7 @@ impl FfmpegH264Writer {
             .unwrap_or_else(|_| vec![0; self.frame_len]);
         let (y, chroma) = frame.split_at_mut(pixels);
         match self.pixel_format {
+            #[cfg(test)]
             InputPixelFormat::I420 => {
                 let (u, v) = chroma.split_at_mut(pixels / 4);
                 rgb_to_i420(rgb, self.width, y, u, v, self.pool.as_ref());
@@ -320,6 +322,27 @@ impl FfmpegH264Writer {
         stride: usize,
         timestamp_ms: u64,
     ) -> Result<bool, H264Mp4Error> {
+        self.encode_packed4_strided(rgba, stride, timestamp_ms, false)
+    }
+
+    /// Encode a strided BGRA/BGRx frame directly into this writer's YUV 4:2:0
+    /// input layout (I420 or NV12), skipping both RGBA swizzling and RGB24 packing.
+    pub fn encode_bgra_strided(
+        &mut self,
+        bgra: &[u8],
+        stride: usize,
+        timestamp_ms: u64,
+    ) -> Result<bool, H264Mp4Error> {
+        self.encode_packed4_strided(bgra, stride, timestamp_ms, true)
+    }
+
+    fn encode_packed4_strided(
+        &mut self,
+        pixels_buf: &[u8],
+        stride: usize,
+        timestamp_ms: u64,
+        bgra: bool,
+    ) -> Result<bool, H264Mp4Error> {
         let pixels = self.frame_len / 3 * 2;
         let height = pixels / self.width.max(1);
         let row_bytes = self
@@ -331,7 +354,7 @@ impl FfmpegH264Writer {
             .and_then(|rows| rows.checked_mul(stride))
             .and_then(|offset| offset.checked_add(row_bytes))
             .ok_or(H264Mp4Error::InvalidFrame)?;
-        if stride < row_bytes || rgba.len() < required {
+        if stride < row_bytes || pixels_buf.len() < required {
             return Err(H264Mp4Error::InvalidFrame);
         }
         let slot = self.slot(timestamp_ms);
@@ -343,11 +366,12 @@ impl FfmpegH264Writer {
             .try_recv()
             .unwrap_or_else(|_| vec![0; self.frame_len]);
         let (y, chroma) = frame.split_at_mut(pixels);
-        match self.pixel_format {
-            InputPixelFormat::I420 => {
+        match (self.pixel_format, bgra) {
+            #[cfg(test)]
+            (InputPixelFormat::I420, false) => {
                 let (u, v) = chroma.split_at_mut(pixels / 4);
                 rgba_to_i420_strided(
-                    rgba,
+                    pixels_buf,
                     self.width,
                     height,
                     stride,
@@ -357,9 +381,34 @@ impl FfmpegH264Writer {
                     self.pool.as_ref(),
                 );
             }
-            InputPixelFormat::Nv12 => {
+            #[cfg(test)]
+            (InputPixelFormat::I420, true) => {
+                let (u, v) = chroma.split_at_mut(pixels / 4);
+                bgra_to_i420_strided(
+                    pixels_buf,
+                    self.width,
+                    height,
+                    stride,
+                    y,
+                    u,
+                    v,
+                    self.pool.as_ref(),
+                );
+            }
+            (InputPixelFormat::Nv12, false) => {
                 rgba_to_nv12_strided(
-                    rgba,
+                    pixels_buf,
+                    self.width,
+                    height,
+                    stride,
+                    y,
+                    chroma,
+                    self.pool.as_ref(),
+                );
+            }
+            (InputPixelFormat::Nv12, true) => {
+                bgra_to_nv12_strided(
+                    pixels_buf,
                     self.width,
                     height,
                     stride,
@@ -518,7 +567,8 @@ fn vaapi_encoder_args(bitrate_bps: u32, frame_rate: u16, convert_to_nv12: bool) 
 }
 
 /// Low-latency constant-bitrate NVENC with no B-frames, like the VA-API
-/// settings. NVENC takes the piped yuv420p frames without a conversion.
+/// settings. NVENC takes the piped NV12 frames directly without CPU planar
+/// repacking inside FFmpeg.
 fn nvenc_encoder_args(bitrate_bps: u32, frame_rate: u16) -> Vec<String> {
     let bitrate = bitrate_bps.max(250_000).to_string();
     vec![
@@ -544,6 +594,44 @@ fn nvenc_encoder_args(bitrate_bps: u32, frame_rate: u16) -> Vec<String> {
 }
 
 const MAX_PROBE_CACHE: usize = 64;
+/// Minimum dimension where a passing larger probe implies smaller regions work
+/// (hardware H.264 encoders can reject tiny sizes like <128 px).
+const SAFE_SUBSUMPTION_MIN_SIDE: u32 = 256;
+
+/// Look up a cached hardware probe result. In addition to exact `(w, h, fps)`
+/// hits, reuse a passing probe when `key` is at least `256×256` and fits within
+/// a previously verified `(w, h, fps)` ceiling (so custom Region recordings do
+/// not spawn fresh 200-800 ms FFmpeg probes after the display was probed), and
+/// reuse a failing probe when `key` is at least as demanding as a previously
+/// failed `>= 256×256` probe.
+fn lookup_probe<T: Clone>(
+    probes: &[(ProbeKey, T)],
+    key: ProbeKey,
+    succeeded: impl Fn(&T) -> bool,
+) -> Option<T> {
+    if let Some((_, value)) = probes.iter().find(|(probed, _)| *probed == key) {
+        return Some(value.clone());
+    }
+    let (w, h, fps) = key;
+    if w >= SAFE_SUBSUMPTION_MIN_SIDE && h >= SAFE_SUBSUMPTION_MIN_SIDE {
+        if let Some((_, value)) = probes.iter().find(|((pw, ph, pfps), value)| {
+            succeeded(value) && *pw >= w && *ph >= h && *pfps >= fps
+        }) {
+            return Some(value.clone());
+        }
+        if let Some((_, value)) = probes.iter().find(|((pw, ph, pfps), value)| {
+            !succeeded(value)
+                && *pw >= SAFE_SUBSUMPTION_MIN_SIDE
+                && *ph >= SAFE_SUBSUMPTION_MIN_SIDE
+                && *pw <= w
+                && *ph <= h
+                && *pfps <= fps
+        }) {
+            return Some(value.clone());
+        }
+    }
+    None
+}
 
 /// The first render node whose VA-API driver encoded a test clip of this
 /// size with the system FFmpeg, cached per size and rate for the process.
@@ -552,8 +640,8 @@ fn nvenc_available(key: ProbeKey) -> bool {
         let probes = NVENC_PROBES
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        if let Some((_, available)) = probes.iter().find(|(probed, _)| *probed == key) {
-            return *available;
+        if let Some(available) = lookup_probe(&probes, key, |ok| *ok) {
+            return available;
         }
     }
     if FFMPEG_MISSING.load(Ordering::Acquire) {
@@ -564,8 +652,8 @@ fn nvenc_available(key: ProbeKey) -> bool {
         let probes = NVENC_PROBES
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        if let Some((_, available)) = probes.iter().find(|(probed, _)| *probed == key) {
-            return *available;
+        if let Some(available) = lookup_probe(&probes, key, |ok| *ok) {
+            return available;
         }
     }
     let available = encodes_test_clip(&[], &[], &nvenc_encoder_args(1_000_000, key.2), key);
@@ -587,8 +675,8 @@ fn vaapi_device(width: u32, height: u32, frame_rate: u16) -> Option<PathBuf> {
         let probes = VAAPI_PROBES
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        if let Some((_, device)) = probes.iter().find(|(probed, _)| *probed == key) {
-            return device.clone();
+        if let Some(device) = lookup_probe(&probes, key, Option::is_some) {
+            return device;
         }
     }
     if FFMPEG_MISSING.load(Ordering::Acquire) {
@@ -599,8 +687,8 @@ fn vaapi_device(width: u32, height: u32, frame_rate: u16) -> Option<PathBuf> {
         let probes = VAAPI_PROBES
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        if let Some((_, device)) = probes.iter().find(|(probed, _)| *probed == key) {
-            return device.clone();
+        if let Some(device) = lookup_probe(&probes, key, Option::is_some) {
+            return device;
         }
     }
     let mut nodes = fs::read_dir("/dev/dri")
@@ -772,5 +860,27 @@ mod tests {
         assert_eq!(super::plan_frame_writes(1, 5), Some((4, 1)));
         // Duplicate/older slot is skipped.
         assert_eq!(super::plan_frame_writes(6, 5), None);
+    }
+
+    #[test]
+    fn probe_cache_reuses_compatible_sizes_and_failures() {
+        let probes = vec![((1920, 1080, 60), true), ((3840, 2160, 60), false)];
+        // Smaller region at equal/lower FPS reuses passing display probe.
+        assert_eq!(
+            super::lookup_probe(&probes, (1280, 720, 30), |ok| *ok),
+            Some(true)
+        );
+        // Tiny region below minimum subsumption threshold must probe explicitly.
+        assert_eq!(super::lookup_probe(&probes, (128, 128, 30), |ok| *ok), None);
+        // Equal or more demanding size/rate reuses failing probe.
+        assert_eq!(
+            super::lookup_probe(&probes, (3840, 2160, 120), |ok| *ok),
+            Some(false)
+        );
+        // Intermediate size not covered by either must probe explicitly.
+        assert_eq!(
+            super::lookup_probe(&probes, (2560, 1440, 60), |ok| *ok),
+            None
+        );
     }
 }

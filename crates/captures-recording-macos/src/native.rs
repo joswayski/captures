@@ -46,6 +46,7 @@ use crate::{
 pub struct NativeRecordingSegment {
     stream: SCStream,
     _output_queue: DispatchQueue,
+    _audio_queue: Option<DispatchQueue>,
     writer: MediaWriter,
     video_output_id: usize,
     audio_output_id: Option<usize>,
@@ -196,30 +197,35 @@ impl NativeRecordingSegment {
                     "could not register the video sample output".to_owned(),
                 )
             })?;
-        let audio_output_id = if options.audio.capture_system_audio {
+        let (audio_output_id, audio_queue) = if options.audio.capture_system_audio {
+            // Keep system audio on its own serial queue so video click-ripple
+            // copies never delay incoming audio callbacks.
+            let audio_queue = DispatchQueue::new(
+                "io.github.joswayski.captures.recording.audio",
+                DispatchQoS::UserInteractive,
+            );
             let audio_writer = writer.clone();
             let audio_failure = failure.clone();
-            Some(
-                stream
-                    .add_output_handler_with_queue(
-                        move |sample: CMSampleBuffer, _output_type: SCStreamOutputType| {
-                            if !audio_writer.append_audio(&sample)
-                                && let Ok(mut current) = audio_failure.lock()
-                            {
-                                *current = Some(audio_writer.error_message());
-                            }
-                        },
-                        SCStreamOutputType::Audio,
-                        Some(&output_queue),
+            let id = stream
+                .add_output_handler_with_queue(
+                    move |sample: CMSampleBuffer, _output_type: SCStreamOutputType| {
+                        if !audio_writer.append_audio(&sample)
+                            && let Ok(mut current) = audio_failure.lock()
+                        {
+                            *current = Some(audio_writer.error_message());
+                        }
+                    },
+                    SCStreamOutputType::Audio,
+                    Some(&audio_queue),
+                )
+                .ok_or_else(|| {
+                    MacRecordingError::ScreenCaptureKit(
+                        "could not register the system-audio sample output".to_owned(),
                     )
-                    .ok_or_else(|| {
-                        MacRecordingError::ScreenCaptureKit(
-                            "could not register the system-audio sample output".to_owned(),
-                        )
-                    })?,
-            )
+                })?;
+            (Some(id), Some(audio_queue))
         } else {
-            None
+            (None, None)
         };
 
         let started_at = Instant::now();
@@ -269,6 +275,7 @@ impl NativeRecordingSegment {
         Ok(Self {
             stream,
             _output_queue: output_queue,
+            _audio_queue: audio_queue,
             writer,
             video_output_id,
             audio_output_id,

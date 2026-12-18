@@ -781,13 +781,21 @@ pub fn encode_png_with_quality(
     compression: CompressionType,
     filter: FilterType,
 ) -> Result<Vec<u8>, Error> {
+    use std::io::Write as _;
+
+    let raw = image.as_raw();
+    let opaque = !raw.is_empty() && is_opaque(raw);
     let estimated = (image.width() as usize)
         .saturating_mul(image.height() as usize)
         .clamp(4096, 2 * 1024 * 1024);
     let mut bytes = Vec::with_capacity(estimated);
     {
         let mut encoder = png::Encoder::new(&mut bytes, image.width(), image.height());
-        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_color(if opaque {
+            png::ColorType::Rgb
+        } else {
+            png::ColorType::Rgba
+        });
         encoder.set_depth(png::BitDepth::Eight);
         encoder.set_compression(match compression {
             CompressionType::Best => png::Compression::Best,
@@ -806,11 +814,39 @@ pub fn encode_png_with_quality(
             _ => encoder.set_filter(png::FilterType::Paeth),
         };
         mark_png_as_srgb(&mut encoder);
-        encoder
+        let mut writer = encoder
             .write_header()
-            .map_err(|e| Error::Image(e.to_string()))?
-            .write_image_data(image.as_raw())
             .map_err(|e| Error::Image(e.to_string()))?;
+        if opaque {
+            // Stream 64 rows at a time into a small RGB strip (~737 KB at 4K)
+            // instead of allocating a full 25 MB RGB copy, cutting bytes sent
+            // through PNG filter, Adler32, deflate, CRC32, and disk by 25%.
+            let width = image.width() as usize;
+            let chunk_rows = (image.height() as usize).clamp(1, 64);
+            let mut strip = vec![0_u8; width * chunk_rows * 3];
+            let mut stream = writer
+                .stream_writer()
+                .map_err(|e| Error::Image(e.to_string()))?;
+            for src_chunk in raw.chunks(width * chunk_rows * 4) {
+                let pixel_count = src_chunk.len() / 4;
+                let dst_slice = &mut strip[..pixel_count * 3];
+                let (src_px, _) = src_chunk.as_chunks::<4>();
+                let (dst_px, _) = dst_slice.as_chunks_mut::<3>();
+                for (dst, src) in dst_px.iter_mut().zip(src_px) {
+                    dst[0] = src[0];
+                    dst[1] = src[1];
+                    dst[2] = src[2];
+                }
+                stream
+                    .write_all(dst_slice)
+                    .map_err(|e| Error::Image(e.to_string()))?;
+            }
+            stream.finish().map_err(|e| Error::Image(e.to_string()))?;
+        } else {
+            writer
+                .write_image_data(raw)
+                .map_err(|e| Error::Image(e.to_string()))?;
+        }
     }
     Ok(bytes)
 }

@@ -76,7 +76,8 @@ pub fn format_update_size_with_base(bytes: u64, base: FileSizeBase) -> String {
         return "0 KB".into();
     }
     if bytes < factor {
-        return format!("{} KB", to_fixed(bytes as f64 / factor as f64, 1));
+        let scaled = (u128::from(bytes) * 20 + u128::from(factor)) / (u128::from(factor) * 2);
+        return format!("{}.{} KB", scaled / 10, scaled % 10);
     }
     format_file_size_with_base(bytes, base)
 }
@@ -86,52 +87,34 @@ fn format_with_base(bytes: u64, base: FileSizeBase, trim_whole_decimal: bool) ->
     if bytes == 0 {
         return "0 B".into();
     }
-    let factor = base.factor() as f64;
+    let factor = u128::from(base.factor());
     // Values within 0.5 of the next unit (999.5 in decimal, 1023.5 in binary)
     // would round to "1000" / "1024" in the smaller unit.
-    let threshold = factor - 0.5;
-    let mut value = bytes as f64;
+    let threshold_x2 = 2 * factor - 1;
+    let bytes_u128 = u128::from(bytes);
+    let mut denom = 1_u128;
     let mut unit = 0;
-    while value >= threshold && unit < UNITS.len() - 1 {
-        value /= factor;
+    while unit < UNITS.len() - 1 && bytes_u128 * 2 >= denom * threshold_x2 {
+        denom *= factor;
         unit += 1;
     }
     if unit == 0 {
         return format!("{bytes} B");
     }
-    let precision = if value >= 99.95 { 0 } else { 1 };
-    let formatted = to_fixed(value, precision);
-    let number = if trim_whole_decimal {
-        formatted.strip_suffix(".0").unwrap_or(&formatted)
+    let unit_label = UNITS[unit];
+    // 99.95 threshold (`bytes / denom >= 1999 / 20`): 0 decimals at/above, 1 below.
+    if bytes_u128 * 20 >= denom * 1_999 {
+        let rounded = (bytes_u128 * 2 + denom) / (denom * 2);
+        return format!("{rounded} {unit_label}");
+    }
+    let scaled = (bytes_u128 * 20 + denom) / (denom * 2);
+    let whole = scaled / 10;
+    let tenths = scaled % 10;
+    if trim_whole_decimal && tenths == 0 {
+        format!("{whole} {unit_label}")
     } else {
-        &formatted
-    };
-    format!("{number} {}", UNITS[unit])
-}
-
-/// JavaScript `Number.prototype.toFixed` for small positive values: rounds the
-/// exact binary value half up, where Rust formatting rounds ties to even.
-fn to_fixed(value: f64, precision: usize) -> String {
-    let exact = format!("{value:.40}");
-    let (whole, fraction) = exact.split_once('.').unwrap_or((&exact, ""));
-    let digits = fraction.as_bytes();
-    let mut scaled: u64 = whole.parse().unwrap_or(0);
-    for index in 0..precision {
-        scaled = scaled * 10 + u64::from(digits.get(index).map_or(0, |d| d - b'0'));
+        format!("{whole}.{tenths} {unit_label}")
     }
-    if digits.get(precision).is_some_and(|digit| *digit >= b'5') {
-        scaled += 1;
-    }
-    if precision == 0 {
-        return scaled.to_string();
-    }
-    let divisor = 10_u64.pow(precision as u32);
-    format!(
-        "{}.{:0precision$}",
-        scaled / divisor,
-        scaled % divisor,
-        precision = precision
-    )
 }
 
 /// File-size units of the Maximum file size field (`KB`, `MB`, `GB`), using

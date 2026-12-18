@@ -290,15 +290,19 @@ impl StackExits {
         settle: &Tween,
         held: &dyn Fn(&str) -> bool,
     ) -> bool {
+        if !self
+            .exits
+            .iter()
+            .any(|(id, exit)| exit.finished(now_ms, reduced_motion) && !held(id))
+        {
+            return false;
+        }
         let mut finished: Vec<String> = self
             .exits
             .iter()
             .filter(|(id, exit)| exit.finished(now_ms, reduced_motion) && !held(id))
             .map(|(id, _)| id.clone())
             .collect();
-        if finished.is_empty() {
-            return false;
-        }
         // Removing N slots shrinks the far edge by N and rebases every
         // remaining card to index + shift - N. A younger exit may still hold
         // an older survivor at zero: preserving its screen position alone
@@ -1154,16 +1158,19 @@ pub fn dust_bridge_from_visuals(
             (cb.0 + cb_rot * bx, cb.1 + sb * bx),
         )
     };
-    let gap = (to.0 - from.0).hypot(to.1 - from.1);
-    let stretch = gap / DUST_GOO_REACH;
-    if stretch >= 1.0 {
+    let dx = to.0 - from.0;
+    let dy = to.1 - from.1;
+    let gap_sq = dx * dx + dy * dy;
+    if gap_sq >= DUST_GOO_REACH * DUST_GOO_REACH {
         return None;
     }
+    let gap = gap_sq.sqrt();
+    let stretch = gap / DUST_GOO_REACH;
     // Gone before the pieces have turned to ash.
     let melt = ((ash - 0.6) / 0.4).clamp(0.0, 1.0);
-    let opacity = va.opacity.min(vb.opacity)
-        * (1.0 - stretch).powf(1.5)
-        * (1.0 - melt * melt * (3.0 - 2.0 * melt));
+    let rem = 1.0 - stretch;
+    let opacity =
+        va.opacity.min(vb.opacity) * (rem * rem.sqrt()) * (1.0 - melt * melt * (3.0 - 2.0 * melt));
     if opacity <= 0.0 {
         return None;
     }

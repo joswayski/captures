@@ -927,14 +927,14 @@ impl<'a> PaletteIndex<'a> {
     }
 }
 
-/// Direct-mapped 4096-entry L1 cache over [`PaletteIndex::nearest`]. Repeated
-/// UI/gradient RGBA colors resolve in one lookup with identical results.
+/// Direct-mapped 16384-entry L2-resident cache over [`PaletteIndex::nearest`].
+/// Repeated UI/gradient RGBA colors resolve in one lookup with identical results.
 struct NearestCache {
     entries: Vec<u64>,
 }
 
 impl NearestCache {
-    const SLOTS: usize = 4096;
+    const SLOTS: usize = 16_384;
 
     fn new() -> Self {
         Self {
@@ -945,7 +945,7 @@ impl NearestCache {
     #[inline]
     fn nearest(&mut self, index: &PaletteIndex<'_>, query: [u8; 4]) -> u8 {
         let key = u32::from_ne_bytes(query);
-        let slot = ((key.wrapping_mul(0x9e37_79b1)) >> 20) as usize;
+        let slot = ((key.wrapping_mul(0x9e37_79b1)) >> 18) as usize;
         let entry = self.entries[slot];
         if (entry >> 8) == u64::from(key) {
             return entry as u8;
@@ -1059,7 +1059,6 @@ fn search_kd(nodes: &[KdNode], query: [u8; 4]) -> u8 {
     }
     best_index
 }
-
 fn default_remap_workers() -> usize {
     static WORKERS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *WORKERS.get_or_init(|| {
@@ -1118,21 +1117,29 @@ fn dither_rgba_indices(image: &RgbaImage, palette: &[[u8; 4]]) -> Vec<u8> {
     let mut last_query: Option<[u8; 4]> = None;
     let mut last_index: u8 = 0;
     let (pixels, _) = image.as_raw().as_chunks::<4>();
-    // Pad error rows with 1 sentinel slot on each side so the inner loop writes
-    // `[x - 1, x, x + 1]` unconditionally with no edge branches.
+    // Keep right-neighbor (7/16) and sliding next-row (3/16, 5/16, 1/16)
+    // errors in local registers so each pixel does 1 error read + 1 error write
+    // instead of 4 read-modify-writes, with bit-identical saturating_add order.
     let mut current_error = vec![[0_i16; 4]; width + 2];
     let mut next_error = vec![[0_i16; 4]; width + 2];
     for (row_pixels, row_indices) in pixels
         .chunks_exact(width)
         .zip(indices.chunks_exact_mut(width))
     {
+        let mut right_err = [0_i16; 4];
+        let mut next_prev = [0_i16; 4];
+        let mut next_cur = [0_i16; 4];
         for (x, (&pixel, out_index)) in row_pixels.iter().zip(row_indices.iter_mut()).enumerate() {
             let slot = x + 1;
-            let err = current_error[slot];
-            let c0 = (i16::from(pixel[0]) + err[0]).clamp(0, 255);
-            let c1 = (i16::from(pixel[1]) + err[1]).clamp(0, 255);
-            let c2 = (i16::from(pixel[2]) + err[2]).clamp(0, 255);
-            let c3 = (i16::from(pixel[3]) + err[3]).clamp(0, 255);
+            let row_err = current_error[slot];
+            let err0 = row_err[0].saturating_add(right_err[0]);
+            let err1 = row_err[1].saturating_add(right_err[1]);
+            let err2 = row_err[2].saturating_add(right_err[2]);
+            let err3 = row_err[3].saturating_add(right_err[3]);
+            let c0 = (i16::from(pixel[0]) + err0).clamp(0, 255);
+            let c1 = (i16::from(pixel[1]) + err1).clamp(0, 255);
+            let c2 = (i16::from(pixel[2]) + err2).clamp(0, 255);
+            let c3 = (i16::from(pixel[3]) + err3).clamp(0, 255);
             let query = [c0 as u8, c1 as u8, c2 as u8, c3 as u8];
             let best_index = if last_query == Some(query) {
                 last_index
@@ -1149,26 +1156,31 @@ fn dither_rgba_indices(image: &RgbaImage, palette: &[[u8; 4]]) -> Vec<u8> {
             let q2 = c2 - i16::from(chosen[2]);
             let q3 = c3 - i16::from(chosen[3]);
             if (q0 | q1 | q2 | q3) == 0 {
+                next_error[slot - 1] = next_prev;
+                next_prev = next_cur;
+                next_cur = [0; 4];
+                right_err = [0; 4];
                 continue;
             }
-            let quant_error = [q0, q1, q2, q3];
-            add_row_error_slot(&mut current_error[slot + 1], quant_error, 7);
-            add_row_error_slot(&mut next_error[slot - 1], quant_error, 3);
-            add_row_error_slot(&mut next_error[slot], quant_error, 5);
-            add_row_error_slot(&mut next_error[slot + 1], quant_error, 1);
+            next_error[slot - 1] = [
+                next_prev[0].saturating_add((q0 * 3) / 16),
+                next_prev[1].saturating_add((q1 * 3) / 16),
+                next_prev[2].saturating_add((q2 * 3) / 16),
+                next_prev[3].saturating_add((q3 * 3) / 16),
+            ];
+            next_prev = [
+                next_cur[0].saturating_add((q0 * 5) / 16),
+                next_cur[1].saturating_add((q1 * 5) / 16),
+                next_cur[2].saturating_add((q2 * 5) / 16),
+                next_cur[3].saturating_add((q3 * 5) / 16),
+            ];
+            next_cur = [q0 / 16, q1 / 16, q2 / 16, q3 / 16];
+            right_err = [(q0 * 7) / 16, (q1 * 7) / 16, (q2 * 7) / 16, (q3 * 7) / 16];
         }
+        next_error[width] = next_prev;
         std::mem::swap(&mut current_error, &mut next_error);
-        next_error.fill([0; 4]);
     }
     indices
-}
-
-#[inline]
-fn add_row_error_slot(slot: &mut [i16; 4], quant_error: [i16; 4], numerator: i16) {
-    slot[0] = slot[0].saturating_add((quant_error[0] * numerator) / 16);
-    slot[1] = slot[1].saturating_add((quant_error[1] * numerator) / 16);
-    slot[2] = slot[2].saturating_add((quant_error[2] * numerator) / 16);
-    slot[3] = slot[3].saturating_add((quant_error[3] * numerator) / 16);
 }
 
 #[cfg(test)]

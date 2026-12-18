@@ -699,10 +699,10 @@ impl Grid {
     }
 }
 
-/// Rows grown by a card's `.history-card-error`, as (row, extra height),
-/// keeping each row's tallest card.
+/// Rows grown by a card's `.history-card-error`, as `(row, extra, prefix_sum)`,
+/// keeping each row's tallest card and O(log G) prefix lookup for [`Self::before`].
 #[derive(Clone, Debug, Default, PartialEq)]
-pub struct RowExtras(Vec<(usize, f64)>);
+pub struct RowExtras(Vec<(usize, f64, f64)>);
 
 impl RowExtras {
     pub fn is_empty(&self) -> bool {
@@ -713,26 +713,37 @@ impl RowExtras {
         if !(extra.is_finite() && extra > 0.0) {
             return;
         }
-        match self.0.binary_search_by_key(&row, |(grown, _)| *grown) {
-            Ok(index) => self.0[index].1 = self.0[index].1.max(extra),
-            Err(index) => self.0.insert(index, (row, extra)),
+        let start = match self.0.binary_search_by_key(&row, |(grown, _, _)| *grown) {
+            Ok(index) => {
+                if extra <= self.0[index].1 {
+                    return;
+                }
+                self.0[index].1 = extra;
+                index
+            }
+            Err(index) => {
+                self.0.insert(index, (row, extra, 0.0));
+                index
+            }
+        };
+        let mut sum = if start == 0 { 0.0 } else { self.0[start - 1].2 };
+        for entry in &mut self.0[start..] {
+            sum += entry.1;
+            entry.2 = sum;
         }
     }
 
     /// Extra height of `row`.
     pub fn of(&self, row: usize) -> f64 {
         self.0
-            .binary_search_by_key(&row, |(grown, _)| *grown)
+            .binary_search_by_key(&row, |(grown, _, _)| *grown)
             .map_or(0.0, |index| self.0[index].1)
     }
 
     /// Total extra height of the rows above `row`.
     pub fn before(&self, row: usize) -> f64 {
-        self.0
-            .iter()
-            .take_while(|(grown, _)| *grown < row)
-            .map(|(_, extra)| extra)
-            .sum()
+        let count = self.0.partition_point(|(grown, _, _)| *grown < row);
+        if count == 0 { 0.0 } else { self.0[count - 1].2 }
     }
 }
 
