@@ -738,13 +738,15 @@ fn pile_pose(
     );
     let spin = (stack_layer_rotation_deg(id, depth) * proximity + sway_x * pd * 0.12).to_radians();
     let tilt = (pd * tilt_k * expand_sign).to_radians();
+    let (sin_spin, cos_spin) = spin.sin_cos();
+    let (sin_tilt, cos_tilt) = tilt.sin_cos();
     let scale = 1.0 - pd * scale_k + pd * proximity * scale_k;
     // `transform-origin: 50% calc(50% * (1 + sign))`: the anchored edge.
     let origin_y = expand_sign * THUMBNAIL_CARD_HEIGHT / 2.0;
     // Card centre relative to that origin, then S, rotateX, rotateZ, T.
     let local_y = -origin_y * scale;
-    let (tilted_y, tilted_z) = (local_y * tilt.cos(), local_y * tilt.sin());
-    let (rotated_x, rotated_y) = (-tilted_y * spin.sin(), tilted_y * spin.cos());
+    let (tilted_y, tilted_z) = (local_y * cos_tilt, local_y * sin_tilt);
+    let (rotated_x, rotated_y) = (-tilted_y * sin_spin, tilted_y * cos_spin);
     let centre = (tx + rotated_x, origin_y + ty + rotated_y, tz + tilted_z);
     let projection = STACK_PERSPECTIVE_PX / (STACK_PERSPECTIVE_PX - centre.2);
     let (dx, dy) = (centre.0 * projection, centre.1 * projection);
@@ -752,8 +754,6 @@ fn pile_pose(
     // Every card point `q` (from the card centre) lands at
     // `T + origin + Rz·Rx·S·(q - origin)`, then `perspective` divides by
     // `(P - z) / P`. Rows act on `(u, v, 1)`.
-    let (sin_spin, cos_spin) = spin.sin_cos();
-    let (sin_tilt, cos_tilt) = tilt.sin_cos();
     let perspective = STACK_PERSPECTIVE_PX;
     let x_row = [
         scale * cos_spin,
@@ -784,7 +784,7 @@ fn pile_pose(
         slot_dy: dy - slot,
         rotation_deg: spin.to_degrees(),
         scale_x: projection * scale,
-        scale_y: projection * scale * tilt.cos(),
+        scale_y: projection * scale * cos_tilt,
         projection: matrix,
         media_blur: collapsed_media_blur(depth, hovered),
     }

@@ -249,36 +249,44 @@ pub type CachedPolylines = std::sync::Arc<[Vec<[f32; 2]>]>;
 pub fn polylines_cached(name: &str) -> Option<CachedPolylines> {
     use std::{
         collections::HashMap,
-        sync::{LazyLock, Mutex},
+        sync::{LazyLock, RwLock},
     };
-    static CACHE: LazyLock<Mutex<HashMap<String, CachedPolylines>>> =
-        LazyLock::new(|| Mutex::new(HashMap::new()));
-    let mut cache = CACHE
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if let Some(lines) = cache.get(name) {
+    static CACHE: LazyLock<RwLock<HashMap<String, CachedPolylines>>> =
+        LazyLock::new(|| RwLock::new(HashMap::new()));
+    if let Some(lines) = CACHE
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(name)
+    {
         return Some(lines.clone());
     }
     let lines: CachedPolylines = polylines(name)?.into();
-    cache.insert(name.to_owned(), lines.clone());
-    Some(lines)
+    let mut cache = CACHE
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    Some(cache.entry(name.to_owned()).or_insert(lines).clone())
 }
 
 /// Cached [`flatten`] for static SVG path literals (e.g. drag-style glyphs).
 pub fn flatten_cached(path: &'static str) -> CachedPolylines {
     use std::{
         collections::HashMap,
-        sync::{LazyLock, Mutex},
+        sync::{LazyLock, RwLock},
     };
-    static CACHE: LazyLock<Mutex<HashMap<&'static str, CachedPolylines>>> =
-        LazyLock::new(|| Mutex::new(HashMap::new()));
+    static CACHE: LazyLock<RwLock<HashMap<&'static str, CachedPolylines>>> =
+        LazyLock::new(|| RwLock::new(HashMap::new()));
+    if let Some(lines) = CACHE
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(path)
+    {
+        return lines.clone();
+    }
+    let lines: CachedPolylines = flatten(path).into();
     let mut cache = CACHE
-        .lock()
+        .write()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    cache
-        .entry(path)
-        .or_insert_with(|| flatten(path).into())
-        .clone()
+    cache.entry(path).or_insert(lines).clone()
 }
 
 /// Indices of paths in [`paths`] that should be filled rather than stroked
@@ -509,8 +517,9 @@ fn arc(
     let y1 = -sin * dx + cos * dy;
     let lambda = (x1 * x1) / (rx * rx) + (y1 * y1) / (ry * ry);
     if lambda > 1. {
-        rx *= lambda.sqrt();
-        ry *= lambda.sqrt();
+        let scale = lambda.sqrt();
+        rx *= scale;
+        ry *= scale;
     }
     let numerator = (rx * rx * ry * ry - rx * rx * y1 * y1 - ry * ry * x1 * x1).max(0.);
     let denominator = rx * rx * y1 * y1 + ry * ry * x1 * x1;

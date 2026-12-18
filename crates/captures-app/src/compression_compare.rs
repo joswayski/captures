@@ -187,9 +187,20 @@ pub fn encode_after_and_estimate(
 ) -> Result<(RgbaImage, editor_export::ExportEstimate), String> {
     let epoch = editor_export::encode_epoch();
     let (bytes, baseline) = editor_export::encode_with_baseline_for_epoch(image, options, epoch)?;
-    let after = image::load_from_memory(&bytes)
-        .map_err(|error| error.to_string())?
-        .into_rgba8();
+    // When a lossless PNG fallback or Preserve PNG was chosen at Original size,
+    // skip re-decoding the 4K PNG into pixels we already have in `image`.
+    let is_unmodified_lossless = options.format == captures_image::ExportFormat::Png
+        && options.size == captures_image::ExportSize::Original
+        && bytes.len() as u64 == baseline
+        && editor_export::cached_lossless_png(image)
+            .is_some_and(|lossless| lossless.as_ref() == bytes.as_slice());
+    let after = if is_unmodified_lossless {
+        (**image).clone()
+    } else {
+        image::load_from_memory(&bytes)
+            .map_err(|error| error.to_string())?
+            .into_rgba8()
+    };
     let estimate = editor_export::ExportEstimate {
         bytes: bytes.len() as u64,
         baseline_bytes: Some(baseline),

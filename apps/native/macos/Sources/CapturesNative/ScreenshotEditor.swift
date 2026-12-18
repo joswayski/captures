@@ -865,7 +865,7 @@ final class EditorDrawOverlay: EditorViewportGestureView {
         NSGraphicsContext.saveGraphicsState()
         defer { NSGraphicsContext.restoreGraphicsState() }
         NSBezierPath(rect: bounds).addClip()
-        if shape == .wand || shape == .text { return }
+        if shape == .wand || shape == .text || pixelPreviewVisible { return }
         if shape.isBackgroundBrush {
             let image = presentedImageRect
             let scale = image.width / canvasSize.width
@@ -879,10 +879,9 @@ final class EditorDrawOverlay: EditorViewportGestureView {
             brushOutlineColor.setStroke()
             path.lineWidth = 1.5; path.lineCapStyle = .round
             path.lineJoinStyle = .round
-            if !pixelPreviewVisible { path.stroke() }
+            path.stroke()
             return
         }
-        if pixelPreviewVisible { return }
         // Composite the annotation once, including overlapping fill and stroke.
         // Erase/Restore guides above do not use annotation opacity.
         let context = NSGraphicsContext.current?.cgContext

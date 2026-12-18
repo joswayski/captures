@@ -74,6 +74,8 @@ pub struct TextRenderer {
     raster: SwashCache,
     raster_len: usize,
     raster_bytes: usize,
+    outline_cache: HashMap<(CacheKey, u32), Option<SwashImage>>,
+    outline_bytes: usize,
     platform: PlatformFonts,
     /// Supplied plus platform faces, built the first time a line needs it.
     platform_fonts: Option<FontSystem>,
@@ -82,6 +84,8 @@ pub struct TextRenderer {
     platform_raster: SwashCache,
     platform_raster_len: usize,
     platform_raster_bytes: usize,
+    platform_outline_cache: HashMap<(CacheKey, u32), Option<SwashImage>>,
+    platform_outline_bytes: usize,
     /// Exact supplied family names for O(1) lookup in `shape_line`.
     supplied_families: HashSet<String>,
     /// [`TextRenderer::measure_line`] results grouped by style so cache hits
@@ -189,11 +193,15 @@ impl TextRenderer {
             raster: SwashCache::new(),
             raster_len: 0,
             raster_bytes: 0,
+            outline_cache: HashMap::new(),
+            outline_bytes: 0,
             platform,
             platform_fonts: None,
             platform_raster: SwashCache::new(),
             platform_raster_len: 0,
             platform_raster_bytes: 0,
+            platform_outline_cache: HashMap::new(),
+            platform_outline_bytes: 0,
             supplied_families,
             measured: Vec::new(),
             measured_count: 0,
@@ -403,24 +411,38 @@ impl TextRenderer {
             raster,
             raster_len,
             raster_bytes,
+            outline_cache,
+            outline_bytes,
             platform_fonts,
             platform_raster,
             platform_raster_len,
             platform_raster_bytes,
+            platform_outline_cache,
+            platform_outline_bytes,
             ..
         } = self;
-        let (fonts, raster, tracked_len, tracked_bytes) = if platform {
-            (
-                platform_fonts
-                    .as_mut()
-                    .expect("the line was shaped with platform fonts"),
-                platform_raster,
-                platform_raster_len,
-                platform_raster_bytes,
-            )
-        } else {
-            (fonts, raster, raster_len, raster_bytes)
-        };
+        let (fonts, raster, tracked_len, tracked_bytes, outlines, tracked_outline_bytes) =
+            if platform {
+                (
+                    platform_fonts
+                        .as_mut()
+                        .expect("the line was shaped with platform fonts"),
+                    platform_raster,
+                    platform_raster_len,
+                    platform_raster_bytes,
+                    platform_outline_cache,
+                    platform_outline_bytes,
+                )
+            } else {
+                (
+                    fonts,
+                    raster,
+                    raster_len,
+                    raster_bytes,
+                    outline_cache,
+                    outline_bytes,
+                )
+            };
         let current_len = raster.image_cache.len();
         if current_len != *tracked_len {
             *tracked_bytes = raster
@@ -436,33 +458,37 @@ impl TextRenderer {
             *tracked_len = 0;
             *tracked_bytes = 0;
         }
-        if outline_width.is_some() && raster.outline_command_cache.len() >= MAX_RASTER_GLYPHS {
-            raster.outline_command_cache.clear();
+        if outline_width.is_some() {
+            if raster.outline_command_cache.len() >= MAX_RASTER_GLYPHS {
+                raster.outline_command_cache.clear();
+            }
+            if outlines.len() >= MAX_RASTER_GLYPHS || *tracked_outline_bytes > MAX_RASTER_BYTES {
+                outlines.clear();
+                *tracked_outline_bytes = 0;
+            }
         }
         let run = buffer.layout_runs().next().expect("validated line");
         if run.line_w > MAX_EXTENT {
             return Err("Text line exceeds the raster bounds limit.".into());
         }
-        // Operation-local: different widths and filled/outlined calls cannot reuse
-        // one another's masks.
-        let mut outlines = HashMap::new();
+        let outline_bits = outline_width.map(f32::to_bits);
         let mut placements = Vec::new();
         let mut bounds: Option<(i32, i32, i32, i32)> = None;
         let mut glyph_pixels = 0_u64;
         for glyph in run.glyphs {
             let physical = glyph.physical((0., run.line_y), 1.);
-            let image = if let Some(width) = outline_width {
+            let image = if let (Some(width), Some(bits)) = (outline_width, outline_bits) {
+                let outline_key = (physical.cache_key, bits);
                 if let std::collections::hash_map::Entry::Vacant(entry) =
-                    outlines.entry(physical.cache_key)
+                    outlines.entry(outline_key)
                 {
-                    entry.insert(Self::outline_image(
-                        raster,
-                        fonts,
-                        physical.cache_key,
-                        width,
-                    )?);
+                    let rendered = Self::outline_image(raster, fonts, physical.cache_key, width)?;
+                    if let Some(ref img) = rendered {
+                        *tracked_outline_bytes += img.data.len();
+                    }
+                    entry.insert(rendered);
                 }
-                &outlines[&physical.cache_key]
+                &outlines[&outline_key]
             } else {
                 raster.get_image(fonts, physical.cache_key)
             };
@@ -516,8 +542,8 @@ impl TextRenderer {
         let out_stride = width as usize * 4;
         let out_raw = pixels.as_mut();
         for (key, x, y) in placements {
-            let image = if outline_width.is_some() {
-                &outlines[&key]
+            let image = if let Some(bits) = outline_bits {
+                &outlines[&(key, bits)]
             } else {
                 &raster.image_cache[&key]
             }

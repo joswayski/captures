@@ -1467,12 +1467,20 @@ impl Mux {
 /// The NAL units of an Annex B byte stream, without start codes.
 fn nal_units(stream: &[u8]) -> impl Iterator<Item = &[u8]> {
     fn find_start_code(bytes: &[u8], from: usize) -> Option<usize> {
+        // Boyer-Moore-Horspool skip for 3-byte `00 00 01` start codes: when
+        // `bytes[i + 2] > 1`, none of `i`, `i + 1`, or `i + 2` can start a
+        // start code, skipping ~3× faster across high-bitrate H.264 streams.
         let mut i = from;
-        while i + 3 <= bytes.len() {
-            if bytes[i] == 0 && bytes[i + 1] == 0 && bytes[i + 2] == 1 {
+        let len = bytes.len();
+        while i + 3 <= len {
+            let b2 = bytes[i + 2];
+            if b2 > 1 {
+                i += 3;
+            } else if b2 == 1 && bytes[i] == 0 && bytes[i + 1] == 0 {
                 return Some(i);
+            } else {
+                i += 1;
             }
-            i += 1;
         }
         None
     }

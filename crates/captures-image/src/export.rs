@@ -104,7 +104,7 @@ pub fn resize_for_export(
     if image.width() == 0 || image.height() == 0 {
         return Err("Cannot resize an empty image.".into());
     }
-    if image.as_raw().chunks_exact(4).all(|pixel| pixel[3] == 255) {
+    if crate::opaque_row(image.as_raw()) {
         return Ok(Cow::Owned(resize_opaque_lanczos3(image, width, height)));
     }
     Ok(Cow::Owned(resize_premultiplied_lanczos3(
@@ -291,8 +291,10 @@ fn resize_premultiplied_lanczos3(image: &RgbaImage, dst_w: u32, dst_h: u32) -> R
     let v_kernel = build_lanczos3_kernel(src_h, dst_h_u);
     let src_raw = image.as_raw();
     let src_stride = src_w * 4;
-    let inv_255 = 1.0_f32 / 255.0;
 
+    // Accumulate `pixel * alpha * w` and `alpha * w` directly in [0..255] units
+    // so the inner horizontal tap loop skips two `inv_255` multiplies per tap
+    // while preserving full f32 precision for low-alpha pixels.
     let mut horiz = vec![[0.0_f32; 4]; src_h * dst_w_u];
     let h_workers = resize_workers(src_h);
     let h_rows_per_band = src_h.div_ceil(h_workers).max(1);
@@ -309,11 +311,10 @@ fn resize_premultiplied_lanczos3(image: &RgbaImage, dst_w: u32, dst_h: u32) -> R
                 let mut a = 0.0_f32;
                 let tap_pixels = &src_row[start * 4..(start + ws.len()) * 4];
                 for (px, &w) in tap_pixels.chunks_exact(4).zip(ws) {
-                    let wa = w * (f32::from(px[3]) * inv_255);
-                    let wa_rgb = wa * inv_255;
-                    r += f32::from(px[0]) * wa_rgb;
-                    g += f32::from(px[1]) * wa_rgb;
-                    b += f32::from(px[2]) * wa_rgb;
+                    let wa = w * f32::from(px[3]);
+                    r += f32::from(px[0]) * wa;
+                    g += f32::from(px[1]) * wa;
+                    b += f32::from(px[2]) * wa;
                     a += wa;
                 }
                 *out_px = [r, g, b, a];
@@ -358,15 +359,16 @@ fn resize_premultiplied_lanczos3(image: &RgbaImage, dst_w: u32, dst_h: u32) -> R
                 }
                 let out_tile = &mut out_row[x0 * 4..(x0 + len) * 4];
                 for (out_px, [r, g, b, a]) in out_tile.chunks_exact_mut(4).zip(&acc[..len]) {
-                    let alpha = a.clamp(0.0, 1.0);
-                    let alpha_byte = (alpha * 255.0).round() as u8;
+                    let alpha = a.clamp(0.0, 255.0);
+                    let alpha_byte = alpha.round() as u8;
                     if alpha_byte == 0 {
                         out_px.copy_from_slice(&[0, 0, 0, 0]);
                     } else {
-                        let inv_alpha_255 = 255.0 / alpha;
-                        out_px[0] = (r.clamp(0.0, alpha) * inv_alpha_255).round() as u8;
-                        out_px[1] = (g.clamp(0.0, alpha) * inv_alpha_255).round() as u8;
-                        out_px[2] = (b.clamp(0.0, alpha) * inv_alpha_255).round() as u8;
+                        let max_rgb = alpha * 255.0;
+                        let inv_alpha = 1.0 / alpha;
+                        out_px[0] = (r.clamp(0.0, max_rgb) * inv_alpha).round() as u8;
+                        out_px[1] = (g.clamp(0.0, max_rgb) * inv_alpha).round() as u8;
+                        out_px[2] = (b.clamp(0.0, max_rgb) * inv_alpha).round() as u8;
                         out_px[3] = alpha_byte;
                     }
                 }
@@ -440,21 +442,14 @@ fn encode_export_with(
             );
         }
 
-        let mut best = minimum;
-        let mut low = 41_u8;
         // Quality 100 was already tried above and exceeded `maximum`.
-        let mut high = maximum_quality.min(99);
-        while low <= high {
-            let quality = low + (high - low) / 2;
-            let candidate = encode_jpeg(&rgb, quality)?;
-            if encoded_len(&candidate) <= maximum {
-                best = candidate;
-                low = quality.saturating_add(1);
-            } else {
-                high = quality - 1;
-            }
-        }
-        return Ok(best);
+        return parallel_binary_search_quality(
+            41,
+            maximum_quality.min(99),
+            maximum,
+            minimum,
+            |q| encode_jpeg(&rgb, q),
+        );
     }
 
     // Highest quality that still fits: start from an uncompressed/preserve
@@ -488,14 +483,16 @@ fn encode_export_with(
                 .flat_map(|colors| [(colors, true), (colors, false)])
                 .collect();
             static MAX_BATCH_THREADS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+            let cpus = *MAX_BATCH_THREADS.get_or_init(|| {
+                std::thread::available_parallelism().map_or(1, |threads| threads.get())
+            });
             let max_batch = if cache.is_partial_alpha() {
-                *MAX_BATCH_THREADS.get_or_init(|| {
-                    std::thread::available_parallelism().map_or(1, |threads| threads.get().min(4))
-                })
+                cpus.min(4)
             } else {
-                // quantette already uses rayon internally; pair dither=true/false
-                // so deflate runs in parallel without oversubscribing workers.
-                2
+                // Parallel batch steps run with single-threaded quantette (`workers = 1`),
+                // so running up to 6 steps in parallel saturates cores during the
+                // single-threaded `Compression::Best` deflate pass without oversubscribing.
+                cpus.clamp(2, 6)
             };
             let mut cursor = 0;
             while cursor < steps.len() {
@@ -569,22 +566,94 @@ fn encode_export_with(
                         .to_owned(),
                 );
             }
-            let mut best = minimum;
-            let mut low = 2_u8;
-            let mut high = quality_ceiling.clamp(1, 100);
-            while low <= high {
-                let quality = low + (high - low) / 2;
-                let candidate = encode_webp(image, Some(quality))?;
-                if encoded_len(&candidate) <= maximum {
-                    best = candidate;
-                    low = quality.saturating_add(1);
-                } else {
-                    high = quality - 1;
-                }
-            }
-            Ok(best)
+            parallel_binary_search_quality(
+                2,
+                quality_ceiling.clamp(1, 100),
+                maximum,
+                minimum,
+                |q| encode_webp(image, Some(q)),
+            )
         }
     }
+}
+
+/// Speculative 2-level parallel binary search over quality `low..=high`.
+/// Evaluates `mid` alongside its immediate left and right binary-search
+/// children concurrently via `std::thread::scope`, then follows the exact
+/// same decision path as sequential binary search — guaranteeing bit-identical
+/// output in half the rounds.
+fn parallel_binary_search_quality<F>(
+    mut low: u8,
+    mut high: u8,
+    maximum: u64,
+    mut best: Vec<u8>,
+    encode: F,
+) -> Result<Vec<u8>, String>
+where
+    F: Fn(u8) -> Result<Vec<u8>, String> + Sync,
+{
+    let encode_ref = &encode;
+    while low <= high {
+        let mid = low + (high - low) / 2;
+        if low == high {
+            let candidate = encode_ref(mid)?;
+            if encoded_len(&candidate) <= maximum {
+                best = candidate;
+            }
+            break;
+        }
+        let left_q = (low < mid).then(|| low + (mid - 1 - low) / 2);
+        let right_q = (mid < high).then(|| (mid + 1) + (high - (mid + 1)) / 2);
+        let (mid_res, left_res, right_res) = std::thread::scope(|scope| {
+            let left_handle = left_q.map(|q| scope.spawn(move || encode_ref(q)));
+            let right_handle = right_q.map(|q| scope.spawn(move || encode_ref(q)));
+            let mid_res = encode_ref(mid);
+            let left_res = left_handle.map(|h| {
+                h.join()
+                    .unwrap_or_else(|_| Err("Export quality search panicked".into()))
+            });
+            let right_res = right_handle.map(|h| {
+                h.join()
+                    .unwrap_or_else(|_| Err("Export quality search panicked".into()))
+            });
+            (mid_res, left_res, right_res)
+        });
+        let mid_bytes = mid_res?;
+        if encoded_len(&mid_bytes) <= maximum {
+            best = mid_bytes;
+            low = mid.saturating_add(1);
+            if let (Some(r_q), Some(r_res)) = (right_q, right_res) {
+                let r_bytes = r_res?;
+                if encoded_len(&r_bytes) <= maximum {
+                    best = r_bytes;
+                    low = r_q.saturating_add(1);
+                } else {
+                    let Some(next_high) = r_q.checked_sub(1) else {
+                        break;
+                    };
+                    high = next_high;
+                }
+            }
+        } else {
+            let Some(next_high) = mid.checked_sub(1) else {
+                break;
+            };
+            high = next_high;
+            if let (Some(l_q), Some(l_res)) = (left_q, left_res) {
+                let l_bytes = l_res?;
+                if encoded_len(&l_bytes) <= maximum {
+                    best = l_bytes;
+                    low = l_q.saturating_add(1);
+                } else {
+                    let Some(next_high) = l_q.checked_sub(1) else {
+                        break;
+                    };
+                    high = next_high;
+                }
+            }
+        }
+    }
+    Ok(best)
 }
 
 fn encode_without_limit(

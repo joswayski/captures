@@ -49,14 +49,25 @@ export default function ProductLightbox({
   const panRef = useRef<{ x: number; y: number; transform: ZoomTransform } | null>(null);
   const gestureStartRef = useRef<{ x: number; y: number; onImage: boolean } | null>(null);
   const movedRef = useRef(false);
-  const [zoom, setZoom] = useState<ZoomTransform>(FIT_TRANSFORM);
-  const [settling, setSettling] = useState(false);
+  const [uiFlags, setUiFlags] = useState({ zoomed: false, atMaxZoom: false });
+
+  function applyTransform(next: ZoomTransform, animate: boolean) {
+    const image = imageRef.current;
+    if (image) {
+      image.classList.toggle("is-settling", animate);
+      image.style.transform = `translate(${next.x}px, ${next.y}px) scale(${next.scale})`;
+    }
+  }
 
   function commit(next: ZoomTransform, animate: boolean) {
     const clamped = clampPan(next, viewportSizeRef.current, fittedRef.current);
     zoomRef.current = clamped;
-    setSettling(animate);
-    setZoom(clamped);
+    applyTransform(clamped, animate);
+    const zoomed = isZoomed(clamped.scale);
+    const atMaxZoom = clamped.scale >= MAX_SCALE - 0.01;
+    setUiFlags((prev) =>
+      prev.zoomed === zoomed && prev.atMaxZoom === atMaxZoom ? prev : { zoomed, atMaxZoom },
+    );
   }
 
   function zoomBy(factor: number) {
@@ -85,8 +96,8 @@ export default function ProductLightbox({
     if (open) {
       if (!dialog.open) dialog.showModal();
       zoomRef.current = FIT_TRANSFORM;
-      setZoom(FIT_TRANSFORM);
-      setSettling(false);
+      applyTransform(FIT_TRANSFORM, false);
+      setUiFlags({ zoomed: false, atMaxZoom: false });
     } else if (dialog.open) {
       dialog.close();
       // Closing a modal restores focus as if it were keyboard navigation, which
@@ -140,7 +151,12 @@ export default function ProductLightbox({
         return;
       }
       zoomRef.current = clamped;
-      setZoom(clamped);
+      applyTransform(clamped, false);
+      const zoomed = isZoomed(clamped.scale);
+      const atMaxZoom = clamped.scale >= MAX_SCALE - 0.01;
+      setUiFlags((prev) =>
+        prev.zoomed === zoomed && prev.atMaxZoom === atMaxZoom ? prev : { zoomed, atMaxZoom },
+      );
     }
 
     const observer = new ResizeObserver(updateSize);
@@ -338,9 +354,8 @@ export default function ProductLightbox({
     return { x: clientX - rect.left, y: clientY - rect.top };
   }
 
-  const zoomed = isZoomed(zoom.scale);
+  const { zoomed, atMaxZoom } = uiFlags;
   const atMinZoom = !zoomed;
-  const atMaxZoom = zoom.scale >= MAX_SCALE - 0.01;
 
   return (
     <dialog ref={dialogRef} className="product-lightbox" aria-labelledby={titleId}>
@@ -394,7 +409,7 @@ export default function ProductLightbox({
           <source type="image/avif" srcSet={picture.sources.avif} sizes={`${shot.width}px`} />
           <img
             ref={imageRef}
-            className={settling ? "product-lightbox-image is-settling" : "product-lightbox-image"}
+            className="product-lightbox-image"
             src={picture.img.src}
             srcSet={picture.sources.jpeg}
             sizes={`${shot.width}px`}
@@ -403,7 +418,6 @@ export default function ProductLightbox({
             height={shot.height}
             loading="lazy"
             draggable={false}
-            style={{ transform: `translate(${zoom.x}px, ${zoom.y}px) scale(${zoom.scale})` }}
           />
         </picture>
       </div>

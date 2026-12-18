@@ -5,11 +5,24 @@ mod public_api;
 mod regression_tests;
 
 use axum::{
-    Json, Router,
+    Router,
+    http::{HeaderValue, StatusCode, header},
+    response::{IntoResponse, Response},
     routing::{get, post},
 };
 use config::Config;
-use serde_json::json;
+
+async fn health() -> Response {
+    (
+        StatusCode::OK,
+        [(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/json"),
+        )],
+        r#"{"status":"ok"}"#,
+    )
+        .into_response()
+}
 
 pub(crate) fn ensure_tls_provider() {
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
@@ -49,11 +62,8 @@ fn router(discord_webhook_url: Option<String>) -> Router {
 
 fn router_with_state(state: public_api::ApiState) -> Router {
     Router::new()
-        .route("/health", get(|| async { Json(json!({"status":"ok"})) }))
-        .route(
-            "/api/health",
-            get(|| async { Json(json!({"status":"ok"})) }),
-        )
+        .route("/health", get(health))
+        .route("/api/health", get(health))
         .route("/api/updates/preview", get(public_api::preview))
         .route(
             "/api/feedback",

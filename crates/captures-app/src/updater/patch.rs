@@ -540,7 +540,7 @@ fn write_file(
     cancel: &CancelToken,
 ) -> Result<(u64, [u8; 32]), Error> {
     let mut output = Output {
-        inner: BufWriter::new(file),
+        inner: BufWriter::with_capacity(64 * 1024, file),
         hasher: Sha256::new(),
         written: 0,
         remaining: size,
@@ -690,7 +690,8 @@ fn read_verified(
     cancel: &CancelToken,
 ) -> Result<Vec<u8>, Error> {
     let mut reader = reader.take(size + 1);
-    let mut bytes = Vec::new();
+    let capacity = usize::try_from(size.min(128 * 1024 * 1024)).unwrap_or(0);
+    let mut bytes = Vec::with_capacity(capacity);
     let mut hasher = Sha256::new();
     let mut buffer = [0; 64 * 1024];
     loop {

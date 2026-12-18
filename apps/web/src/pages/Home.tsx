@@ -196,9 +196,13 @@ function LatestChangesList({
   cookingShas,
 }: Pick<HomeProps, "initialNow" | "latestChanges" | "cookingShas">) {
   const [now, setNow] = useState(initialNow);
+  const cookingSet = new Set(cookingShas);
 
   useEffect(() => {
-    setNow(Date.now());
+    const current = Date.now();
+    if (Math.abs(current - initialNow) >= 30_000) {
+      setNow(current);
+    }
     const tick = () => {
       if (document.visibilityState === "visible") {
         setNow(Date.now());
@@ -210,7 +214,7 @@ function LatestChangesList({
       window.clearInterval(interval);
       document.removeEventListener("visibilitychange", tick);
     };
-  }, []);
+  }, [initialNow]);
 
   return (
     <section
@@ -224,7 +228,7 @@ function LatestChangesList({
       <ol className="mt-6 space-y-5">
         {latestChanges.map((change) => {
           const cooking =
-            cookingShas.includes(change.sha) && isWithinCookingWindow(change.committedAt, now);
+            cookingSet.has(change.sha) && isWithinCookingWindow(change.committedAt, now);
           return (
             <li key={change.sha}>
               <a

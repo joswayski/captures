@@ -111,10 +111,26 @@ impl CursorImage {
                     }
                     let mut background = image.get_pixel(target_x, target_y).to_rgba();
                     let alpha = background[3];
-                    background.blend(foreground);
-                    // Source-over cannot reduce destination opacity. Float blending
-                    // can otherwise round an opaque alpha of 255 down to 254.
-                    background[3] = background[3].max(alpha);
+                    if alpha == 255 {
+                        // Fast integer source-over onto opaque destinations
+                        // (screenshots and recordings), avoiding float blend.
+                        let a = u16::from(fg_a);
+                        let inv = 255 - a;
+                        background[0] =
+                            ((u16::from(foreground[0]) * a + u16::from(background[0]) * inv + 127)
+                                / 255) as u8;
+                        background[1] =
+                            ((u16::from(foreground[1]) * a + u16::from(background[1]) * inv + 127)
+                                / 255) as u8;
+                        background[2] =
+                            ((u16::from(foreground[2]) * a + u16::from(background[2]) * inv + 127)
+                                / 255) as u8;
+                    } else {
+                        background.blend(foreground);
+                        // Source-over cannot reduce destination opacity. Float blending
+                        // can otherwise round an opaque alpha of 255 down to 254.
+                        background[3] = background[3].max(alpha);
+                    }
                     image.put_pixel(
                         target_x,
                         target_y,

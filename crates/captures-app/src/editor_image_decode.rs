@@ -287,7 +287,12 @@ fn decode_image(bytes: &[u8], name: &str, import: bool) -> Result<RgbaImage, Str
         Source::Profile(profile) => {
             let image = DynamicImage::from_decoder(decoder).map_err(failed)?;
             let (layout, samples) = match profile.color_space {
-                DataColorSpace::Rgb => (Layout::Rgba, image.into_rgba8().into_raw()),
+                DataColorSpace::Rgb => match image {
+                    // Transform 3-channel RGB directly into RGBA without
+                    // allocating an intermediate 33 MB RGBA8 copy.
+                    DynamicImage::ImageRgb8(rgb) => (Layout::Rgb, rgb.into_raw()),
+                    other => (Layout::Rgba, other.into_rgba8().into_raw()),
+                },
                 DataColorSpace::Gray if !image.color().has_color() => {
                     (Layout::GrayAlpha, image.into_luma_alpha8().into_raw())
                 }
@@ -414,12 +419,15 @@ fn decode_svg(bytes: &[u8], not_loaded: &str) -> Result<RgbaImage, String> {
         )?;
     }
     let mut database = resvg::usvg::fontdb::Database::new();
-    for bytes in crate::editor_fonts::bundled().files.values() {
-        database.load_font_source(resvg::usvg::fontdb::Source::Binary(Arc::new(bytes.clone())));
+    // Skip parsing ~6 MB of bundled TTF fonts when the SVG contains no text.
+    if xml.descendants().any(|node| node.has_tag_name("text")) {
+        for bytes in crate::editor_fonts::bundled().files.values() {
+            database.load_font_source(resvg::usvg::fontdb::Source::Binary(Arc::new(bytes.clone())));
+        }
+        database.set_sans_serif_family("Liberation Sans");
+        database.set_serif_family("Liberation Serif");
+        database.set_monospace_family("Liberation Mono");
     }
-    database.set_sans_serif_family("Liberation Sans");
-    database.set_serif_family("Liberation Serif");
-    database.set_monospace_family("Liberation Mono");
     let mut options = resvg::usvg::Options {
         font_family: "Liberation Sans".into(),
         fontdb: Arc::new(database),
@@ -553,6 +561,16 @@ fn bmp_icc(bytes: &[u8]) -> Result<Option<Vec<u8>>, String> {
     }
 }
 
+fn layout_channels(layout: Layout) -> usize {
+    match layout {
+        Layout::Gray => 1,
+        Layout::GrayAlpha => 2,
+        Layout::Rgb => 3,
+        Layout::Rgba => 4,
+        _ => 0,
+    }
+}
+
 fn transform(
     profile: &ColorProfile,
     source_layout: Layout,
@@ -560,15 +578,60 @@ fn transform(
     target_layout: Layout,
     target: &mut [u8],
 ) -> Result<(), String> {
-    profile
+    let executor = profile
         .create_transform_8bit(
             source_layout,
             &ColorProfile::new_srgb(),
             target_layout,
             TransformOptions::default(),
         )
-        .and_then(|transform| transform.transform(source, target))
-        .map_err(|error| color_error(error.to_string()))
+        .map_err(|error| color_error(error.to_string()))?;
+    let src_ch = layout_channels(source_layout);
+    let dst_ch = layout_channels(target_layout);
+    let pixels = if src_ch > 0 && dst_ch > 0 && source.len() / src_ch == target.len() / dst_ch {
+        source.len() / src_ch
+    } else {
+        0
+    };
+    let workers = if pixels >= 65_536 {
+        std::thread::available_parallelism()
+            .map_or(1, |n| n.get().min(8))
+            .min(pixels / 32_768)
+            .max(1)
+    } else {
+        1
+    };
+    if workers <= 1 {
+        return executor
+            .transform(source, target)
+            .map_err(|error| color_error(error.to_string()));
+    }
+    let chunk_pixels = pixels.div_ceil(workers).max(1);
+    let executor_ref = &executor;
+    let results: Vec<Result<(), String>> = std::thread::scope(|scope| {
+        let handles: Vec<_> = source
+            .chunks(chunk_pixels * src_ch)
+            .zip(target.chunks_mut(chunk_pixels * dst_ch))
+            .map(|(src_chunk, dst_chunk)| {
+                scope.spawn(move || {
+                    executor_ref
+                        .transform(src_chunk, dst_chunk)
+                        .map_err(|error| color_error(error.to_string()))
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| {
+                h.join()
+                    .unwrap_or_else(|_| Err(color_error("color transform panicked".into())))
+            })
+            .collect()
+    });
+    for result in results {
+        result?;
+    }
+    Ok(())
 }
 
 /// PNG 3 precedence: cICP, then iCCP, then sRGB, then cHRM/gAMA.

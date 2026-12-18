@@ -142,31 +142,56 @@ fn input_desktop_is_default() -> bool {
         return false;
     }
 
+    // Fast single-syscall stack path for the common `"Default"` desktop name
+    // (called at 4 Hz during capture/recording), avoiding 2 syscalls + 2 heap allocs.
+    let mut stack = [0_u16; 64];
     let mut required_bytes = 0;
-    unsafe {
-        GetUserObjectInformationW(desktop, UOI_NAME, ptr::null_mut(), 0, &mut required_bytes)
-    };
-    let mut name = vec![0_u16; (required_bytes as usize).div_ceil(size_of::<u16>())];
-    let read = required_bytes > 0
-        && unsafe {
+    let stack_bytes = (stack.len() * size_of::<u16>()) as u32;
+    let read_stack = unsafe {
+        GetUserObjectInformationW(
+            desktop,
+            UOI_NAME,
+            stack.as_mut_ptr().cast::<c_void>(),
+            stack_bytes,
+            &mut required_bytes,
+        )
+    } != 0;
+    let mut heap = Vec::new();
+    let units: &[u16] = if read_stack {
+        let len = (required_bytes as usize / size_of::<u16>()).min(stack.len());
+        &stack[..len]
+    } else if required_bytes > stack_bytes {
+        heap.resize((required_bytes as usize).div_ceil(size_of::<u16>()), 0);
+        let ok = unsafe {
             GetUserObjectInformationW(
                 desktop,
                 UOI_NAME,
-                name.as_mut_ptr().cast::<c_void>(),
+                heap.as_mut_ptr().cast::<c_void>(),
                 required_bytes,
                 &mut required_bytes,
             )
         } != 0;
-    unsafe { CloseDesktop(desktop) };
-    if !read {
+        if !ok {
+            unsafe { CloseDesktop(desktop) };
+            return false;
+        }
+        &heap
+    } else {
+        unsafe { CloseDesktop(desktop) };
         return false;
-    }
+    };
+    unsafe { CloseDesktop(desktop) };
 
-    let end = name
+    let end = units
         .iter()
         .position(|unit| *unit == 0)
-        .unwrap_or(name.len());
-    String::from_utf16(&name[..end]).is_ok_and(|name| name.eq_ignore_ascii_case("Default"))
+        .unwrap_or(units.len());
+    let name = &units[..end];
+    const DEFAULT: &[u8] = b"Default";
+    name.len() == DEFAULT.len()
+        && name.iter().zip(DEFAULT).all(|(&unit, &expected)| {
+            u8::try_from(unit).is_ok_and(|b| b.eq_ignore_ascii_case(&expected))
+        })
 }
 
 fn session_allows_capture(active: Option<bool>, default_desktop: bool) -> bool {

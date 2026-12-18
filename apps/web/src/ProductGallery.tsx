@@ -1,4 +1,4 @@
-import { useCallback, useId, useState, type MouseEvent } from "react";
+import { lazy, Suspense, useCallback, useId, useState, type MouseEvent } from "react";
 import type { Picture } from "vite-imagetools";
 
 // Phones get 720 or 1080 px AVIF instead of the full-size JPEG; resized JPEGs
@@ -8,8 +8,9 @@ import collapsedMiniPreviews from "../../../docs/images/collapsed-mini-previews.
 import preferences from "../../../docs/images/preferences.jpg?w=720;1080;1200&format=avif;jpg&as=picture";
 import screenshotEditor from "../../../docs/images/screenshot-editor.jpg?w=720;1080;1440&format=avif;jpg&as=picture";
 import videoEditor from "../../../docs/images/video-editor.jpg?w=720;1080;1440&format=avif;jpg&as=picture";
-import ProductLightbox from "./ProductLightbox";
 import { PRODUCT_SHOTS, type ProductShot } from "./productShots";
+
+const ProductLightbox = lazy(() => import("./ProductLightbox"));
 
 const SHOT_PICTURE = {
   "capture-selection.jpg": captureSelection,
@@ -41,6 +42,25 @@ export const HERO_PRELOAD = {
   imageSizes: gallerySizes(1, 1),
 };
 
+const GALLERY_ROWS = (() => {
+  const [hero, ...rest] = PRODUCT_SHOTS.map((shot, index) => ({ shot, index }));
+  const grouped = [[hero]];
+  for (let i = 0; i < rest.length; i += 2) grouped.push(rest.slice(i, i + 2));
+  return grouped.map((row) => {
+    const rowAspect = row.reduce((sum, { shot }) => sum + shot.width / shot.height, 0);
+    return {
+      key: row[0].shot.id,
+      items: row.map(({ shot, index }) => ({
+        shot,
+        index,
+        aspect: shot.width / shot.height,
+        picture: SHOT_PICTURE[shot.file],
+        sizes: gallerySizes(shot.width / shot.height / rowAspect, row.length),
+      })),
+    };
+  });
+})();
+
 /**
  * Anybase-style layout: the first still spans the gallery, the rest sit in
  * pairs below it. Each pair's widths follow the shots' aspect ratios, so both
@@ -50,9 +70,11 @@ export const HERO_PRELOAD = {
 export default function ProductGallery() {
   const headingId = useId();
   const [openIndex, setOpenIndex] = useState<number | null>(null);
+  const [hasOpened, setHasOpened] = useState(false);
   const [openedByPointer, setOpenedByPointer] = useState(false);
 
   function open(index: number, event: MouseEvent) {
+    setHasOpened(true);
     setOpenedByPointer(event.detail > 0);
     setOpenIndex(index);
   }
@@ -60,9 +82,6 @@ export default function ProductGallery() {
   const handleClose = useCallback(() => setOpenIndex(null), []);
 
   const openShot = openIndex === null ? PRODUCT_SHOTS[0] : PRODUCT_SHOTS[openIndex];
-  const [hero, ...rest] = PRODUCT_SHOTS.map((shot, index) => ({ shot, index }));
-  const rows = [[hero]];
-  for (let i = 0; i < rest.length; i += 2) rows.push(rest.slice(i, i + 2));
 
   return (
     <section aria-labelledby={headingId} className="product-gallery mt-16">
@@ -71,61 +90,54 @@ export default function ProductGallery() {
       </h2>
 
       <div className="mt-5 flex flex-col gap-6 sm:gap-5">
-        {rows.map((row) => {
-          const rowAspect = row.reduce((sum, { shot }) => sum + shot.width / shot.height, 0);
-          return (
-            <div key={row[0].shot.id} className="product-gallery-row">
-              {row.map(({ shot, index }) => {
-                const picture = SHOT_PICTURE[shot.file];
-                const sizes = gallerySizes(shot.width / shot.height / rowAspect, row.length);
-                return (
-                  <figure
-                    key={shot.id}
-                    className="product-gallery-item"
-                    style={{ flexGrow: shot.width / shot.height }}
-                  >
-                    <button
-                      type="button"
-                      className="product-gallery-shot"
-                      aria-haspopup="dialog"
-                      aria-label={`Open larger view: ${shot.title}`}
-                      onClick={(event) => open(index, event)}
-                    >
-                      <picture>
-                        <source type="image/avif" srcSet={picture.sources.avif} sizes={sizes} />
-                        <img
-                          src={picture.img.src}
-                          srcSet={picture.sources.jpeg}
-                          sizes={sizes}
-                          alt={shot.alt}
-                          width={shot.width}
-                          height={shot.height}
-                          decoding="async"
-                          loading={index < 1 ? "eager" : "lazy"}
-                          fetchPriority={index < 1 ? "high" : undefined}
-                          draggable={false}
-                        />
-                      </picture>
-                    </button>
-                    <figcaption className="product-gallery-caption">
-                      <span className="block font-medium text-ink">{shot.title}</span>
-                      {shot.description}
-                    </figcaption>
-                  </figure>
-                );
-              })}
-            </div>
-          );
-        })}
+        {GALLERY_ROWS.map((row) => (
+          <div key={row.key} className="product-gallery-row">
+            {row.items.map(({ shot, index, aspect, picture, sizes }) => (
+              <figure key={shot.id} className="product-gallery-item" style={{ flexGrow: aspect }}>
+                <button
+                  type="button"
+                  className="product-gallery-shot"
+                  aria-haspopup="dialog"
+                  aria-label={`Open larger view: ${shot.title}`}
+                  onClick={(event) => open(index, event)}
+                >
+                  <picture>
+                    <source type="image/avif" srcSet={picture.sources.avif} sizes={sizes} />
+                    <img
+                      src={picture.img.src}
+                      srcSet={picture.sources.jpeg}
+                      sizes={sizes}
+                      alt={shot.alt}
+                      width={shot.width}
+                      height={shot.height}
+                      decoding="async"
+                      loading={index < 1 ? "eager" : "lazy"}
+                      fetchPriority={index < 1 ? "high" : undefined}
+                      draggable={false}
+                    />
+                  </picture>
+                </button>
+                <figcaption className="product-gallery-caption">
+                  <span className="block font-medium text-ink">{shot.title}</span>
+                  {shot.description}
+                </figcaption>
+              </figure>
+            ))}
+          </div>
+        ))}
       </div>
 
-      <ProductLightbox
-        open={openIndex !== null}
-        picture={SHOT_PICTURE[openShot.file]}
-        shot={openShot}
-        onClose={handleClose}
-        suppressFocusRing={openedByPointer}
-      />
+      {hasOpened ? (
+        <Suspense fallback={null}>
+          <ProductLightbox
+            open={openIndex !== null}
+            picture={SHOT_PICTURE[openShot.file]}
+            shot={openShot}
+            onClose={handleClose}
+            suppressFocusRing={openedByPointer}
+          />
+        </Suspense>
+      ) : null}
     </section>
   );
 }

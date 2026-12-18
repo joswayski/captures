@@ -386,6 +386,9 @@
     cursor: zoom-in;
     user-select: none;
     transform-origin: center center;
+  }
+
+  .product-lightbox[open] .product-lightbox-image {
     will-change: transform;
   }
 

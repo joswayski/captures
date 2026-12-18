@@ -915,6 +915,7 @@ pub struct Editor {
     rows: usize,
     /// Where the page was last drawn relative to the image, for its redraw.
     page_key: (f32, f32, f32, f32),
+    page_solid_edges_outside: Option<String>,
     /// The overlay's last drawn box, well-relative DIPs.
     overlay_drawn: (Option<Rect>, Option<Rect>),
     /// The overlay surface was just created and has never been drawn:
@@ -1692,6 +1693,7 @@ impl Editor {
             controls: Vec::new(),
             rows: 0,
             page_key: (0., 0., 0., 0.),
+            page_solid_edges_outside: None,
             overlay_drawn: (None, None),
             overlay_fresh: true,
             overlay_rest_dirty: true,
@@ -3996,14 +3998,37 @@ impl Editor {
             (image.y + image.h).min(well.h + PAGE_BLEED),
         );
         let page = Rect::new(x0, y0, (x1 - x0).max(1.), (y1 - y0).max(1.));
-        let key = (x0 - image.x, y0 - image.y, page.w, page.h);
+        let (ox, oy) = (x0 - image.x, y0 - image.y);
+        let key = (ox, oy, page.w, page.h);
+        // Match `draw_page`'s page-local bounds check: when all four edges lie
+        // past `PAGE_BLEED` outside the page surface on a solid background, no
+        // shadow or border ring is drawn, so panning within that region keeps
+        // the existing solid surface without redrawing.
+        let all_edges_outside = -ox <= -PAGE_BLEED
+            && -oy <= -PAGE_BLEED
+            && -ox + image.w >= page.w + PAGE_BLEED
+            && -oy + image.h >= page.h + PAGE_BLEED;
+        let solid_outside = all_edges_outside
+            .then(|| {
+                self.presented
+                    .as_ref()
+                    .and_then(|p| p.document.background.clone())
+            })
+            .flatten();
+        let skip_redraw = solid_outside.is_some()
+            && self.page_solid_edges_outside == solid_outside
+            && self.page_key.2 == page.w
+            && self.page_key.3 == page.h;
         let n = &mut self.nodes[self.page];
         n.rect = page;
         n.props = true;
         if key != self.page_key {
             self.page_key = key;
-            n.dirty = true;
+            if !skip_redraw {
+                n.dirty = true;
+            }
         }
+        self.page_solid_edges_outside = solid_outside;
         self.overlay_changed();
         self.need = true;
     }
@@ -4838,13 +4863,19 @@ impl Editor {
         };
         // The image box in page coordinates (it may reach past the page).
         let image = rect(-ox, -oy, -ox + r.width as f32, -oy + r.height as f32);
-        let visible = rect(
-            image.left.max(-PAGE_BLEED),
-            image.top.max(-PAGE_BLEED),
-            image.right.min(w + PAGE_BLEED),
-            image.bottom.min(h + PAGE_BLEED),
-        );
-        gfx::shadow(dc, visible, 0., t.shadow("shadow-lg"))?;
+        let all_edges_outside = image.left <= -PAGE_BLEED
+            && image.top <= -PAGE_BLEED
+            && image.right >= w + PAGE_BLEED
+            && image.bottom >= h + PAGE_BLEED;
+        if !all_edges_outside {
+            let visible = rect(
+                image.left.max(-PAGE_BLEED),
+                image.top.max(-PAGE_BLEED),
+                image.right.min(w + PAGE_BLEED),
+                image.bottom.min(h + PAGE_BLEED),
+            );
+            gfx::shadow(dc, visible, 0., t.shadow("shadow-lg"))?;
+        }
         let inner = rect(
             image.left.max(0.),
             image.top.max(0.),
@@ -4871,7 +4902,9 @@ impl Editor {
             None => {}
         }
         // `box-shadow: 0 0 0 1px var(--border)` outside the page.
-        gfx::ring(dc, image, 0., 0., 1., t.color("border"))?;
+        if !all_edges_outside {
+            gfx::ring(dc, image, 0., 0., 1., t.color("border"))?;
+        }
         Ok(())
     }
 
@@ -6390,6 +6423,7 @@ impl Editor {
                 node.dirty = true;
             }
             self.page_key = (f32::NAN, 0., 0., 0.);
+            self.page_solid_edges_outside = None;
             // The particles' dot carries the accent.
             self.glow_dot = None;
             self.glow_particles_dirty = true;

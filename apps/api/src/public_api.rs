@@ -1,5 +1,5 @@
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     sync::{Arc, Mutex as StdMutex, RwLock},
     time::{Duration, Instant},
 };
@@ -31,7 +31,47 @@ pub struct ApiState {
     manifest_url: Arc<str>,
     manifest: Arc<RwLock<ManifestCache>>,
     manifest_refresh: Arc<Mutex<()>>,
-    feedback_clients: Arc<StdMutex<HashMap<String, Instant>>>,
+    feedback_clients: Arc<StdMutex<FeedbackRateLimiter>>,
+}
+
+#[derive(Clone, Copy, Eq, Hash, PartialEq)]
+enum ClientKey {
+    Unknown,
+    Hash([u8; 8]),
+}
+
+#[derive(Default)]
+struct FeedbackRateLimiter {
+    entries: HashMap<ClientKey, Instant>,
+    order: VecDeque<(ClientKey, Instant)>,
+}
+
+impl FeedbackRateLimiter {
+    fn check_and_record(&mut self, key: ClientKey, now: Instant) -> Result<(), u64> {
+        if let Some(&previous) = self.entries.get(&key) {
+            let elapsed = now.saturating_duration_since(previous);
+            if elapsed < FEEDBACK_COOLDOWN {
+                return Err(FEEDBACK_COOLDOWN.saturating_sub(elapsed).as_secs().max(1));
+            }
+        }
+        // Amortized O(1) eviction: pop expired/stale queue heads first, then
+        // evict the oldest live entry if still at capacity.
+        while self.entries.len() >= MAX_FEEDBACK_CLIENTS {
+            let Some((old_key, old_time)) = self.order.pop_front() else {
+                break;
+            };
+            if self.entries.get(&old_key) == Some(&old_time) {
+                self.entries.remove(&old_key);
+            }
+        }
+        self.entries.insert(key, now);
+        self.order.push_back((key, now));
+        Ok(())
+    }
+
+    fn remove(&mut self, key: ClientKey) {
+        self.entries.remove(&key);
+    }
 }
 
 #[derive(Default)]
@@ -42,8 +82,48 @@ struct ManifestCache {
 
 struct CachedManifest {
     bytes: Bytes,
+    etag: HeaderValue,
+    upstream_etag: Option<HeaderValue>,
     fetched: Instant,
     expires: Instant,
+}
+
+fn valid_manifest(bytes: &[u8]) -> bool {
+    serde_json::from_slice::<Value>(bytes).is_ok_and(|value| {
+        value
+            .get("version")
+            .and_then(Value::as_str)
+            .is_some_and(|v| !v.trim().is_empty())
+            && value.get("platforms").is_some_and(Value::is_object)
+    })
+}
+
+fn compute_etag(bytes: &[u8]) -> HeaderValue {
+    let hash = digest::digest(&digest::SHA256, bytes);
+    let mut tag = String::with_capacity(18);
+    tag.push('"');
+    for byte in &hash.as_ref()[..8] {
+        use std::fmt::Write as _;
+        let _ = write!(&mut tag, "{byte:02x}");
+    }
+    tag.push('"');
+    HeaderValue::from_str(&tag).expect("hex ETag")
+}
+
+fn matches_if_none_match(headers: &HeaderMap, etag: &HeaderValue) -> bool {
+    let Ok(target) = etag.to_str() else {
+        return false;
+    };
+    let target = target.strip_prefix("W/").unwrap_or(target);
+    headers
+        .get_all(header::IF_NONE_MATCH)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|list| list.split(','))
+        .map(str::trim)
+        .any(|candidate| {
+            candidate == "*" || candidate.strip_prefix("W/").unwrap_or(candidate) == target
+        })
 }
 
 impl ApiState {
@@ -69,32 +149,77 @@ impl ApiState {
             manifest_url: Arc::from(manifest_url),
             manifest: Arc::new(RwLock::new(ManifestCache::default())),
             manifest_refresh: Arc::new(Mutex::new(())),
-            feedback_clients: Arc::new(StdMutex::new(HashMap::new())),
+            feedback_clients: Arc::new(StdMutex::new(FeedbackRateLimiter::default())),
         }
     }
 }
 
-pub async fn preview(State(state): State<ApiState>) -> Response {
-    if let Some(response) = cached_manifest(&state, false) {
+pub async fn preview(State(state): State<ApiState>, headers: HeaderMap) -> Response {
+    if let Some((response, needs_refresh)) = cached_manifest(&state, &headers, false) {
+        if needs_refresh {
+            spawn_manifest_refresh(state);
+        }
         return response;
     }
-    // Single-flight refresh so concurrent requests after cache expiry don't
-    // stampede GitHub; waiters re-check the freshly populated cache.
+    // Single-flight cold refresh so concurrent requests don't stampede GitHub;
+    // waiters re-check the freshly populated cache.
     let _refresh_guard = state.manifest_refresh.lock().await;
-    if let Some(response) = cached_manifest(&state, false) {
+    if let Some((response, _)) = cached_manifest(&state, &headers, false) {
         return response;
     }
-    let fetched = state
+    refresh_manifest_locked(&state).await;
+    cached_manifest(&state, &headers, true)
+        .map(|(response, _)| response)
+        .unwrap_or_else(|| {
+            api_json(
+                StatusCode::BAD_GATEWAY,
+                json!({"error":"updater manifest is unavailable"}),
+                None,
+            )
+        })
+}
+
+fn spawn_manifest_refresh(state: ApiState) {
+    let Ok(guard) = state.manifest_refresh.clone().try_lock_owned() else {
+        return;
+    };
+    tokio::spawn(async move {
+        let _guard = guard;
+        refresh_manifest_locked(&state).await;
+    });
+}
+
+async fn refresh_manifest_locked(state: &ApiState) {
+    let upstream_etag = state
+        .manifest
+        .read()
+        .ok()
+        .and_then(|cache| cache.current.as_ref().and_then(|c| c.upstream_etag.clone()));
+    let mut request = state
         .client
         .get(state.manifest_url.as_ref())
         .header(header::ACCEPT, "application/json")
         .header(header::USER_AGENT, "captures-api")
-        .timeout(Duration::from_secs(5))
-        .send()
-        .await;
+        .timeout(Duration::from_secs(5));
+    if let Some(etag) = upstream_etag {
+        request = request.header(header::IF_NONE_MATCH, etag);
+    }
+    let fetched = request.send().await;
     match fetched {
+        Ok(response) if response.status() == StatusCode::NOT_MODIFIED => {
+            let now = Instant::now();
+            if let Ok(mut cache) = state.manifest.write() {
+                if let Some(current) = cache.current.as_mut() {
+                    current.fetched = now;
+                    current.expires = now + MANIFEST_TTL;
+                }
+                cache.retry_after = None;
+            }
+            return;
+        }
         Ok(mut response) if response.status().is_success() => {
             const MAX_MANIFEST_BYTES: usize = 256 * 1024;
+            let upstream_etag = response.headers().get(header::ETAG).cloned();
             if response
                 .content_length()
                 .is_none_or(|len| len <= MAX_MANIFEST_BYTES as u64)
@@ -125,25 +250,21 @@ pub async fn preview(State(state): State<ApiState>) -> Response {
                         }
                     }
                 }
-                if stream_ok
-                    && let Ok(value) = serde_json::from_slice::<Value>(&bytes)
-                    && value
-                        .get("version")
-                        .and_then(Value::as_str)
-                        .is_some_and(|v| !v.trim().is_empty())
-                    && value.get("platforms").is_some_and(Value::is_object)
-                {
+                if stream_ok && valid_manifest(&bytes) {
+                    let etag = compute_etag(&bytes);
                     let payload = Bytes::from(bytes);
                     let now = Instant::now();
                     if let Ok(mut cache) = state.manifest.write() {
                         cache.current = Some(CachedManifest {
-                            bytes: payload.clone(),
+                            bytes: payload,
+                            etag,
+                            upstream_etag,
                             fetched: now,
                             expires: now + MANIFEST_TTL,
                         });
                         cache.retry_after = None;
                     }
-                    return manifest_response(payload, 0, false);
+                    return;
                 } else if stream_ok {
                     tracing::warn!("updater manifest payload failed schema validation");
                 }
@@ -161,44 +282,43 @@ pub async fn preview(State(state): State<ApiState>) -> Response {
     if let Ok(mut cache) = state.manifest.write() {
         cache.retry_after = Some(Instant::now() + MANIFEST_FAILURE_BACKOFF);
     }
-    cached_manifest(&state, true).unwrap_or_else(|| {
-        api_json(
-            StatusCode::BAD_GATEWAY,
-            json!({"error":"updater manifest is unavailable"}),
-            None,
-        )
-    })
 }
 
-fn cached_manifest(state: &ApiState, stale: bool) -> Option<Response> {
+fn cached_manifest(
+    state: &ApiState,
+    headers: &HeaderMap,
+    after_refresh: bool,
+) -> Option<(Response, bool)> {
     let cache = state.manifest.read().ok()?;
     let now = Instant::now();
     if let Some(value) = cache.current.as_ref() {
         let backed_off = cache.retry_after.is_some_and(|until| now < until);
-        if !stale && !backed_off && now >= value.expires {
-            return None;
-        }
+        let expired = now >= value.expires;
+        let needs_refresh = !after_refresh && !backed_off && expired;
         let age = now.saturating_duration_since(value.fetched).as_secs();
-        let is_stale = stale || now >= value.expires;
-        return Some(manifest_response(value.bytes.clone(), age, is_stale));
+        let is_stale = expired;
+        let response = if matches_if_none_match(headers, &value.etag) {
+            manifest_not_modified(value.etag.clone(), age, is_stale)
+        } else {
+            manifest_response(value.bytes.clone(), value.etag.clone(), age, is_stale)
+        };
+        return Some((response, needs_refresh));
     }
-    if !stale && cache.retry_after.is_some_and(|until| now < until) {
-        return Some(api_json(
-            StatusCode::BAD_GATEWAY,
-            json!({"error":"updater manifest is unavailable"}),
-            None,
+    if !after_refresh && cache.retry_after.is_some_and(|until| now < until) {
+        return Some((
+            api_json(
+                StatusCode::BAD_GATEWAY,
+                json!({"error":"updater manifest is unavailable"}),
+                None,
+            ),
+            false,
         ));
     }
     None
 }
 
-fn manifest_response(bytes: Bytes, age: u64, stale: bool) -> Response {
-    let mut response = (StatusCode::OK, bytes).into_response();
-    response.headers_mut().insert(
-        header::CONTENT_TYPE,
-        HeaderValue::from_static("application/json; charset=utf-8"),
-    );
-    response.headers_mut().insert(
+fn apply_manifest_headers(headers: &mut HeaderMap, etag: HeaderValue, age: u64, stale: bool) {
+    headers.insert(
         header::CACHE_CONTROL,
         HeaderValue::from_static(if stale {
             "public, max-age=15"
@@ -206,10 +326,23 @@ fn manifest_response(bytes: Bytes, age: u64, stale: bool) -> Response {
             "public, max-age=60"
         }),
     );
+    headers.insert(header::ETAG, etag);
+    headers.insert(header::AGE, HeaderValue::from(age));
+}
+
+fn manifest_not_modified(etag: HeaderValue, age: u64, stale: bool) -> Response {
+    let mut response = StatusCode::NOT_MODIFIED.into_response();
+    apply_manifest_headers(response.headers_mut(), etag, age, stale);
+    response
+}
+
+fn manifest_response(bytes: Bytes, etag: HeaderValue, age: u64, stale: bool) -> Response {
+    let mut response = (StatusCode::OK, bytes).into_response();
     response.headers_mut().insert(
-        header::AGE,
-        HeaderValue::from_str(&age.to_string()).expect("numeric age"),
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json; charset=utf-8"),
     );
+    apply_manifest_headers(response.headers_mut(), etag, age, stale);
     response
 }
 
@@ -250,49 +383,33 @@ pub async fn feedback(State(state): State<ApiState>, headers: HeaderMap, body: B
             origin,
         );
     };
-    let client = headers
+    let client_ip = headers
         .get("cf-connecting-ip")
         .or_else(|| headers.get("x-real-ip"))
         .and_then(|v| v.to_str().ok())
         .map(str::trim)
         .filter(|v| !v.is_empty())
-        .unwrap_or("unknown")
-        .to_owned();
+        .unwrap_or("unknown");
+    let client_key = client_key_for(client_ip);
     let now = Instant::now();
     {
         let mut limits = state
             .feedback_clients
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        if let Some(previous) = limits.get(&client) {
-            let elapsed = now.saturating_duration_since(*previous);
-            if elapsed < FEEDBACK_COOLDOWN {
-                let retry_after = FEEDBACK_COOLDOWN.saturating_sub(elapsed).as_secs().max(1);
-                let mut response = api_json(
-                    StatusCode::TOO_MANY_REQUESTS,
-                    json!({"error":"please wait a minute before sending more feedback"}),
-                    origin,
-                );
-                if let Ok(value) = HeaderValue::from_str(&retry_after.to_string()) {
-                    response.headers_mut().insert(header::RETRY_AFTER, value);
-                }
-                return response;
-            }
+        if let Err(retry_after) = limits.check_and_record(client_key, now) {
+            let mut response = api_json(
+                StatusCode::TOO_MANY_REQUESTS,
+                json!({"error":"please wait a minute before sending more feedback"}),
+                origin,
+            );
+            response
+                .headers_mut()
+                .insert(header::RETRY_AFTER, HeaderValue::from(retry_after));
+            return response;
         }
-        if limits.len() >= MAX_FEEDBACK_CLIENTS {
-            limits.retain(|_, time| now.saturating_duration_since(*time) < FEEDBACK_COOLDOWN);
-            if limits.len() >= MAX_FEEDBACK_CLIENTS
-                && let Some(oldest) = limits
-                    .iter()
-                    .min_by_key(|(_, time)| *time)
-                    .map(|(key, _)| key.clone())
-            {
-                limits.remove(&oldest);
-            }
-        }
-        limits.insert(client.clone(), now);
     }
-    let client_tag = client_fingerprint(&client);
+    let client_tag = format_client_key(client_key);
     let result = state
         .webhook_client
         .post(webhook)
@@ -314,7 +431,7 @@ pub async fn feedback(State(state): State<ApiState>, headers: HeaderMap, body: B
                     .feedback_clients
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
-                    .remove(&client);
+                    .remove(client_key);
             }
             api_json(
                 StatusCode::BAD_GATEWAY,
@@ -328,7 +445,7 @@ pub async fn feedback(State(state): State<ApiState>, headers: HeaderMap, body: B
                 .feedback_clients
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .remove(&client);
+                .remove(client_key);
             api_json(
                 StatusCode::BAD_GATEWAY,
                 json!({"error":"failed to deliver feedback"}),
@@ -433,17 +550,28 @@ fn string(
     }
     Ok(Some(text))
 }
-fn client_fingerprint(client: &str) -> String {
+fn client_key_for(client: &str) -> ClientKey {
     if client == "unknown" {
-        return "unknown".to_owned();
+        return ClientKey::Unknown;
     }
     let hash = digest::digest(&digest::SHA256, client.as_bytes());
-    let mut hex = String::with_capacity(16);
-    for byte in &hash.as_ref()[..8] {
-        use std::fmt::Write as _;
-        let _ = write!(&mut hex, "{byte:02x}");
+    let mut prefix = [0_u8; 8];
+    prefix.copy_from_slice(&hash.as_ref()[..8]);
+    ClientKey::Hash(prefix)
+}
+
+fn format_client_key(key: ClientKey) -> String {
+    match key {
+        ClientKey::Unknown => "unknown".to_owned(),
+        ClientKey::Hash(prefix) => {
+            let mut hex = String::with_capacity(16);
+            for byte in prefix {
+                use std::fmt::Write as _;
+                let _ = write!(&mut hex, "{byte:02x}");
+            }
+            hex
+        }
     }
-    hex
 }
 
 fn discord_payload(f: &Feedback, client: &str) -> Value {

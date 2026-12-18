@@ -25,8 +25,8 @@ pub(super) fn capture_session_available() -> bool {
     )
 }
 
-fn session_boolean(session: &CFDictionary<CFString, CFBoolean>, key: &str) -> Option<bool> {
-    let key = CFString::new(key);
+fn session_boolean(session: &CFDictionary<CFString, CFBoolean>, key: &'static str) -> Option<bool> {
+    let key = CFString::from_static_string(key);
     session
         .find(&key)
         .map(|value| value.as_CFTypeRef() == CFBoolean::true_value().as_CFTypeRef())

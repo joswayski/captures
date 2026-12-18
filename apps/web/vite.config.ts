@@ -140,6 +140,7 @@ export default defineConfig(async ({ command }) => {
       tailwindcss(),
       imagetools(),
       nitro({
+        compressPublicAssets: true,
         routeRules: {
           "/**": {
             headers: {

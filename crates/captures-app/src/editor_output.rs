@@ -82,8 +82,16 @@ fn encode_outputs(
 ) -> Result<Encoded, Error> {
     let cached_lossless = crate::editor_export::cached_lossless_png(image);
     if let Some(output) = precomputed_output {
+        let output_is_history_png = options.format == ExportFormat::Png
+            && options.quality == ExportQuality::Preserve
+            && options.max_size_bytes.is_none()
+            && options.size == captures_image::ExportSize::Original;
         let (history_png, preview_png) = match cached_lossless {
             Some(png) => (png, captures_history::encode_thumbnail_png(image)?),
+            None if output_is_history_png => (
+                std::sync::Arc::clone(&output),
+                captures_history::encode_thumbnail_png(image)?,
+            ),
             None => {
                 let (png, preview) = captures_history::encode_png_and_thumbnail(image)?;
                 (std::sync::Arc::from(png), preview)

@@ -543,30 +543,53 @@ impl PointerOverlay {
         let (scale_x, scale_y) = self.cursor_scale();
         let left = position.0 - (cursor.hot_spot_x * scale_x).round() as i32;
         let top = position.1 - (cursor.hot_spot_y * scale_y).round() as i32;
-        let right = left + (cursor.logical_width * scale_x).round().max(1.) as i32;
-        let bottom = top + (cursor.logical_height * scale_y).round().max(1.) as i32;
-        // Retain the original rectangle before shared RGB/RGBA compositing.
-        // Click highlights may have saved some pixels already; keep those
-        // originals so restoring this frame removes both overlays.
+        let scaled = self.cached_scaled_cursor(cursor, scale_x, scale_y);
+        let scaled_w = scaled.pixels.width() as i32;
+        let scaled_h = scaled.pixels.height() as i32;
+        let right = left + scaled_w;
+        let bottom = top + scaled_h;
+        // Retain the original pixels before compositing. Click highlights may
+        // have saved some pixels already; keep those originals so restoring
+        // removes both overlays. Skip transparent cursor pixels (typically >75%
+        // of the bounding box) when no AND-mask is active.
         let y0 = top.max(0);
         let y1 = bottom.min(height as i32);
         let x0 = left.max(0);
         let x1 = right.min(width as i32);
         if x1 > x0 && y1 > y0 {
-            patch
-                .pixels
-                .reserve((x1 - x0) as usize * (y1 - y0) as usize);
-            for y in y0..y1 {
-                let row_offset = y as usize * stride;
-                for x in x0..x1 {
-                    let index = row_offset + x as usize * channels;
-                    if let Some(px) = buf.get(index..index + 3) {
-                        patch.pixels.push((index, [px[0], px[1], px[2]]));
+            if scaled.and_mask.is_some() {
+                patch
+                    .pixels
+                    .reserve((x1 - x0) as usize * (y1 - y0) as usize);
+                for y in y0..y1 {
+                    let row_offset = y as usize * stride;
+                    for x in x0..x1 {
+                        let index = row_offset + x as usize * channels;
+                        if let Some(px) = buf.get(index..index + 3) {
+                            patch.pixels.push((index, [px[0], px[1], px[2]]));
+                        }
+                    }
+                }
+            } else {
+                let cursor_raw = scaled.pixels.as_raw();
+                let cursor_w = scaled.pixels.width() as usize;
+                for y in y0..y1 {
+                    let sy = (y - top) as usize;
+                    let cursor_row = &cursor_raw[sy * cursor_w * 4..];
+                    let row_offset = y as usize * stride;
+                    for x in x0..x1 {
+                        let sx = (x - left) as usize;
+                        if cursor_row[sx * 4 + 3] == 0 {
+                            continue;
+                        }
+                        let index = row_offset + x as usize * channels;
+                        if let Some(px) = buf.get(index..index + 3) {
+                            patch.pixels.push((index, [px[0], px[1], px[2]]));
+                        }
                     }
                 }
             }
         }
-        let scaled = self.cached_scaled_cursor(cursor, scale_x, scale_y);
         if channels == 3 && stride == width as usize * 3 {
             if let Some(mut image) =
                 image::ImageBuffer::<image::Rgb<u8>, _>::from_raw(width, height, buf)

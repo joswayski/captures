@@ -105,7 +105,7 @@ impl Instance {
     /// Only the lock holder may reclaim a stale Unix socket. A failed connection
     /// never makes a secondary primary while another process still holds the lock.
     pub fn start(history_root: &Path, request: OpenRequest) -> io::Result<Launch> {
-        let payload = encode(&request)?;
+        request.validate()?;
         fs::create_dir_all(history_root)?;
         let root = history_root.canonicalize()?;
         let directory = platform::directory()?;
@@ -129,6 +129,7 @@ impl Instance {
             .create(true)
             .truncate(false)
             .open(lock_path)?;
+        let mut payload: Option<Vec<u8>> = None;
         let started = Instant::now();
         loop {
             match lock.try_lock() {
@@ -136,12 +137,18 @@ impl Instance {
                 Err(TryLockError::WouldBlock) => {}
                 Err(TryLockError::Error(error)) => return Err(error),
             }
+            // Encode lazily only on secondary launches so normal primary
+            // startup skips JSON serialization and buffer allocations.
+            let payload_bytes = match payload.as_deref() {
+                Some(bytes) => bytes,
+                None => payload.insert(encode(&request)?).as_slice(),
+            };
             // Retries are only before ANY request bytes are sent; no duplicate
             // opens on a lost acknowledgement or late primary shutdown.
             if let Ok(mut stream) = ClientStream::connect(&endpoint, CONNECT_TIMEOUT) {
                 let deadline = Instant::now() + IO_DEADLINE;
                 let exchange = (|| -> io::Result<()> {
-                    stream.write_all_until(&payload, deadline)?;
+                    stream.write_all_until(payload_bytes, deadline)?;
                     let mut reply = [0_u8; 1];
                     stream.read_exact_until(&mut reply, deadline)?;
                     match reply[0] {
@@ -284,17 +291,27 @@ impl Drop for Instance {
     }
 }
 
+#[derive(Serialize)]
+struct EnvelopeRef<'a> {
+    version: u32,
+    request: &'a OpenRequest,
+}
+
 fn encode(request: &OpenRequest) -> io::Result<Vec<u8>> {
     request.validate()?;
-    let bytes = serde_json::to_vec(&Envelope {
-        version: 1,
-        request: request.clone(),
-    })?;
-    if bytes.len() > MAX_BYTES {
+    let mut framed = vec![0_u8; 4];
+    serde_json::to_writer(
+        &mut framed,
+        &EnvelopeRef {
+            version: 1,
+            request,
+        },
+    )?;
+    let len = framed.len() - 4;
+    if len > MAX_BYTES {
         return Err(invalid("Native open request exceeds 256 KiB"));
     }
-    let mut framed = (bytes.len() as u32).to_be_bytes().to_vec();
-    framed.extend(bytes);
+    framed[..4].copy_from_slice(&(len as u32).to_be_bytes());
     Ok(framed)
 }
 

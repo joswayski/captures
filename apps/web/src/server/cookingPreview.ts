@@ -95,23 +95,40 @@ function comparePreviewVersions(left: number[], right: number[]) {
   return 0;
 }
 
+const githubEtagCache = new Map<string, { etag: string; data: unknown }>();
+const MAX_GITHUB_ETAG_ENTRIES = 16;
+
 async function githubJson<T>(path: string): Promise<T> {
   const token = process.env.GITHUB_TOKEN?.trim();
+  const cached = githubEtagCache.get(path);
   const response = await fetch(`${REPO_API}${path}`, {
     headers: {
       Accept: "application/vnd.github+json",
       "User-Agent": "captures-web",
       "X-GitHub-Api-Version": "2022-11-28",
       ...(token ? { Authorization: `Bearer ${token}` } : {}),
+      ...(cached ? { "If-None-Match": cached.etag } : {}),
     },
     // Homepage SSR awaits these lookups; a hung GitHub connection must not
     // stall page responses indefinitely.
     signal: AbortSignal.timeout(GITHUB_TIMEOUT_MS),
   });
+  if (response.status === 304 && cached) {
+    return cached.data as T;
+  }
   if (!response.ok) {
     throw new GitHubRequestError(response.status, retryAfterMsFromResponse(response, Date.now()));
   }
-  return (await response.json()) as T;
+  const data = (await response.json()) as T;
+  const etag = response.headers.get("etag");
+  if (etag) {
+    if (githubEtagCache.size >= MAX_GITHUB_ETAG_ENTRIES && !githubEtagCache.has(path)) {
+      const oldest = githubEtagCache.keys().next().value;
+      if (oldest !== undefined) githubEtagCache.delete(oldest);
+    }
+    githubEtagCache.set(path, { etag, data });
+  }
+  return data;
 }
 
 async function latestPublishedPreviewCommit(): Promise<string | null> {

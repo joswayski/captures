@@ -76,24 +76,42 @@ enum ShippingIcons {
         return result
     }
 
+    private static var pathCache: [String: [CGPath]] = [:]
+
+    private static func unitPaths(_ name: String) -> [CGPath] {
+        if let cached = pathCache[name] { return cached }
+        let paths: [CGPath] = polylines(name).compactMap { line in
+            guard line.count > 1 else { return nil }
+            let path = CGMutablePath()
+            path.move(to: line[0])
+            for point in line.dropFirst() { path.addLine(to: point) }
+            return path.copy()
+        }
+        pathCache[name] = paths
+        return paths
+    }
+
     /// Stroke a named icon into `rect`, round strokes
     /// `width` units wide (1.8 unless the shipping CSS sets another).
     static func stroke(_ name: String, in rect: NSRect, width: CGFloat = 1.8, flipped: Bool = true) {
-        let lines = polylines(name)
-        for (index, line) in lines.enumerated() where line.count > 1 {
-            let path = NSBezierPath()
-            path.lineWidth = width * rect.width / 24
-            path.lineCapStyle = .round; path.lineJoinStyle = .round
-            for (index, point) in line.enumerated() {
-                let mapped = NSPoint(x: rect.minX + point.x * rect.width / 24,
-                                     y: flipped ? rect.minY + point.y * rect.height / 24
-                                                : rect.maxY - point.y * rect.height / 24)
-                if index == 0 { path.move(to: mapped) } else { path.line(to: mapped) }
-            }
+        let paths = unitPaths(name)
+        guard !paths.isEmpty, let context = NSGraphicsContext.current?.cgContext else { return }
+        let sx = rect.width / 24
+        let sy = flipped ? rect.height / 24 : -rect.height / 24
+        let ty = flipped ? rect.minY : rect.maxY
+        var transform = CGAffineTransform(a: sx, b: 0, c: 0, d: sy, tx: rect.minX, ty: ty)
+        context.saveGState()
+        context.setLineWidth(width * rect.width / 24)
+        context.setLineCap(.round)
+        context.setLineJoin(.round)
+        for (index, unit) in paths.enumerated() {
+            guard let mapped = unit.copy(using: &transform) else { continue }
+            context.addPath(mapped)
             // `.capture-icon-spark` is filled, unlike the viewfinder corners.
-            if name == "capture" && index == lines.count - 1 { path.fill() }
-            else { path.stroke() }
+            if name == "capture" && index == paths.count - 1 { context.fillPath() }
+            else { context.strokePath() }
         }
+        context.restoreGState()
     }
 }
 

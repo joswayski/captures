@@ -1115,7 +1115,7 @@ fn stroke_path(
 
 /// Whether every RGBA pixel in `row` is opaque, where premultiplied and
 /// straight bytes are identical.
-fn opaque_row(row: &[u8]) -> bool {
+pub(crate) fn opaque_row(row: &[u8]) -> bool {
     const ALPHA_MASK: u64 = 0xff00_0000_ff00_0000;
     let (blocks, tail) = row.as_chunks::<32>();
     for block in blocks {
@@ -1130,25 +1130,60 @@ fn opaque_row(row: &[u8]) -> bool {
     tail.chunks_exact(4).all(|pixel| pixel[3] == 255)
 }
 
+fn parallel_row_workers(height: usize) -> usize {
+    if height < 256 {
+        return 1;
+    }
+    static CPUS: LazyLock<usize> = LazyLock::new(|| {
+        std::thread::available_parallelism().map_or(1, |threads| threads.get().min(8))
+    });
+    (*CPUS).min(height / 64).max(1)
+}
+
 fn image_pixmap(pixels: &RgbaImage) -> Option<Pixmap> {
     let mut bitmap = Pixmap::new(pixels.width(), pixels.height())?;
     let stride = pixels.width() as usize * 4;
-    // Screenshots are mostly opaque: copy those rows as bytes and premultiply
-    // only rows that carry partial alpha.
-    for (destination, source) in bitmap
-        .data_mut()
-        .chunks_exact_mut(stride)
-        .zip(pixels.as_raw().chunks_exact(stride))
-    {
-        if opaque_row(source) {
-            destination.copy_from_slice(source);
-            continue;
+    let height = pixels.height() as usize;
+    let src_raw = pixels.as_raw();
+    let dst_raw = bitmap.data_mut();
+    let premul_band = |dst_band: &mut [u8], src_band: &[u8]| {
+        // Screenshots are mostly opaque: copy those rows as bytes and premultiply
+        // only rows that carry partial alpha.
+        for (destination, source) in dst_band
+            .chunks_exact_mut(stride)
+            .zip(src_band.chunks_exact(stride))
+        {
+            if opaque_row(source) {
+                destination.copy_from_slice(source);
+                continue;
+            }
+            for (destination, source) in destination.chunks_exact_mut(4).zip(source.chunks_exact(4))
+            {
+                let color =
+                    tiny_skia::ColorU8::from_rgba(source[0], source[1], source[2], source[3])
+                        .premultiply();
+                destination.copy_from_slice(&[
+                    color.red(),
+                    color.green(),
+                    color.blue(),
+                    color.alpha(),
+                ]);
+            }
         }
-        for (destination, source) in destination.chunks_exact_mut(4).zip(source.chunks_exact(4)) {
-            let color = tiny_skia::ColorU8::from_rgba(source[0], source[1], source[2], source[3])
-                .premultiply();
-            destination.copy_from_slice(&[color.red(), color.green(), color.blue(), color.alpha()]);
-        }
+    };
+    let workers = parallel_row_workers(height);
+    if workers <= 1 || stride == 0 {
+        premul_band(dst_raw, src_raw);
+    } else {
+        let rows_per_band = height.div_ceil(workers).max(1);
+        std::thread::scope(|scope| {
+            for (dst_band, src_band) in dst_raw
+                .chunks_mut(rows_per_band * stride)
+                .zip(src_raw.chunks(rows_per_band * stride))
+            {
+                scope.spawn(move || premul_band(dst_band, src_band));
+            }
+        });
     }
     Some(bitmap)
 }
@@ -1185,8 +1220,9 @@ fn draw_layer(
     {
         // An opaque image's premultiplied bytes are its own bytes: borrow
         // them instead of copying the whole image on every render.
+        let is_opaque = opaque_row(pixels.as_raw());
         let owned;
-        let bitmap = if opaque_row(pixels.as_raw()) {
+        let bitmap = if is_opaque {
             tiny_skia::PixmapRef::from_bytes(pixels.as_raw(), pixels.width(), pixels.height())
         } else {
             owned = image_pixmap(pixels);
@@ -1200,12 +1236,30 @@ fn draw_layer(
         .post_translate(origin.x, origin.y)
         .post_concat(transform);
         if let (Some(shadow), Some(source_bounds)) = (shadow.copied(), shadow_bounds) {
+            // An opaque image has uniform alpha = 255 across its rectangle, so
+            // rasterizing its rectangle directly into an 8-bit Mask avoids
+            // allocating a full 4-channel Pixmap and resampling RGB only to discard it.
+            let opaque_rect_path = is_opaque
+                .then(|| {
+                    tiny_skia::Rect::from_xywh(
+                        0.0,
+                        0.0,
+                        pixels.width() as f32,
+                        pixels.height() as f32,
+                    )
+                    .map(PathBuilder::from_rect)
+                })
+                .flatten();
+            let shadow_paint = match opaque_rect_path.as_ref() {
+                Some(path) => ShadowPaint::Fill(path),
+                None => ShadowPaint::Bitmap(bitmap),
+            };
             draw_shadow(
                 canvas,
                 layer,
                 source_bounds,
                 transform,
-                ShadowPaint::Bitmap(bitmap),
+                shadow_paint,
                 layer.color[3],
                 shadow,
             )?;
@@ -1558,9 +1612,7 @@ fn first_opaque_full_canvas_bitmap<'a>(
             && layer.rotation_degrees == 0.
             && layer.color[3] == 255
             && !shadows.contains_key(&layer.id)
-            && pixels.as_raw()[..byte_len]
-                .chunks_exact(4)
-                .all(|pixel| pixel[3] == 255) =>
+            && opaque_row(&pixels.as_raw()[..byte_len]) =>
         {
             Some(pixels)
         }
@@ -1710,18 +1762,109 @@ impl BackdropCompositor {
     }
 }
 
-static TRANSPARENT_BACKDROP: LazyLock<BackdropCompositor> =
-    LazyLock::new(|| BackdropCompositor::new(Rgba([0, 0, 0, 0]), &DEMULTIPLY_CHANNELS));
+/// Compact 64 KiB cache for partial-alpha pixels over `[0, 0, 0, 0]`: all RGB
+/// channels share the same transfer function, cutting cache footprint 4× vs a
+/// 256 KiB `Vec<Rgba<u8>>` while preserving `Pixel::blend`'s exact rounding.
+struct TransparentBackdrop {
+    channels: Vec<u8>,
+    alphas: [u8; 256],
+}
+
+impl TransparentBackdrop {
+    fn new(demultiply: &[u8; 256 * 256]) -> Self {
+        let mut channels = vec![0_u8; 256 * 256];
+        let mut alphas = [0_u8; 256];
+        for alpha in 1..=254u8 {
+            let row = usize::from(alpha) << 8;
+            for channel in 0..=alpha {
+                let straight = demultiply[row | usize::from(channel)];
+                let mut output = Rgba([0, 0, 0, 0]);
+                output.blend(&Rgba([straight, straight, straight, alpha]));
+                channels[row | usize::from(channel)] = output[0];
+                if channel == 0 {
+                    alphas[usize::from(alpha)] = output[3];
+                }
+            }
+        }
+        Self { channels, alphas }
+    }
+
+    #[inline]
+    fn pixel(&self, rendered: tiny_skia::PremultipliedColorU8) -> Rgba<u8> {
+        let alpha = usize::from(rendered.alpha());
+        let row = alpha << 8;
+        Rgba([
+            self.channels[row | usize::from(rendered.red())],
+            self.channels[row | usize::from(rendered.green())],
+            self.channels[row | usize::from(rendered.blue())],
+            self.alphas[alpha],
+        ])
+    }
+}
+
+static TRANSPARENT_BACKDROP: LazyLock<TransparentBackdrop> =
+    LazyLock::new(|| TransparentBackdrop::new(&DEMULTIPLY_CHANNELS));
 
 fn composite_normal(output: &mut RgbaImage, canvas: &Pixmap) {
     let channels = &*DEMULTIPLY_CHANNELS;
     let first_bg = *output.get_pixel(0, 0);
     let large = canvas.pixels().len() > 256 * 256;
     let transparent_bg = first_bg == Rgba([0, 0, 0, 0]);
+    let width = canvas.width() as usize;
+    let height = canvas.height() as usize;
+    let stride = width * 4;
+    if transparent_bg && large {
+        let transparent = &*TRANSPARENT_BACKDROP;
+        let workers = parallel_row_workers(height);
+        let composite_band = |output_band: &mut [u8],
+                              rendered_pixels: &[tiny_skia::PremultipliedColorU8],
+                              rendered_bytes: &[u8]| {
+            for ((output_row, rendered_row), rendered_byte_row) in output_band
+                .chunks_exact_mut(stride)
+                .zip(rendered_pixels.chunks_exact(width))
+                .zip(rendered_bytes.chunks_exact(stride))
+            {
+                if opaque_row(rendered_byte_row) {
+                    output_row.copy_from_slice(rendered_byte_row);
+                    continue;
+                }
+                for (source, rendered) in output_row.chunks_exact_mut(4).zip(rendered_row) {
+                    let source: &mut Rgba<u8> = Rgba::from_slice_mut(source);
+                    match rendered.alpha() {
+                        0 => {}
+                        255 => {
+                            *source = Rgba([rendered.red(), rendered.green(), rendered.blue(), 255])
+                        }
+                        _ => {
+                            if *source == Rgba([0, 0, 0, 0]) {
+                                *source = transparent.pixel(*rendered);
+                            } else {
+                                source.blend(&demultiply_cached(*rendered, channels));
+                            }
+                        }
+                    }
+                }
+            }
+        };
+        if workers <= 1 || stride == 0 {
+            composite_band(output.as_mut(), canvas.pixels(), canvas.data());
+        } else {
+            let rows_per_band = height.div_ceil(workers).max(1);
+            std::thread::scope(|scope| {
+                for ((out_band, px_band), byte_band) in output
+                    .as_mut()
+                    .chunks_mut(rows_per_band * stride)
+                    .zip(canvas.pixels().chunks(rows_per_band * width))
+                    .zip(canvas.data().chunks(rows_per_band * stride))
+                {
+                    scope.spawn(move || composite_band(out_band, px_band, byte_band));
+                }
+            });
+        }
+        return;
+    }
     let mut custom_backdrop: Option<BackdropCompositor> = None;
     let mut custom_hits = 0_u32;
-    let width = canvas.width() as usize;
-    let stride = width * 4;
     let mut output_rows = output.chunks_exact_mut(stride);
     for (rendered_row, rendered_bytes) in canvas
         .pixels()
@@ -1834,24 +1977,57 @@ fn render_validated(
             }
             let channels = &*DEMULTIPLY_CHANNELS;
             if blend_source {
-                for (source, rendered) in output.pixels_mut().zip(canvas.pixels()) {
-                    let unchanged = if source[3] == 255 {
-                        rendered.alpha() == 255
-                            && rendered.red() == source[0]
-                            && rendered.green() == source[1]
-                            && rendered.blue() == source[2]
-                    } else {
-                        let original = tiny_skia::ColorU8::from_rgba(
-                            source[0], source[1], source[2], source[3],
-                        )
-                        .premultiply();
-                        original == *rendered
-                    };
-                    // Keep untouched source pixels, including hidden RGB and low
-                    // alpha, exact rather than round-tripping them through skia.
-                    if !unchanged {
-                        *source = demultiply_cached(*rendered, channels);
+                let stride = width as usize * 4;
+                let width_u = width as usize;
+                let height_u = height as usize;
+                let demul_band = |output_band: &mut [u8],
+                                  rendered_pixels: &[tiny_skia::PremultipliedColorU8],
+                                  rendered_bytes: &[u8]| {
+                    for ((output_row, rendered_row), rendered_byte_row) in output_band
+                        .chunks_exact_mut(stride)
+                        .zip(rendered_pixels.chunks_exact(width_u))
+                        .zip(rendered_bytes.chunks_exact(stride))
+                    {
+                        if opaque_row(output_row) && output_row == rendered_byte_row {
+                            continue;
+                        }
+                        for (source, rendered) in output_row.chunks_exact_mut(4).zip(rendered_row) {
+                            let unchanged = if source[3] == 255 {
+                                rendered.alpha() == 255
+                                    && rendered.red() == source[0]
+                                    && rendered.green() == source[1]
+                                    && rendered.blue() == source[2]
+                            } else {
+                                let original = tiny_skia::ColorU8::from_rgba(
+                                    source[0], source[1], source[2], source[3],
+                                )
+                                .premultiply();
+                                original == *rendered
+                            };
+                            // Keep untouched source pixels, including hidden RGB and low
+                            // alpha, exact rather than round-tripping them through skia.
+                            if !unchanged {
+                                let demul = demultiply_cached(*rendered, channels);
+                                source.copy_from_slice(&demul.0);
+                            }
+                        }
                     }
+                };
+                let workers = parallel_row_workers(height_u);
+                if workers <= 1 || stride == 0 {
+                    demul_band(output.as_mut(), canvas.pixels(), canvas.data());
+                } else {
+                    let rows_per_band = height_u.div_ceil(workers).max(1);
+                    std::thread::scope(|scope| {
+                        for ((out_band, px_band), byte_band) in output
+                            .as_mut()
+                            .chunks_mut(rows_per_band * stride)
+                            .zip(canvas.pixels().chunks(rows_per_band * width_u))
+                            .zip(canvas.data().chunks(rows_per_band * stride))
+                        {
+                            scope.spawn(move || demul_band(out_band, px_band, byte_band));
+                        }
+                    });
                 }
             } else {
                 // Match imageops::overlay's Pixel::blend operation without first

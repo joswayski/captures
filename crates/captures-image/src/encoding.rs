@@ -47,33 +47,80 @@ pub fn encode_webp(image: &RgbaImage, quality: Option<u8>) -> Result<Vec<u8>, St
 }
 
 pub fn composite_onto_white(image: &RgbaImage) -> RgbImage {
-    let mut output = RgbImage::new(image.width(), image.height());
-    for (pixel, destination) in image
-        .as_raw()
-        .chunks_exact(4)
-        .zip(output.as_mut().chunks_exact_mut(3))
-    {
-        match pixel[3] {
-            255 => {
-                destination[0] = pixel[0];
-                destination[1] = pixel[1];
-                destination[2] = pixel[2];
+    let width = image.width() as usize;
+    let height = image.height() as usize;
+    if width == 0 || height == 0 {
+        return RgbImage::new(image.width(), image.height());
+    }
+    let src_stride = width * 4;
+    let dst_stride = width * 3;
+    let src_raw = image.as_raw();
+    let mut dst_raw = vec![0_u8; dst_stride * height];
+
+    let composite_band = |src_band: &[u8], dst_band: &mut [u8]| {
+        for (src_row, dst_row) in src_band
+            .chunks_exact(src_stride)
+            .zip(dst_band.chunks_exact_mut(dst_stride))
+        {
+            let (src_px, _) = src_row.as_chunks::<4>();
+            let (dst_px, _) = dst_row.as_chunks_mut::<3>();
+            if crate::opaque_row(src_row) {
+                for (pixel, destination) in src_px.iter().zip(dst_px.iter_mut()) {
+                    destination[0] = pixel[0];
+                    destination[1] = pixel[1];
+                    destination[2] = pixel[2];
+                }
+                continue;
             }
-            0 => {
-                destination[0] = 255;
-                destination[1] = 255;
-                destination[2] = 255;
-            }
-            a => {
-                let alpha = u16::from(a);
-                let inverse = 255 - alpha;
-                destination[0] = ((u16::from(pixel[0]) * alpha + 255 * inverse) / 255) as u8;
-                destination[1] = ((u16::from(pixel[1]) * alpha + 255 * inverse) / 255) as u8;
-                destination[2] = ((u16::from(pixel[2]) * alpha + 255 * inverse) / 255) as u8;
+            for (pixel, destination) in src_px.iter().zip(dst_px.iter_mut()) {
+                match pixel[3] {
+                    255 => {
+                        destination[0] = pixel[0];
+                        destination[1] = pixel[1];
+                        destination[2] = pixel[2];
+                    }
+                    0 => {
+                        destination[0] = 255;
+                        destination[1] = 255;
+                        destination[2] = 255;
+                    }
+                    a => {
+                        let alpha = u16::from(a);
+                        let inverse = 255 - alpha;
+                        destination[0] =
+                            ((u16::from(pixel[0]) * alpha + 255 * inverse) / 255) as u8;
+                        destination[1] =
+                            ((u16::from(pixel[1]) * alpha + 255 * inverse) / 255) as u8;
+                        destination[2] =
+                            ((u16::from(pixel[2]) * alpha + 255 * inverse) / 255) as u8;
+                    }
+                }
             }
         }
+    };
+
+    let workers = if height >= 256 && src_stride > 0 {
+        std::thread::available_parallelism()
+            .map_or(1, |n| n.get().min(8))
+            .min(height / 64)
+            .max(1)
+    } else {
+        1
+    };
+    if workers <= 1 {
+        composite_band(src_raw, &mut dst_raw);
+    } else {
+        let rows_per_band = height.div_ceil(workers).max(1);
+        std::thread::scope(|scope| {
+            for (src_band, dst_band) in src_raw
+                .chunks(rows_per_band * src_stride)
+                .zip(dst_raw.chunks_mut(rows_per_band * dst_stride))
+            {
+                scope.spawn(move || composite_band(src_band, dst_band));
+            }
+        });
     }
-    output
+    RgbImage::from_raw(image.width(), image.height(), dst_raw).expect("exact RGB dimensions")
 }
 
 #[cfg(test)]

@@ -1,7 +1,5 @@
 //! PNG export packing and palette quantization shared by every native host.
 
-use std::collections::HashMap;
-
 use image::{
     RgbImage, RgbaImage,
     codecs::png::{CompressionType, FilterType},
@@ -482,56 +480,91 @@ fn index_image_shared(
     }
 }
 
+/// Stack-allocated open-addressed table for at most 256 RGBA colors.
+/// Replaces `HashMap` (SipHash + heap alloc) on 8.3M-pixel exact-palette scans.
+struct SmallColorTable {
+    entries: [u64; 512],
+}
+
+impl SmallColorTable {
+    const MASK: usize = 511;
+
+    fn new() -> Self {
+        Self {
+            entries: [u64::MAX; 512],
+        }
+    }
+
+    #[inline]
+    fn get_or_insert(&mut self, pixel: [u8; 4], next_index: u8) -> (u8, bool) {
+        let key = u64::from(u32::from_ne_bytes(pixel));
+        let mut slot = ((key as u32).wrapping_mul(0x9e37_79b1) >> 23) as usize & Self::MASK;
+        loop {
+            let entry = self.entries[slot];
+            if entry == u64::MAX {
+                self.entries[slot] = (key << 8) | u64::from(next_index);
+                return (next_index, true);
+            }
+            if (entry >> 8) == key {
+                return (entry as u8, false);
+            }
+            slot = (slot + 1) & Self::MASK;
+        }
+    }
+}
+
 /// Fast check without allocating the full-frame indices vector when an image
 /// exceeds `max_colors` (the common case for photographic/anti-aliased captures).
 fn has_at_most_colors(image: &RgbaImage, max_colors: u16) -> bool {
-    let limit = usize::from(max_colors);
+    let limit = usize::from(max_colors).min(256);
     let (pixels, _) = image.as_raw().as_chunks::<4>();
-    let mut seen = HashMap::with_capacity(limit.min(256));
+    let mut seen = SmallColorTable::new();
+    let mut count = 0_usize;
     let mut last: Option<[u8; 4]> = None;
     for &pixel in pixels {
         if last == Some(pixel) {
             continue;
         }
         last = Some(pixel);
-        if !seen.contains_key(&pixel) {
-            if seen.len() >= limit {
+        let (_, inserted) = seen.get_or_insert(pixel, 0);
+        if inserted {
+            count += 1;
+            if count > limit {
                 return false;
             }
-            seen.insert(pixel, ());
         }
     }
     true
 }
 
 fn exact_indexed_rgba(image: &RgbaImage, max_colors: u16) -> Option<(Vec<[u8; 4]>, Vec<u8>)> {
-    let limit = usize::from(max_colors);
+    let limit = usize::from(max_colors).min(256);
     if !has_at_most_colors(image, max_colors) {
         return None;
     }
-    let mut map = HashMap::with_capacity(limit.min(256));
-    let mut palette = Vec::with_capacity(limit.min(256));
+    let mut map = SmallColorTable::new();
+    let mut palette = Vec::with_capacity(limit);
     let (pixels, _) = image.as_raw().as_chunks::<4>();
     let mut indices = Vec::with_capacity(pixels.len());
+    let mut last_pixel: Option<[u8; 4]> = None;
+    let mut last_index = 0_u8;
     for &pixel in pixels {
         // Flat screenshot regions repeat colors: reuse the previous index
         // without hashing, while retaining first-seen palette order.
-        if let Some(&index) = indices.last()
-            && palette[usize::from(index)] == pixel
-        {
-            indices.push(index);
+        if last_pixel == Some(pixel) {
+            indices.push(last_index);
             continue;
         }
-        if let Some(&index) = map.get(&pixel) {
-            indices.push(index);
-            continue;
+        let next_index = u8::try_from(palette.len()).unwrap_or(u8::MAX);
+        let (index, inserted) = map.get_or_insert(pixel, next_index);
+        if inserted {
+            if palette.len() >= limit {
+                return None;
+            }
+            palette.push(pixel);
         }
-        if palette.len() >= limit {
-            return None;
-        }
-        let index = u8::try_from(palette.len()).ok()?;
-        map.insert(pixel, index);
-        palette.push(pixel);
+        last_pixel = Some(pixel);
+        last_index = index;
         indices.push(index);
     }
     Some((palette, indices))
@@ -859,24 +892,62 @@ impl<'a> PaletteIndex<'a> {
         if self.colors.len() <= 16 || self.nodes.is_empty() {
             return nearest_linear(self.colors, query);
         }
-        let root = &self.nodes[0];
-        let mut best_index = root.color_index;
-        let mut best_dist = rgba_dist2(query, root.color);
-        if best_dist > 0 {
-            search_kd(&self.nodes, 0, query, &mut best_index, &mut best_dist);
+        // Iterative DFS preserving exact near-before-far traversal order of a
+        // 256-node balanced k-d tree (depth <= 9) without double-checking the root.
+        let mut best_index = self.nodes[0].color_index;
+        let mut best_dist = u32::MAX;
+        let mut stack = [(0_u16, 0_u32); 32];
+        let mut sp = 1_usize;
+        while sp > 0 {
+            sp -= 1;
+            let (node_id, min_plane) = stack[sp];
+            if min_plane >= best_dist {
+                continue;
+            }
+            let node = &self.nodes[usize::from(node_id)];
+            let color = node.color;
+            let dist = rgba_dist2(query, color);
+            if dist < best_dist {
+                best_dist = dist;
+                best_index = node.color_index;
+                if dist == 0 {
+                    return best_index;
+                }
+            }
+            let axis = usize::from(node.axis);
+            let delta = i32::from(query[axis]) - i32::from(color[axis]);
+            let (near, far) = if delta <= 0 {
+                (node.left, node.right)
+            } else {
+                (node.right, node.left)
+            };
+            let plane = (delta * delta) as u32;
+            if let Some(child) = far
+                && plane < best_dist
+                && sp < stack.len()
+            {
+                stack[sp] = (child, plane);
+                sp += 1;
+            }
+            if let Some(child) = near
+                && sp < stack.len()
+            {
+                stack[sp] = (child, 0);
+                sp += 1;
+            }
         }
         best_index
     }
 }
 
-/// Direct-mapped 4096-entry L1 cache over [`PaletteIndex::nearest`]. Repeated
-/// UI/gradient RGBA colors resolve in one lookup with identical results.
+/// Direct-mapped 16384-entry L2-resident cache over [`PaletteIndex::nearest`].
+/// Repeated UI/gradient RGBA colors resolve in one lookup with identical results.
 struct NearestCache {
     entries: Vec<u64>,
 }
 
 impl NearestCache {
-    const SLOTS: usize = 4096;
+    const SLOTS: usize = 16_384;
 
     fn new() -> Self {
         Self {
@@ -887,7 +958,7 @@ impl NearestCache {
     #[inline]
     fn nearest(&mut self, index: &PaletteIndex<'_>, query: [u8; 4]) -> u8 {
         let key = u32::from_ne_bytes(query);
-        let slot = ((key.wrapping_mul(0x9e37_79b1)) >> 20) as usize;
+        let slot = ((key.wrapping_mul(0x9e37_79b1)) >> 18) as usize;
         let entry = self.entries[slot];
         if (entry >> 8) == u64::from(key) {
             return entry as u8;
@@ -949,44 +1020,6 @@ fn build_kd_node(
     Some(node_id)
 }
 
-fn search_kd(
-    nodes: &[KdNode],
-    node_id: usize,
-    query: [u8; 4],
-    best_index: &mut u8,
-    best_dist: &mut u32,
-) {
-    let node = &nodes[node_id];
-    let color = node.color;
-    let dist = rgba_dist2(query, color);
-    if dist < *best_dist {
-        *best_dist = dist;
-        *best_index = node.color_index;
-        if dist == 0 {
-            return;
-        }
-    }
-    let axis = usize::from(node.axis);
-    let delta = i32::from(query[axis]) - i32::from(color[axis]);
-    let (near, far) = if delta <= 0 {
-        (node.left, node.right)
-    } else {
-        (node.right, node.left)
-    };
-    if let Some(child) = near {
-        search_kd(nodes, usize::from(child), query, best_index, best_dist);
-        if *best_dist == 0 {
-            return;
-        }
-    }
-    let plane = (delta * delta) as u32;
-    if let Some(child) = far
-        && plane < *best_dist
-    {
-        search_kd(nodes, usize::from(child), query, best_index, best_dist);
-    }
-}
-
 fn default_remap_workers() -> usize {
     static WORKERS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *WORKERS.get_or_init(|| {
@@ -1045,21 +1078,29 @@ fn dither_rgba_indices(image: &RgbaImage, palette: &[[u8; 4]]) -> Vec<u8> {
     let mut last_query: Option<[u8; 4]> = None;
     let mut last_index: u8 = 0;
     let (pixels, _) = image.as_raw().as_chunks::<4>();
-    // Pad error rows with 1 sentinel slot on each side so the inner loop writes
-    // `[x - 1, x, x + 1]` unconditionally with no edge branches.
+    // Keep right-neighbor (7/16) and sliding next-row (3/16, 5/16, 1/16)
+    // errors in local registers so each pixel does 1 error read + 1 error write
+    // instead of 4 read-modify-writes, with bit-identical saturating_add order.
     let mut current_error = vec![[0_i16; 4]; width + 2];
     let mut next_error = vec![[0_i16; 4]; width + 2];
     for (row_pixels, row_indices) in pixels
         .chunks_exact(width)
         .zip(indices.chunks_exact_mut(width))
     {
+        let mut right_err = [0_i16; 4];
+        let mut next_prev = [0_i16; 4];
+        let mut next_cur = [0_i16; 4];
         for (x, (&pixel, out_index)) in row_pixels.iter().zip(row_indices.iter_mut()).enumerate() {
             let slot = x + 1;
-            let err = current_error[slot];
-            let c0 = (i16::from(pixel[0]) + err[0]).clamp(0, 255);
-            let c1 = (i16::from(pixel[1]) + err[1]).clamp(0, 255);
-            let c2 = (i16::from(pixel[2]) + err[2]).clamp(0, 255);
-            let c3 = (i16::from(pixel[3]) + err[3]).clamp(0, 255);
+            let row_err = current_error[slot];
+            let err0 = row_err[0].saturating_add(right_err[0]);
+            let err1 = row_err[1].saturating_add(right_err[1]);
+            let err2 = row_err[2].saturating_add(right_err[2]);
+            let err3 = row_err[3].saturating_add(right_err[3]);
+            let c0 = (i16::from(pixel[0]) + err0).clamp(0, 255);
+            let c1 = (i16::from(pixel[1]) + err1).clamp(0, 255);
+            let c2 = (i16::from(pixel[2]) + err2).clamp(0, 255);
+            let c3 = (i16::from(pixel[3]) + err3).clamp(0, 255);
             let query = [c0 as u8, c1 as u8, c2 as u8, c3 as u8];
             let best_index = if last_query == Some(query) {
                 last_index
@@ -1076,26 +1117,31 @@ fn dither_rgba_indices(image: &RgbaImage, palette: &[[u8; 4]]) -> Vec<u8> {
             let q2 = c2 - i16::from(chosen[2]);
             let q3 = c3 - i16::from(chosen[3]);
             if (q0 | q1 | q2 | q3) == 0 {
+                next_error[slot - 1] = next_prev;
+                next_prev = next_cur;
+                next_cur = [0; 4];
+                right_err = [0; 4];
                 continue;
             }
-            let quant_error = [q0, q1, q2, q3];
-            add_row_error_slot(&mut current_error[slot + 1], quant_error, 7);
-            add_row_error_slot(&mut next_error[slot - 1], quant_error, 3);
-            add_row_error_slot(&mut next_error[slot], quant_error, 5);
-            add_row_error_slot(&mut next_error[slot + 1], quant_error, 1);
+            next_error[slot - 1] = [
+                next_prev[0].saturating_add((q0 * 3) / 16),
+                next_prev[1].saturating_add((q1 * 3) / 16),
+                next_prev[2].saturating_add((q2 * 3) / 16),
+                next_prev[3].saturating_add((q3 * 3) / 16),
+            ];
+            next_prev = [
+                next_cur[0].saturating_add((q0 * 5) / 16),
+                next_cur[1].saturating_add((q1 * 5) / 16),
+                next_cur[2].saturating_add((q2 * 5) / 16),
+                next_cur[3].saturating_add((q3 * 5) / 16),
+            ];
+            next_cur = [q0 / 16, q1 / 16, q2 / 16, q3 / 16];
+            right_err = [(q0 * 7) / 16, (q1 * 7) / 16, (q2 * 7) / 16, (q3 * 7) / 16];
         }
+        next_error[width] = next_prev;
         std::mem::swap(&mut current_error, &mut next_error);
-        next_error.fill([0; 4]);
     }
     indices
-}
-
-#[inline]
-fn add_row_error_slot(slot: &mut [i16; 4], quant_error: [i16; 4], numerator: i16) {
-    slot[0] = slot[0].saturating_add((quant_error[0] * numerator) / 16);
-    slot[1] = slot[1].saturating_add((quant_error[1] * numerator) / 16);
-    slot[2] = slot[2].saturating_add((quant_error[2] * numerator) / 16);
-    slot[3] = slot[3].saturating_add((quant_error[3] * numerator) / 16);
 }
 
 #[cfg(test)]

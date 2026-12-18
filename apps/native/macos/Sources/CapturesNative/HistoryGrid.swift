@@ -756,6 +756,17 @@ final class HistoryCardView: NSView {
         needsLayout = true; needsDisplay = true
     }
 
+    /// Update only the thumbnail image and drag affordance once async decode
+    /// finishes, avoiding a full card reconfigure/relayout during grid scroll.
+    func updateThumbnail(_ image: NSImage, item: HistoryGridItem, enabled: Bool) {
+        let idle = enabled && item.busy == nil
+        thumbnail.image = image
+        thumbnail.configureInteraction(artifactID: item.id,
+                                       openable: idle && item.card?.openLabel != nil,
+                                       draggable: idle && item.card?.missing != true)
+        thumbnail.toolTip = thumbnail.draggable ? "Drag this capture into an editor or another app" : nil
+    }
+
     /// Selection stays available while card actions are busy.
     func requestSelection() { onSelect() }
 
@@ -1052,10 +1063,7 @@ final class HistoryGridView: NSView {
             return
         }
         items[row].image = image
-        // A card configured before its thumbnail decoded cannot be dragged
-        // yet; reselecting the selected card would not reconfigure it.
-        cards[id]?.configure(items[row], selected: row == selectedRow, enabled: enabled,
-                             copy: HistoryCopy.current)
+        cards[id]?.updateThumbnail(image, item: items[row], enabled: enabled)
     }
 
     /// Release an evicted off-screen thumbnail from the grid's backing items.
