@@ -50,6 +50,9 @@ pub enum Channel {
     Opacity,
 }
 
+/// Cached GPU opacity track keyed by D2D device identity, pixel size, and RGB.
+type OpacityTrackCache = (usize, u32, u32, [u8; 3], ID2D1Bitmap);
+
 /// The picker's values and drawing, shared by the popup and offscreen renders.
 pub struct Picker {
     pub color: Hsva,
@@ -59,6 +62,10 @@ pub struct Picker {
     dragging: Option<Channel>,
     /// The full-brightness (`v = 1.0`) wheel's premultiplied BGRA pixels for `side` px.
     wheel: RefCell<Option<(u32, Vec<u8>)>>,
+    /// Cached GPU bitmap for the wheel keyed by `(device_ptr, side)`.
+    wheel_gpu: RefCell<Option<(usize, u32, ID2D1Bitmap1)>>,
+    /// Cached GPU bitmap for the opacity checkerboard ramp.
+    opacity_gpu: RefCell<Option<OpacityTrackCache>>,
 }
 
 /// The card's size in points: `picker::width()` × `picker::height(alpha)`.
@@ -94,6 +101,8 @@ impl Picker {
             show_focus: false,
             dragging: None,
             wheel: RefCell::new(None),
+            wheel_gpu: RefCell::new(None),
+            opacity_gpu: RefCell::new(None),
         }
     }
 
@@ -255,32 +264,44 @@ impl Picker {
         // brightness dims it via a black alpha ellipse instead of re-running
         // atan2/hypot per pixel on every slider drag.
         let side = ((picker::WHEEL as f32) * scale).round().max(1.) as u32;
-        let mut cache = self.wheel.borrow_mut();
-        if cache.as_ref().is_none_or(|(s, _)| *s != side) {
-            *cache = Some((side, wheel_pixels(1.0, side)));
-        }
-        if let Some((side, pixels)) = cache.as_ref() {
-            unsafe {
-                let bitmap = dc.CreateBitmap(
-                    D2D_SIZE_U {
-                        width: *side,
-                        height: *side,
-                    },
-                    Some(pixels.as_ptr().cast()),
-                    side * 4,
-                    &D2D1_BITMAP_PROPERTIES1 {
-                        pixelFormat: D2D1_PIXEL_FORMAT {
-                            format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                            alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+        let device_key = unsafe { dc.GetDevice().map_or(0, |d| d.as_raw() as usize) };
+        let mut gpu = self.wheel_gpu.borrow_mut();
+        if gpu
+            .as_ref()
+            .is_none_or(|(dev, s, _)| *dev != device_key || *s != side)
+        {
+            let mut cache = self.wheel.borrow_mut();
+            if cache.as_ref().is_none_or(|(s, _)| *s != side) {
+                *cache = Some((side, wheel_pixels(1.0, side)));
+            }
+            if let Some((side, pixels)) = cache.as_ref() {
+                let bitmap = unsafe {
+                    dc.CreateBitmap(
+                        D2D_SIZE_U {
+                            width: *side,
+                            height: *side,
                         },
-                        dpiX: 96.,
-                        dpiY: 96.,
-                        ..Default::default()
-                    },
-                )?;
-                let p = picker::PADDING as f32;
+                        Some(pixels.as_ptr().cast()),
+                        side * 4,
+                        &D2D1_BITMAP_PROPERTIES1 {
+                            pixelFormat: D2D1_PIXEL_FORMAT {
+                                format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                                alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                            },
+                            dpiX: 96.,
+                            dpiY: 96.,
+                            ..Default::default()
+                        },
+                    )?
+                };
+                *gpu = Some((device_key, *side, bitmap));
+            }
+        }
+        if let Some((_, _, bitmap)) = gpu.as_ref() {
+            let p = picker::PADDING as f32;
+            unsafe {
                 dc.DrawBitmap(
-                    &bitmap,
+                    bitmap,
                     Some(&rect(p, p, p + 2. * radius, p + 2. * radius)),
                     1.,
                     D2D1_INTERPOLATION_MODE_LINEAR,
@@ -289,7 +310,7 @@ impl Picker {
                 );
             }
         }
-        drop(cache);
+        drop(gpu);
         let dim = (1. - c.v).clamp(0., 1.) as f32;
         if dim > 0. {
             unsafe {
@@ -356,7 +377,7 @@ impl Picker {
                 let stops = [solid(0., 0., 0., 1.), solid(full.0, full.1, full.2, 1.)];
                 fill_ramp(dc, bar, &stops)?;
             } else {
-                opacity_track(dc, bar, (r, gr, b), scale)?;
+                opacity_track(dc, bar, (r, gr, b), scale, device_key, &self.opacity_gpu)?;
             }
             gfx::border(dc, bar, height / 2., 1., t.color("border"))?;
 
@@ -473,46 +494,63 @@ fn opacity_track(
     bar: D2D_RECT_F,
     (r, g, b): (f64, f64, f64),
     scale: f32,
+    device_key: usize,
+    cache: &RefCell<Option<OpacityTrackCache>>,
 ) -> Result<()> {
     let height = bar.bottom - bar.top;
     let (w, h) = (
         ((bar.right - bar.left) * scale).round().max(1.) as u32,
         (height * scale).round().max(1.) as u32,
     );
-    let cell = (f64::from(h) / 2.).max(1.);
-    let mut pixels = vec![0u8; (w * h * 4) as usize];
-    for y in 0..h {
-        for x in 0..w {
-            let alpha = (f64::from(x) + 0.5) / f64::from(w);
-            let dark =
-                ((f64::from(x) / cell) as u32 + (f64::from(y) / cell) as u32).is_multiple_of(2);
-            let under = if dark { 0.8 } else { 1. };
-            let mix =
-                |channel: f64| ((channel * alpha + under * (1. - alpha)) * 255.).round() as u8;
-            let index = ((y * w + x) * 4) as usize;
-            pixels[index..index + 4].copy_from_slice(&[mix(b), mix(g), mix(r), 255]);
+    let rgb_key = [
+        (r * 255.).round() as u8,
+        (g * 255.).round() as u8,
+        (b * 255.).round() as u8,
+    ];
+    let mut cached = cache.borrow_mut();
+    if cached.as_ref().is_none_or(|(dev, cw, ch, ckey, _)| {
+        *dev != device_key || *cw != w || *ch != h || *ckey != rgb_key
+    }) {
+        let cell = (f64::from(h) / 2.).max(1.);
+        let mut pixels = vec![0u8; (w * h * 4) as usize];
+        for y in 0..h {
+            for x in 0..w {
+                let alpha = (f64::from(x) + 0.5) / f64::from(w);
+                let dark =
+                    ((f64::from(x) / cell) as u32 + (f64::from(y) / cell) as u32).is_multiple_of(2);
+                let under = if dark { 0.8 } else { 1. };
+                let mix =
+                    |channel: f64| ((channel * alpha + under * (1. - alpha)) * 255.).round() as u8;
+                let index = ((y * w + x) * 4) as usize;
+                pixels[index..index + 4].copy_from_slice(&[mix(b), mix(g), mix(r), 255]);
+            }
         }
+        let bitmap = unsafe {
+            let target: &ID2D1RenderTarget = dc;
+            target.CreateBitmap(
+                D2D_SIZE_U {
+                    width: w,
+                    height: h,
+                },
+                Some(pixels.as_ptr().cast()),
+                w * 4,
+                &D2D1_BITMAP_PROPERTIES {
+                    pixelFormat: D2D1_PIXEL_FORMAT {
+                        format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                        alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                    },
+                    dpiX: 96.,
+                    dpiY: 96.,
+                },
+            )?
+        };
+        *cached = Some((device_key, w, h, rgb_key, bitmap));
     }
+    let bitmap = &cached.as_ref().expect("created opacity bitmap").4;
     unsafe {
         let target: &ID2D1RenderTarget = dc;
-        let bitmap = target.CreateBitmap(
-            D2D_SIZE_U {
-                width: w,
-                height: h,
-            },
-            Some(pixels.as_ptr().cast()),
-            w * 4,
-            &D2D1_BITMAP_PROPERTIES {
-                pixelFormat: D2D1_PIXEL_FORMAT {
-                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                    alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
-                },
-                dpiX: 96.,
-                dpiY: 96.,
-            },
-        )?;
         let brush = target.CreateBitmapBrush(
-            &bitmap,
+            bitmap,
             Some(&D2D1_BITMAP_BRUSH_PROPERTIES {
                 extendModeX: D2D1_EXTEND_MODE_CLAMP,
                 extendModeY: D2D1_EXTEND_MODE_CLAMP,
@@ -544,6 +582,15 @@ fn opacity_track(
 
 // ---- the popup ----
 
+struct PopupComposition {
+    _target: IDCompositionTarget,
+    _card_visual: IDCompositionVisual2,
+    _card_surface: IDCompositionSurface,
+    _content_visual: IDCompositionVisual2,
+    content_surface: IDCompositionSurface,
+    content_px: (u32, u32),
+}
+
 struct Popup {
     hwnd: HWND,
     owner: HWND,
@@ -552,7 +599,7 @@ struct Popup {
     label: String,
     picker: Picker,
     scale: f32,
-    composition: Option<(IDCompositionTarget, IDCompositionVisual2)>,
+    composition: Option<PopupComposition>,
     /// The last value reported to the caller.
     reported: String,
     /// A finished gesture's value, waiting for the loop to report it.
@@ -733,26 +780,58 @@ impl Popup {
     fn render(&mut self) -> Result<()> {
         let dcomp = self.g.dcomp.clone().ok_or_else(Error::empty)?;
         let (w, h) = card_size(self.picker.alpha);
-        let px = (
-            ((w + 2. * MARGIN) * self.scale).round().max(1.) as u32,
-            ((h + 2. * MARGIN) * self.scale).round().max(1.) as u32,
-        );
-        let surface = self.g.surface(px.0, px.1)?;
-        unsafe {
-            if self.composition.is_none() {
+        let scale = self.scale;
+        if self.composition.is_none() {
+            // Paint the static card frame and 44 px shadow blur once onto the
+            // root visual; drags only update the smaller content child visual.
+            let card_px = (
+                ((w + 2. * MARGIN) * scale).round().max(1.) as u32,
+                ((h + 2. * MARGIN) * scale).round().max(1.) as u32,
+            );
+            let card_surface = self.g.surface(card_px.0, card_px.1)?;
+            let t = &self.t;
+            gfx::draw_surface(&card_surface, card_px, (scale, scale), 0., |dc| {
+                let card = rect(MARGIN, MARGIN, MARGIN + w, MARGIN + h);
+                let radius = t.n("r-lg");
+                gfx::shadow(dc, card, radius, t.shadow("shadow-lg"))?;
+                gfx::fill_round(dc, card, radius, t.color("surface-overlay"))?;
+                gfx::border(dc, card, radius, 1., t.color("border"))
+            })?;
+            let content_px = (
+                (w * scale).round().max(1.) as u32,
+                (h * scale).round().max(1.) as u32,
+            );
+            let content_surface = self.g.surface(content_px.0, content_px.1)?;
+            unsafe {
                 let target = dcomp.CreateTargetForHwnd(self.hwnd, true)?;
-                let visual = dcomp.CreateVisual()?;
-                target.SetRoot(&visual)?;
-                self.composition = Some((target, visual));
-            }
-            if let Some((_, visual)) = &self.composition {
-                visual.SetContent(&surface)?;
+                let card_visual = dcomp.CreateVisual()?;
+                card_visual.SetContent(&card_surface)?;
+                let content_visual = dcomp.CreateVisual()?;
+                content_visual.SetContent(&content_surface)?;
+                let margin_px = (MARGIN * scale).round();
+                content_visual.SetOffsetX2(margin_px)?;
+                content_visual.SetOffsetY2(margin_px)?;
+                card_visual.AddVisual(&content_visual, true, None)?;
+                target.SetRoot(&card_visual)?;
+                self.composition = Some(PopupComposition {
+                    _target: target,
+                    _card_visual: card_visual,
+                    _card_surface: card_surface,
+                    _content_visual: content_visual,
+                    content_surface,
+                    content_px,
+                });
             }
         }
-        let (picker, t, scale) = (&self.picker, &self.t, self.scale);
-        gfx::draw_surface(&surface, px, (scale, scale), 0., |dc| {
-            picker.paint(dc, t, (MARGIN, MARGIN), scale)
-        })?;
+        let comp = self.composition.as_ref().expect("initialized composition");
+        let (picker, t) = (&self.picker, &self.t);
+        gfx::draw_surface(
+            &comp.content_surface,
+            comp.content_px,
+            (scale, scale),
+            0.,
+            |dc| picker.paint_content(dc, t, scale),
+        )?;
         unsafe { dcomp.Commit() }
     }
 

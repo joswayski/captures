@@ -1824,6 +1824,7 @@ impl Recording {
         }
         self.preview.release_bitmap();
         self.compare.release_bitmaps();
+        self.timeline.release_brushes();
         self.dirty = [true; COUNT];
         self.g.release_unused();
         unsafe {

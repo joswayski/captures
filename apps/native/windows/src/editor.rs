@@ -7331,37 +7331,34 @@ fn draw_thumb(
     };
     let x = well.left + (ww - dw) / 2.;
     let y = well.top + (wh - dh) / 2.;
-    let factory = unsafe { dc.GetFactory()? };
-    let clip = unsafe {
-        factory.CreateRoundedRectangleGeometry(&D2D1_ROUNDED_RECT {
-            rect: well,
-            radiusX: radius,
-            radiusY: radius,
-        })?
-    };
-    let mut layer = D2D1_LAYER_PARAMETERS1 {
-        contentBounds: well,
-        geometricMask: std::mem::ManuallyDrop::new(Some(clip.cast()?)),
-        maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
-        maskTransform: Matrix3x2::identity(),
-        opacity: 1.,
-        ..Default::default()
-    };
     unsafe {
-        dc.PushAxisAlignedClip(&well, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
-        dc.PushLayer(&layer, None::<&ID2D1Layer>);
-        dc.DrawBitmap(
+        let brush = dc.CreateBitmapBrush(
             &bitmap,
-            Some(&rect(x, y, x + dw, y + dh)),
-            opacity,
-            D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC,
-            None,
-            None,
+            Some(&D2D1_BITMAP_BRUSH_PROPERTIES1 {
+                extendModeX: D2D1_EXTEND_MODE_CLAMP,
+                extendModeY: D2D1_EXTEND_MODE_CLAMP,
+                interpolationMode: D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC,
+            }),
+            Some(&D2D1_BRUSH_PROPERTIES {
+                opacity,
+                transform: Matrix3x2 {
+                    M11: dw / tw,
+                    M12: 0.,
+                    M21: 0.,
+                    M22: dh / th,
+                    M31: x,
+                    M32: y,
+                },
+            }),
+        )?;
+        dc.FillRoundedRectangle(
+            &D2D1_ROUNDED_RECT {
+                rect: well,
+                radiusX: radius,
+                radiusY: radius,
+            },
+            &brush,
         );
-        dc.PopLayer();
-        dc.PopAxisAlignedClip();
-        // Release the mask reference the parameters own.
-        std::mem::ManuallyDrop::drop(&mut layer.geometricMask);
     }
     Ok(())
 }

@@ -322,7 +322,18 @@ impl Editor {
         }
         self.compare.split = split;
         self.events.push(Event::Value(Target::Compare(Part::Range)));
-        self.sync_compare();
+        if self.compare_visible() {
+            // Only the split divider inside `compare_node` and the Handle's
+            // position move during a drag; skip relayout of all 150+ nodes.
+            let handle = self.compare_part_rect(Part::Handle);
+            let layered = self.layered(Target::Compare(Part::Handle));
+            self.set_rect(layered.base, handle);
+            let inner = Rect::new(0., 0., handle.w, handle.h);
+            self.set_rect(layered.lit, inner);
+            self.set_rect(layered.ring, inner);
+            self.nodes[self.compare_node].dirty = true;
+            self.need = true;
+        }
     }
 
     /// A press on the handle or the range: follow the pointer.

@@ -253,6 +253,41 @@ impl Hud {
         (CARD.left..CARD.right).contains(&x) && (CARD.top..CARD.bottom).contains(&y)
     }
 
+    /// Fast path for 20 Hz pulse-only partial repaints clipped to [`pulse_rect`].
+    /// Draws only the card surface under the dot plus the pulsing dot/halo,
+    /// avoiding 7 DirectWrite text layouts, string formatting, button layout,
+    /// and icon vector passes every 50 ms while staying bit-exact with [`paint`].
+    pub fn paint_pulse(&self, dc: &ID2D1DeviceContext, t: &Tokens, pulse: f32) -> Result<()> {
+        let view = self.view();
+        let card_r = t.n("r-3xl");
+        gfx::fill_round(dc, CARD, card_r, t.color("glass-strong"))?;
+        gfx::border(dc, CARD, card_r, 1., t.color("glass-border"))?;
+        let cy = STATUS_Y;
+        let dot = t.color(view.dot_token);
+        let (scale, opacity) = if view.pulsing {
+            let wave = (1. - (pulse * std::f32::consts::TAU).cos()) / 2.;
+            (1. - 0.16 * wave, 1. - 0.4 * wave)
+        } else {
+            (1., 1.)
+        };
+        let (dx, r) = (DOT.0, 5. * scale);
+        if view.dot_halo {
+            let halo = rect(
+                dx - r - 4. * scale,
+                cy - r - 4. * scale,
+                dx + r + 4. * scale,
+                cy + r + 4. * scale,
+            );
+            gfx::fill_round(dc, halo, 9. * scale, alpha(dot, 0.16 * opacity))?;
+        }
+        gfx::fill_round(
+            dc,
+            rect(dx - r, cy - r, dx + r, cy + r),
+            r,
+            alpha(dot, opacity),
+        )
+    }
+
     /// `pulse` is the `recording-pulse` phase, 0–1 (0 at rest).
     pub fn paint(&self, dc: &ID2D1DeviceContext, g: &Gfx, t: &Tokens, pulse: f32) -> Result<()> {
         let view = self.view();
@@ -718,7 +753,7 @@ mod tests {
         parts.draw(&g, scale, None, |dc| h.paint(dc, &g, &t, 0.));
         let part = Some(gfx::pixel_bounds(pulse_rect(), scale));
         for pulse in [0.05, 0.2, 0.5, 0.75, 0.97] {
-            parts.draw(&g, scale, part, |dc| h.paint(dc, &g, &t, pulse));
+            parts.draw(&g, scale, part, |dc| h.paint_pulse(dc, &t, pulse));
             whole.draw(&g, scale, None, |dc| h.paint(dc, &g, &t, pulse));
             let (a, b) = (parts.pixels(&g), whole.pixels(&g));
             let differ = a.chunks(4).zip(b.chunks(4)).filter(|(a, b)| a != b).count();

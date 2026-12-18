@@ -141,6 +141,7 @@ pub struct Host {
     /// Minimized or hidden: the node surfaces are released until the window
     /// shows again.
     released: bool,
+    window_active: bool,
 }
 
 /// A press on page copy (`Scene::text_at`): moving past a few DIPs turns it
@@ -266,6 +267,7 @@ impl Host {
                 double_click: None,
                 text_press: None,
                 released: false,
+                window_active: true,
             })
         }
     }
@@ -321,6 +323,13 @@ impl Host {
             return;
         }
         self.released = true;
+        if self.timer {
+            unsafe {
+                let _ = KillTimer(Some(self.hwnd), TIMER_MOTION);
+            }
+            self.timer = false;
+        }
+        self.scene.demo_visible = false;
         for (surface, visual) in self.surfaces.iter_mut().zip(&self.visuals) {
             if surface.take().is_some() {
                 let _ = unsafe { visual.SetContent(None::<&IUnknown>) };
@@ -356,7 +365,7 @@ impl Host {
         if self.released {
             return Ok(());
         }
-        self.scene.demo_visible = self.on_screen();
+        self.scene.demo_visible = self.on_screen() && self.window_active;
         if std::mem::take(&mut self.scene.retheme) {
             // Custom colors changed; this frame lays out in the new palette.
             let need = self.need;
@@ -932,7 +941,7 @@ impl Host {
             // never ended and no frame ran.
             WM_APP_WAKE => {}
             WM_TIMER if wp.0 == TIMER_MOTION => {
-                self.scene.demo_visible = self.on_screen();
+                self.scene.demo_visible = self.on_screen() && self.window_active;
                 let (running, changed) = self.scene.tick();
                 if !running {
                     unsafe {
@@ -957,6 +966,25 @@ impl Host {
                     self.scene.set_microphones(devices);
                     self.need = true;
                 }
+            }
+            WM_ACTIVATE => {
+                let active = (wp.0 & 0xffff) != 0;
+                if self.window_active != active {
+                    self.window_active = active;
+                    self.scene.demo_visible = self.on_screen() && active;
+                    if active {
+                        self.need = true;
+                    } else if self.timer {
+                        let (running, _) = self.scene.tick();
+                        if !running {
+                            unsafe {
+                                let _ = KillTimer(Some(self.hwnd), TIMER_MOTION);
+                            }
+                            self.timer = false;
+                        }
+                    }
+                }
+                return None;
             }
             // Like a DOM blur: recording stops and the listbox closes.
             WM_KILLFOCUS => {

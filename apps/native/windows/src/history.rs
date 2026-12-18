@@ -441,11 +441,12 @@ struct Layered {
     ring: usize,
 }
 
-/// Decoded premultiplied BGRA at display size.
+/// Decoded premultiplied BGRA at display size with a lazily uploaded GPU bitmap.
 struct Thumb {
     w: u32,
     h: u32,
     pixels: Vec<u8>,
+    bitmap: std::cell::RefCell<Option<(usize, ID2D1Bitmap1)>>,
 }
 
 /// A thumbnail request: card serial, entry id, grayscale, pixel size.
@@ -3314,26 +3315,33 @@ impl History {
         let (dw, dh) = (thumb.w as f32 * fit, thumb.h as f32 * fit);
         let (dx, dy) = (area.left + (aw - dw) / 2., area.top + (ah - dh) / 2.);
         unsafe {
-            let bitmap = dc.CreateBitmap(
-                D2D_SIZE_U {
-                    width: thumb.w,
-                    height: thumb.h,
-                },
-                Some(thumb.pixels.as_ptr() as *const _),
-                thumb.w * 4,
-                &D2D1_BITMAP_PROPERTIES1 {
-                    pixelFormat: D2D1_PIXEL_FORMAT {
-                        format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM,
-                        alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+            let device_key = dc.GetDevice().map_or(0, |d| d.as_raw() as usize);
+            let mut cached = thumb.bitmap.borrow_mut();
+            if cached.as_ref().is_none_or(|(dev, _)| *dev != device_key) {
+                let bitmap = dc.CreateBitmap(
+                    D2D_SIZE_U {
+                        width: thumb.w,
+                        height: thumb.h,
                     },
-                    dpiX: 96.,
-                    dpiY: 96.,
-                    bitmapOptions: D2D1_BITMAP_OPTIONS_NONE,
-                    colorContext: std::mem::ManuallyDrop::new(None),
-                },
-            )?;
+                    Some(thumb.pixels.as_ptr() as *const _),
+                    thumb.w * 4,
+                    &D2D1_BITMAP_PROPERTIES1 {
+                        pixelFormat: D2D1_PIXEL_FORMAT {
+                            format:
+                                windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM,
+                            alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                        },
+                        dpiX: 96.,
+                        dpiY: 96.,
+                        bitmapOptions: D2D1_BITMAP_OPTIONS_NONE,
+                        colorContext: std::mem::ManuallyDrop::new(None),
+                    },
+                )?;
+                *cached = Some((device_key, bitmap));
+            }
+            let bitmap = &cached.as_ref().expect("created thumb bitmap").1;
             let brush = dc.CreateBitmapBrush(
-                &bitmap,
+                bitmap,
                 Some(&D2D1_BITMAP_BRUSH_PROPERTIES1 {
                     extendModeX: D2D1_EXTEND_MODE_CLAMP,
                     extendModeY: D2D1_EXTEND_MODE_CLAMP,
@@ -3658,6 +3666,9 @@ impl History {
             {
                 let _ = unsafe { visual.SetContent(None::<&IUnknown>) };
             }
+        }
+        for (_, thumb) in &self.thumbs.cache {
+            thumb.bitmap.borrow_mut().take();
         }
         let _ = unsafe { dcomp.Commit() };
         self.g.release_unused();
@@ -4039,7 +4050,12 @@ fn decode(wic: &IWICImagingFactory, bytes: &[u8], bounds: (u32, u32), gray: bool
                 px[2] = y;
             }
         }
-        Ok(Thumb { w, h, pixels })
+        Ok(Thumb {
+            w,
+            h,
+            pixels,
+            bitmap: std::cell::RefCell::new(None),
+        })
     }
 }
 

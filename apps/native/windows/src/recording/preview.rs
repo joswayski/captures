@@ -152,7 +152,7 @@ impl Frame {
 
 pub(super) struct Preview {
     pub frame: Option<Arc<Frame>>,
-    bitmap: RefCell<Option<(ID2D1Bitmap1, D2D1_ALPHA_MODE)>>,
+    bitmap: RefCell<Option<(ID2D1Bitmap1, D2D1_ALPHA_MODE, ID2D1BitmapBrush1)>>,
     /// `bitmap` still holds an earlier frame's pixels; the next paint copies
     /// the new frame into it instead of allocating a texture per frame.
     stale: Cell<bool>,
@@ -567,39 +567,59 @@ impl Recording {
         let r = self.rects[PREVIEW];
         let all = gfx::rect(0., 0., r.w, r.h);
         let t = &self.t;
-        gfx::fill_round(dc, all, t.n("r-xl"), t.color("surface-raised"))?;
-        // The viewport and oversized media share the panel's rounded edge;
-        // a rectangular stage fill must not paint over its bottom corners.
-        let clip = unsafe {
-            self.g
-                .factory
-                .CreateRoundedRectangleGeometry(&D2D1_ROUNDED_RECT {
-                    rect: all,
-                    radiusX: t.n("r-xl"),
-                    radiusY: t.n("r-xl"),
-                })?
-        };
-        let mut layer = D2D1_LAYER_PARAMETERS1 {
-            contentBounds: all,
-            geometricMask: std::mem::ManuallyDrop::new(Some(clip.cast()?)),
-            maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
-            maskTransform: Matrix3x2::identity(),
-            opacity: 1.,
-            ..Default::default()
-        };
-        unsafe { dc.PushLayer(&layer, None::<&ID2D1Layer>) };
-        let result = self.draw_preview_content(dc);
-        unsafe {
-            dc.PopLayer();
-            std::mem::ManuallyDrop::drop(&mut layer.geometricMask);
+        let radius = t.n("r-xl");
+        gfx::fill_round(dc, all, radius, t.color("surface-raised"))?;
+        let media = self.preview_media();
+        let media_local = gfx::rect(
+            media.x - r.x,
+            media.y - r.y,
+            media.x + media.w - r.x,
+            media.y + media.h - r.y,
+        );
+        // Only allocate a full-card offscreen geometric-mask PushLayer when
+        // zoomed/scrolled media or overlays can actually reach the card's
+        // bottom rounded corners. In Fit mode (default), media stays inset and
+        // `draw_preview_content` clips the rounded stage fill with a cheap
+        // axis-aligned clip.
+        let needs_layer = self.compare_visible()
+            || self.output.values.crop_on
+            || (media_local.bottom > r.h - radius
+                && (media_local.left < radius || media_local.right > r.w - radius));
+        if needs_layer {
+            let clip = unsafe {
+                self.g
+                    .factory
+                    .CreateRoundedRectangleGeometry(&D2D1_ROUNDED_RECT {
+                        rect: all,
+                        radiusX: radius,
+                        radiusY: radius,
+                    })?
+            };
+            let mut layer = D2D1_LAYER_PARAMETERS1 {
+                contentBounds: all,
+                geometricMask: std::mem::ManuallyDrop::new(Some(clip.cast()?)),
+                maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                maskTransform: Matrix3x2::identity(),
+                opacity: 1.,
+                ..Default::default()
+            };
+            unsafe { dc.PushLayer(&layer, None::<&ID2D1Layer>) };
+            let result = self.draw_preview_content(dc, true);
+            unsafe {
+                dc.PopLayer();
+                std::mem::ManuallyDrop::drop(&mut layer.geometricMask);
+            }
+            result?;
+        } else {
+            self.draw_preview_content(dc, false)?;
         }
-        result?;
-        gfx::border(dc, all, t.n("r-xl"), 1., t.color("border-subtle"))?;
+        gfx::border(dc, all, radius, 1., t.color("border-subtle"))?;
         Ok(())
     }
 
-    fn draw_preview_content(&self, dc: &ID2D1DeviceContext) -> Result<()> {
+    fn draw_preview_content(&self, dc: &ID2D1DeviceContext, in_layer: bool) -> Result<()> {
         let r = self.rects[PREVIEW];
+        let all = gfx::rect(0., 0., r.w, r.h);
         let t = &self.t;
         self.draw_text(
             dc,
@@ -631,7 +651,14 @@ impl Recording {
         } else {
             "n-1"
         };
-        gfx::fill(dc, clip, t.color(stage_bg))?;
+        if in_layer {
+            gfx::fill(dc, clip, t.color(stage_bg))?;
+        } else {
+            unsafe { dc.PushAxisAlignedClip(&clip, D2D1_ANTIALIAS_MODE_ALIASED) };
+            let stage_result = gfx::fill_round(dc, all, t.n("r-xl"), t.color(stage_bg));
+            unsafe { dc.PopAxisAlignedClip() };
+            stage_result?;
+        }
         gfx::fill(
             dc,
             gfx::rect(1., 45., r.w - 1., 46.),
@@ -644,7 +671,7 @@ impl Recording {
         unsafe {
             let mode = frame.alpha_mode();
             if self.preview.stale.replace(false)
-                && !cache.as_ref().is_some_and(|(bitmap, cached_mode)| {
+                && !cache.as_ref().is_some_and(|(bitmap, cached_mode, _)| {
                     let size = bitmap.GetPixelSize();
                     *cached_mode == mode
                         && (size.width, size.height) == (frame.width, frame.height)
@@ -656,9 +683,19 @@ impl Recording {
                 cache.take();
             }
             if cache.is_none() {
-                *cache = Some((frame.bitmap(dc)?, mode));
+                let bitmap = frame.bitmap(dc)?;
+                let brush = dc.CreateBitmapBrush(
+                    &bitmap,
+                    Some(&D2D1_BITMAP_BRUSH_PROPERTIES1 {
+                        extendModeX: D2D1_EXTEND_MODE_CLAMP,
+                        extendModeY: D2D1_EXTEND_MODE_CLAMP,
+                        interpolationMode: D2D1_INTERPOLATION_MODE_LINEAR,
+                    }),
+                    None,
+                )?;
+                *cache = Some((bitmap, mode, brush));
             }
-            let (bitmap, _) = cache.as_ref().expect("created bitmap");
+            let (_, _, brush) = cache.as_ref().expect("created bitmap");
             let media = self.preview_media();
             let media = gfx::rect(
                 media.x - r.x,
@@ -666,15 +703,6 @@ impl Recording {
                 media.x + media.w - r.x,
                 media.y + media.h - r.y,
             );
-            let brush = dc.CreateBitmapBrush(
-                bitmap,
-                Some(&D2D1_BITMAP_BRUSH_PROPERTIES1 {
-                    extendModeX: D2D1_EXTEND_MODE_CLAMP,
-                    extendModeY: D2D1_EXTEND_MODE_CLAMP,
-                    interpolationMode: D2D1_INTERPOLATION_MODE_LINEAR,
-                }),
-                None,
-            )?;
             brush.SetTransform(&Matrix3x2 {
                 M11: (media.right - media.left) / frame.width as f32,
                 M22: (media.bottom - media.top) / frame.height as f32,
@@ -695,7 +723,7 @@ impl Recording {
                         radiusX: t.n("r-md"),
                         radiusY: t.n("r-md"),
                     },
-                    &brush,
+                    brush,
                 );
             }
             dc.PopAxisAlignedClip();

@@ -494,9 +494,14 @@ impl Recorder {
             scale,
             ..
         } = self;
+        let pulse_only = part == Some(controls::pulse_rect());
         let part = part.map(|r| gfx::pixel_bounds(r, *scale));
         gfx::draw_surface_part(surface, *px, (*scale, *scale), 0., part, |dc| {
-            hud.paint(dc, g, tokens, pulse)
+            if pulse_only {
+                hud.paint_pulse(dc, tokens, pulse)
+            } else {
+                hud.paint(dc, g, tokens, pulse)
+            }
         })?;
         self.drawn = Some(drawn(&self.hud));
         unsafe { self.g.dcomp.as_ref().ok_or_else(Error::empty)?.Commit() }

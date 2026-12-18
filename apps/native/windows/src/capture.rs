@@ -668,6 +668,19 @@ pub struct Menu {
     panel_fade: (f64, f64, f64),
     /// Where the last paint drew Start recording's ping, at its full swell.
     ping_rect: std::cell::Cell<Option<Rect>>,
+    /// Cached geometry for [`Menu::paint_ping`] so 64 FPS ping ticks skip
+    /// full-screen frozen bitmap, shadows, DirectWrite text, and icon passes.
+    ping_state: std::cell::Cell<Option<PingState>>,
+}
+
+#[derive(Clone, Copy)]
+struct PingState {
+    button: Rect,
+    pill: f32,
+    opacity: f32,
+    is_hovered: bool,
+    x: f32,
+    cy: f32,
 }
 
 /// The chip's frame with its title and hint lines.
@@ -765,6 +778,7 @@ impl Menu {
             toggle_slides: [None; 3],
             panel_fade: (1., 1., f64::NEG_INFINITY),
             ping_rect: std::cell::Cell::new(None),
+            ping_state: std::cell::Cell::new(None),
         }
     }
 
@@ -2017,6 +2031,51 @@ impl Menu {
             })
     }
 
+    /// Fast path for 64 FPS ping-only partial repaints clipped to `ping_rect`.
+    /// Draws only Start recording's button backdrop, record dot, and swelling
+    /// ping — zero 4K frozen desktop draws, shadows, or DirectWrite layouts.
+    fn paint_ping(&self, dc: &ID2D1DeviceContext, g: &Gfx, t: &Tokens, s: PingState) -> Result<()> {
+        let fill = if s.is_hovered {
+            "theme-accent-hover"
+        } else {
+            "theme-accent"
+        };
+        gfx::fill_round(dc, s.button, s.pill, t.color_alpha(fill, s.opacity))?;
+        gfx::tactile_finish(
+            dc,
+            &g.factory,
+            (s.button, s.pill),
+            t,
+            true,
+            s.is_hovered,
+            s.opacity,
+        )?;
+        gfx::border(
+            dc,
+            s.button,
+            s.pill,
+            1.,
+            D2D1_COLOR_F {
+                r: 0.,
+                g: 0.,
+                b: 0.,
+                a: 0.14 * s.opacity,
+            },
+        )?;
+        let ink = t.color_alpha("theme-accent-ink", s.opacity);
+        let dot = rect(s.x + 2., s.cy - 6., s.x + 14., s.cy + 6.);
+        gfx::fill_round(dc, dot, 6., t.color_alpha("theme-signal", s.opacity))?;
+        gfx::border(dc, dot, 6., 1.5, alpha(ink, 0.6))?;
+        if let Some(ping) = self.ping_pose(t) {
+            let center = (s.x + 8., s.cy);
+            with_pose(dc, &ping, center, || {
+                let ping = rect(s.x + 3., s.cy - 5., s.x + 13., s.cy + 5.);
+                gfx::fill_round(dc, ping, 5., t.color_alpha("theme-signal", 0.7))
+            })?;
+        }
+        Ok(())
+    }
+
     pub fn paint(
         &mut self,
         dc: &ID2D1DeviceContext,
@@ -2026,6 +2085,7 @@ impl Menu {
     ) -> Result<()> {
         self.sync_motion(t);
         self.ping_rect.set(None);
+        self.ping_state.set(None);
         let layout = self.layout(g, t)?;
         let (w, h) = self.size;
         let full = rect(0., 0., w, h);
@@ -2301,6 +2361,14 @@ impl Menu {
                     let center = (x + 8., cy);
                     self.ping_rect
                         .set(Some(rect(x - 2., cy - 10., x + 18., cy + 10.)));
+                    self.ping_state.set(Some(PingState {
+                        button: r,
+                        pill,
+                        opacity,
+                        is_hovered,
+                        x,
+                        cy,
+                    }));
                     with_pose(dc, &ping, center, || {
                         let ping = rect(x + 3., cy - 5., x + 13., cy + 5.);
                         gfx::fill_round(dc, ping, 5., t.color_alpha("theme-signal", 0.7))
@@ -4145,9 +4213,14 @@ impl Overlay {
         if part.is_some() && !shown && !*ping_shown {
             return Ok(());
         }
+        let ping_state = part.and_then(|_| menu.ping_state.get());
         let part = part.map(|r| gfx::pixel_bounds(r, *scale));
         gfx::draw_surface_part(surface, *px, (*scale, *scale), 0., part, |dc| {
-            menu.paint(dc, g, t, frozen.as_ref())
+            if let Some(state) = ping_state {
+                menu.paint_ping(dc, g, t, state)
+            } else {
+                menu.paint(dc, g, t, frozen.as_ref())
+            }
         })?;
         *ping_shown = shown;
         // Repaint at about 60 fps only while a motion runs.
@@ -4846,12 +4919,15 @@ mod tests {
         assert_eq!(m.motions(&t), (true, false));
         paint(&mut m, &parts, None);
         let ping = m.ping_rect.get().expect("the ping is drawn");
+        let ping_state = m.ping_state.get().expect("ping geometry cached");
         for clock in [
             2_016., 2_150., 2_400., 2_700., 2_950., 3_050., 3_190., 3_333.,
         ] {
             m.clock = clock;
             assert_eq!(m.motions(&t), (true, false));
-            paint(&mut m, &parts, Some(gfx::pixel_bounds(ping, scale)));
+            parts.draw(&g, scale, Some(gfx::pixel_bounds(ping, scale)), |dc| {
+                m.paint_ping(dc, &g, &t, ping_state)
+            });
             paint(&mut m, &whole, None);
             let (a, b) = (parts.pixels(&g), whole.pixels(&g));
             let differ = a.chunks(4).zip(b.chunks(4)).filter(|(a, b)| a != b).count();

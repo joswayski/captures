@@ -10,6 +10,8 @@ use super::*;
 type RulerCacheKey = (u64, u64, u64, u32);
 type CachedRulerTicks = Vec<(f64, bool, Option<gfx::Text>)>;
 
+type StripBrushCache = std::cell::RefCell<Option<(usize, usize, ID2D1BitmapBrush1)>>;
+
 pub(super) struct Timeline {
     pub start: u64,
     pub end: u64,
@@ -20,8 +22,10 @@ pub(super) struct Timeline {
     pub drag: Option<(Target, TimelineTrimDrag)>,
     pub scrubbing: bool,
     pub strip: Option<ID2D1Bitmap1>,
+    strip_brush: StripBrushCache,
     pub viewport: TimelineViewport,
     pub zoom_strip: Option<(u64, u64, ID2D1Bitmap1)>,
+    zoom_strip_brush: StripBrushCache,
     pub zoom_strip_generation: u64,
     pub pan_drag: Option<(f32, f64)>,
     cached_summary: std::cell::RefCell<Option<(String, u32, gfx::Text)>>,
@@ -41,14 +45,23 @@ impl Default for Timeline {
             drag: None,
             scrubbing: false,
             strip: None,
+            strip_brush: std::cell::RefCell::new(None),
             viewport: TimelineViewport::full(1.),
             zoom_strip: None,
+            zoom_strip_brush: std::cell::RefCell::new(None),
             zoom_strip_generation: 0,
             pan_drag: None,
             cached_summary: std::cell::RefCell::new(None),
             cached_playhead: std::cell::RefCell::new(None),
             cached_ruler: std::cell::RefCell::new(None),
         }
+    }
+}
+
+impl Timeline {
+    pub(super) fn release_brushes(&self) {
+        self.strip_brush.borrow_mut().take();
+        self.zoom_strip_brush.borrow_mut().take();
     }
 }
 
@@ -722,17 +735,27 @@ impl Recording {
         );
         let strip_w = (track.w - 2. * inset).max(1.);
         let strip_h = (track.h - 2. * inset).max(1.);
+        let device_key = unsafe { dc.GetDevice().map_or(0, |d| d.as_raw() as usize) };
         if let Some(strip) = &self.timeline.strip {
             unsafe {
-                let brush = dc.CreateBitmapBrush(
-                    strip,
-                    Some(&D2D1_BITMAP_BRUSH_PROPERTIES1 {
-                        extendModeX: D2D1_EXTEND_MODE_CLAMP,
-                        extendModeY: D2D1_EXTEND_MODE_CLAMP,
-                        interpolationMode: D2D1_INTERPOLATION_MODE_LINEAR,
-                    }),
-                    None,
-                )?;
+                let bmp_key = strip.as_raw() as usize;
+                let mut brush_cache = self.timeline.strip_brush.borrow_mut();
+                if brush_cache
+                    .as_ref()
+                    .is_none_or(|(dev, bmp, _)| *dev != device_key || *bmp != bmp_key)
+                {
+                    let brush = dc.CreateBitmapBrush(
+                        strip,
+                        Some(&D2D1_BITMAP_BRUSH_PROPERTIES1 {
+                            extendModeX: D2D1_EXTEND_MODE_CLAMP,
+                            extendModeY: D2D1_EXTEND_MODE_CLAMP,
+                            interpolationMode: D2D1_INTERPOLATION_MODE_LINEAR,
+                        }),
+                        None,
+                    )?;
+                    *brush_cache = Some((device_key, bmp_key, brush));
+                }
+                let brush = &brush_cache.as_ref().expect("strip brush").2;
                 let size = strip.GetSize();
                 let full_w = strip_w * (vp.duration_ms / vp.span_ms.max(1.)) as f32;
                 let full_x = x + inset - (vp.start_ms / vp.span_ms.max(1.)) as f32 * strip_w;
@@ -749,7 +772,7 @@ impl Recording {
                         radiusX: t.n("r-xs"),
                         radiusY: t.n("r-xs"),
                     },
-                    &brush,
+                    brush,
                 );
             }
         }
@@ -764,15 +787,24 @@ impl Recording {
                 let clip_r = (zx + zw).min(strip_rect.right);
                 if clip_r > clip_l {
                     unsafe {
-                        let brush = dc.CreateBitmapBrush(
-                            z_strip,
-                            Some(&D2D1_BITMAP_BRUSH_PROPERTIES1 {
-                                extendModeX: D2D1_EXTEND_MODE_CLAMP,
-                                extendModeY: D2D1_EXTEND_MODE_CLAMP,
-                                interpolationMode: D2D1_INTERPOLATION_MODE_LINEAR,
-                            }),
-                            None,
-                        )?;
+                        let bmp_key = z_strip.as_raw() as usize;
+                        let mut brush_cache = self.timeline.zoom_strip_brush.borrow_mut();
+                        if brush_cache
+                            .as_ref()
+                            .is_none_or(|(dev, bmp, _)| *dev != device_key || *bmp != bmp_key)
+                        {
+                            let brush = dc.CreateBitmapBrush(
+                                z_strip,
+                                Some(&D2D1_BITMAP_BRUSH_PROPERTIES1 {
+                                    extendModeX: D2D1_EXTEND_MODE_CLAMP,
+                                    extendModeY: D2D1_EXTEND_MODE_CLAMP,
+                                    interpolationMode: D2D1_INTERPOLATION_MODE_LINEAR,
+                                }),
+                                None,
+                            )?;
+                            *brush_cache = Some((device_key, bmp_key, brush));
+                        }
+                        let brush = &brush_cache.as_ref().expect("zoom strip brush").2;
                         let size = z_strip.GetSize();
                         brush.SetTransform(&Matrix3x2 {
                             M11: zw / size.width.max(1.),
@@ -791,7 +823,7 @@ impl Recording {
                                 radiusX: t.n("r-xs"),
                                 radiusY: t.n("r-xs"),
                             },
-                            &brush,
+                            brush,
                         );
                         dc.PopAxisAlignedClip();
                     }
