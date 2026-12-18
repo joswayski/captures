@@ -23,9 +23,14 @@ runs:
         role-to-assume: ${{ inputs.role-arn }}
         aws-region: us-east-1
         allowed-account-ids: "395451633568"
-    - name: Resolve R2 or S3 cache backend
-      id: probe
+    - name: Install sccache
+      id: install
       if: github.ref == 'refs/heads/main' && (inputs.role-arn == '' || steps.aws.outcome == 'success')
+      continue-on-error: true
+      uses: mozilla-actions/sccache-action@v0.0.9
+    - name: Configure and start R2 or S3 sccache
+      id: probe
+      if: github.ref == 'refs/heads/main' && (inputs.role-arn == '' || steps.aws.outcome == 'success') && steps.install.outcome == 'success'
       continue-on-error: true
       shell: bash
       env:
@@ -40,28 +45,43 @@ runs:
           if [[ -n "$bucket" && -n "$endpoint" && -n "$akid" && -n "$secret" ]]; then
             echo "::add-mask::$akid"
             echo "::add-mask::$secret"
-            {
-              echo "SCCACHE_BUCKET=$bucket"
-              echo "SCCACHE_ENDPOINT=$endpoint"
-              echo "SCCACHE_REGION=auto"
-              echo "SCCACHE_S3_KEY_PREFIX=${PREFIX}/sccache"
-              echo "SCCACHE_S3_USE_SSL=true"
-              echo "SCCACHE_IDLE_TIMEOUT=0"
-              echo "AWS_ACCESS_KEY_ID=$akid"
-              echo "AWS_SECRET_ACCESS_KEY=$secret"
-              echo "AWS_SESSION_TOKEN="
-            } >> "$GITHUB_ENV"
-            echo "ready=true" >> "$GITHUB_OUTPUT"
-            echo "backend=r2" >> "$GITHUB_OUTPUT"
-            exit 0
+            # Start the sccache daemon with AWS_SESSION_TOKEN unset: GITHUB_ENV
+            # cannot unset an existing variable (setting it empty makes sccache
+            # send an empty X-Amz-Security-Token header, which Cloudflare R2
+            # rejects with InvalidArgument), and keeping R2 credentials scoped
+            # to the daemon leaves AWS STS credentials intact for later steps.
+            if env -u AWS_SESSION_TOKEN -u AWS_SECURITY_TOKEN \
+              AWS_ACCESS_KEY_ID="$akid" \
+              AWS_SECRET_ACCESS_KEY="$secret" \
+              SCCACHE_BUCKET="$bucket" \
+              SCCACHE_ENDPOINT="$endpoint" \
+              SCCACHE_REGION=auto \
+              SCCACHE_S3_KEY_PREFIX="${PREFIX}/sccache" \
+              SCCACHE_S3_USE_SSL=true \
+              SCCACHE_IDLE_TIMEOUT=0 \
+              sccache --start-server </dev/null; then
+              {
+                echo "RUSTC_WRAPPER=sccache"
+                echo "CARGO_INCREMENTAL=0"
+                echo "SCCACHE_IDLE_TIMEOUT=0"
+              } >> "$GITHUB_ENV"
+              echo "ready=true" >> "$GITHUB_OUTPUT"
+              echo "backend=r2" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            echo "::warning::Cloudflare R2 sccache startup failed; falling back to S3 cache."
           fi
         fi
-        if aws s3api list-objects-v2 --bucket production-valerio-ci-build-cache --prefix "${PREFIX}/" --max-keys 1 >/dev/null 2>&1; then
+        if aws s3api list-objects-v2 --bucket production-valerio-ci-build-cache --prefix "${PREFIX}/" --max-keys 1 >/dev/null 2>&1 \
+          && SCCACHE_BUCKET=production-valerio-ci-build-cache \
+            SCCACHE_REGION=us-east-1 \
+            SCCACHE_S3_KEY_PREFIX="${PREFIX}/sccache" \
+            SCCACHE_S3_USE_SSL=true \
+            SCCACHE_IDLE_TIMEOUT=0 \
+            sccache --start-server </dev/null; then
           {
-            echo "SCCACHE_BUCKET=production-valerio-ci-build-cache"
-            echo "SCCACHE_REGION=us-east-1"
-            echo "SCCACHE_S3_KEY_PREFIX=${PREFIX}/sccache"
-            echo "SCCACHE_S3_USE_SSL=true"
+            echo "RUSTC_WRAPPER=sccache"
+            echo "CARGO_INCREMENTAL=0"
             echo "SCCACHE_IDLE_TIMEOUT=0"
           } >> "$GITHUB_ENV"
           echo "ready=true" >> "$GITHUB_OUTPUT"
@@ -70,14 +90,3 @@ runs:
           echo "ready=false" >> "$GITHUB_OUTPUT"
           echo "::notice::Remote CI build cache not active for ${PREFIX}; continuing with local/GHA cache."
         fi
-    - name: Install sccache
-      if: steps.probe.outputs.ready == 'true'
-      uses: mozilla-actions/sccache-action@v0.0.9
-    - name: Enable sccache for Cargo
-      if: steps.probe.outputs.ready == 'true'
-      shell: bash
-      run: |
-        {
-          echo "RUSTC_WRAPPER=sccache"
-          echo "CARGO_INCREMENTAL=0"
-        } >> "$GITHUB_ENV"
