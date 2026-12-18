@@ -500,6 +500,7 @@ version = "0.1.0"
 dependencies = [
  "aws-lc-rs",
  "axum",
+ "flate2",
  "reqwest",
  "rustls",
  "serde",
@@ -777,6 +778,7 @@ dependencies = [
  "rayon",
  "tempfile",
  "thiserror 2.0.21",
+ "wide",
 ]
 
 [[package]]

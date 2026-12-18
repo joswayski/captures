@@ -9,7 +9,7 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, HashSet},
     fs::{self, File},
-    io::{self, Cursor, Read, Seek, SeekFrom, Write},
+    io::{self, BufReader, Cursor, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
 };
 use tempfile::TempDir;
@@ -516,15 +516,16 @@ fn extract_zip(
     // central metadata ourselves, then stream and cross-check every local entry.
     let (entries, central_start) = zip_entries(file, extraction, cancel)?;
     file.seek(SeekFrom::Start(0))?;
+    let mut reader = BufReader::with_capacity(64 * 1024, file);
     for metadata in entries {
         check_cancel(cancel)?;
-        if file.stream_position()? != metadata.offset {
+        if reader.stream_position()? != metadata.offset {
             return Err(Error::Archive);
         }
         // Apply the same restricted format to local headers before zip-rs can
         // interpret extras (including ZIP64) or allocate names from this entry.
         let mut local = [0; 30];
-        file.read_exact(&mut local).map_err(|_| Error::Archive)?;
+        reader.read_exact(&mut local).map_err(|_| Error::Archive)?;
         if local[..4] != *b"PK\x03\x04"
             || u16_at(&local, 6) & !0x0800 != 0
             || u16_at(&local, 26) as usize != metadata.name.len()
@@ -532,8 +533,8 @@ fn extract_zip(
         {
             return Err(Error::Archive);
         }
-        file.seek(SeekFrom::Start(metadata.offset))?;
-        let mut entry = zip::read::read_zipfile_from_stream(file)
+        reader.seek_relative(-30)?;
+        let mut entry = zip::read::read_zipfile_from_stream(&mut reader)
             .map_err(|_| Error::Archive)?
             .ok_or(Error::Archive)?;
         if entry.name_raw() != metadata.name.as_bytes()
@@ -561,7 +562,7 @@ fn extract_zip(
             cancel,
         )?;
     }
-    if file.stream_position()? != central_start {
+    if reader.stream_position()? != central_start {
         return Err(Error::Archive);
     }
     Ok(())

@@ -467,7 +467,8 @@ export default function ProductLightbox({
             width={shot.width}
             height={shot.height}
             decoding="async"
-            loading="lazy"
+            loading="eager"
+            fetchPriority="high"
             draggable={false}
           />
         </picture>

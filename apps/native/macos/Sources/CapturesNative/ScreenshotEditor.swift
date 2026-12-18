@@ -665,7 +665,8 @@ final class EditorDrawOverlay: EditorViewportGestureView {
 
     func drag(to point: NSPoint) {
         guard startPoint != nil else { return }
-        currentPoint = point; needsDisplay = true
+        currentPoint = point
+        if !pixelPreviewVisible { needsDisplay = true }
         if shape == .pen, let last = penPoints.last {
             let next = canvasPoint(for: point)
             let minimum = 1.5 * canvasSize.width / presentedImageRect.width
@@ -1114,11 +1115,15 @@ final class EditorSelectionOverlay: EditorViewportGestureView {
 
     private func nearCurveHandles(_ point: CGPoint, margin: CGFloat) -> Bool {
         guard let handles = curveHandles else { return false }
-        var pts = [handles.start, handles.end]
-        pts.append(contentsOf: handles.controls)
-        pts.append(contentsOf: handles.starters)
-        pts.append(contentsOf: handles.path)
-        return Self.pointsContain(pts, point: point, margin: margin)
+        let m2 = margin * margin
+        let near: (CGPoint) -> Bool = { p in
+            let dx = point.x - p.x; let dy = point.y - p.y
+            return dx * dx + dy * dy <= m2
+        }
+        if near(handles.start) || near(handles.end) { return true }
+        return handles.controls.contains(where: near)
+            || handles.starters.contains(where: near)
+            || handles.path.contains(where: near)
     }
 
     func ownsSelectedPoint(_ point: CGPoint) -> Bool {
@@ -1876,6 +1881,7 @@ final class ScreenshotEditorController: NSObject, NSWindowDelegate, NSTableViewD
     /// `.screenshot-canvas-surface`: a 1px `--border` ring and `--shadow-lg`.
     private let canvasSurface = NSView()
     private var canvasSurfaceShadowSize = NSSize.zero
+    private var lastZoomPresetState: (Double, Double)?
     private let viewportInput = EditorViewportGestureView()
     private(set) var viewport = NativeEditorViewport()
     private var viewportCanvasSize = NSSize.zero
@@ -7276,7 +7282,14 @@ final class ScreenshotEditorController: NSObject, NSWindowDelegate, NSTableViewD
             || !EditorChrome.canvasOffscreen(viewport: vp, canvas: presentedImageRect)
         updateInlineTextFrame()
         updateTextQuickBar()
-        publishZoomPreset()
+        let zoomState = (viewport.zoomPercent, displayedZoomPercent)
+        if lastZoomPresetState == nil
+            || lastZoomPresetState?.0 != zoomState.0
+            || lastZoomPresetState?.1 != zoomState.1
+        {
+            lastZoomPresetState = zoomState
+            publishZoomPreset()
+        }
         if !drawOverlay.isHidden { drawOverlay.needsDisplay = true }
         if !selectionOverlay.isHidden { selectionOverlay.needsDisplay = true }
         if !cropOverlay.isHidden { cropOverlay.needsDisplay = true }

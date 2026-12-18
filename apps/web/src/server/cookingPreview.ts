@@ -1,7 +1,7 @@
 import {
+  COOKING_MAX_AGE_MS,
   COOKING_STATUS_CACHE_MS,
   cookingPreviewShas,
-  isWithinCookingWindow,
   type CookingChange,
   type GitHubWorkflowRun,
 } from "../cookingPreview.ts";
@@ -86,6 +86,7 @@ let cookingPreviewInflight: {
   coldWaitElapsed: boolean;
 } | null = null;
 const changeListKeys = new WeakMap<readonly CookingChange[], string>();
+const changeListNewestCommitMs = new WeakMap<readonly CookingChange[], number>();
 
 function changesCacheKey(changes: readonly CookingChange[]): string {
   const existing = changeListKeys.get(changes);
@@ -93,6 +94,21 @@ function changesCacheKey(changes: readonly CookingChange[]): string {
   const key = changes.map((change) => change.sha).join(",");
   changeListKeys.set(changes, key);
   return key;
+}
+
+function hasAnyChangeWithinCookingWindow(changes: readonly CookingChange[], now: number): boolean {
+  let newestMs = changeListNewestCommitMs.get(changes);
+  if (newestMs === undefined) {
+    newestMs = Number.NEGATIVE_INFINITY;
+    for (const change of changes) {
+      const parsed = Date.parse(change.committedAt);
+      if (Number.isFinite(parsed) && parsed > newestMs) {
+        newestMs = parsed;
+      }
+    }
+    changeListNewestCommitMs.set(changes, newestMs);
+  }
+  return Number.isFinite(newestMs) && now - newestMs <= COOKING_MAX_AGE_MS;
 }
 
 function previewVersion(tag: string) {
@@ -112,7 +128,10 @@ function comparePreviewVersions(left: number[], right: number[]) {
 const githubEtagCache = new Map<string, { etag: string; data: unknown }>();
 const MAX_GITHUB_ETAG_ENTRIES = 16;
 
-async function githubJson<T>(path: string): Promise<T> {
+async function githubJson<TRaw, TCached = TRaw>(
+  path: string,
+  project?: (raw: TRaw) => TCached,
+): Promise<TCached> {
   const token = process.env.GITHUB_TOKEN?.trim();
   const cached = githubEtagCache.get(path);
   const response = await fetch(`${REPO_API}${path}`, {
@@ -128,12 +147,13 @@ async function githubJson<T>(path: string): Promise<T> {
     signal: AbortSignal.timeout(GITHUB_TIMEOUT_MS),
   });
   if (response.status === 304 && cached) {
-    return cached.data as T;
+    return cached.data as TCached;
   }
   if (!response.ok) {
     throw new GitHubRequestError(response.status, retryAfterMsFromResponse(response, Date.now()));
   }
-  const data = (await response.json()) as T;
+  const raw = (await response.json()) as TRaw;
+  const data = project ? project(raw) : (raw as unknown as TCached);
   const etag = response.headers.get("etag");
   if (etag) {
     if (githubEtagCache.size >= MAX_GITHUB_ETAG_ENTRIES && !githubEtagCache.has(path)) {
@@ -145,10 +165,25 @@ async function githubJson<T>(path: string): Promise<T> {
   return data;
 }
 
-async function latestPublishedPreviewCommit(): Promise<string | null> {
-  const releases = await githubJson<GitHubRelease[]>("/releases?per_page=40");
-  let best: { version: number[]; tag: string; commitish: string } | null = null;
+function projectReleases(releases: GitHubRelease[]): GitHubRelease[] {
+  return releases.map((release) => ({
+    draft: release.draft,
+    tag_name: release.tag_name,
+    target_commitish: release.target_commitish,
+    assets: release.assets?.map((asset) => ({ name: asset.name, state: asset.state })),
+  }));
+}
 
+function projectWorkflowRuns(payload: GitHubWorkflowRuns): GitHubWorkflowRun[] {
+  return (payload.workflow_runs ?? []).map((run) => ({
+    head_sha: run.head_sha,
+    status: run.status,
+    conclusion: run.conclusion,
+  }));
+}
+
+function selectBestPreviewRelease(releases: readonly GitHubRelease[]) {
+  let best: { version: number[]; tag: string; commitish: string } | null = null;
   for (const release of releases) {
     if (release.draft || !isPublicPreview(release)) continue;
     const version = previewVersion(release.tag_name);
@@ -160,6 +195,24 @@ async function latestPublishedPreviewCommit(): Promise<string | null> {
         commitish: release.target_commitish,
       };
     }
+  }
+  return best;
+}
+
+async function latestPublishedPreviewCommit(): Promise<string | null> {
+  // Fetch the newest 10 releases first (~4x smaller JSON than 40); only fall
+  // back to 40 if a full page of 10 contained no public preview release.
+  const recentReleases = await githubJson<GitHubRelease[], GitHubRelease[]>(
+    "/releases?per_page=10",
+    projectReleases,
+  );
+  let best = selectBestPreviewRelease(recentReleases);
+  if (!best && recentReleases.length >= 10) {
+    const moreReleases = await githubJson<GitHubRelease[], GitHubRelease[]>(
+      "/releases?per_page=40",
+      projectReleases,
+    );
+    best = selectBestPreviewRelease(moreReleases);
   }
 
   if (!best) return null;
@@ -180,10 +233,10 @@ async function latestPublishedPreviewCommit(): Promise<string | null> {
 
 async function recentReleaseRuns(): Promise<GitHubWorkflowRun[]> {
   try {
-    const payload = await githubJson<GitHubWorkflowRuns>(
+    return await githubJson<GitHubWorkflowRuns, GitHubWorkflowRun[]>(
       "/actions/workflows/release.yml/runs?per_page=30",
+      projectWorkflowRuns,
     );
-    return payload.workflow_runs ?? [];
   } catch {
     // Actions API can be picky unauthenticated; releases alone still cover lagging publishes.
     return [];
@@ -208,7 +261,7 @@ export async function resolveCookingPreviewShas(
   const now = Date.now();
   // Commits older than COOKING_MAX_AGE_MS can never cook, so skip GitHub
   // requests and cold-start SSR waits completely once the window has passed.
-  if (!changes.some((change) => isWithinCookingWindow(change.committedAt, now))) {
+  if (!hasAnyChangeWithinCookingWindow(changes, now)) {
     return [];
   }
 

@@ -1165,8 +1165,8 @@ final class HistoryGridView: NSView {
         // One extra row each way, so Tab can reach the next card before it scrolls in.
         let visible = layout.visibleItems(items.count, in: visibleRect.insetBy(dx: 0, dy: -layout.cardHeight),
                                           extras: extras)
-        let previous = Set(cards.keys)
-        var retained = Set<String>()
+        var membershipChanged = false
+        var retained = Set<String>(minimumCapacity: visible.count)
         let copy = HistoryCopy.current
         for index in visible {
             let item = items[index]
@@ -1179,6 +1179,7 @@ final class HistoryGridView: NSView {
                 cards[item.id] = view; addSubview(view)
                 if item.image == nil { onNeedsThumbnail(index) }
                 created = true
+                membershipChanged = true
             }
             if view.isHidden { view.isHidden = false }
             if view.baseHeight != layout.cardHeight { view.baseHeight = layout.cardHeight }
@@ -1216,8 +1217,9 @@ final class HistoryGridView: NSView {
         }
         for (id, view) in cards where !retained.contains(id) {
             view.removeFromSuperview(); cards[id] = nil
+            membershipChanged = true
         }
-        if Set(cards.keys) != previous { onKeyViewsChanged() }
+        if membershipChanged { onKeyViewsChanged() }
     }
 
     private func row(for id: String) -> Int? { items.firstIndex { $0.id == id } }

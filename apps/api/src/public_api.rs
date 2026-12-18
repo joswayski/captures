@@ -1,7 +1,8 @@
 use std::{
     borrow::Cow,
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     fmt,
+    io::Write as _,
     sync::{
         Arc, Mutex as StdMutex, RwLock,
         atomic::{AtomicBool, Ordering},
@@ -17,6 +18,7 @@ use axum::{
     http::{HeaderMap, HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
 };
+use flate2::{Compression, write::GzEncoder};
 use serde::{
     Deserialize, Serialize,
     de::{self, Deserializer, IgnoredAny, MapAccess, Visitor},
@@ -47,7 +49,55 @@ struct ApiStateInner {
     manifest: RwLock<ManifestCache>,
     manifest_refresh: Mutex<()>,
     background_refresh: AtomicBool,
-    feedback_clients: StdMutex<HashMap<ClientKey, Instant>>,
+    feedback_clients: StdMutex<FeedbackRateLimiter>,
+}
+
+/// Amortized O(1) FIFO-evicting rate limiter for fixed-window feedback cooldowns.
+#[derive(Default)]
+struct FeedbackRateLimiter {
+    entries: HashMap<ClientKey, Instant>,
+    order: VecDeque<(ClientKey, Instant)>,
+}
+
+impl FeedbackRateLimiter {
+    fn check_and_record(&mut self, client: ClientKey, now: Instant) -> Result<(), u64> {
+        if let Some(&previous) = self.entries.get(&client) {
+            let elapsed = now.saturating_duration_since(previous);
+            if elapsed < FEEDBACK_COOLDOWN {
+                return Err(FEEDBACK_COOLDOWN.saturating_sub(elapsed).as_secs().max(1));
+            }
+        }
+        // Expire stale/timed-out entries from the FIFO head in O(1) amortized time.
+        while let Some(&(key, timestamp)) = self.order.front() {
+            let is_live = self.entries.get(&key) == Some(&timestamp);
+            if !is_live {
+                self.order.pop_front();
+                continue;
+            }
+            if now.saturating_duration_since(timestamp) >= FEEDBACK_COOLDOWN {
+                self.order.pop_front();
+                self.entries.remove(&key);
+            } else {
+                break;
+            }
+        }
+        // If still at capacity after pruning expired entries, evict the oldest live key.
+        while self.entries.len() >= MAX_FEEDBACK_CLIENTS && !self.entries.contains_key(&client) {
+            let Some((key, timestamp)) = self.order.pop_front() else {
+                break;
+            };
+            if self.entries.get(&key) == Some(&timestamp) {
+                self.entries.remove(&key);
+            }
+        }
+        self.entries.insert(client, now);
+        self.order.push_back((client, now));
+        Ok(())
+    }
+
+    fn remove(&mut self, client: &ClientKey) {
+        self.entries.remove(client);
+    }
 }
 
 #[derive(Default)]
@@ -56,9 +106,16 @@ struct ManifestCache {
     retry_after: Option<Instant>,
 }
 
-struct CachedManifest {
+#[derive(Clone)]
+struct ManifestPayload {
     bytes: Bytes,
+    gzip_bytes: Option<Bytes>,
     etag: HeaderValue,
+    etag_gzip: Option<HeaderValue>,
+}
+
+struct CachedManifest {
+    payload: ManifestPayload,
     upstream_etag: Option<HeaderValue>,
     fetched: Instant,
     expires: Instant,
@@ -131,15 +188,23 @@ impl ApiState {
             manifest: RwLock::new(ManifestCache::default()),
             manifest_refresh: Mutex::new(()),
             background_refresh: AtomicBool::new(false),
-            feedback_clients: StdMutex::new(HashMap::new()),
+            feedback_clients: StdMutex::new(FeedbackRateLimiter::default()),
         }))
+    }
+
+    /// Warm the updater manifest cache in the background on server startup so
+    /// the first client request after a pod boot does not wait on GitHub.
+    pub fn spawn_manifest_warmup(&self) {
+        let state = Arc::clone(&self.0);
+        tokio::spawn(async move {
+            let _ = refresh_manifest(&state).await;
+        });
     }
 }
 
 enum CacheLookup {
     Hit {
-        bytes: Bytes,
-        etag: HeaderValue,
+        payload: ManifestPayload,
         age: u64,
         stale: bool,
         trigger_refresh: bool,
@@ -160,11 +225,15 @@ pub async fn preview(State(state): State<ApiState>, headers: HeaderMap) -> Respo
     let if_none_match = headers
         .get(header::IF_NONE_MATCH)
         .and_then(|v| v.to_str().ok());
+    let want_gzip = accepts_gzip(
+        headers
+            .get(header::ACCEPT_ENCODING)
+            .and_then(|v| v.to_str().ok()),
+    );
 
     match lookup_manifest(&state.0, false, true) {
         CacheLookup::Hit {
-            bytes,
-            etag,
+            payload,
             age,
             stale,
             trigger_refresh,
@@ -182,7 +251,7 @@ pub async fn preview(State(state): State<ApiState>, headers: HeaderMap) -> Respo
                     let _ = refresh_manifest(&bg_state).await;
                 });
             }
-            return manifest_response(bytes, etag, age, stale, if_none_match);
+            return manifest_response(payload, age, stale, if_none_match, want_gzip);
         }
         CacheLookup::BackedOffEmpty => {
             return api_static_json(
@@ -194,18 +263,17 @@ pub async fn preview(State(state): State<ApiState>, headers: HeaderMap) -> Respo
         CacheLookup::Miss => {}
     }
 
-    if let Some((bytes, etag, age, stale)) = refresh_manifest(&state.0).await {
-        return manifest_response(bytes, etag, age, stale, if_none_match);
+    if let Some((payload, age, stale)) = refresh_manifest(&state.0).await {
+        return manifest_response(payload, age, stale, if_none_match, want_gzip);
     }
 
     match lookup_manifest(&state.0, true, false) {
         CacheLookup::Hit {
-            bytes,
-            etag,
+            payload,
             age,
             stale,
             ..
-        } => manifest_response(bytes, etag, age, stale, if_none_match),
+        } => manifest_response(payload, age, stale, if_none_match, want_gzip),
         CacheLookup::BackedOffEmpty | CacheLookup::Miss => api_static_json(
             StatusCode::BAD_GATEWAY,
             br#"{"error":"updater manifest is unavailable"}"#,
@@ -214,19 +282,18 @@ pub async fn preview(State(state): State<ApiState>, headers: HeaderMap) -> Respo
     }
 }
 
-async fn refresh_manifest(state: &ApiStateInner) -> Option<(Bytes, HeaderValue, u64, bool)> {
+async fn refresh_manifest(state: &ApiStateInner) -> Option<(ManifestPayload, u64, bool)> {
     // Single-flight refresh so concurrent requests after cache expiry don't
     // stampede GitHub; waiters re-check the freshly populated cache.
     let _refresh_guard = state.manifest_refresh.lock().await;
     if let CacheLookup::Hit {
-        bytes,
-        etag,
+        payload,
         age,
         stale,
         trigger_refresh: false,
     } = lookup_manifest(state, false, false)
     {
-        return Some((bytes, etag, age, stale));
+        return Some((payload, age, stale));
     }
 
     let upstream_etag = state
@@ -257,7 +324,7 @@ async fn refresh_manifest(state: &ApiStateInner) -> Option<(Bytes, HeaderValue, 
                 if let Some(etag) = refreshed_etag {
                     current.upstream_etag = Some(etag);
                 }
-                let result = (current.bytes.clone(), current.etag.clone(), 0, false);
+                let result = (current.payload.clone(), 0, false);
                 cache.retry_after = None;
                 return Some(result);
             }
@@ -296,20 +363,18 @@ async fn refresh_manifest(state: &ApiStateInner) -> Option<(Bytes, HeaderValue, 
                     }
                 }
                 if stream_ok && is_valid_manifest(&bytes) {
-                    let etag = compute_etag(&bytes);
-                    let payload = Bytes::from(bytes);
+                    let payload = build_manifest_payload(bytes);
                     let now = Instant::now();
                     if let Ok(mut cache) = state.manifest.write() {
                         cache.current = Some(CachedManifest {
-                            bytes: payload.clone(),
-                            etag: etag.clone(),
+                            payload: payload.clone(),
                             upstream_etag: response_upstream_etag,
                             fetched: now,
                             expires: now + MANIFEST_TTL,
                         });
                         cache.retry_after = None;
                     }
-                    return Some((payload, etag, 0, false));
+                    return Some((payload, 0, false));
                 } else if stream_ok {
                     tracing::warn!("updater manifest payload failed schema validation");
                 }
@@ -331,6 +396,24 @@ async fn refresh_manifest(state: &ApiStateInner) -> Option<(Bytes, HeaderValue, 
     None
 }
 
+fn build_manifest_payload(bytes: Vec<u8>) -> ManifestPayload {
+    let (etag, etag_gzip) = compute_etags(&bytes);
+    let gzip_bytes = compress_gzip(&bytes).filter(|gz| gz.len() < bytes.len());
+    let etag_gzip = gzip_bytes.as_ref().map(|_| etag_gzip);
+    ManifestPayload {
+        bytes: Bytes::from(bytes),
+        gzip_bytes,
+        etag,
+        etag_gzip,
+    }
+}
+
+fn compress_gzip(bytes: &[u8]) -> Option<Bytes> {
+    let mut encoder = GzEncoder::new(Vec::with_capacity(bytes.len() / 2), Compression::default());
+    encoder.write_all(bytes).ok()?;
+    encoder.finish().ok().map(Bytes::from)
+}
+
 fn lookup_manifest(state: &ApiStateInner, allow_stale: bool, allow_swr: bool) -> CacheLookup {
     let Ok(cache) = state.manifest.read() else {
         return CacheLookup::Miss;
@@ -342,8 +425,7 @@ fn lookup_manifest(state: &ApiStateInner, allow_stale: bool, allow_swr: bool) ->
         if !expired || allow_stale || backed_off {
             let age = now.saturating_duration_since(value.fetched).as_secs();
             return CacheLookup::Hit {
-                bytes: value.bytes.clone(),
-                etag: value.etag.clone(),
+                payload: value.payload.clone(),
                 age,
                 stale: allow_stale || expired,
                 trigger_refresh: false,
@@ -354,8 +436,7 @@ fn lookup_manifest(state: &ApiStateInner, allow_stale: bool, allow_swr: bool) ->
         {
             let age = now.saturating_duration_since(value.fetched).as_secs();
             return CacheLookup::Hit {
-                bytes: value.bytes.clone(),
-                etag: value.etag.clone(),
+                payload: value.payload.clone(),
                 age,
                 stale: true,
                 trigger_refresh: true,
@@ -369,18 +450,48 @@ fn lookup_manifest(state: &ApiStateInner, allow_stale: bool, allow_swr: bool) ->
     CacheLookup::Miss
 }
 
+fn accepts_gzip(header_value: Option<&str>) -> bool {
+    let Some(header_value) = header_value else {
+        return false;
+    };
+    header_value.split(',').any(|entry| {
+        let mut parts = entry.split(';');
+        let Some(encoding) = parts.next().map(str::trim) else {
+            return false;
+        };
+        if !encoding.eq_ignore_ascii_case("gzip") {
+            return false;
+        }
+        for param in parts {
+            let param = param.trim();
+            if let Some(q) = param
+                .strip_prefix("q=")
+                .or_else(|| param.strip_prefix("Q="))
+            {
+                return q.trim().parse::<f32>().is_ok_and(|weight| weight > 0.0);
+            }
+        }
+        true
+    })
+}
+
 fn manifest_response(
-    bytes: Bytes,
-    etag: HeaderValue,
+    payload: ManifestPayload,
     age: u64,
     stale: bool,
     if_none_match: Option<&str>,
+    want_gzip: bool,
 ) -> Response {
     let cache_control = HeaderValue::from_static(if stale {
         "public, max-age=15"
     } else {
         "public, max-age=60"
     });
+    let vary = HeaderValue::from_static("Accept-Encoding");
+    let (body, etag, is_gzip) = match (want_gzip, payload.gzip_bytes, payload.etag_gzip) {
+        (true, Some(gz), Some(gz_etag)) => (gz, gz_etag, true),
+        _ => (payload.bytes, payload.etag, false),
+    };
     if let Some(candidate) = if_none_match
         && etag_matches(candidate, etag.to_str().unwrap_or_default())
     {
@@ -389,27 +500,38 @@ fn manifest_response(
         headers.insert(header::ETAG, etag);
         headers.insert(header::CACHE_CONTROL, cache_control);
         headers.insert(header::AGE, HeaderValue::from(age));
+        headers.insert(header::VARY, vary);
         return response;
     }
-    let mut response = (StatusCode::OK, bytes).into_response();
+    let mut response = (StatusCode::OK, body).into_response();
     let headers = response.headers_mut();
     headers.insert(header::CONTENT_TYPE, MANIFEST_CONTENT_TYPE);
     headers.insert(header::ETAG, etag);
     headers.insert(header::CACHE_CONTROL, cache_control);
     headers.insert(header::AGE, HeaderValue::from(age));
+    headers.insert(header::VARY, vary);
+    if is_gzip {
+        headers.insert(header::CONTENT_ENCODING, HeaderValue::from_static("gzip"));
+    }
     response
 }
 
-fn compute_etag(bytes: &[u8]) -> HeaderValue {
+fn compute_etags(bytes: &[u8]) -> (HeaderValue, HeaderValue) {
     let hash = digest::digest(&digest::SHA256, bytes);
-    let mut value = String::with_capacity(34);
-    value.push('"');
+    let mut plain = String::with_capacity(34);
+    plain.push('"');
     for byte in &hash.as_ref()[..16] {
         use std::fmt::Write as _;
-        let _ = write!(&mut value, "{byte:02x}");
+        let _ = write!(&mut plain, "{byte:02x}");
     }
-    value.push('"');
-    HeaderValue::from_str(&value).expect("ascii hex etag")
+    let mut gzip = String::with_capacity(39);
+    gzip.push_str(&plain);
+    gzip.push_str("-gzip\"");
+    plain.push('"');
+    (
+        HeaderValue::from_str(&plain).expect("ascii hex etag"),
+        HeaderValue::from_str(&gzip).expect("ascii hex gzip etag"),
+    )
 }
 
 fn etag_matches(if_none_match: &str, etag: &str) -> bool {
@@ -619,33 +741,17 @@ pub async fn feedback(State(state): State<ApiState>, headers: HeaderMap, body: B
             .feedback_clients
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        if let Some(previous) = limits.get(&client) {
-            let elapsed = now.saturating_duration_since(*previous);
-            if elapsed < FEEDBACK_COOLDOWN {
-                let retry_after = FEEDBACK_COOLDOWN.saturating_sub(elapsed).as_secs().max(1);
-                let mut response = api_static_json(
-                    StatusCode::TOO_MANY_REQUESTS,
-                    br#"{"error":"please wait a minute before sending more feedback"}"#,
-                    origin,
-                );
-                response
-                    .headers_mut()
-                    .insert(header::RETRY_AFTER, HeaderValue::from(retry_after));
-                return response;
-            }
+        if let Err(retry_after) = limits.check_and_record(client, now) {
+            let mut response = api_static_json(
+                StatusCode::TOO_MANY_REQUESTS,
+                br#"{"error":"please wait a minute before sending more feedback"}"#,
+                origin,
+            );
+            response
+                .headers_mut()
+                .insert(header::RETRY_AFTER, HeaderValue::from(retry_after));
+            return response;
         }
-        if limits.len() >= MAX_FEEDBACK_CLIENTS {
-            limits.retain(|_, time| now.saturating_duration_since(*time) < FEEDBACK_COOLDOWN);
-            if limits.len() >= MAX_FEEDBACK_CLIENTS
-                && let Some(oldest) = limits
-                    .iter()
-                    .min_by_key(|(_, time)| *time)
-                    .map(|(key, _)| *key)
-            {
-                limits.remove(&oldest);
-            }
-        }
-        limits.insert(client, now);
     }
     let client_tag = client.fingerprint();
     let payload = build_discord_payload(&feedback, &client_tag);
@@ -713,6 +819,10 @@ pub async fn feedback_options(headers: HeaderMap) -> Response {
     response.headers_mut().insert(
         header::ACCESS_CONTROL_ALLOW_METHODS,
         HeaderValue::from_static("POST, OPTIONS"),
+    );
+    response.headers_mut().insert(
+        header::ACCESS_CONTROL_MAX_AGE,
+        HeaderValue::from_static("86400"),
     );
     response
 }
@@ -1148,7 +1258,15 @@ fn add_cors(headers: &mut HeaderMap, origin: Option<&str>) {
 
 #[cfg(test)]
 mod tests {
-    use super::{Feedback, description, etag_matches, is_valid_manifest, truncate};
+    use std::time::{Duration, Instant};
+
+    use axum::http::{StatusCode, header};
+
+    use super::{
+        ClientKey, FEEDBACK_COOLDOWN, Feedback, FeedbackRateLimiter, accepts_gzip,
+        build_manifest_payload, description, etag_matches, is_valid_manifest, manifest_response,
+        truncate,
+    };
 
     #[test]
     fn crash_description_stays_within_discord_4000_char_limit() {
@@ -1201,5 +1319,72 @@ mod tests {
         assert_eq!(truncate("hello!", 5), "hell…");
         assert_eq!(truncate("ééééé", 5), "ééééé");
         assert_eq!(truncate("éééééé", 5), "éééé…");
+    }
+
+    #[test]
+    fn accepts_gzip_respects_qvalues_and_case() {
+        assert!(accepts_gzip(Some("gzip, deflate, br")));
+        assert!(accepts_gzip(Some("br, GZIP;q=0.8")));
+        assert!(!accepts_gzip(Some("gzip;q=0")));
+        assert!(!accepts_gzip(Some("gzip;q=0.000")));
+        assert!(!accepts_gzip(Some("br, deflate")));
+        assert!(!accepts_gzip(None));
+    }
+
+    #[test]
+    fn manifest_response_serves_precompressed_gzip_with_distinct_etag() {
+        let raw = format!(
+            r#"{{"version":"2026.12.1801","notes":"{}","platforms":{{}}}}"#,
+            "release notes ".repeat(200)
+        )
+        .into_bytes();
+        let payload = build_manifest_payload(raw.clone());
+        assert!(
+            payload
+                .gzip_bytes
+                .as_ref()
+                .is_some_and(|gz| gz.len() < raw.len())
+        );
+
+        let plain = manifest_response(payload.clone(), 0, false, None, false);
+        assert_eq!(plain.status(), StatusCode::OK);
+        assert!(plain.headers().get(header::CONTENT_ENCODING).is_none());
+        assert_eq!(plain.headers()[header::VARY], "Accept-Encoding");
+        let plain_etag = plain.headers()[header::ETAG].to_str().unwrap().to_owned();
+
+        let gzip = manifest_response(payload.clone(), 0, false, None, true);
+        assert_eq!(gzip.status(), StatusCode::OK);
+        assert_eq!(gzip.headers()[header::CONTENT_ENCODING], "gzip");
+        assert_eq!(gzip.headers()[header::VARY], "Accept-Encoding");
+        let gzip_etag = gzip.headers()[header::ETAG].to_str().unwrap().to_owned();
+        assert_ne!(plain_etag, gzip_etag);
+
+        let not_mod = manifest_response(payload, 5, false, Some(&gzip_etag), true);
+        assert_eq!(not_mod.status(), StatusCode::NOT_MODIFIED);
+        assert_eq!(not_mod.headers()[header::ETAG], gzip_etag.as_str());
+        assert_eq!(not_mod.headers()[header::VARY], "Accept-Encoding");
+    }
+
+    #[test]
+    fn feedback_rate_limiter_enforces_cooldown_and_prunes_expired_fifo() {
+        let mut limiter = FeedbackRateLimiter::default();
+        let t0 = Instant::now();
+        let a = ClientKey::Hash([1; 8]);
+        let b = ClientKey::Hash([2; 8]);
+        assert!(limiter.check_and_record(a, t0).is_ok());
+        assert!(
+            limiter
+                .check_and_record(a, t0 + Duration::from_secs(5))
+                .is_err()
+        );
+        assert!(
+            limiter
+                .check_and_record(b, t0 + Duration::from_secs(10))
+                .is_ok()
+        );
+        // After cooldown elapses, `a` is pruned and accepted again.
+        assert!(limiter.check_and_record(a, t0 + FEEDBACK_COOLDOWN).is_ok());
+        limiter.remove(&b);
+        assert!(limiter.check_and_record(b, t0 + FEEDBACK_COOLDOWN).is_ok());
     }
 }

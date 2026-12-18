@@ -309,10 +309,16 @@ fn decode_image(bytes: &[u8], name: &str, import: bool) -> Result<RgbaImage, Str
             }
             let mut rgb = vec![0; inks.len() / 4 * 3];
             transform(&profile, Layout::Rgba, &inks, Layout::Rgb, &mut rgb)?;
-            RgbaImage::from_fn(width, height, |x, y| {
-                let offset = (y as usize * width as usize + x as usize) * 3;
-                image::Rgba([rgb[offset], rgb[offset + 1], rgb[offset + 2], 255])
-            })
+            let mut rgba = vec![0_u8; width as usize * height as usize * 4];
+            let (src_px, _) = rgb.as_chunks::<3>();
+            let (dst_px, _) = rgba.as_chunks_mut::<4>();
+            for (dst, src) in dst_px.iter_mut().zip(src_px) {
+                dst[0] = src[0];
+                dst[1] = src[1];
+                dst[2] = src[2];
+                dst[3] = 255;
+            }
+            RgbaImage::from_raw(width, height, rgba).ok_or_else(not_loaded)?
         }
         Source::Profile(profile) => {
             let image = DynamicImage::from_decoder(decoder).map_err(failed)?;
@@ -1035,6 +1041,7 @@ fn round_f32_nonneg_u8(value: f32) -> u8 {
 /// Fast 8-bit sRGB OETF for linear values (clamped to `[0, 1]`). Uses the exact
 /// linear slope for dark values and a 16 KiB L1-resident LUT above the knee,
 /// avoiding millions of `powf()` calls per HDR frame.
+#[inline]
 fn linear_to_srgb_u8(linear: f32) -> u8 {
     const LUT_MAX: usize = 16_384;
     static LUT: std::sync::OnceLock<Box<[u8; LUT_MAX + 1]>> = std::sync::OnceLock::new();

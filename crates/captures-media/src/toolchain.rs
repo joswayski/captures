@@ -919,19 +919,85 @@ impl MediaToolchain {
 
         let parent = destination.parent().unwrap_or_else(|| Path::new("."));
         fs::create_dir_all(parent)?;
-        let mut normalized = Vec::with_capacity(segments.len());
+        let normalized: Vec<PathBuf> = (0..segments.len())
+            .map(|index| temporary_output_path(destination, &format!("normalized-{index}")))
+            .collect();
+        let faststart = segments.len() == 1;
         let result = (|| {
-            for (index, segment) in segments.iter().enumerate() {
-                let path = temporary_output_path(destination, &format!("normalized-{index}"));
-                let cached_has_audio = probed_has_audio.as_ref().map(|flags| flags[index]);
-                self.normalize_recording_segment(segment, &path, audio, cached_has_audio, cancel)?;
-                normalized.push(path);
+            if segments.len() == 1 {
+                let cached_has_audio = probed_has_audio.as_ref().map(|flags| flags[0]);
+                self.normalize_recording_segment(
+                    &segments[0],
+                    &normalized[0],
+                    audio,
+                    cached_has_audio,
+                    faststart,
+                    cancel,
+                )?;
+                // A single normalized segment is already the finished recording:
+                // move it into place instead of copying the whole file and then
+                // deleting the original.
+                return commit_temporary(&normalized[0], destination);
             }
-            // A single normalized segment is already the finished recording:
-            // move it into place instead of copying the whole file and then
-            // deleting the original.
-            if let [only] = normalized.as_slice() {
-                return commit_temporary(only, destination);
+            // Multi-segment recordings normalize independent AAC tracks across up
+            // to 4 workers without intermediate `+faststart` rewrites (the final
+            // `concatenate_segments` pass writes `+faststart` once).
+            let next_index = std::sync::atomic::AtomicUsize::new(0);
+            let workers = std::thread::available_parallelism()
+                .map_or(1, |n| n.get().min(4))
+                .min(segments.len())
+                .max(1);
+            let first_error: Mutex<Option<MediaToolError>> = Mutex::new(None);
+            std::thread::scope(|scope| {
+                for _ in 0..workers {
+                    let next_index = &next_index;
+                    let first_error = &first_error;
+                    let normalized_ref = &normalized;
+                    let probed_ref = probed_has_audio.as_ref();
+                    scope.spawn(move || {
+                        loop {
+                            if cancel.is_cancelled()
+                                || first_error
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                    .is_some()
+                            {
+                                break;
+                            }
+                            let index =
+                                next_index.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                            if index >= segments.len() {
+                                break;
+                            }
+                            let cached_has_audio = probed_ref.map(|flags| flags[index]);
+                            if let Err(error) = self.normalize_recording_segment(
+                                &segments[index],
+                                &normalized_ref[index],
+                                audio,
+                                cached_has_audio,
+                                false,
+                                cancel,
+                            ) {
+                                let mut slot = first_error
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                if slot.is_none() {
+                                    *slot = Some(error);
+                                }
+                                break;
+                            }
+                        }
+                    });
+                }
+            });
+            if let Some(error) = first_error
+                .into_inner()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+            {
+                return Err(error);
+            }
+            if cancel.is_cancelled() {
+                return Err(MediaToolError::Cancelled);
             }
             self.concatenate_segments(&normalized, destination, cancel)
         })();
@@ -941,12 +1007,14 @@ impl MediaToolchain {
         result.map(|()| None)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn normalize_recording_segment(
         &self,
         segment: &RecordingSegmentInput,
         destination: &Path,
         audio: RecordingAudioLayout,
         cached_has_audio: Option<bool>,
+        faststart: bool,
         cancel: &CancelToken,
     ) -> Result<(), MediaToolError> {
         let embedded_system_audio = if audio.system_audio && segment.system_audio_path.is_none() {
@@ -1003,9 +1071,10 @@ impl MediaToolchain {
             "128k",
             "-ch_layout:a",
             aac_encoder_channel_layout(false),
-            "-movflags",
-            "+faststart",
         ]);
+        if faststart {
+            command.args(["-movflags", "+faststart"]);
+        }
         command.arg(destination);
         run_command(&mut command, cancel, "FFmpeg")
     }
@@ -2851,8 +2920,9 @@ impl MediaToolchain {
             read_bounded_diagnostics(&mut stderr, PLAYBACK_MAX_DIAGNOSTIC_BYTES)
         }));
         let (frame_tx, frame_rx) =
-            std::sync::mpsc::sync_channel::<Result<Vec<u8>, MediaToolError>>(2);
-        let (recycle_tx, recycle_rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(2);
+            std::sync::mpsc::sync_channel::<Result<Vec<u8>, MediaToolError>>(3);
+        let (recycle_tx, recycle_rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(3);
+        let _ = recycle_tx.send(vec![0_u8; frame_size]);
         let _ = recycle_tx.send(vec![0_u8; frame_size]);
         let _ = recycle_tx.send(vec![0_u8; frame_size]);
         let reader_cancel = cancel.clone();
@@ -3949,39 +4019,10 @@ fn run_command_stdout_bounded(
     let done = Arc::new((Mutex::new(false), Condvar::new()));
     let reserve = initial_capacity.min(max_stdout_bytes);
     let stdout_reader = thread::spawn(move || -> io::Result<Vec<u8>> {
-        let mut stdout = stdout;
-        // When `reserve == max_stdout_bytes` (e.g. exact 4K/1080p raw RGBA
-        // frame reads), reading directly into a fixed slice avoids `read_to_end`
-        // doubling the buffer on its final EOF probe (33 MB -> 66 MB at 4K).
-        if reserve == max_stdout_bytes {
-            let mut bytes = vec![0_u8; max_stdout_bytes];
-            let mut filled = 0_usize;
-            while filled < max_stdout_bytes {
-                match stdout.read(&mut bytes[filled..]) {
-                    Ok(0) => break,
-                    Ok(count) => filled += count,
-                    Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-                    Err(error) => return Err(error),
-                }
-            }
-            bytes.truncate(filled);
-            if filled == max_stdout_bytes {
-                let mut extra = [0_u8; 1];
-                loop {
-                    match stdout.read(&mut extra) {
-                        Ok(0) => break,
-                        Ok(_) => {
-                            bytes.push(extra[0]);
-                            break;
-                        }
-                        Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-                        Err(error) => return Err(error),
-                    }
-                }
-            }
-            return Ok(bytes);
-        }
-        let mut bytes = Vec::with_capacity(reserve.saturating_add(32));
+        // Reserve 64 B beyond `reserve` so exact-sized frame reads (e.g. 4K
+        // raw RGBA) never double on `read_to_end`'s final EOF probe AND skip
+        // upfront zero-filling via std's `BorrowedBuf` read loop.
+        let mut bytes = Vec::with_capacity(reserve.saturating_add(64));
         stdout
             .take(max_stdout_bytes as u64 + 1)
             .read_to_end(&mut bytes)?;

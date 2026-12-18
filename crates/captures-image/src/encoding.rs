@@ -40,7 +40,7 @@ pub fn encode_jpeg(image: &RgbImage, quality: u8) -> Result<Vec<u8>, String> {
 /// Encode an `RgbaImage` as JPEG without allocating a 3-byte RGB copy when
 /// every pixel is opaque (verified byte-identical to `composite_onto_white` +
 /// `ColorType::Rgb` on both AVX2 and scalar `jpeg-encoder` paths).
-pub(crate) fn encode_jpeg_rgba(image: &RgbaImage, quality: u8) -> Result<Vec<u8>, String> {
+pub fn encode_jpeg_rgba(image: &RgbaImage, quality: u8) -> Result<Vec<u8>, String> {
     if captures_history::is_opaque(image.as_raw()) {
         encode_jpeg_raw(
             image.as_raw(),

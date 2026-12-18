@@ -718,13 +718,41 @@ fn fetch_metadata(
     limit: u64,
     cancel: &CancelToken,
 ) -> Result<Vec<u8>, Error> {
+    let (bytes, _) = fetch_metadata_conditional(client, url, limit, None, cancel)?;
+    bytes.ok_or(Error::Network(None))
+}
+
+/// Conditional metadata GET using `If-None-Match` when a cached ETag is
+/// supplied. Returns `(None, etag)` on `304 Not Modified`, or `(Some(bytes),
+/// response_etag)` on `200 OK`.
+fn fetch_metadata_conditional(
+    client: &Client,
+    url: &Url,
+    limit: u64,
+    if_none_match: Option<&str>,
+    cancel: &CancelToken,
+) -> Result<(Option<Vec<u8>>, Option<String>), Error> {
     check_cancel(cancel)?;
-    let response = successful(
-        client
-            .get(url.clone())
-            .timeout(Duration::from_secs(30))
-            .send()?,
-    )?;
+    let mut request = client.get(url.clone()).timeout(Duration::from_secs(30));
+    if let Some(etag) = if_none_match {
+        request = request.header(reqwest::header::IF_NONE_MATCH, etag);
+    }
+    let response = request.send()?;
+    if if_none_match.is_some() && response.status() == reqwest::StatusCode::NOT_MODIFIED {
+        let etag = response
+            .headers()
+            .get(reqwest::header::ETAG)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned)
+            .or_else(|| if_none_match.map(str::to_owned));
+        return Ok((None, etag));
+    }
+    let response = successful(response)?;
+    let etag = response
+        .headers()
+        .get(reqwest::header::ETAG)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned);
     if response
         .content_length()
         .is_some_and(|length| length > limit)
@@ -737,7 +765,7 @@ fn fetch_metadata(
     if bytes.len() as u64 > limit {
         return Err(Error::MetadataTooLarge);
     }
-    Ok(bytes)
+    Ok((Some(bytes), etag))
 }
 
 #[cfg(test)]

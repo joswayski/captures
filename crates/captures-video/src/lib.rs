@@ -917,9 +917,144 @@ fn rgba_i420_bands<const R: usize, const G: usize, const B: usize>(
 }
 
 /// Fused 16-pixel (8-chroma-block) single-pass BT.601 luma + chroma kernel.
-/// Processes `top` and `bottom` sequentially so only one row's `[u16; 16]`
-/// channel arrays are live at a time (halving vector register pressure while
-/// keeping a single read of each input row and auto-vectorizing the arithmetic).
+/// Uses portable safe SIMD (`wide`, compiling to SSE2/AVX2 `pmaddwd`/`packuswb`
+/// and aarch64 NEON) on little-endian targets, staying bit-exact with
+/// `openh264::YUVBuffer::read_rgb8` under `#![forbid(unsafe_code)]`.
+#[cfg(target_endian = "little")]
+#[inline(always)]
+fn rgba_block16_to_uv_i16<const R: usize>(
+    top: &[u8; 64],
+    bottom: &[u8; 64],
+    y_top: &mut [u8; 16],
+    y_bottom: &mut [u8; 16],
+) -> (wide::i16x8, wide::i16x8) {
+    use wide::{bytemuck::cast, i16x8, i32x4, i32x8, u8x16, u16x8, u32x4, u64x2};
+
+    let mask_lo = u16x8::splat(0x00FF);
+    let y_c02 = if R == 0 {
+        i16x8::new([66, 25, 66, 25, 66, 25, 66, 25])
+    } else {
+        i16x8::new([25, 66, 25, 66, 25, 66, 25, 66])
+    };
+    let y_ga = i16x8::new([129, 0, 129, 0, 129, 0, 129, 0]);
+    let y_bias = i32x4::splat(16);
+    let u_c02 = if R == 0 {
+        i16x8::new([-38, 112, -38, 112, -38, 112, -38, 112])
+    } else {
+        i16x8::new([112, -38, 112, -38, 112, -38, 112, -38])
+    };
+    let u_ga = i16x8::new([-74, 0, -74, 0, -74, 0, -74, 0]);
+    let v_c02 = if R == 0 {
+        i16x8::new([112, -18, 112, -18, 112, -18, 112, -18])
+    } else {
+        i16x8::new([-18, 112, -18, 112, -18, 112, -18, 112])
+    };
+    let v_ga = i16x8::new([-94, 0, -94, 0, -94, 0, -94, 0]);
+    let uv_bias = i32x4::splat(128);
+    let two = u16x8::splat(2);
+
+    let (top_chunks, _) = top.as_chunks::<16>();
+    let (bot_chunks, _) = bottom.as_chunks::<16>();
+
+    let process4 = |t: [u8; 16], b: [u8; 16]| -> (i32x4, i32x4, [u32; 4], [u32; 4]) {
+        let tp: u16x8 = cast(t);
+        let t_c02 = tp & mask_lo;
+        let t_ga = tp >> 8;
+        let yt = ((cast::<u16x8, i16x8>(t_c02).dot(y_c02) + cast::<u16x8, i16x8>(t_ga).dot(y_ga))
+            >> 8)
+            + y_bias;
+
+        let bp: u16x8 = cast(b);
+        let b_c02 = bp & mask_lo;
+        let b_ga = bp >> 8;
+        let yb = ((cast::<u16x8, i16x8>(b_c02).dot(y_c02) + cast::<u16x8, i16x8>(b_ga).dot(y_ga))
+            >> 8)
+            + y_bias;
+
+        let sum_c02 = t_c02 + b_c02;
+        let pair_c02 = sum_c02 + cast::<u64x2, u16x8>(cast::<u16x8, u64x2>(sum_c02) >> 32);
+        let avg_c02: [u32; 4] = cast((pair_c02 + two) >> 2);
+
+        let sum_ga = t_ga + b_ga;
+        let pair_ga = sum_ga + cast::<u64x2, u16x8>(cast::<u16x8, u64x2>(sum_ga) >> 32);
+        let avg_ga: [u32; 4] = cast((pair_ga + two) >> 2);
+
+        (yt, yb, avg_c02, avg_ga)
+    };
+
+    let (yt0, yb0, ac0, ag0) = process4(top_chunks[0], bot_chunks[0]);
+    let (yt1, yb1, ac1, ag1) = process4(top_chunks[1], bot_chunks[1]);
+    let (yt2, yb2, ac2, ag2) = process4(top_chunks[2], bot_chunks[2]);
+    let (yt3, yb3, ac3, ag3) = process4(top_chunks[3], bot_chunks[3]);
+
+    let yt_lo = i16x8::from_i32x8_saturate(cast::<[i32x4; 2], i32x8>([yt0, yt1]));
+    let yt_hi = i16x8::from_i32x8_saturate(cast::<[i32x4; 2], i32x8>([yt2, yt3]));
+    *y_top = cast(u8x16::narrow_i16x8(yt_lo, yt_hi));
+
+    let yb_lo = i16x8::from_i32x8_saturate(cast::<[i32x4; 2], i32x8>([yb0, yb1]));
+    let yb_hi = i16x8::from_i32x8_saturate(cast::<[i32x4; 2], i32x8>([yb2, yb3]));
+    *y_bottom = cast(u8x16::narrow_i16x8(yb_lo, yb_hi));
+
+    let c02_lo: i16x8 = cast(u32x4::new([ac0[0], ac0[2], ac1[0], ac1[2]]));
+    let ga_lo: i16x8 = cast(u32x4::new([ag0[0], ag0[2], ag1[0], ag1[2]]));
+    let u0 = ((c02_lo.dot(u_c02) + ga_lo.dot(u_ga)) >> 8) + uv_bias;
+    let v0 = ((c02_lo.dot(v_c02) + ga_lo.dot(v_ga)) >> 8) + uv_bias;
+
+    let c02_hi: i16x8 = cast(u32x4::new([ac2[0], ac2[2], ac3[0], ac3[2]]));
+    let ga_hi: i16x8 = cast(u32x4::new([ag2[0], ag2[2], ag3[0], ag3[2]]));
+    let u1 = ((c02_hi.dot(u_c02) + ga_hi.dot(u_ga)) >> 8) + uv_bias;
+    let v1 = ((c02_hi.dot(v_c02) + ga_hi.dot(v_ga)) >> 8) + uv_bias;
+
+    let u_i16 = i16x8::from_i32x8_saturate(cast::<[i32x4; 2], i32x8>([u0, u1]));
+    let v_i16 = i16x8::from_i32x8_saturate(cast::<[i32x4; 2], i32x8>([v0, v1]));
+    (u_i16, v_i16)
+}
+
+#[cfg(target_endian = "little")]
+#[inline(always)]
+fn rgba_block16_to_yuv<const R: usize, const G: usize, const B: usize>(
+    top: &[u8; 64],
+    bottom: &[u8; 64],
+    y_top: &mut [u8; 16],
+    y_bottom: &mut [u8; 16],
+) -> ([u8; 8], [u8; 8]) {
+    let (u_i16, v_i16) = rgba_block16_to_uv_i16::<R>(top, bottom, y_top, y_bottom);
+    let uv_halves: [[u8; 8]; 2] = wide::bytemuck::cast(wide::u8x16::narrow_i16x8(u_i16, v_i16));
+    (uv_halves[0], uv_halves[1])
+}
+
+#[cfg(all(target_endian = "little", any(target_os = "linux", test)))]
+#[inline(always)]
+fn rgba_block16_to_nv12<const R: usize, const G: usize, const B: usize>(
+    top: &[u8; 64],
+    bottom: &[u8; 64],
+    y_top: &mut [u8; 16],
+    y_bottom: &mut [u8; 16],
+    uv_out: &mut [u8; 16],
+) {
+    let (u_i16, v_i16) = rgba_block16_to_uv_i16::<R>(top, bottom, y_top, y_bottom);
+    let u_u8 = wide::u8x16::narrow_i16x8(u_i16, u_i16);
+    let v_u8 = wide::u8x16::narrow_i16x8(v_i16, v_i16);
+    *uv_out = wide::bytemuck::cast(wide::u8x16::unpack_low(u_u8, v_u8));
+}
+
+#[cfg(all(not(target_endian = "little"), any(target_os = "linux", test)))]
+#[inline(always)]
+fn rgba_block16_to_nv12<const R: usize, const G: usize, const B: usize>(
+    top: &[u8; 64],
+    bottom: &[u8; 64],
+    y_top: &mut [u8; 16],
+    y_bottom: &mut [u8; 16],
+    uv_out: &mut [u8; 16],
+) {
+    let (u_out, v_out) = rgba_block16_to_yuv::<R, G, B>(top, bottom, y_top, y_bottom);
+    for k in 0..8 {
+        uv_out[k * 2] = u_out[k];
+        uv_out[k * 2 + 1] = v_out[k];
+    }
+}
+
+#[cfg(not(target_endian = "little"))]
 #[inline(always)]
 #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
 fn rgba_block16_to_yuv<const R: usize, const G: usize, const B: usize>(
@@ -1175,11 +1310,7 @@ fn rgba_nv12_rows<const R: usize, const G: usize, const B: usize>(
             .zip(yb_blocks.iter_mut())
             .zip(uv_blocks.iter_mut())
         {
-            let (u_out, v_out) = rgba_block16_to_yuv::<R, G, B>(tb, bb, yt, yb);
-            for k in 0..8 {
-                uvb[k * 2] = u_out[k];
-                uvb[k * 2 + 1] = v_out[k];
-            }
+            rgba_block16_to_nv12::<R, G, B>(tb, bb, yt, yb, uvb);
         }
 
         if !top_rem.is_empty() {
@@ -1590,5 +1721,71 @@ mod tests {
             std::fs::read(&rgb_path).expect("rgb mp4"),
             std::fs::read(&yuv_path).expect("yuv mp4"),
         );
+    }
+
+    #[test]
+    fn simd_yuv_matches_scalar_on_extreme_channel_corners() {
+        // Test every combination of extreme channel values (0, 1, 127, 128, 254, 255)
+        // across RGBA/BGRA I420/NV12 to guarantee zero sign/overflow/rounding drift.
+        let vals = [0_u8, 1, 127, 128, 254, 255];
+        let mut rgb = Vec::new();
+        for &r in &vals {
+            for &g in &vals {
+                for &b in &vals {
+                    rgb.extend_from_slice(&[r, g, b]);
+                }
+            }
+        }
+        // 216 pixels = 36 x 6 (exercises both 16-px SIMD blocks and tail)
+        let (width, height) = (36usize, 6usize);
+        assert_eq!(rgb.len(), width * height * 3);
+        let mut rgba = Vec::with_capacity(width * height * 4);
+        let mut bgra = Vec::with_capacity(width * height * 4);
+        for (i, px) in rgb.chunks_exact(3).enumerate() {
+            let alpha = (i as u8).wrapping_mul(37);
+            rgba.extend_from_slice(&[px[0], px[1], px[2], alpha]);
+            bgra.extend_from_slice(&[px[2], px[1], px[0], alpha]);
+        }
+        let pixels = width * height;
+        let (mut ey, mut eu, mut ev) = (vec![0; pixels], vec![0; pixels / 4], vec![0; pixels / 4]);
+        super::rgb_to_i420(&rgb, width, &mut ey, &mut eu, &mut ev, None);
+
+        let (mut y, mut u, mut v) = (vec![0; pixels], vec![0; pixels / 4], vec![0; pixels / 4]);
+        super::rgba_to_i420_strided(
+            &rgba,
+            width,
+            height,
+            width * 4,
+            &mut y,
+            &mut u,
+            &mut v,
+            None,
+        );
+        assert_eq!((&y, &u, &v), (&ey, &eu, &ev));
+
+        super::bgra_to_i420_strided(
+            &bgra,
+            width,
+            height,
+            width * 4,
+            &mut y,
+            &mut u,
+            &mut v,
+            None,
+        );
+        assert_eq!((&y, &u, &v), (&ey, &eu, &ev));
+
+        let mut uv = vec![0; pixels / 2];
+        super::rgba_to_nv12_strided(&rgba, width, height, width * 4, &mut y, &mut uv, None);
+        assert_eq!(y, ey);
+        for (i, pair) in uv.chunks_exact(2).enumerate() {
+            assert_eq!((pair[0], pair[1]), (eu[i], ev[i]));
+        }
+
+        super::bgra_to_nv12_strided(&bgra, width, height, width * 4, &mut y, &mut uv, None);
+        assert_eq!(y, ey);
+        for (i, pair) in uv.chunks_exact(2).enumerate() {
+            assert_eq!((pair[0], pair[1]), (eu[i], ev[i]));
+        }
     }
 }

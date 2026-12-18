@@ -58,10 +58,16 @@ static PROBE_LOCK: Mutex<()> = Mutex::new(());
 /// dimensions skip spawning missing processes.
 static FFMPEG_MISSING: AtomicBool = AtomicBool::new(false);
 
-/// A frame for the pipe-writer thread: a new I420 frame written `n` times,
-/// or `n` more copies of the last one.
+/// A frame for the pipe-writer thread: optionally repeat the previous frame
+/// across missed slots and then write a new YUV frame `write_new` times, or
+/// repeat the last frame `n` more times. Combining repeats and the new frame
+/// avoids back-to-back blocking sends on the capacity-1 sync channel.
 enum PipeWrite {
-    Frame(Vec<u8>, u64),
+    Frame {
+        repeat_previous: u64,
+        frame: Vec<u8>,
+        write_new: u64,
+    },
     Repeat(u64),
 }
 
@@ -232,18 +238,34 @@ impl FfmpegH264Writer {
             .spawn(move || {
                 let mut last: Option<Vec<u8>> = None;
                 for write in frames_rx {
-                    let repeats = match write {
-                        PipeWrite::Frame(frame, repeats) => {
+                    match write {
+                        PipeWrite::Frame {
+                            repeat_previous,
+                            frame,
+                            write_new,
+                        } => {
+                            if repeat_previous > 0
+                                && let Some(prev) = &last
+                            {
+                                for _ in 0..repeat_previous {
+                                    stdin.write_all(prev)?;
+                                }
+                            }
                             if let Some(old) = last.replace(frame) {
                                 let _ = recycle_tx.send(old);
                             }
-                            repeats
+                            if let Some(current) = &last {
+                                for _ in 0..write_new {
+                                    stdin.write_all(current)?;
+                                }
+                            }
                         }
-                        PipeWrite::Repeat(repeats) => repeats,
-                    };
-                    if let Some(frame) = &last {
-                        for _ in 0..repeats {
-                            stdin.write_all(frame)?;
+                        PipeWrite::Repeat(repeats) => {
+                            if let Some(frame) = &last {
+                                for _ in 0..repeats {
+                                    stdin.write_all(frame)?;
+                                }
+                            }
                         }
                     }
                 }
@@ -310,10 +332,11 @@ impl FfmpegH264Writer {
                 rgb_to_nv12(rgb, self.width, y, chroma, self.pool.as_ref());
             }
         }
-        if repeat_previous > 0 {
-            self.send(PipeWrite::Repeat(repeat_previous))?;
-        }
-        self.send(PipeWrite::Frame(frame, write_new))?;
+        self.send(PipeWrite::Frame {
+            repeat_previous,
+            frame,
+            write_new,
+        })?;
         self.frames = slot + 1;
         Ok(true)
     }
@@ -422,10 +445,11 @@ impl FfmpegH264Writer {
                 );
             }
         }
-        if repeat_previous > 0 {
-            self.send(PipeWrite::Repeat(repeat_previous))?;
-        }
-        self.send(PipeWrite::Frame(frame, write_new))?;
+        self.send(PipeWrite::Frame {
+            repeat_previous,
+            frame,
+            write_new,
+        })?;
         self.frames = slot + 1;
         Ok(true)
     }

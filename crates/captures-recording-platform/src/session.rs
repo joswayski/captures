@@ -534,14 +534,41 @@ impl RecordingSession {
             ),
         };
         let assembled = self.directory.join(format!("assembled.{extension}"));
-        let outcome = tools
-            .assemble_recording(&segments, &assembled, &self.directory, kind, cancel)
-            .map_err(string)?;
-        let poster = self.directory.join("poster.png");
-        tools
-            .create_poster(&assembled, &poster, cancel)
-            .map_err(string)?;
-        let poster = std::fs::read(poster).map_err(string)?;
+        let poster_path = self.directory.join("poster.png");
+        let outcome = if options.kind == RecordingKind::Video && !segments.is_empty() {
+            // Video assembly stream-copies video tracks verbatim (`-c:v copy` /
+            // atomic copy), so frame 0 of segment 0 matches frame 0 of the
+            // assembled MP4. Overlapping poster extraction removes ~150-400 ms
+            // from the recording-stop critical path.
+            let (assemble_result, poster_result) = std::thread::scope(|scope| {
+                let poster_handle = scope
+                    .spawn(|| tools.create_poster(&segments[0].video_path, &poster_path, cancel));
+                let assembled_res =
+                    tools.assemble_recording(&segments, &assembled, &self.directory, kind, cancel);
+                let poster_res = poster_handle
+                    .join()
+                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+                (assembled_res, poster_res)
+            });
+            let outcome = match assemble_result {
+                Ok(outcome) => outcome,
+                Err(error) => {
+                    let _ = std::fs::remove_file(&poster_path);
+                    return Err(string(error));
+                }
+            };
+            poster_result.map_err(string)?;
+            outcome
+        } else {
+            let outcome = tools
+                .assemble_recording(&segments, &assembled, &self.directory, kind, cancel)
+                .map_err(string)?;
+            tools
+                .create_poster(&assembled, &poster_path, cancel)
+                .map_err(string)?;
+            outcome
+        };
+        let poster = std::fs::read(poster_path).map_err(string)?;
         if cancel.is_cancelled() {
             return Err("Recording finalization cancelled".into());
         }

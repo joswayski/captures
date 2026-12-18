@@ -6,6 +6,7 @@
 //! permissions, signals, termination, UI, or network requests are handled here.
 
 use std::{
+    borrow::Cow,
     fs::{self, File},
     io::{self, Read},
     path::{Path, PathBuf},
@@ -15,6 +16,8 @@ use std::{
     },
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
+
+use serde::Deserialize;
 
 const CURRENT: &str = "current-session";
 const UNCLEAN: &str = "unclean-session";
@@ -199,7 +202,7 @@ pub fn summarize_report_path(
 /// Summarizes macOS IPS/text crash, Windows WER, or Linux Apport text after
 /// exact application identity validation. Caller-provided text is char-bounded.
 pub fn summarize_report_text(text: &str, identity: &ReportIdentity<'_>) -> Option<String> {
-    let text = truncate_chars(text, MAX_REPORT_BYTES as usize);
+    let text = truncate_chars_cow(text, MAX_REPORT_BYTES as usize);
     let trimmed = text.trim_start_matches(['\u{feff}', ' ', '\n', '\r']);
     let summary = if trimmed.starts_with('{') {
         summarize_ips(trimmed, identity)?
@@ -213,63 +216,110 @@ pub fn summarize_report_text(text: &str, identity: &ReportIdentity<'_>) -> Optio
     Some(truncate_chars(&sanitize(&summary), MAX_SUMMARY_CHARS))
 }
 
+#[derive(Deserialize)]
+struct IpsReport {
+    #[serde(default, rename = "procName")]
+    proc_name: Option<String>,
+    #[serde(default, rename = "procPath")]
+    proc_path: Option<String>,
+    #[serde(default, rename = "bundleInfo")]
+    bundle_info: Option<IpsBundleInfo>,
+    #[serde(default)]
+    exception: Option<IpsException>,
+    #[serde(default)]
+    termination: Option<IpsTermination>,
+    #[serde(default, rename = "faultingThread")]
+    faulting_thread: Option<usize>,
+    #[serde(default)]
+    threads: Option<Vec<IpsThread>>,
+}
+
+#[derive(Deserialize)]
+struct IpsBundleInfo {
+    #[serde(default, rename = "CFBundleIdentifier")]
+    cf_bundle_identifier: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum IpsException {
+    Object {
+        #[serde(default, rename = "type")]
+        kind: Option<String>,
+        #[serde(default)]
+        signal: Option<String>,
+    },
+    Other(serde::de::IgnoredAny),
+}
+
+#[derive(Deserialize)]
+struct IpsTermination {
+    #[serde(default)]
+    indicator: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct IpsThread {
+    #[serde(default)]
+    triggered: Option<bool>,
+    #[serde(default)]
+    frames: Option<Vec<IpsFrame>>,
+}
+
+#[derive(Deserialize)]
+struct IpsFrame {
+    #[serde(default)]
+    symbol: Option<String>,
+}
+
 fn summarize_ips(text: &str, id: &ReportIdentity<'_>) -> Option<String> {
     // Modern .ips files have a metadata JSON line followed by a report object.
-    let value = serde_json::Deserializer::from_str(text)
-        .into_iter::<serde_json::Value>()
+    // Typed deserialization skips huge `usedImages`/register sections without
+    // allocating a full `serde_json::Value` DOM.
+    let report = serde_json::Deserializer::from_str(text)
+        .into_iter::<IpsReport>()
         .take(2)
         .filter_map(Result::ok)
-        .find(|value| value.get("exception").is_some())?;
-    let process = value.get("procName").and_then(|v| v.as_str());
-    let bundle = value
-        .pointer("/bundleInfo/CFBundleIdentifier")
-        .and_then(|v| v.as_str());
+        .find(|report| report.exception.is_some())?;
+    let process = report.proc_name.as_deref();
+    let bundle = report
+        .bundle_info
+        .as_ref()
+        .and_then(|info| info.cf_bundle_identifier.as_deref());
     if process != Some(id.executable_name)
         || matches!((bundle, id.bundle_id), (Some(a), Some(b)) if a != b)
-        || id.executable_path.is_some_and(|expected| {
-            value
-                .get("procPath")
-                .and_then(|v| v.as_str())
-                .map(Path::new)
-                != Some(expected)
-        })
+        || id
+            .executable_path
+            .is_some_and(|expected| report.proc_path.as_deref().map(Path::new) != Some(expected))
     {
         return None;
     }
-    let exception = value.get("exception")?;
-    let kind = exception
-        .get("type")
-        .and_then(|v| v.as_str())
-        .unwrap_or("unknown");
-    let signal = exception
-        .get("signal")
-        .and_then(|v| v.as_str())
-        .unwrap_or("");
+    let exception = report.exception.as_ref()?;
+    let (kind, signal) = match exception {
+        IpsException::Object { kind, signal } => (
+            kind.as_deref().unwrap_or("unknown"),
+            signal.as_deref().unwrap_or(""),
+        ),
+        IpsException::Other(_) => ("unknown", ""),
+    };
     let mut lines = vec![format!("Exception Type: {kind}\nSignal: {signal}")];
-    if let Some(reason) = value
-        .pointer("/termination/indicator")
-        .and_then(|v| v.as_str())
+    if let Some(reason) = report
+        .termination
+        .as_ref()
+        .and_then(|t| t.indicator.as_deref())
     {
         lines.push(format!("Termination Reason: {reason}"));
     }
-    let threads = value.get("threads").and_then(|v| v.as_array());
+    let threads = report.threads.as_deref();
     let thread = threads.and_then(|threads| {
         threads
             .iter()
-            .find(|thread| thread.get("triggered").and_then(|v| v.as_bool()) == Some(true))
-            .or_else(|| {
-                value
-                    .get("faultingThread")
-                    .and_then(|v| v.as_u64())
-                    .and_then(|index| threads.get(index as usize))
-            })
+            .find(|thread| thread.triggered == Some(true))
+            .or_else(|| report.faulting_thread.and_then(|index| threads.get(index)))
     });
-    if let Some(frames) = thread
-        .and_then(|thread| thread.get("frames"))
-        .and_then(|v| v.as_array())
-    {
+    if let Some(frames) = thread.and_then(|thread| thread.frames.as_deref()) {
         for frame in frames.iter().take(12) {
-            if let Some(symbol) = frame.get("symbol").and_then(|v| v.as_str()) {
+            if let Some(symbol) = frame.symbol.as_deref() {
                 lines.push(format!("  {symbol}"));
             }
         }
@@ -366,10 +416,10 @@ fn wer_value<'a>(text: &'a str, wanted: &str) -> Option<&'a str> {
 }
 
 fn field<'a>(text: &'a str, key: &str, delimiter: char) -> Option<&'a str> {
-    let prefix = format!("{key}{delimiter}");
     text.lines().find_map(|line| {
         line.trim()
-            .strip_prefix(&prefix)
+            .strip_prefix(key)
+            .and_then(|rest| rest.strip_prefix(delimiter))
             .map(str::trim)
             .filter(|v| !v.is_empty())
     })
@@ -392,40 +442,110 @@ fn read_bounded(path: &Path) -> io::Result<Option<String>> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e),
     };
-    let mut bytes = Vec::new();
+    let hint = file
+        .metadata()
+        .map(|meta| meta.len().min(MAX_REPORT_BYTES) as usize)
+        .unwrap_or(0);
+    let mut bytes = Vec::with_capacity(hint);
     file.take(MAX_REPORT_BYTES).read_to_end(&mut bytes)?;
     let text = if bytes.starts_with(&[0xff, 0xfe]) {
         decode_utf16(&bytes[2..], true)
     } else if bytes.starts_with(&[0xfe, 0xff]) {
         decode_utf16(&bytes[2..], false)
+    } else if bytes.starts_with(&[0xef, 0xbb, 0xbf]) {
+        String::from_utf8_lossy(&bytes[3..]).into_owned()
     } else {
-        String::from_utf8_lossy(bytes.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(&bytes))
-            .into_owned()
+        match String::from_utf8(bytes) {
+            Ok(valid) => valid,
+            Err(error) => String::from_utf8_lossy(&error.into_bytes()).into_owned(),
+        }
     };
     Ok(Some(text))
 }
 
 fn decode_utf16(bytes: &[u8], little: bool) -> String {
-    String::from_utf16_lossy(
-        &bytes
-            .chunks_exact(2)
-            .map(|v| {
-                if little {
-                    u16::from_le_bytes([v[0], v[1]])
-                } else {
-                    u16::from_be_bytes([v[0], v[1]])
-                }
-            })
-            .collect::<Vec<_>>(),
-    )
+    let mut out = String::with_capacity(bytes.len() / 2);
+    for ch in char::decode_utf16(bytes.chunks_exact(2).map(|v| {
+        if little {
+            u16::from_le_bytes([v[0], v[1]])
+        } else {
+            u16::from_be_bytes([v[0], v[1]])
+        }
+    })) {
+        out.push(ch.unwrap_or(char::REPLACEMENT_CHARACTER));
+    }
+    out
 }
 
 fn sanitize(value: &str) -> String {
     sanitize_with_homes(value, &[])
 }
 
+fn find_ascii_case_insensitive(haystack: &str, needle: &str) -> Option<usize> {
+    let needle_bytes = needle.as_bytes();
+    if needle_bytes.is_empty() {
+        return Some(0);
+    }
+    let hay_bytes = haystack.as_bytes();
+    if needle_bytes.len() > hay_bytes.len() {
+        return None;
+    }
+    let first_lo = needle_bytes[0].to_ascii_lowercase();
+    let first_hi = needle_bytes[0].to_ascii_uppercase();
+    let last_start = hay_bytes.len() - needle_bytes.len();
+    let mut i = 0;
+    while i <= last_start {
+        let b = hay_bytes[i];
+        if (b == first_lo || b == first_hi)
+            && hay_bytes[i..i + needle_bytes.len()].eq_ignore_ascii_case(needle_bytes)
+        {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+fn redact_home_variant<'a>(value: &'a str, variant: &str) -> Cow<'a, str> {
+    let mut rest = value;
+    let mut out: Option<String> = None;
+    let mut copied_prefix = "";
+    while let Some(index) = find_ascii_case_insensitive(rest, variant) {
+        let end = index + variant.len();
+        let boundary = rest[end..].chars().next().is_none_or(|ch| {
+            ch == '/' || ch == '\\' || ch.is_whitespace() || ch == '"' || ch == '\''
+        });
+        if boundary {
+            let buf = out.get_or_insert_with(|| {
+                let mut s = String::with_capacity(value.len());
+                s.push_str(copied_prefix);
+                s
+            });
+            buf.push_str(&rest[..index]);
+            buf.push('~');
+            rest = &rest[end..];
+        } else {
+            let advance = index + 1;
+            if let Some(buf) = out.as_mut() {
+                buf.push_str(&rest[..advance]);
+            } else {
+                let prefix_len = value.len() - rest.len() + advance;
+                copied_prefix = &value[..prefix_len];
+            }
+            rest = &rest[advance..];
+        }
+    }
+    match out {
+        Some(mut buf) => {
+            buf.push_str(rest);
+            Cow::Owned(buf)
+        }
+        None => Cow::Borrowed(value),
+    }
+}
+
 fn sanitize_with_homes(value: &str, homes: &[PathBuf]) -> String {
-    let mut value = value.to_owned();
+    let mut current = Cow::Borrowed(value);
     let configured: Vec<PathBuf> = ["HOME", "USERPROFILE"]
         .into_iter()
         .filter_map(std::env::var_os)
@@ -435,40 +555,41 @@ fn sanitize_with_homes(value: &str, homes: &[PathBuf]) -> String {
         let home = home.to_string_lossy();
         let home = home.trim_end_matches(['/', '\\']);
         if home.len() >= 3 {
-            for variant in [
-                home.to_owned(),
-                home.replace('\\', "/"),
-                home.replace('/', "\\"),
-            ] {
-                let lower = value.to_ascii_lowercase();
-                let mut redacted = String::new();
-                let mut copied = 0;
-                for (index, _) in lower.match_indices(&variant.to_ascii_lowercase()) {
-                    let end = index + variant.len();
-                    if value[end..].chars().next().is_none_or(|ch| {
-                        ch == '/' || ch == '\\' || ch.is_whitespace() || ch == '"' || ch == '\''
-                    }) {
-                        redacted.push_str(&value[copied..index]);
-                        redacted.push('~');
-                        copied = end;
-                    }
+            let slash = home.replace('\\', "/");
+            let backslash = home.replace('/', "\\");
+            let mut seen: [&str; 3] = [""; 3];
+            let mut count = 0;
+            for variant in [home, slash.as_str(), backslash.as_str()] {
+                if seen[..count].contains(&variant) {
+                    continue;
                 }
-                redacted.push_str(&value[copied..]);
-                value = redacted;
+                seen[count] = variant;
+                count += 1;
+                if let Cow::Owned(updated) = redact_home_variant(current.as_ref(), variant) {
+                    current = Cow::Owned(updated);
+                }
             }
         }
     }
     for prefix in ["/Users/", "/home/"] {
-        value = redact_prefix(&value, prefix, '/');
+        if let Cow::Owned(updated) = redact_prefix(current.as_ref(), prefix, '/') {
+            current = Cow::Owned(updated);
+        }
     }
-    value = redact_prefix(&value, "\\Users\\", '\\');
-    truncate_chars(&value, MAX_SUMMARY_CHARS)
+    if let Cow::Owned(updated) = redact_prefix(current.as_ref(), "\\Users\\", '\\') {
+        current = Cow::Owned(updated);
+    }
+    truncate_chars_cow(current.as_ref(), MAX_SUMMARY_CHARS).into_owned()
 }
 
-fn redact_prefix(value: &str, prefix: &str, separator: char) -> String {
-    let mut out = String::new();
+fn redact_prefix<'a>(value: &'a str, prefix: &str, separator: char) -> Cow<'a, str> {
+    let Some(first) = find_ascii_case_insensitive(value, prefix) else {
+        return Cow::Borrowed(value);
+    };
+    let mut out = String::with_capacity(value.len());
     let mut rest = value;
-    while let Some(start) = rest.to_ascii_lowercase().find(&prefix.to_ascii_lowercase()) {
+    let mut next_match = Some(first);
+    while let Some(start) = next_match {
         out.push_str(&rest[..start]);
         if out.len() >= 2
             && out.ends_with(':')
@@ -498,19 +619,29 @@ fn redact_prefix(value: &str, prefix: &str, separator: char) -> String {
             after.find(|ch: char| ch == separator || ch.is_whitespace() || ch == '"' || ch == '\'')
         };
         rest = next.map_or("", |i| &after[i..]);
+        next_match = find_ascii_case_insensitive(rest, prefix);
     }
     out.push_str(rest);
-    out
+    Cow::Owned(out)
+}
+
+fn truncate_chars_cow(value: &str, limit: usize) -> Cow<'_, str> {
+    if value.len() <= limit {
+        return Cow::Borrowed(value);
+    }
+    match value.char_indices().nth(limit) {
+        Some((byte_idx, _)) => {
+            let mut kept = String::with_capacity(byte_idx + '…'.len_utf8());
+            kept.push_str(&value[..byte_idx]);
+            kept.push('…');
+            Cow::Owned(kept)
+        }
+        None => Cow::Borrowed(value),
+    }
 }
 
 fn truncate_chars(value: &str, limit: usize) -> String {
-    let mut chars = value.chars();
-    let kept: String = chars.by_ref().take(limit).collect();
-    if chars.next().is_some() {
-        format!("{kept}…")
-    } else {
-        kept
-    }
+    truncate_chars_cow(value, limit).into_owned()
 }
 fn truncate_lines(value: &str, limit: usize) -> String {
     value.lines().take(limit).collect::<Vec<_>>().join("\n")

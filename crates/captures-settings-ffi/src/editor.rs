@@ -413,15 +413,7 @@ fn parse_cached_text_bounds(raw: &str) -> Result<Arc<TextBounds>, String> {
     Ok(parsed)
 }
 
-thread_local! {
-    static LAST_MOVE_TEXT_BOUNDS: std::cell::RefCell<Option<(String, TextBounds)>> =
-        const { std::cell::RefCell::new(None) };
-}
-
 fn clear_move_text_bounds_cache() {
-    LAST_MOVE_TEXT_BOUNDS.with(|cell| {
-        *cell.borrow_mut() = None;
-    });
     if let Ok(mut guard) = LAST_PARSED_DOCUMENT.lock() {
         *guard = None;
     }
@@ -455,17 +447,8 @@ pub unsafe extern "C" fn captures_editor_move_preview_v2(
         } else {
             // SAFETY: caller retains readable input for this call.
             unsafe { text(text_bounds_json) }.and_then(|json| {
-                LAST_MOVE_TEXT_BOUNDS.with(|cell| {
-                    let mut cached = cell.borrow_mut();
-                    let needs_parse = cached.as_ref().is_none_or(|(raw, _)| raw.as_str() != json);
-                    if needs_parse {
-                        let parsed = serde_json::from_str::<TextBounds>(json)
-                            .map_err(|error| error.to_string())?;
-                        *cached = Some((json.to_owned(), parsed));
-                    }
-                    let (_, bounds) = cached.as_ref().expect("cached text bounds");
-                    drag.preview_with(delta, &mut |text| bounds.bounds(text))
-                })
+                let bounds = parse_cached_text_bounds(json)?;
+                drag.preview_with(delta, &mut |text| bounds.bounds(text))
             })
         };
         let Ok(preview) = result else {

@@ -572,7 +572,7 @@ fn control_validation_rejects_zero_output_overflow_negative_and_oversized_record
     let cancel = CancelToken::default();
     let mut output = Output {
         inner: Vec::new(),
-        hasher: Sha256::new(),
+        hasher: aws_lc_rs::digest::Context::new(&aws_lc_rs::digest::SHA256),
         written: 0,
         remaining: 2,
         cancel: &cancel,

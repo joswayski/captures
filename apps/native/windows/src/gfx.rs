@@ -2486,31 +2486,39 @@ pub fn path(
         if fill {
             dc.FillGeometry(&geometry, &brush, None);
         } else {
-            let style = ROUND.with_borrow_mut(|round| -> Result<ID2D1StrokeStyle1> {
-                if let Some((owner, style)) = round.as_ref()
-                    && owner == factory
-                {
-                    return Ok(style.clone());
-                }
-                let style = factory.CreateStrokeStyle(
-                    &D2D1_STROKE_STYLE_PROPERTIES1 {
-                        startCap: D2D1_CAP_STYLE_ROUND,
-                        endCap: D2D1_CAP_STYLE_ROUND,
-                        dashCap: D2D1_CAP_STYLE_ROUND,
-                        lineJoin: D2D1_LINE_JOIN_ROUND,
-                        miterLimit: 10.,
-                        ..Default::default()
-                    },
-                    None,
-                )?;
-                *round = Some((factory.clone(), style.clone()));
-                Ok(style)
-            })?;
+            let style = round_stroke_style(factory)?;
             dc.DrawGeometry(&geometry, &brush, width / scale.abs(), &style);
         }
         dc.SetTransform(&prev);
     }
     Ok(())
+}
+
+/// Thread-local cached round-cap / round-join stroke style for `factory`,
+/// cleared on idle surface release and device-loss recovery.
+pub fn round_stroke_style(factory: &ID2D1Factory1) -> Result<ID2D1StrokeStyle1> {
+    ROUND.with_borrow_mut(|round| -> Result<ID2D1StrokeStyle1> {
+        if let Some((owner, style)) = round.as_ref()
+            && owner == factory
+        {
+            return Ok(style.clone());
+        }
+        let style = unsafe {
+            factory.CreateStrokeStyle(
+                &D2D1_STROKE_STYLE_PROPERTIES1 {
+                    startCap: D2D1_CAP_STYLE_ROUND,
+                    endCap: D2D1_CAP_STYLE_ROUND,
+                    dashCap: D2D1_CAP_STYLE_ROUND,
+                    lineJoin: D2D1_LINE_JOIN_ROUND,
+                    miterLimit: 10.,
+                    ..Default::default()
+                },
+                None,
+            )?
+        };
+        *round = Some((factory.clone(), style.clone()));
+        Ok(style)
+    })
 }
 
 /// Shipping `.theme-option-preview`: an accent tile with the signal hue as a

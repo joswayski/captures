@@ -17,15 +17,15 @@ use std::{
 use captures_history::{ArtifactKind, HistoryEntry, editor_draft};
 pub use captures_image::text::PlatformFonts;
 use captures_image::text::TextRenderer;
-use image::{ImageFormat, ImageReader, RgbaImage};
+use image::{DynamicImage, ImageDecoder, ImageFormat, ImageReader, RgbaImage};
 use serde::{Deserialize, Serialize};
 
 use crate::{
     editor::{
         AlignmentGuide, AnnotationStylePatch, ClosedShapeCreate, Document, DocumentHistory,
         DropShadowStyle, DropShadowStylePatch, Element, ElementBase, ElementStyle,
-        FreehandPathCreate, ImageElement, LayerEdit, OpenShapeCreate, OptionalNullable, Point,
-        Rect, TextBounds, TextElement, image_bounds,
+        FreehandPathCreate, ImageElement, LayerEdit, MoveDrag, OpenShapeCreate, OptionalNullable,
+        Point, Rect, ResizeDrag, ResizeHandle, TextBounds, TextElement, image_bounds,
     },
     editor_image_background::{BrushMode, paint_stroke, paint_stroke_from},
     editor_render::{
@@ -535,6 +535,29 @@ pub struct EditorSession {
     /// Cached base composite and working buffer for incremental drag/draw
     /// previews, avoiding full-canvas re-renders on every pointer move.
     gesture_preview: Option<GesturePreview>,
+    /// Cached `MoveDrag`/`ResizeDrag` (precomputed alignment lines + bounds)
+    /// reused across pointer moves of the same drag so 60-120 Hz previews do
+    /// not re-scan every element and re-measure every text/curve layer.
+    drag_cache: Option<CachedDrag>,
+}
+
+enum CachedDragKind {
+    Move {
+        id: String,
+        display_scale_bits: u64,
+        drag: MoveDrag,
+    },
+    Resize {
+        id: String,
+        handle: ResizeHandle,
+        display_scale_bits: u64,
+        drag: ResizeDrag,
+    },
+}
+
+struct CachedDrag {
+    base: Document,
+    kind: CachedDragKind,
 }
 
 /// An image no shown document draws, kept as the rectangle where it differs
@@ -753,6 +776,7 @@ impl Drop for EditorSession {
         self.layer_clipboard = None;
         self.brush = None;
         self.gesture_preview = None;
+        self.drag_cache = None;
         self.text_input = None;
         crate::editor_render::prune_oriented_asset_cache();
         crate::editor_export::release_encodes();
@@ -1429,6 +1453,7 @@ impl EditorSession {
             thumbnails: crate::editor_layers::ThumbnailCache::default(),
             brush: None,
             gesture_preview: None,
+            drag_cache: None,
         })
     }
 
@@ -1869,6 +1894,7 @@ impl EditorSession {
     ) -> Result<String, String> {
         self.require_finished_text_input()?;
         self.gesture_preview = None;
+        self.drag_cache = None;
         if point.is_some_and(|point| !point.x.is_finite() || !point.y.is_finite()) {
             return Err("Image drop coordinates must be finite.".into());
         }
@@ -2757,6 +2783,7 @@ impl EditorSession {
     pub fn end_preview(&mut self) {
         self.brush = None;
         self.gesture_preview = None;
+        self.drag_cache = None;
     }
 
     pub fn preview_drawing_with_geometry(
@@ -2804,12 +2831,133 @@ impl EditorSession {
                     .iter()
                     .position(|element| element.base().id == id)
                     .ok_or("The selected layer no longer exists.")?;
-                let preview = document.preview_layer(&id, &edit, &mut |text| {
-                    self.fonts
-                        .as_mut()
-                        .ok_or("Text requires explicit font bytes.")?
-                        .bounds(text)
-                })?;
+                let preview = match edit {
+                    LayerEdit::DragMove {
+                        delta_x,
+                        delta_y,
+                        display_scale,
+                    } => {
+                        let scale_bits = display_scale.to_bits();
+                        let cache_hit = matches!(
+                            &self.drag_cache,
+                            Some(CachedDrag {
+                                base,
+                                kind: CachedDragKind::Move {
+                                    id: cached_id,
+                                    display_scale_bits,
+                                    ..
+                                },
+                            }) if base == &document
+                                && cached_id == &id
+                                && *display_scale_bits == scale_bits
+                        );
+                        if !cache_hit {
+                            let drag =
+                                MoveDrag::new_with(&document, &id, display_scale, &mut |text| {
+                                    self.fonts
+                                        .as_mut()
+                                        .ok_or("Text requires explicit font bytes.")?
+                                        .bounds(text)
+                                })?;
+                            self.drag_cache = Some(CachedDrag {
+                                base: document.clone(),
+                                kind: CachedDragKind::Move {
+                                    id: id.clone(),
+                                    display_scale_bits: scale_bits,
+                                    drag,
+                                },
+                            });
+                        }
+                        let CachedDragKind::Move { drag, .. } =
+                            &self.drag_cache.as_ref().expect("drag cache populated").kind
+                        else {
+                            unreachable!("move drag cached");
+                        };
+                        let moved = drag.preview_with(
+                            Point {
+                                x: delta_x,
+                                y: delta_y,
+                            },
+                            &mut |text| {
+                                self.fonts
+                                    .as_mut()
+                                    .ok_or("Text requires explicit font bytes.")?
+                                    .bounds(text)
+                            },
+                        )?;
+                        crate::editor::ResizePreview {
+                            element: moved.element,
+                            outline: moved.outline,
+                            guides: moved.guides,
+                        }
+                    }
+                    LayerEdit::Resize {
+                        handle,
+                        current,
+                        display_scale,
+                        lock_aspect,
+                    } => {
+                        let scale_bits = display_scale.to_bits();
+                        let cache_hit = matches!(
+                            &self.drag_cache,
+                            Some(CachedDrag {
+                                base,
+                                kind: CachedDragKind::Resize {
+                                    id: cached_id,
+                                    handle: cached_handle,
+                                    display_scale_bits,
+                                    ..
+                                },
+                            }) if base == &document
+                                && cached_id == &id
+                                && *cached_handle == handle
+                                && *display_scale_bits == scale_bits
+                        );
+                        if !cache_hit {
+                            let drag = ResizeDrag::new_with(
+                                &document,
+                                &id,
+                                handle,
+                                display_scale,
+                                &mut |text| {
+                                    self.fonts
+                                        .as_mut()
+                                        .ok_or("Text requires explicit font bytes.")?
+                                        .bounds(text)
+                                },
+                            )?;
+                            self.drag_cache = Some(CachedDrag {
+                                base: document.clone(),
+                                kind: CachedDragKind::Resize {
+                                    id: id.clone(),
+                                    handle,
+                                    display_scale_bits: scale_bits,
+                                    drag,
+                                },
+                            });
+                        }
+                        let CachedDragKind::Resize { drag, .. } =
+                            &self.drag_cache.as_ref().expect("drag cache populated").kind
+                        else {
+                            unreachable!("resize drag cached");
+                        };
+                        drag.preview_with(current, lock_aspect, &mut |text| {
+                            self.fonts
+                                .as_mut()
+                                .ok_or("Text requires explicit font bytes.")?
+                                .bounds(text)
+                        })?
+                    }
+                    other => {
+                        self.drag_cache = None;
+                        document.preview_layer(&id, &other, &mut |text| {
+                            self.fonts
+                                .as_mut()
+                                .ok_or("Text requires explicit font bytes.")?
+                                .bounds(text)
+                        })?
+                    }
+                };
                 if !document.elements[index].base().locked {
                     document.elements[index] = preview.element;
                     guides = preview.guides;
@@ -3179,6 +3327,7 @@ impl EditorSession {
         // layer transforms whose commit matches the last preview adopt its frame.
         let retained_brush = self.brush.take();
         let retained_gesture = self.gesture_preview.take();
+        self.drag_cache = None;
         if self.text_input.is_some() {
             match request {
                 Request::Snapshot => return Ok(()),
@@ -4265,10 +4414,10 @@ fn decode_png(path: &Path, remaining_pixels: &mut u64) -> Result<RgbaImage, Stri
             return Ok(image);
         }
     }
-    let reader = || ImageReader::with_format(Cursor::new(&bytes), ImageFormat::Png);
-    let (width, height) = reader()
-        .into_dimensions()
+    let decoder = ImageReader::with_format(Cursor::new(&bytes), ImageFormat::Png)
+        .into_decoder()
         .map_err(|error| error.to_string())?;
+    let (width, height) = decoder.dimensions();
     let pixels = u64::from(width) * u64::from(height);
     if width == 0
         || height == 0
@@ -4278,8 +4427,7 @@ fn decode_png(path: &Path, remaining_pixels: &mut u64) -> Result<RgbaImage, Stri
     {
         return Err("Editor images exceed the dimension or total decoded-pixel limit.".into());
     }
-    let image = reader()
-        .decode()
+    let image = DynamicImage::from_decoder(decoder)
         .map_err(|error| error.to_string())?
         .into_rgba8();
     *remaining_pixels -= pixels;

@@ -3,7 +3,7 @@ import { createServerFn } from "@tanstack/react-start";
 import { getRequestHeader, setResponseHeader } from "@tanstack/react-start/server";
 import { detectPreviewDownloadIdFromRequest } from "../detectPreviewDownload";
 import Home from "../pages/Home";
-import { HERO_PRELOAD } from "../ProductGallery";
+import { HERO_PRELOAD } from "../heroPreload";
 
 const HOMEPAGE_HINT_HEADERS = "User-Agent, Sec-CH-UA-Platform, Sec-CH-UA-Mobile";
 

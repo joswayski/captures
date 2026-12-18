@@ -35,7 +35,7 @@ use bzip2::read::BzDecoder;
 use std::{
     collections::{HashMap, HashSet},
     fs::{self, File},
-    io::{self, BufWriter},
+    io::{self, BufReader, BufWriter},
 };
 
 const MAGIC: &[u8; 15] = b"CAPTURESPATCH1\n";
@@ -530,6 +530,33 @@ pub(super) fn entries(
     Ok((header.root, wanted))
 }
 
+fn copy_buffered(mut reader: impl Read, writer: &mut impl Write) -> io::Result<()> {
+    let mut buffer = vec![0_u8; 64 * 1024];
+    loop {
+        let count = match reader.read(&mut buffer) {
+            Ok(0) => return Ok(()),
+            Ok(count) => count,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        };
+        writer.write_all(&buffer[..count])?;
+    }
+}
+
+fn sha256_bytes(bytes: &[u8]) -> [u8; 32] {
+    let digest = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, bytes);
+    let mut out = [0_u8; 32];
+    out.copy_from_slice(digest.as_ref());
+    out
+}
+
+fn finish_sha256(context: aws_lc_rs::digest::Context) -> [u8; 32] {
+    let digest = context.finish();
+    let mut out = [0_u8; 32];
+    out.copy_from_slice(digest.as_ref());
+    out
+}
+
 fn write_file(
     file: &mut File,
     source: &FileSource,
@@ -541,7 +568,7 @@ fn write_file(
 ) -> Result<(u64, [u8; 32]), Error> {
     let mut output = Output {
         inner: BufWriter::with_capacity(64 * 1024, file),
-        hasher: Sha256::new(),
+        hasher: aws_lc_rs::digest::Context::new(&aws_lc_rs::digest::SHA256),
         written: 0,
         remaining: size,
         cancel,
@@ -550,7 +577,7 @@ fn write_file(
         FileSource::Copy { base: path } => {
             // The installed bytes are verified by the entry's own size and hash.
             let input = open_base(base, path)?;
-            io::copy(&mut input.take(size + 1), &mut output)?;
+            copy_buffered(input.take(size + 1), &mut output)?;
         }
         FileSource::Bsdiff {
             base: path,
@@ -588,19 +615,16 @@ fn write_file(
             let mut decoder =
                 zstd::stream::read::Decoder::with_ref_prefix(&compressed[..], &source)?;
             decoder.window_log_max(ZSTD_WINDOW_LOG_MAX)?;
-            io::copy(&mut decoder.take(size + 1), &mut output).map_err(|_| Error::Archive)?;
+            copy_buffered(decoder.take(size + 1), &mut output).map_err(|_| Error::Archive)?;
         }
         FileSource::Whole { offset, length } => {
             let compressed = read_data(patch, data_start, *offset, *length)?;
-            io::copy(
-                &mut BzDecoder::new(&compressed[..]).take(size + 1),
-                &mut output,
-            )
-            .map_err(|_| Error::Archive)?;
+            copy_buffered(BzDecoder::new(&compressed[..]).take(size + 1), &mut output)
+                .map_err(|_| Error::Archive)?;
         }
     }
     output.inner.flush()?;
-    Ok((output.written, output.hasher.finalize().into()))
+    Ok((output.written, finish_sha256(output.hasher)))
 }
 
 fn read_header(patch: &mut (impl Read + Seek)) -> Result<(Header, u64), Error> {
@@ -692,7 +716,7 @@ fn read_verified(
     let mut reader = reader.take(size + 1);
     let capacity = usize::try_from(size.min(128 * 1024 * 1024)).unwrap_or(0);
     let mut bytes = Vec::with_capacity(capacity);
-    let mut hasher = Sha256::new();
+    let mut hasher = aws_lc_rs::digest::Context::new(&aws_lc_rs::digest::SHA256);
     let mut buffer = [0; 64 * 1024];
     loop {
         check_cancel(cancel)?;
@@ -709,7 +733,7 @@ fn read_verified(
     if bytes.len() as u64 != size {
         return Err(Error::Size);
     }
-    if <[u8; 32]>::from(hasher.finalize()) != hash {
+    if finish_sha256(hasher) != hash {
         return Err(Error::Hash);
     }
     Ok(bytes)
@@ -717,7 +741,7 @@ fn read_verified(
 
 pub(super) fn hash_file(path: &Path, cancel: &CancelToken) -> Result<[u8; 32], Error> {
     let mut file = File::open(path)?;
-    let mut hasher = Sha256::new();
+    let mut hasher = aws_lc_rs::digest::Context::new(&aws_lc_rs::digest::SHA256);
     let mut buffer = [0; 64 * 1024];
     loop {
         check_cancel(cancel)?;
@@ -727,7 +751,7 @@ pub(super) fn hash_file(path: &Path, cancel: &CancelToken) -> Result<[u8; 32], E
         }
         hasher.update(&buffer[..count]);
     }
-    Ok(hasher.finalize().into())
+    Ok(finish_sha256(hasher))
 }
 
 /// What [`walk`] does with links: fail, leave them out, or record them.
@@ -869,7 +893,7 @@ fn set_executable(file: &File, executable: bool) -> io::Result<()> {
 /// Bounded, cancellable, counting and hashing output for one rebuilt file.
 struct Output<'a, W: Write> {
     inner: W,
-    hasher: Sha256,
+    hasher: aws_lc_rs::digest::Context,
     written: u64,
     remaining: u64,
     cancel: &'a CancelToken,
@@ -917,7 +941,8 @@ pub(super) fn validate_controls(
     if delta_end > patch.len() {
         return Err(Error::Archive);
     }
-    let mut controls = std::io::BufReader::new(BzDecoder::new(&patch[32..controls_end]));
+    let mut controls =
+        BufReader::with_capacity(64 * 1024, BzDecoder::new(&patch[32..controls_end]));
     let mut record = [0; 24];
     let mut source = 0_i64;
     let mut produced = 0_u64;
@@ -1171,7 +1196,7 @@ fn write_proven(
         .map_err(|error| Error::Io(error.error))?;
     Ok(Summary {
         size: bytes.len() as u64,
-        sha256: format!("{:x}", Sha256::digest(&bytes)),
+        sha256: hex(&sha256_bytes(&bytes)),
         ..summary
     })
 }

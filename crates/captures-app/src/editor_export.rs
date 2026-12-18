@@ -442,10 +442,16 @@ pub(crate) fn encoded_export(
 /// `captures_image::encode_export(image, options)`, taken from the last
 /// estimate when it encoded this frame with these options.
 pub(crate) fn export_bytes(image: &RgbaImage, options: ExportOptions) -> Result<Vec<u8>, String> {
-    match encoded_export(image, options) {
-        Some(bytes) => Ok(bytes.to_vec()),
-        None => captures_image::encode_export(image, options),
+    if let Some(bytes) = encoded_export(image, options) {
+        return Ok(bytes.to_vec());
     }
+    if options.format == ExportFormat::Png
+        && at_full_size(image, options)
+        && let Some(lossless) = cached_lossless_png(image)
+    {
+        return captures_image::encode_export_with_lossless_png(image, options, &lossless);
+    }
+    captures_image::encode_export(image, options)
 }
 
 /// Drop the encodes kept for Save, Copy and the autosave, as an editor closes.

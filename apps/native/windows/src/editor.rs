@@ -7355,10 +7355,16 @@ fn polyline(
     if points.len() < 2 {
         return Ok(());
     }
+    let v = |(x, y): (f32, f32)| Vector2 { X: x, Y: y };
+    let style = gfx::round_stroke_style(&g.factory)?;
+    let brush = gfx::brush(dc, color)?;
+    if points.len() == 2 && !close {
+        unsafe { dc.DrawLine(v(points[0]), v(points[1]), &brush, width, &style) };
+        return Ok(());
+    }
     unsafe {
         let geometry = g.factory.CreatePathGeometry()?;
         let sink = geometry.Open()?;
-        let v = |(x, y): (f32, f32)| Vector2 { X: x, Y: y };
         sink.BeginFigure(v(points[0]), D2D1_FIGURE_BEGIN_HOLLOW);
         let rest: Vec<Vector2> = points[1..].iter().map(|p| v(*p)).collect();
         sink.AddLines(&rest);
@@ -7368,18 +7374,7 @@ fn polyline(
             D2D1_FIGURE_END_OPEN
         });
         sink.Close()?;
-        let style = g.factory.CreateStrokeStyle(
-            &D2D1_STROKE_STYLE_PROPERTIES1 {
-                startCap: D2D1_CAP_STYLE_ROUND,
-                endCap: D2D1_CAP_STYLE_ROUND,
-                dashCap: D2D1_CAP_STYLE_ROUND,
-                lineJoin: D2D1_LINE_JOIN_ROUND,
-                miterLimit: 10.,
-                ..Default::default()
-            },
-            None,
-        )?;
-        dc.DrawGeometry(&geometry, &gfx::brush(dc, color)?, width, &style);
+        dc.DrawGeometry(&geometry, &brush, width, &style);
     }
     Ok(())
 }

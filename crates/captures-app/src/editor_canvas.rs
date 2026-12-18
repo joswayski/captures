@@ -131,15 +131,22 @@ pub fn canvas_overflow_gaps(bounds: Rect, width: f64, height: f64) -> Vec<(Canva
 /// Canvas-border center of the largest overflow gap, before the screen inset.
 #[must_use]
 pub fn expand_action_anchor(bounds: Rect, width: f64, height: f64) -> Option<(Point, CanvasEdge)> {
-    let (edge, rect) = canvas_overflow_gaps(bounds, width, height)
-        .into_iter()
-        .reduce(|best, gap| {
-            if gap.1.width * gap.1.height > best.1.width * best.1.height {
-                gap
-            } else {
-                best
-            }
-        })?;
+    let gaps = canvas_overflow_gaps(bounds, width, height);
+    expand_action_anchor_from_gaps(&gaps, width, height)
+}
+
+fn expand_action_anchor_from_gaps(
+    gaps: &[(CanvasEdge, Rect)],
+    width: f64,
+    height: f64,
+) -> Option<(Point, CanvasEdge)> {
+    let &(edge, rect) = gaps.iter().reduce(|best, gap| {
+        if gap.1.width * gap.1.height > best.1.width * best.1.height {
+            gap
+        } else {
+            best
+        }
+    })?;
     let point = match edge {
         CanvasEdge::Left => Point {
             x: 0.,
@@ -243,14 +250,12 @@ pub fn canvas_expand_for_bounds(
         return None;
     }
     let rect = preview_expanded_canvas_rect(bounds, width, height)?;
-    let (anchor, anchor_edge) = expand_action_anchor(bounds, width, height)?;
+    let gaps = canvas_overflow_gaps(bounds, width, height);
+    let (anchor, anchor_edge) = expand_action_anchor_from_gaps(&gaps, width, height)?;
     Some(CanvasExpandPreview {
         edges,
         rect,
-        gaps: canvas_overflow_gaps(bounds, width, height)
-            .into_iter()
-            .map(|(_, rect)| rect)
-            .collect(),
+        gaps: gaps.into_iter().map(|(_, rect)| rect).collect(),
         bounds,
         anchor,
         anchor_edge,

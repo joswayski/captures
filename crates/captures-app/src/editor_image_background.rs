@@ -166,6 +166,58 @@ fn stamp(
         let dst_row = &mut working_raw[row_offset..row_offset + stride];
         let src_row = original_raw.map(|raw| &raw[row_offset..row_offset + stride]);
 
+        if inv_feather == 0.0 {
+            // Hard brush (default): tighten the chord endpoints once per row so
+            // the inner pixel loop does zero per-pixel floating-point distance checks.
+            let mut x_start = row_min_x;
+            while x_start <= row_max_x {
+                let dx = f64::from(x_start) + 0.5 - center_x;
+                if dx * dx + dy_sq <= radius_squared {
+                    break;
+                }
+                x_start += 1;
+            }
+            let mut x_end = row_max_x;
+            while x_end >= x_start {
+                let dx = f64::from(x_end) + 0.5 - center_x;
+                if dx * dx + dy_sq <= radius_squared {
+                    break;
+                }
+                if x_end == 0 {
+                    x_start = 1;
+                    break;
+                }
+                x_end -= 1;
+            }
+            if x_start <= x_end {
+                let start_off = x_start as usize * 4;
+                let end_off = (x_end as usize + 1) * 4;
+                let (dst_pixels, _) = dst_row[start_off..end_off].as_chunks_mut::<4>();
+                match mode {
+                    BrushMode::Erase => {
+                        for pixel in dst_pixels {
+                            if pixel[3] != 0 {
+                                *pixel = [0; 4];
+                                changed += 1;
+                            }
+                        }
+                    }
+                    BrushMode::Restore => {
+                        let (src_pixels, _) = src_row.expect("restore source validated")
+                            [start_off..end_off]
+                            .as_chunks::<4>();
+                        for (pixel, source) in dst_pixels.iter_mut().zip(src_pixels) {
+                            if pixel != source {
+                                *pixel = *source;
+                                changed += 1;
+                            }
+                        }
+                    }
+                }
+            }
+            continue;
+        }
+
         for x in row_min_x..=row_max_x {
             let dx = f64::from(x) + 0.5 - center_x;
             let distance_squared = dx * dx + dy_sq;

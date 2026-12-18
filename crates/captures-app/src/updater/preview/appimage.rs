@@ -27,14 +27,28 @@ pub fn build(appdir: &Path) -> Result<Vec<u8>, Error> {
     pack(appdir, &entries, RELEASE_LEVEL)
 }
 
-/// Pack `entries` from `appdir` into an AppImage. Every file is checked against
-/// its listed size and SHA-256 before it is packed; nothing else under
-/// `appdir` is read.
+/// Pack `entries` from `appdir` into an AppImage in memory. Every file is
+/// checked against its listed size and SHA-256 before it is packed; nothing
+/// else under `appdir` is read.
 pub(super) fn pack(
     appdir: &Path,
     entries: &BTreeMap<String, Node>,
     level: u32,
 ) -> Result<Vec<u8>, Error> {
+    let mut cursor = io::Cursor::new(Vec::new());
+    pack_to_writer(appdir, entries, level, &mut cursor)?;
+    Ok(cursor.into_inner())
+}
+
+/// Stream `entries` from `appdir` directly into a seekable AppImage output
+/// (e.g. a buffered temp file), keeping peak memory at ~2 MB instead of
+/// buffering the entire 50-100 MB squashfs image in RAM twice.
+pub(super) fn pack_to_writer<W: io::Write + io::Seek>(
+    appdir: &Path,
+    entries: &BTreeMap<String, Node>,
+    level: u32,
+    mut out: W,
+) -> Result<(), Error> {
     let cancel = CancelToken::default();
     let mut runtime = None;
     let mut writer = FilesystemWriter::default();
@@ -87,11 +101,14 @@ pub(super) fn pack(
         };
         pushed.map_err(|_| Error::Archive)?;
     }
-    let mut image = runtime.ok_or(Error::Package)?;
-    let mut squashfs = io::Cursor::new(Vec::new());
-    writer.write(&mut squashfs).map_err(|_| Error::Archive)?;
-    image.extend_from_slice(squashfs.get_ref());
-    Ok(image)
+    let runtime = runtime.ok_or(Error::Package)?;
+    let offset = runtime.len() as u64;
+    out.write_all(&runtime)?;
+    writer
+        .write_with_offset(&mut out, offset)
+        .map_err(|_| Error::Archive)?;
+    out.flush()?;
+    Ok(())
 }
 
 #[cfg(test)]

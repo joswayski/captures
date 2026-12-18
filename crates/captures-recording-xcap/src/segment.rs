@@ -179,6 +179,10 @@ impl VideoWriter {
         Ok((Self::Software(Box::new(writer)), frame_rate))
     }
 
+    fn is_software(&self) -> bool {
+        matches!(self, Self::Software(_))
+    }
+
     fn encode_strided(
         &mut self,
         pixels: &[u8],
@@ -967,6 +971,7 @@ fn record_frames(
     let mut overlay_patch = OverlayPatch::default();
     let mut skipped_frames = 0_u64;
     let pointer_source = pointer_overlay.as_ref().map(|_| PointerSource::new());
+    let mut last_encoded_ms = 0_u64;
     let mut last_overlay = {
         let (rgba, stride) = transform
             .rgba_mut(&mut last_image, Some(first_image), recycle)
@@ -977,6 +982,7 @@ fn record_frames(
             stride,
             bgra,
             0,
+            &mut last_encoded_ms,
             &mut pointer_overlay,
             pointer_source.as_ref(),
             &mut overlay_patch,
@@ -1004,6 +1010,7 @@ fn record_frames(
                 stride,
                 bgra,
                 elapsed_ms,
+                &mut last_encoded_ms,
                 &mut pointer_overlay,
                 pointer_source.as_ref(),
                 &mut overlay_patch,
@@ -1145,6 +1152,11 @@ impl PartialEq for StaticOverlayState {
     }
 }
 
+/// Static-screen heartbeat interval for VFR software H.264 (`H264Mp4Writer`),
+/// matching macOS `MediaWriter` and Windows `windows_hw` (4 FPS while still
+/// instead of 60 redundant full-frame software encodes/sec).
+const SOFTWARE_STATIC_HEARTBEAT_MS: u64 = 250;
+
 #[allow(clippy::too_many_arguments)]
 fn encode_frame(
     writer: &mut VideoWriter,
@@ -1152,6 +1164,7 @@ fn encode_frame(
     stride: usize,
     bgra: bool,
     elapsed_ms: u64,
+    last_encoded_ms: &mut u64,
     overlay: &mut Option<PointerOverlay>,
     pointer: Option<&PointerSource>,
     patch: &mut OverlayPatch,
@@ -1160,9 +1173,15 @@ fn encode_frame(
 ) -> XcapRecordingResult<StaticOverlayState> {
     let Some(overlay) = overlay.as_mut() else {
         if previous_static == Some(&StaticOverlayState::None) {
-            let _ = writer.repeat_last_frame(elapsed_ms)?;
+            if !writer.is_software()
+                || elapsed_ms.saturating_sub(*last_encoded_ms) >= SOFTWARE_STATIC_HEARTBEAT_MS
+            {
+                let _ = writer.repeat_last_frame(elapsed_ms)?;
+                *last_encoded_ms = elapsed_ms;
+            }
         } else {
             let _ = writer.encode_strided(rgba, stride, bgra, elapsed_ms)?;
+            *last_encoded_ms = elapsed_ms;
         }
         return Ok(StaticOverlayState::None);
     };
@@ -1184,13 +1203,19 @@ fn encode_frame(
     };
     if current_state != StaticOverlayState::Animated && previous_static == Some(&current_state) {
         overlay.sync_buttons(sample);
-        let _ = writer.repeat_last_frame(elapsed_ms)?;
+        if !writer.is_software()
+            || elapsed_ms.saturating_sub(*last_encoded_ms) >= SOFTWARE_STATIC_HEARTBEAT_MS
+        {
+            let _ = writer.repeat_last_frame(elapsed_ms)?;
+            *last_encoded_ms = elapsed_ms;
+        }
         return Ok(current_state);
     }
     overlay.draw_rgba_into(rgba, stride, sample, cursor.as_deref(), now, patch);
     let encoded = writer.encode_strided(rgba, stride, bgra, elapsed_ms);
     patch.restore_in_place(rgba);
     let _ = encoded?;
+    *last_encoded_ms = elapsed_ms;
     Ok(current_state)
 }
 

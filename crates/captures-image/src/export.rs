@@ -198,7 +198,10 @@ fn build_lanczos3_kernel(src_len: usize, dst_len: usize) -> AxisKernel {
 }
 
 fn resize_workers(rows: usize) -> usize {
-    let cpus = std::thread::available_parallelism().map_or(1, |n| n.get().min(8));
+    static CPUS: std::sync::LazyLock<usize> = std::sync::LazyLock::new(|| {
+        std::thread::available_parallelism().map_or(1, |n| n.get().min(8))
+    });
+    let cpus = *CPUS;
     if rows < 64 || cpus <= 1 {
         1
     } else {

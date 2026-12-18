@@ -6,7 +6,7 @@ mod encoding;
 mod export;
 mod png;
 pub mod text;
-pub use encoding::{composite_onto_white, encode_jpeg, encode_webp};
+pub use encoding::{composite_onto_white, encode_jpeg, encode_jpeg_rgba, encode_webp};
 pub use export::{
     ExportFormat, ExportOptions, ExportQuality, ExportSize, PngOptions, encode_export,
     encode_export_with_lossless_png, encode_png_export_with_baseline, resize_for_export,
@@ -889,7 +889,9 @@ fn fast_blur_gray_in_place(buf: &mut [u8], width: usize, sigma: f32) {
     let boxes = fast_blur_radii(sigma);
     let mut transient = vec![0_u8; width * height];
     let mut row_nonzero = vec![false; height];
-    let workers = std::thread::available_parallelism().map_or(1, |n| n.get().min(8));
+    static CPUS: LazyLock<usize> =
+        LazyLock::new(|| std::thread::available_parallelism().map_or(1, |n| n.get().min(8)));
+    let workers = *CPUS;
     let parallel = width * height >= 131_072 && workers > 1;
     for radius in boxes {
         if parallel && height >= 64 {
@@ -1480,6 +1482,9 @@ fn draw_shadow(
         let dst_y0 = (src_y0 as i64 + ty) as usize;
         let copy_w = src_x1 - src_x0;
         let copy_h = src_y1 - src_y0;
+        if copy_w == 0 || copy_h == 0 {
+            return Ok(());
+        }
         let cw = canvas.width() as usize;
         let canvas_pixels = canvas.pixels_mut();
         let composite_rows = |dst_rows: &mut [tiny_skia::PremultipliedColorU8],

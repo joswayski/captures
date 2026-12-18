@@ -370,7 +370,7 @@ pub fn load_with_media_status(
     let cutoff = now - Duration::days(HISTORY_RETENTION_DAYS);
     let stale_temp_cutoff =
         std::time::SystemTime::now().checked_sub(std::time::Duration::from_secs(60 * 60));
-    let mut history = vec![];
+    let mut candidates = Vec::new();
     for item in entries.flatten() {
         let name = item.file_name().to_string_lossy().into_owned();
         let path = item.path();
@@ -394,7 +394,46 @@ pub fn load_with_media_status(
         if !is_dir {
             continue;
         }
-        match classify_entry(&path, &name, cutoff) {
+        candidates.push((path, name));
+    }
+    let mut history = Vec::with_capacity(candidates.len());
+    let classify_one = |(path, name): (PathBuf, String)| {
+        let check = classify_entry(&path, &name, cutoff);
+        (path, check)
+    };
+    let checked: Vec<(PathBuf, EntryCheck)> = if candidates.len() >= 16 {
+        let workers = std::thread::available_parallelism()
+            .map_or(1, |n| n.get().min(4))
+            .min(candidates.len() / 4)
+            .max(1);
+        if workers <= 1 {
+            candidates.into_iter().map(classify_one).collect()
+        } else {
+            let chunk_size = candidates.len().div_ceil(workers).max(1);
+            let mut results = Vec::with_capacity(candidates.len());
+            std::thread::scope(|scope| {
+                let mut handles = Vec::with_capacity(workers);
+                for chunk in candidates.chunks(chunk_size) {
+                    handles.push(scope.spawn(move || {
+                        chunk
+                            .iter()
+                            .map(|(path, name)| (path.clone(), classify_entry(path, name, cutoff)))
+                            .collect::<Vec<_>>()
+                    }));
+                }
+                for handle in handles {
+                    if let Ok(part) = handle.join() {
+                        results.extend(part);
+                    }
+                }
+            });
+            results
+        }
+    } else {
+        candidates.into_iter().map(classify_one).collect()
+    };
+    for (path, check) in checked {
+        match check {
             EntryCheck::Valid(valid) => history.push(*valid),
             EntryCheck::Expired | EntryCheck::Invalid => {
                 let _ = fs::remove_dir_all(path);
@@ -580,6 +619,16 @@ fn resize_region(
     width: u32,
     height: u32,
 ) -> RgbaImage {
+    resize_region_with_opacity(image, crop, width, height, None)
+}
+
+fn resize_region_with_opacity(
+    image: &RgbaImage,
+    crop: Option<(f64, f64, f64, f64)>,
+    width: u32,
+    height: u32,
+    known_opaque: Option<bool>,
+) -> RgbaImage {
     use fast_image_resize::{
         FilterType as ResizeFilter, PixelType, ResizeAlg, ResizeOptions, Resizer,
         images::{Image, ImageRef},
@@ -592,7 +641,7 @@ fn resize_region(
     if crop.is_none() && (image.width(), image.height()) == (width, height) {
         return image.clone();
     }
-    let opaque = region_is_opaque(image, crop, width, height);
+    let opaque = known_opaque.unwrap_or_else(|| region_is_opaque(image, crop, width, height));
     let mut dst_buf = vec![0_u8; width as usize * height as usize * 4];
     if let (Ok(src), Ok(mut dst)) = (
         ImageRef::new(
@@ -825,25 +874,46 @@ pub fn live_thumbnail(image: &RgbaImage) -> RgbaImage {
     cover_thumbnail(image, MINI_PREVIEW_WIDTH, MINI_PREVIEW_HEIGHT)
 }
 pub fn encode_thumbnail_png(image: &RgbaImage) -> Result<Vec<u8>, Error> {
+    encode_thumbnail_png_with_opacity(image, None)
+}
+
+fn encode_thumbnail_png_with_opacity(
+    image: &RgbaImage,
+    known_opaque: Option<bool>,
+) -> Result<Vec<u8>, Error> {
     if image.width() > MINI_PREVIEW_WIDTH || image.height() > MINI_PREVIEW_HEIGHT {
         let scale = (f64::from(MINI_PREVIEW_WIDTH) / f64::from(image.width()))
             .min(f64::from(MINI_PREVIEW_HEIGHT) / f64::from(image.height()));
-        let output = fast_thumbnail(
+        let output = resize_region_with_opacity(
             image,
+            None,
             (f64::from(image.width()) * scale).round().max(1.0) as u32,
             (f64::from(image.height()) * scale).round().max(1.0) as u32,
+            known_opaque,
         );
-        return encode_png(&output);
+        return encode_png_with_quality_inner(
+            &output,
+            CompressionType::Fast,
+            FilterType::Sub,
+            known_opaque.filter(|&opaque| opaque),
+        );
     }
-    encode_png(image)
+    encode_png_with_quality_inner(image, CompressionType::Fast, FilterType::Sub, known_opaque)
 }
 /// The lossless PNG and its thumbnail, encoded at the same time and
 /// byte-identical to [`encode_png`] and [`encode_thumbnail_png`]. A new capture
 /// waits for both, and scaling the thumbnail takes longer than the PNG.
 pub fn encode_png_and_thumbnail(image: &RgbaImage) -> Result<(Vec<u8>, Vec<u8>), Error> {
+    // Check opacity once across the full capture instead of scanning 33 MB on both threads.
+    let opaque = !image.as_raw().is_empty() && is_opaque(image.as_raw());
     std::thread::scope(|scope| {
-        let thumbnail = scope.spawn(|| encode_thumbnail_png(image));
-        let png = encode_png(image);
+        let thumbnail = scope.spawn(|| encode_thumbnail_png_with_opacity(image, Some(opaque)));
+        let png = encode_png_with_quality_inner(
+            image,
+            CompressionType::Fast,
+            FilterType::Sub,
+            Some(opaque),
+        );
         let thumbnail = thumbnail
             .join()
             .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
@@ -855,10 +925,19 @@ pub fn encode_png_with_quality(
     compression: CompressionType,
     filter: FilterType,
 ) -> Result<Vec<u8>, Error> {
+    encode_png_with_quality_inner(image, compression, filter, None)
+}
+
+fn encode_png_with_quality_inner(
+    image: &RgbaImage,
+    compression: CompressionType,
+    filter: FilterType,
+    known_opaque: Option<bool>,
+) -> Result<Vec<u8>, Error> {
     use std::io::Write as _;
 
     let raw = image.as_raw();
-    let opaque = !raw.is_empty() && is_opaque(raw);
+    let opaque = known_opaque.unwrap_or_else(|| !raw.is_empty() && is_opaque(raw));
     let estimated = (image.width() as usize)
         .saturating_mul(image.height() as usize)
         .clamp(4096, 2 * 1024 * 1024);

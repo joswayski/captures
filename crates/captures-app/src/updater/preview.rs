@@ -89,6 +89,9 @@ pub struct Client {
     target: Target,
     current: Version,
     installation: InstallTarget,
+    /// Last `(endpoint_index, etag, manifest_bytes)` so periodic update polls
+    /// send `If-None-Match` and receive empty `304 Not Modified` responses.
+    etag_cache: std::sync::Mutex<Option<(usize, String, Vec<u8>)>>,
 }
 
 #[derive(Deserialize)]
@@ -269,6 +272,7 @@ impl Client {
             target,
             current: Version::parse(current).map_err(|_| Error::Version)?,
             installation,
+            etag_cache: std::sync::Mutex::new(None),
         })
     }
 
@@ -303,14 +307,38 @@ impl Client {
     pub fn check(&self, cancel: &CancelToken) -> Result<Option<Pending>, Error> {
         let http = Self::http()?;
         let mut last_error = Error::Network(None);
-        for endpoint in &self.endpoints {
-            let bytes = match fetch_metadata(&http, endpoint, MAX_MANIFEST_BYTES, cancel) {
-                Ok(bytes) => bytes,
+        for (endpoint_idx, endpoint) in self.endpoints.iter().enumerate() {
+            let cached_for_endpoint = self
+                .etag_cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .as_ref()
+                .filter(|(idx, _, _)| *idx == endpoint_idx)
+                .map(|(_, etag, bytes)| (etag.clone(), bytes.clone()));
+            let cached_etag = cached_for_endpoint.as_ref().map(|(etag, _)| etag.as_str());
+            let (fetched, response_etag) = match fetch_metadata_conditional(
+                &http,
+                endpoint,
+                MAX_MANIFEST_BYTES,
+                cached_etag,
+                cancel,
+            ) {
+                Ok(result) => result,
                 Err(Error::Cancelled) => return Err(Error::Cancelled),
                 Err(error) => {
                     last_error = error;
                     continue;
                 }
+            };
+            let (bytes, fresh_bytes) = match fetched {
+                Some(bytes) => (bytes, true),
+                None => match cached_for_endpoint {
+                    Some((_, cached_bytes)) => (cached_bytes, false),
+                    None => {
+                        last_error = Error::Network(None);
+                        continue;
+                    }
+                },
             };
             let manifest: Manifest = match serde_json::from_slice(&bytes) {
                 Ok(manifest) => manifest,
@@ -326,6 +354,20 @@ impl Client {
                     continue;
                 }
             };
+            if fresh_bytes {
+                let mut cache = self
+                    .etag_cache
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if let Some(etag) = response_etag {
+                    *cache = Some((endpoint_idx, etag, bytes));
+                } else if cache
+                    .as_ref()
+                    .is_some_and(|(idx, _, _)| *idx == endpoint_idx)
+                {
+                    *cache = None;
+                }
+            }
             if version <= self.current {
                 return Ok(None);
             }
@@ -1100,14 +1142,22 @@ fn install_with_mldsa(
                 return Err(Error::Package);
             }
             let parent = path.parent().ok_or(Error::Package)?;
-            let payload = match payload {
-                Some(payload) => payload,
-                // The app rebuilt the AppDir from its own mount; pack it,
-                // rechecking every file against the verified in-memory patch.
-                None => appimage_from_stage(directory, &request, patch.as_ref())?,
-            };
             let mut replacement = tempfile::NamedTempFile::new_in(parent)?;
-            replacement.write_all(&payload)?;
+            match payload {
+                Some(payload) => {
+                    replacement.write_all(&payload)?;
+                    drop(payload);
+                }
+                // The app rebuilt the AppDir from its own mount; stream-pack
+                // directly into `replacement`, rechecking every file against
+                // the verified in-memory patch (~2 MB peak RAM instead of ~150-200 MB).
+                None => appimage_from_stage_to_file(
+                    directory,
+                    &request,
+                    patch.as_ref(),
+                    replacement.as_file_mut(),
+                )?,
+            }
             replacement.as_file().sync_all()?;
             #[cfg(unix)]
             {
@@ -1229,14 +1279,16 @@ fn install_with_mldsa(
     Ok(())
 }
 
-/// The AppImage for a patch install: the app's rebuilt stage packed with the
-/// runtime it carries, every file rechecked against the verified patch bytes.
+/// Stream-pack the AppImage for a patch install directly to `file`: the app's
+/// rebuilt stage packed with the runtime it carries, every file rechecked
+/// against the verified patch bytes.
 #[cfg(target_os = "linux")]
-fn appimage_from_stage(
+fn appimage_from_stage_to_file(
     directory: &Path,
     request: &InstallRequest,
     patch: Option<&(Version, Vec<u8>)>,
-) -> Result<Vec<u8>, Error> {
+    file: &mut fs::File,
+) -> Result<(), Error> {
     let (from, patch_bytes) = patch.ok_or(Error::Package)?;
     let (root, entries) = super::patch::entries(
         &mut io::Cursor::new(patch_bytes.as_slice()),
@@ -1246,19 +1298,21 @@ fn appimage_from_stage(
             version: &request.version,
         },
     )?;
-    appimage::pack(
+    appimage::pack_to_writer(
         &directory.join("stage").join(root),
         &entries,
         appimage::INSTALL_LEVEL,
+        io::BufWriter::with_capacity(256 * 1024, file),
     )
 }
 
 #[cfg(not(target_os = "linux"))]
-fn appimage_from_stage(
+fn appimage_from_stage_to_file(
     _: &Path,
     _: &InstallRequest,
     _: Option<&(Version, Vec<u8>)>,
-) -> Result<Vec<u8>, Error> {
+    _: &mut fs::File,
+) -> Result<(), Error> {
     Err(Error::Target)
 }
 

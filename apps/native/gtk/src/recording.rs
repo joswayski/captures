@@ -866,6 +866,7 @@ pub fn build(app: &gtk::Application, tokens: Rc<Tokens>, options: Options) -> Re
     summary.append(&range);
     let playhead_label = label("0:00.000", "timeline-playhead-time");
     playhead_label.set_xalign(1.);
+    playhead_label.set_width_chars(9);
     playhead_label.update_property(&[gtk::accessible::Property::Label("Playhead position")]);
     summary.append(&playhead_label);
     timeline.append(&summary);

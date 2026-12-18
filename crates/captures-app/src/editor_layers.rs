@@ -257,7 +257,27 @@ impl ThumbnailCache {
 /// the source image without layer opacity; annotation canvases keep opacity.
 fn thumbnail_key_matches(cached: &Element, current: &Element) -> bool {
     // Most layers are unchanged: compare them before cloning to normalize.
-    cached == current || normalized(cached) == normalized(current)
+    if cached == current {
+        return true;
+    }
+    if std::mem::discriminant(cached) != std::mem::discriminant(current) {
+        return false;
+    }
+    if let (Element::Image(a), Element::Image(b)) = (cached, current) {
+        return a.base.id == b.base.id
+            && a.base.rotation == b.base.rotation
+            && a.source == b.source
+            && a.src == b.src
+            && a.original_src == b.original_src
+            && a.source_artifact_id == b.source_artifact_id
+            && a.width == b.width
+            && a.height == b.height
+            && a.natural_width == b.natural_width
+            && a.natural_height == b.natural_height
+            && a.orientation == b.orientation
+            && a.extra == b.extra;
+    }
+    normalized(cached) == normalized(current)
 }
 
 fn normalized(element: &Element) -> Element {

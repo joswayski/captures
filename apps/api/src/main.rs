@@ -39,12 +39,15 @@ async fn main() {
             std::process::exit(2)
         });
     tracing::info!(%bind, "captures API listening");
-    axum::serve(listener, router(config.discord_webhook_url))
+    let state = public_api::ApiState::new(config.discord_webhook_url);
+    state.spawn_manifest_warmup();
+    axum::serve(listener, router_with_state(state))
         .with_graceful_shutdown(shutdown())
         .await
         .unwrap_or_else(|_| eprintln!("server stopped unexpectedly"));
 }
 
+#[cfg(test)]
 fn router(discord_webhook_url: Option<String>) -> Router {
     router_with_state(public_api::ApiState::new(discord_webhook_url))
 }

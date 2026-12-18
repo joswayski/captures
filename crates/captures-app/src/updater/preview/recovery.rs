@@ -461,9 +461,24 @@ fn fingerprint(installation: &InstallTarget) -> Result<Option<String>, Error> {
         return Err(Error::Package);
     }
     let mut file = File::open(path)?;
-    let mut hash = Sha256::new();
-    std::io::copy(&mut file, &mut hash)?;
-    Ok(Some(format!("{:x}", hash.finalize())))
+    let mut hash = aws_lc_rs::digest::Context::new(&aws_lc_rs::digest::SHA256);
+    let mut buffer = vec![0_u8; 128 * 1024];
+    loop {
+        let count = match file.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(count) => count,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error.into()),
+        };
+        hash.update(&buffer[..count]);
+    }
+    let digest = hash.finish();
+    let mut hex = String::with_capacity(64);
+    for byte in digest.as_ref() {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{byte:02x}");
+    }
+    Ok(Some(hex))
 }
 
 pub(super) fn require_unchanged(installation: &InstallTarget, expected: &str) -> Result<(), Error> {

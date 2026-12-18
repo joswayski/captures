@@ -844,14 +844,15 @@ fn save_screenshot(
     if format == ScreenshotFormat::Png {
         std::io::copy(&mut fs::File::open(source_path)?, &mut temporary)?;
     } else {
-        let image = image::open(source_path)
-            .map_err(|e| Error::Image(e.to_string()))?
-            .into_rgba8();
+        let decoded = image::open(source_path).map_err(|e| Error::Image(e.to_string()))?;
         let bytes = match format {
-            ScreenshotFormat::Jpeg => {
-                captures_image::encode_jpeg(&captures_image::composite_onto_white(&image), 100)
-            }
-            ScreenshotFormat::Webp => captures_image::encode_webp(&image, None),
+            ScreenshotFormat::Jpeg => match decoded {
+                // Opaque history PNGs are stored as 24-bit RGB; encode straight
+                // to JPEG without expanding to RGBA and re-flattening (~57 MB saved at 4K).
+                image::DynamicImage::ImageRgb8(rgb) => captures_image::encode_jpeg(&rgb, 100),
+                other => captures_image::encode_jpeg_rgba(&other.into_rgba8(), 100),
+            },
+            ScreenshotFormat::Webp => captures_image::encode_webp(&decoded.into_rgba8(), None),
             ScreenshotFormat::Png => unreachable!("PNG is copied without re-encoding"),
         }
         .map_err(Error::Image)?;

@@ -1763,7 +1763,15 @@ impl State {
         }
         // Only the canvas node changes; the texture is reused as is.
         self.canvas.queue_draw();
-        self.text_overlay.queue_allocate();
+        let main_child = self.text_overlay.child();
+        let mut child = self.text_overlay.first_child();
+        while let Some(widget) = child {
+            if Some(&widget) != main_child.as_ref() && widget.is_visible() {
+                self.text_overlay.queue_allocate();
+                break;
+            }
+            child = widget.next_sibling();
+        }
         if zoom_changed {
             self.style_text_field();
         }

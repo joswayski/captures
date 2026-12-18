@@ -40,10 +40,19 @@ type LatestChange = {
   committedAt: string;
 };
 
+const WEB_USED_SHARED_THEME_TOKENS = new Set([
+  "--theme-accent",
+  "--theme-accent-hover",
+  "--theme-accent-ink",
+  "--theme-accent-text",
+  "--theme-signal",
+]);
+
 /**
- * Strip desktop `[data-capture-theme="..."]` override blocks from
- * `shared/themes.css` when bundling the website: the website never sets
- * `data-capture-theme` and only reads the default `:root` palette.
+ * Strip desktop `[data-capture-theme="..."]` override blocks and desktop-only
+ * `:root` tokens from `shared/themes.css` when bundling the website: the
+ * website never sets `data-capture-theme` and only reads 5 shared accent/signal
+ * tokens (overriding `--theme-web-*` in `apps/web/src/index.css`).
  */
 function stripUnusedDesktopThemes(): Plugin {
   return {
@@ -53,8 +62,18 @@ function stripUnusedDesktopThemes(): Plugin {
       if (!cleanId.endsWith(".css") || !code.includes("data-capture-theme")) return null;
       const stripped = code
         .replaceAll(
-          /:root\s*,\s*\[data-capture-theme=["']?mustard["']?\]\s*,\s*\[data-capture-theme=["']?custom["']?\]/gu,
-          ":root",
+          /:root\s*,\s*\[data-capture-theme=["']?mustard["']?\]\s*,\s*\[data-capture-theme=["']?custom["']?\]\s*\{([^}]*)\}/gu,
+          (_match, body: string) => {
+            const kept = body
+              .split(";")
+              .map((decl) => decl.trim())
+              .filter((decl) => {
+                const name = decl.split(":", 1)[0]?.trim();
+                return name !== undefined && WEB_USED_SHARED_THEME_TOKENS.has(name);
+              })
+              .join(";");
+            return `:root{${kept}}`;
+          },
         )
         .replaceAll(/\[data-capture-theme=["']?[a-z-]+["']?\]\s*\{[^}]*\}/gu, "");
       return stripped === code ? null : { code: stripped, map: null };
