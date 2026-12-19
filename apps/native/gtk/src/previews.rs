@@ -544,10 +544,10 @@ fn reorder_cards(state: &Rc<State>) {
             current.card.image.set_cursor_from_name(Some("grab"));
             state.pile.reorder_cancel();
             let (card, hot) = (current.card.clone(), current.in_card);
-            let departing = (0.0..=f64::from(state.pile.width())).contains(&x)
+            let over = (0.0..=f64::from(state.pile.width())).contains(&x)
                 && (0.0..=f64::from(state.pile.height())).contains(&y);
             drop(press);
-            state.hand_off(gesture, &card, hot, (dx, dy), departing);
+            state.hand_off(gesture, &card, hot, (dx, dy), over.then_some(y));
         }
     });
     let weak = Rc::downgrade(state);
@@ -705,7 +705,7 @@ impl Previews {
         pile.set_drag_clock(Some(0.));
         card.held.set(true);
         card.refresh();
-        pile.drag_out_begin(&card.entry.id, style, false, false);
+        pile.drag_out_begin(&card.entry.id, style, false, None);
         pile.set_drag_clock(Some(at));
         if kind == "close" {
             pile.drag_out_end(&card.entry.id, DragEnd::Dropped);
@@ -745,8 +745,9 @@ impl State {
 
     /// A card's file left the stack: its slot shows the drag style from
     /// the settings saved now, so a Preferences change applies to the
-    /// next drag.
-    fn file_drag_began(&self, card: &Rc<Card>, departing: bool) {
+    /// next drag. `departing` is the pointer's pile y when the drag began
+    /// over the stack.
+    fn file_drag_began(&self, card: &Rc<Card>, departing: Option<f64>) {
         crate::live::file_drag(true);
         self.self_drop.set(None);
         let style = captures_settings::load(&self.settings_file)
@@ -802,7 +803,7 @@ impl State {
         card: &Rc<Card>,
         (hot_x, hot_y): (f64, f64),
         (dx, dy): (f64, f64),
-        departing: bool,
+        departing: Option<f64>,
     ) {
         let (Some(surface), Some(device)) = (self.window.surface(), gesture.device()) else {
             return;
@@ -1406,7 +1407,12 @@ impl State {
             let still = gtk::WidgetPaintable::new(Some(&card.image)).current_image();
             let (x, y) = grab.get();
             source.set_icon(Some(&still), x as i32, y as i32);
-            state.file_drag_began(&card, true);
+            // The press was on the card: the drag departs from its slot.
+            let departing = card
+                .image
+                .compute_point(&state.pile, &graphene::Point::new(x as f32, y as f32))
+                .map(|point| f64::from(point.y()));
+            state.file_drag_began(&card, departing);
         });
         let cancelled = Rc::new(Cell::new(false));
         let flag = cancelled.clone();

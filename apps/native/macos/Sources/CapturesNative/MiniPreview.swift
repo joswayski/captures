@@ -3032,10 +3032,18 @@ final class MiniPreviewView: NSView {
         return (from, to)
     }
 
-    /// Whether `screenPoint` crosses into a slot other than `id`'s own.
-    func aimsElsewhere(_ id: String, at screenPoint: NSPoint) -> Bool {
-        guard let from = artifactIDs.firstIndex(of: id), let to = hoverSlot(for: id, at: screenPoint) else { return false }
-        return to != from
+    /// The slot a drag of `id` that begins at `screenPoint` over the stack
+    /// departs from: the one under the pointer (the card's own, or the one a
+    /// reorder that escaped into the drag had carried it to).
+    func departureSlot(for id: String, at screenPoint: NSPoint) -> Int? {
+        dropSlot(at: screenPoint) ?? artifactIDs.firstIndex(of: id)
+    }
+
+    /// Whether `screenPoint` crosses into a slot other than `departure`, the
+    /// one a drag of `id` that is still leaving departs from.
+    func aimsElsewhere(_ id: String, at screenPoint: NSPoint, from departure: Int?) -> Bool {
+        guard let departure, let to = hoverSlot(for: id, at: screenPoint, from: departure) else { return false }
+        return to != departure
     }
 
     private func contentY(at screenPoint: NSPoint) -> Double? {
@@ -3051,13 +3059,16 @@ final class MiniPreviewView: NSView {
     }
 
     /// The chronological slot a hovering file aims at relative to its current
-    /// slot, using the shared hysteresis so crossing a card gap never flips
+    /// slot (or `departure`, the one a drag still leaving departs from),
+    /// using the shared hysteresis so crossing a card gap never flips
     /// prematurely.
-    private func hoverSlot(for id: String, at screenPoint: NSPoint) -> Int? {
+    private func hoverSlot(for id: String, at screenPoint: NSPoint, from departure: Int? = nil) -> Int? {
         guard !artifactIDs.isEmpty, let from = artifactIDs.firstIndex(of: id),
               let y = contentY(at: screenPoint) else { return nil }
         let current: Int
-        if hoverReorder, let reorder, reorder.id == id,
+        if let departure {
+            current = departure
+        } else if hoverReorder, let reorder, reorder.id == id,
            captures_preview_reorder_is_hovering_v1(reorder.handle) {
             current = Int(captures_preview_reorder_to_v1(reorder.handle))
         } else {
@@ -3069,9 +3080,10 @@ final class MiniPreviewView: NSView {
     /// `id`'s file is back over the stack at `screenPoint`, or left it
     /// (nil): the cards it would pass open the slot under the pointer (its
     /// home slot once the file left), until `landHover` or `cancelHover`.
-    func hoverDragOut(_ id: String, at screenPoint: NSPoint?) {
+    /// A drag that was still leaving aims from `departure`.
+    func hoverDragOut(_ id: String, at screenPoint: NSPoint?, from departure: Int? = nil) {
         guard let from = artifactIDs.firstIndex(of: id) else { return }
-        let to = screenPoint.flatMap { hoverSlot(for: id, at: $0) } ?? from
+        let to = screenPoint.flatMap { hoverSlot(for: id, at: $0, from: departure) } ?? from
         let settled = !stackCollapsed && exitingArtifactIDs.isEmpty
         if let reorder, reorder.id == id {
             if hoverReorder {
@@ -4091,9 +4103,11 @@ final class MiniPreviewController {
     private func beginDragOut(_ artifactID: String) {
         dragOut?.finish()
         let generation = cardGenerations[artifactID]
-        let departing = panel?.frame.contains(NSEvent.mouseLocation) ?? false
+        let mouse = NSEvent.mouseLocation
+        let departure = panel?.frame.contains(mouse) == true
+            ? panel?.previewView.departureSlot(for: artifactID, at: mouse) : nil
         let drag = MiniPreviewDragOut(artifactID: artifactID, style: settings.dragStyleCode,
-                                      reducedMotion: NativeMotion.reduceMotion, departing: departing)
+                                      reducedMotion: NativeMotion.reduceMotion, departure: departure)
         drag.apply = { [weak self] pose in
             guard let self, self.cardGenerations[artifactID] == generation else { return }
             self.panel?.previewView.setDragOut(artifactID, pose: pose)
@@ -4117,9 +4131,12 @@ final class MiniPreviewController {
     /// it (nil): the card shows again in the slot it would land in.
     private func hoverDragOut(at point: NSPoint?) {
         guard let drag = dragOut else { return }
-        let elsewhere = point.map { panel?.previewView.aimsElsewhere(drag.artifactID, at: $0) == true } ?? false
+        let departure = drag.departure
+        let elsewhere = point.map {
+            panel?.previewView.aimsElsewhere(drag.artifactID, at: $0, from: departure) == true
+        } ?? false
         let hovering = drag.hover(point != nil, aimedElsewhere: elsewhere)
-        panel?.previewView.hoverDragOut(drag.artifactID, at: hovering ? point : nil)
+        panel?.previewView.hoverDragOut(drag.artifactID, at: hovering ? point : nil, from: departure)
     }
 
     /// Returns whether this card's drag style was playing.

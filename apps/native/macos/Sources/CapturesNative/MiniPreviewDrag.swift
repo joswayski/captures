@@ -28,11 +28,18 @@ final class MiniPreviewDragOut {
     /// The end finished playing: the card is back at rest, or (`true`) gone
     /// with its slot closed.
     var completed: (Bool) -> Void = { _ in }
+    /// While the drag is still leaving the stack it began over (the shared
+    /// model's `departing`), the slot under the pointer when it began: the
+    /// card's own, or the one a reorder that escaped into the drag had
+    /// carried it to. The stack aims from it until the file leaves or aims
+    /// at another slot.
+    private(set) var departure: Int?
 
-    init(artifactID: String, style: UInt32, reducedMotion: Bool, departing: Bool = false) {
+    init(artifactID: String, style: UInt32, reducedMotion: Bool, departure: Int? = nil) {
         self.artifactID = artifactID
+        self.departure = departure
         handle = captures_preview_drag_out_new_v1(style, Self.now, reducedMotion)
-        if departing, let handle { captures_preview_drag_out_set_departing_v1(handle, true) }
+        if departure != nil, let handle { captures_preview_drag_out_set_departing_v1(handle, true) }
     }
 
     deinit {
@@ -59,12 +66,14 @@ final class MiniPreviewDragOut {
     /// The file is back over its own stack (`over`) or left it: the card
     /// eases back into view, or back into the style. Returns whether the
     /// card is now hovering back over its stack.
-    /// `aimedElsewhere`: the pointer is over a slot other than the card's own,
+    /// `aimedElsewhere`: the pointer is over a slot other than `departure`,
     /// so a drag that began over the stack is coming back, not still leaving.
     @discardableResult
     func hover(_ over: Bool, aimedElsewhere: Bool = false) -> Bool {
         guard let handle, !ended else { return false }
         if aimedElsewhere { captures_preview_drag_out_set_departing_v1(handle, false) }
+        // Either way, as in the shared model, the drag is no longer leaving.
+        if aimedElsewhere || !over { departure = nil }
         let hovering = captures_preview_drag_out_hover_v1(handle, over, Self.now)
         tick()
         return hovering

@@ -292,6 +292,9 @@ pub struct Stack {
 struct Imprint {
     id: String,
     drag: DragOut,
+    /// The slot under the pointer when the drag began over the stack: the
+    /// one the file departs from while `drag` is departing.
+    departure: Option<usize>,
     /// The frosted media's Gaussian, made once per drag (again only if the
     /// surface hands out another device context) and cached by Direct2D
     /// while its radius holds: the context it belongs to, and the effect
@@ -644,6 +647,7 @@ impl Stack {
         self.imprints.push(Imprint {
             id: id.to_owned(),
             drag: DragOut::new(style, now, self.reduced),
+            departure: None,
             blur: RefCell::new(None),
             blur_set: Cell::new(-1.),
         });
@@ -659,11 +663,16 @@ impl Stack {
     }
 
     /// Mark whether `id`'s file drag started with the pointer still over the
-    /// stack so initial drop-target enter/over events keep playing the style
-    /// until the pointer leaves, or aims at another slot.
-    pub fn set_drag_out_departing(&mut self, id: &str, departing: bool) {
+    /// stack, at window y `y` (DIPs), so initial drop-target enter/over
+    /// events keep playing the style until the pointer leaves, or aims at a
+    /// slot other than the one under it now: the card's own, or the one a
+    /// reorder that escaped into this drag had carried it to.
+    pub fn set_drag_out_departing(&mut self, id: &str, y: Option<f32>) {
+        let (count, offset, top) = (self.cards.len(), self.offset(), self.top);
         if let Some(imprint) = self.imprints.iter_mut().find(|imprint| imprint.id == id) {
-            imprint.drag.set_departing(departing);
+            imprint.departure =
+                y.map(|y| drag_style::drop_index(count, f64::from(y - offset), top));
+            imprint.drag.set_departing(y.is_some());
         }
     }
 
@@ -687,15 +696,6 @@ impl Stack {
         let count = self.cards.len();
         let from = self.cards.iter().position(|c| c.entry.id == id);
         let (offset, top) = (self.offset(), self.top);
-        let current = self
-            .carried
-            .as_ref()
-            .filter(|c| c.id == id && c.reorder.is_hovering())
-            .map(|c| c.reorder.to())
-            .or(from);
-        let aimed = y
-            .zip(current)
-            .map(|(y, cur)| drag_style::hover_drop_index(count, cur, f64::from(y - offset), top));
         let Some(imprint) = self
             .imprints
             .iter_mut()
@@ -703,9 +703,22 @@ impl Stack {
         else {
             return false;
         };
-        // Aiming at another slot is the file coming back, not still leaving
-        // its own: open that slot now instead of after leaving the window.
-        if aimed.is_some() && aimed != from {
+        // Still leaving, the file aims from the slot it departs from.
+        let departure = imprint.departure.filter(|_| imprint.drag.departing());
+        let current = departure
+            .or_else(|| {
+                self.carried
+                    .as_ref()
+                    .filter(|c| c.id == id && c.reorder.is_hovering())
+                    .map(|c| c.reorder.to())
+            })
+            .or(from);
+        let aimed = y
+            .zip(current)
+            .map(|(y, cur)| drag_style::hover_drop_index(count, cur, f64::from(y - offset), top));
+        // Aiming at another slot is the file coming back, not still leaving:
+        // open that slot now instead of after leaving the window.
+        if departure.is_some() && aimed.is_some() && aimed != departure {
             imprint.drag.set_departing(false);
         }
         let was_hovering = imprint.drag.is_hovering();
@@ -5615,8 +5628,9 @@ impl Previews {
     /// The press on a card's image moved past the drag threshold: its slot
     /// eases into the Preferences drag style's imprint and the OLE drag
     /// starts immediately when the pre-prepared file is ready (or as soon
-    /// as the in-flight preparation completes).
-    fn begin_drag(&mut self, id: String, departing: bool) {
+    /// as the in-flight preparation completes). A drag that begins over the
+    /// stack departs from the slot under the pointer.
+    fn begin_drag(&mut self, id: String) {
         self.drag_press = None;
         self.reorder_press = None;
         self.stack.pressed = None;
@@ -5632,6 +5646,7 @@ impl Previews {
         self.set_passthrough(false);
         self.stack.reduced = crate::appearance::reduced_motion();
         self.stack.begin_drag_out(&id, self.drag_style, now_ms());
+        let departing = self.cursor().map(|(_, y)| y);
         self.stack.set_drag_out_departing(&id, departing);
         let _ = self.render();
         self.animate();
@@ -5686,13 +5701,21 @@ impl Previews {
         self.stack.reduced = crate::appearance::reduced_motion();
         // A card already leaving keeps its exit.
         let live = self.stack.stack.ids().contains(&id);
+        // The stack's own drop target taking the drop is a drop on the
+        // stack, even if the pointer left it before the drag returned.
         let (accepted, result_point) = match &result {
-            Some(Ok(outcome)) => (outcome.accepted, Some(outcome.point)),
+            Some(Ok(outcome)) => (
+                outcome.accepted,
+                Some(outcome.own_drop.unwrap_or(outcome.point)),
+            ),
             _ => (false, None),
         };
         let outcome = match result {
             Some(Ok(outcome)) if live => {
-                let landing = crate::drag::landing(outcome.point, Some(self.hwnd));
+                let landing = match outcome.own_drop {
+                    Some(_) => preview::PreviewDropLanding::PreviewStack,
+                    None => crate::drag::landing(outcome.point, Some(self.hwnd)),
+                };
                 Some(preview::preview_drag_outcome(outcome.accepted, landing))
             }
             _ => None,
@@ -5761,8 +5784,7 @@ impl Previews {
                         let (x, y) = point(lp, self.scale);
                         if self.stack.reorder_escapes(x, y) {
                             self.stack.reorder_cancel(now_ms());
-                            let departing = self.cursor().is_some();
-                            self.begin_drag(id, departing);
+                            self.begin_drag(id);
                         } else {
                             // The carry moves on the frame timer (`reorder_frame`);
                             // a paint per mouse move would only repeat the last one.
@@ -5796,8 +5818,7 @@ impl Previews {
                             self.drag_press = None;
                         }
                         Some(_) if crate::drag::beyond_threshold(press, cursor) => {
-                            let departing = self.cursor().is_some();
-                            self.begin_drag(id, departing);
+                            self.begin_drag(id);
                             return Some(LRESULT(0));
                         }
                         _ => {}
@@ -6239,7 +6260,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 && p.cursor().is_none()
                 && let Some(id) = p.dragging.clone()
             {
-                p.stack.set_drag_out_departing(&id, false);
+                p.stack.set_drag_out_departing(&id, None);
             }
         });
         if let Some(payload) = ready {
@@ -7143,11 +7164,11 @@ mod tests {
         use captures_settings::MiniPreviewPlacement as P;
         let mut s = stack(P::BottomLeft, &[false, false]);
         let now = now_ms();
-        s.begin_drag_out("a1", DragStyle::Well, now);
-        s.set_drag_out_departing("a1", true);
         let (first, own) = (s.card_rect(0).unwrap(), s.card_rect(1).unwrap());
         let y = (first.top + first.bottom) / 2.;
         let own_y = (own.top + own.bottom) / 2.;
+        s.begin_drag_out("a1", DragStyle::Well, now);
+        s.set_drag_out_departing("a1", Some(own_y));
         // Initial OLE DragEnter/DragOver while still over the card's own
         // slot must neither reverse the imprint nor open a reorder slot.
         assert!(!s.hover_drag_out("a1", Some(own_y), now + 16.));
@@ -7167,9 +7188,9 @@ mod tests {
         use captures_settings::MiniPreviewPlacement as P;
         let mut s = stack(P::BottomLeft, &[false, false]);
         let now = now_ms();
+        let (first, own) = (s.card_rect(0).unwrap(), s.card_rect(1).unwrap());
         s.begin_drag_out("a1", DragStyle::Well, now);
-        s.set_drag_out_departing("a1", true);
-        let first = s.card_rect(0).unwrap();
+        s.set_drag_out_departing("a1", Some(own.top + 20.));
         // Brushing the gap or bottom edge of the neighbour must not flip
         // slots prematurely.
         assert!(!s.hover_drag_out("a1", Some(first.bottom - 4.), now + 16.));
@@ -7204,7 +7225,7 @@ mod tests {
     }
 
     #[test]
-    fn hovering_or_dropping_takes_over_a_cancelling_carry_from_escape() {
+    fn a_carry_escaping_into_a_file_drag_plays_its_style_then_can_land_back() {
         use captures_settings::MiniPreviewPlacement as P;
         let mut s = stack(P::BottomLeft, &[false, false]);
         let second = s.card_rect(1).unwrap();
@@ -7213,17 +7234,29 @@ mod tests {
         s.begin_reorder(0, now);
         s.reorder_pointer(drag_style::SLOT_PITCH);
         s.reorder_frame(now + 32.);
-        // Escape into a file drag while the cancelled carry is still gliding home.
+        // Escape into a file drag beside the slot the card was carried to,
+        // while the cancelled carry is still gliding home.
         s.reorder_cancel(now + 48.);
         s.begin_drag_out("a0", DragStyle::Frosted, now + 48.);
-        assert!(s.hover_drag_out("a0", Some(mid), now + 64.));
+        s.set_drag_out_departing("a0", Some(mid));
+        // The stack's own drop target hears the file there first: it is
+        // still leaving, so the card frosts at once instead of showing at
+        // rest until the pointer leaves the window.
+        assert!(!s.hover_drag_out("a0", Some(mid), now + 64.));
+        assert!(!s.hover_drag_out("a0", Some(mid), now + 200.));
+        assert!(s.carried.as_ref().is_some_and(|c| !c.reorder.is_hovering()));
+        let frosted = s.drag_pose(0, now + 400.).unwrap();
+        assert_eq!(frosted.media_blur, drag_style::FROST_BLUR);
+        // Left and brought back over that slot, the file opens it.
+        assert!(!s.hover_drag_out("a0", None, now + 400.));
+        assert!(s.hover_drag_out("a0", Some(mid), now + 500.));
         assert!(
             s.carried
                 .as_ref()
                 .is_some_and(|c| c.reorder.is_hovering() && c.reorder.to() == 1)
         );
-        assert!(s.land_drag_out("a0", mid, now + 80.));
-        let mut t = now + 80.;
+        assert!(s.land_drag_out("a0", mid, now + 520.));
+        let mut t = now + 520.;
         while !s.reorder_frame(t) {
             t += 16.;
             assert!(t < now + 3_000., "takeover reorder never settled");

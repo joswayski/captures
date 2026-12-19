@@ -211,6 +211,9 @@ pub fn draw_imprint(
 pub struct FileDrag {
     id: String,
     model: DragOut,
+    /// The slot under the pointer when the drag began over the stack: the
+    /// one the file departs from while `model` is departing.
+    departure: Option<usize>,
     began: f64,
     /// The card wore its hover look when the drag began; it fades out.
     hovered: bool,
@@ -954,8 +957,17 @@ impl Pile {
     }
 
     /// `id`'s file left the stack: its slot shows `style` until the drag
-    /// ends. A collapsed pile has no slot to show it in.
-    pub fn drag_out_begin(&self, id: &str, style: DragStyle, hovered: bool, departing: bool) {
+    /// ends. A collapsed pile has no slot to show it in. A drag that began
+    /// with the pointer over the stack, at pile y `departing`, departs from
+    /// the slot under it: the card's own, or the one a reorder that escaped
+    /// into this drag had carried it to.
+    pub fn drag_out_begin(
+        &self,
+        id: &str,
+        style: DragStyle,
+        hovered: bool,
+        departing: Option<f64>,
+    ) {
         let imp = self.imp();
         if imp.collapsed.get() {
             return;
@@ -965,12 +977,19 @@ impl Pile {
         };
         let now = self.drag_now();
         let mut model = DragOut::new(style, now, self.reduced());
-        model.set_departing(departing);
+        model.set_departing(departing.is_some());
+        let (count, content, top) = (
+            imp.cards.borrow().len(),
+            self.content_origin(),
+            imp.top_anchor.get(),
+        );
+        let departure = departing.map(|y| drag_style::drop_index(count, y - content, top));
         let mut drags = imp.drags.borrow_mut();
         drags.retain(|drag| drag.id != id);
         drags.push(FileDrag {
             id: id.to_owned(),
             model,
+            departure,
             began: now,
             hovered: hovered && !self.reduced(),
         });
@@ -1032,36 +1051,31 @@ impl Pile {
         let now = self.drag_now();
         let top = imp.top_anchor.get();
         let content = self.content_origin();
-        // The chronological slot under `y` for `id`'s card, and its own.
-        let aim = |id: &str| {
-            let cards = imp.cards.borrow();
-            let count = cards.len();
-            let from = cards.iter().position(|card| card.id == id)?;
-            let current = imp
-                .carried
-                .borrow()
-                .as_ref()
-                .filter(|carried| carried.id == id && carried.model.is_hovering())
-                .map_or(from, |carried| carried.model.to());
-            Some((
-                from,
-                y.map(|y| drag_style::hover_drop_index(count, current, y - content, top)),
-            ))
-        };
-        let Some((id, style, was_hovering, hovering)) =
+        let count = imp.cards.borrow().len();
+        let Some((id, style, left, was_hovering, hovering)) =
             imp.drags.borrow_mut().iter_mut().find_map(|drag| {
                 drag.model.ended().is_none().then(|| {
-                    // Aiming at another slot is the file coming back, not
-                    // still leaving its own: open that slot now instead of
-                    // after leaving the window.
-                    if let Some((from, Some(to))) = aim(&drag.id)
-                        && to != from
+                    // Still leaving, the file aims from the slot it departs
+                    // from. Aiming at another is the file coming back: open
+                    // that slot now instead of after leaving the window.
+                    let left = drag.departure.filter(|_| drag.model.departing());
+                    if let Some(departure) = left
+                        && y.is_some_and(|y| {
+                            drag_style::hover_drop_index(count, departure, y - content, top)
+                                != departure
+                        })
                     {
                         drag.model.set_departing(false);
                     }
                     let was_hovering = drag.model.is_hovering();
                     let hovering = drag.model.hover(y.is_some(), now);
-                    (drag.id.clone(), drag.model.style(), was_hovering, hovering)
+                    (
+                        drag.id.clone(),
+                        drag.model.style(),
+                        left,
+                        was_hovering,
+                        hovering,
+                    )
                 })
             })
         else {
@@ -1082,15 +1096,15 @@ impl Pile {
             root.remove_css_class(off);
             root.add_css_class(on);
         }
-        let count = imp.cards.borrow().len();
         let from = imp.cards.borrow().iter().position(|card| card.id == id);
         if let Some(from) = from {
-            let current = imp
-                .carried
-                .borrow()
-                .as_ref()
-                .filter(|carried| carried.id == id && carried.model.is_hovering())
-                .map_or(from, |carried| carried.model.to());
+            let current = left.unwrap_or_else(|| {
+                imp.carried
+                    .borrow()
+                    .as_ref()
+                    .filter(|carried| carried.id == id && carried.model.is_hovering())
+                    .map_or(from, |carried| carried.model.to())
+            });
             let to = y.map_or(from, |y| {
                 drag_style::hover_drop_index(count, current, y - content, top)
             });
@@ -2278,6 +2292,7 @@ mod tests {
         FileDrag {
             id: id.into(),
             model: DragOut::new(style, 0., false),
+            departure: None,
             began: 0.,
             hovered: false,
         }

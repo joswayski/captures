@@ -53,6 +53,10 @@ pub struct Outcome {
     pub accepted: bool,
     /// The pointer at release, in physical screen pixels.
     pub point: POINT,
+    /// Where a Captures drop target ([`register_target`]) took the drop, in
+    /// physical screen pixels. The pointer may have moved on by the time
+    /// the drag returns, so this, not [`Self::point`], says it landed there.
+    pub own_drop: Option<POINT>,
 }
 
 /// Files handed to drags, by capture (shipping `prepared_drag_artifact_id`,
@@ -242,7 +246,9 @@ pub fn run(payload: &Payload) -> Result<Outcome> {
     // thread-message wakes, so a capture shortcut pressed mid-drag would
     // wait too. OLE's loop does dispatch timers: keep the app serviced.
     let timer = unsafe { SetTimer(None, 0, SERVICE_DURING_DRAG_MS, Some(service_during_drag)) };
+    OWN_DROP.set(None);
     let hr = unsafe { DoDragDrop(&data, &source, DROPEFFECT_COPY, &mut effect) };
+    let own_drop = OWN_DROP.take();
     unsafe {
         let _ = KillTimer(None, timer);
     }
@@ -254,6 +260,7 @@ pub fn run(payload: &Payload) -> Result<Outcome> {
     Ok(Outcome {
         accepted: hr == DRAGDROP_S_DROP && effect != DROPEFFECT_NONE,
         point,
+        own_drop,
     })
 }
 
@@ -262,6 +269,8 @@ const SERVICE_DURING_DRAG_MS: u32 = 20;
 thread_local! {
     static OLE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static SERVICING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Where [`OwnDrops`] took the drop of the drag [`run`] is running.
+    static OWN_DROP: std::cell::Cell<Option<POINT>> = const { std::cell::Cell::new(None) };
 }
 
 /// Shortcuts, tray items, open editor frames and the capture flow they start,
@@ -465,6 +474,9 @@ impl IDropTarget_Impl for OwnDrops_Impl {
         effect: *mut DROPEFFECT,
     ) -> Result<()> {
         let (point, answer) = self.answer(point, effect);
+        if answer != DROPEFFECT_NONE {
+            OWN_DROP.set(Some(point));
+        }
         if let (Some(image), Some(data)) = (&self.image, data.as_ref()) {
             let _ = unsafe { image.Drop(data, &point, answer) };
         }

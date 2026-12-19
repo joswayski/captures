@@ -234,10 +234,20 @@ impl DragOut {
     /// style animation plays immediately instead of snapping back to rest;
     /// the first [`Self::hover`]`(false, _)` clears it without restarting the
     /// animation. Hosts also clear it (`set_departing(false)`) as soon as
-    /// the pointer over the stack aims at a slot other than the card's own:
-    /// the file is coming back there, so that slot opens at once.
+    /// the pointer over the stack aims at a slot other than the one it
+    /// departs from: the file is coming back there, so that slot opens at
+    /// once. The drag departs from the slot under the pointer when it began
+    /// ([`drop_index`]): the card's own, or the one a reorder that escaped
+    /// into the drag had carried it to. Hosts aim from that slot
+    /// ([`hover_drop_index`]) while departing.
     pub fn set_departing(&mut self, departing: bool) {
         self.departing = departing;
+    }
+
+    /// Whether the drag is still leaving the stack it began over (see
+    /// [`Self::set_departing`]).
+    pub fn departing(&self) -> bool {
+        self.departing
     }
 
     pub fn style(&self) -> DragStyle {
