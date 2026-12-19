@@ -139,9 +139,9 @@ test("prepare writes portable app resources without an implicit test oracle", as
     "Figtree-Regular.ttf",
     "Figtree-SemiBold.ttf",
     "Figtree-SemiBoldItalic.ttf",
-    "JetBrainsMono-Medium.ttf",
-    "JetBrainsMono-Regular.ttf",
-    "JetBrainsMono-SemiBold.ttf",
+    "PaperMono-Medium.ttf",
+    "PaperMono-Regular.ttf",
+    "PaperMono-SemiBold.ttf",
     "UI-FONT-LICENSE.txt",
     "dust.json",
     "icon.svg",
@@ -158,7 +158,7 @@ test("prepare writes portable app resources without an implicit test oracle", as
   );
   assert.equal(
     await readFile(join(output, "UI-FONT-LICENSE.txt"), "utf8"),
-    `${await readFile(new URL("../crates/captures-app/fonts/figtree/OFL.txt", import.meta.url), "utf8")}\n\n${await readFile(new URL("../crates/captures-app/fonts/jetbrains-mono/OFL.txt", import.meta.url), "utf8")}`,
+    `${await readFile(new URL("../crates/captures-app/fonts/figtree/OFL.txt", import.meta.url), "utf8")}\n\n${await readFile(new URL("../crates/captures-app/fonts/paper-mono/OFL.txt", import.meta.url), "utf8")}`,
   );
   const tokens = JSON.parse(await readFile(join(output, "tokens.json"), "utf8"));
   const dust = JSON.parse(await readFile(join(output, "dust.json"), "utf8"));

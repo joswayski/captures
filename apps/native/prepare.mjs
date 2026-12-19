@@ -275,9 +275,9 @@ export async function prepare(destination, testDestination) {
     ["figtree", "Figtree-SemiBold.ttf"],
     ["figtree", "Figtree-Bold.ttf"],
     ["figtree", "Figtree-SemiBoldItalic.ttf"],
-    ["jetbrains-mono", "JetBrainsMono-Regular.ttf"],
-    ["jetbrains-mono", "JetBrainsMono-Medium.ttf"],
-    ["jetbrains-mono", "JetBrainsMono-SemiBold.ttf"],
+    ["paper-mono", "PaperMono-Regular.ttf"],
+    ["paper-mono", "PaperMono-Medium.ttf"],
+    ["paper-mono", "PaperMono-SemiBold.ttf"],
   ];
   for (const [dir, file] of uiFontFiles) {
     await copyFile(
@@ -289,13 +289,13 @@ export async function prepare(destination, testDestination) {
     resolve(root, "crates/captures-app/fonts/figtree/OFL.txt"),
     "utf8",
   );
-  const jetbrainsNotice = await readFile(
-    resolve(root, "crates/captures-app/fonts/jetbrains-mono/OFL.txt"),
+  const paperMonoNotice = await readFile(
+    resolve(root, "crates/captures-app/fonts/paper-mono/OFL.txt"),
     "utf8",
   );
   await writeFile(
     resolve(destination, "UI-FONT-LICENSE.txt"),
-    `${figtreeNotice}\n\n${jetbrainsNotice}`,
+    `${figtreeNotice}\n\n${paperMonoNotice}`,
   );
 }
 

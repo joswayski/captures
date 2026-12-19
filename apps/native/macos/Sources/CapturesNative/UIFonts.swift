@@ -2,7 +2,7 @@ import AppKit
 import CoreText
 
 /// Registers the bundled cross-platform UI typefaces (`Figtree` and
-/// `JetBrains Mono`) from `NativeResources.bundle` with Core Text once per
+/// `Paper Mono`) from `NativeResources.bundle` with Core Text once per
 /// process so macOS matches Windows, Linux, and `captur.es`.
 enum UIFonts {
     private static let faceNames = [
@@ -11,9 +11,9 @@ enum UIFonts {
         "Figtree-SemiBold",
         "Figtree-Bold",
         "Figtree-SemiBoldItalic",
-        "JetBrainsMono-Regular",
-        "JetBrainsMono-Medium",
-        "JetBrainsMono-SemiBold",
+        "PaperMono-Regular",
+        "PaperMono-Medium",
+        "PaperMono-SemiBold",
     ]
 
     private static let registered: Bool = {
@@ -81,18 +81,18 @@ extension NSFont {
         }
     }
 
-    /// Bundled JetBrains Mono face for pixel dimensions, shortcuts, and paths.
+    /// Bundled Paper Mono face for pixel dimensions, shortcuts, and paths.
     static func capturesMono(ofSize size: CGFloat, weight: NSFont.Weight = .regular) -> NSFont {
         CapturesFontCache.get(kind: 1, size: size, weight: weight) {
             _ = UIFonts.register()
             let postScript: String
             switch weight {
             case let w where w.rawValue >= NSFont.Weight.semibold.rawValue - 0.01:
-                postScript = "JetBrainsMono-SemiBold"
+                postScript = "PaperMono-SemiBold"
             case let w where w.rawValue >= NSFont.Weight.medium.rawValue - 0.01:
-                postScript = "JetBrainsMono-Medium"
+                postScript = "PaperMono-Medium"
             default:
-                postScript = "JetBrainsMono-Regular"
+                postScript = "PaperMono-Regular"
             }
             return NSFont(name: postScript, size: size)
                 ?? .monospacedSystemFont(ofSize: size, weight: weight)

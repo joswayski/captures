@@ -813,7 +813,7 @@ enum TextStyleChip {
     static func font(for preset: NativeTextPreset) -> NSFont {
         switch preset.fontFamily {
         case "mono":
-            return .monospacedSystemFont(ofSize: 15, weight: .semibold)
+            return .capturesMono(ofSize: 15, weight: .semibold)
         case "rounded":
             let base = NSFont.systemFont(ofSize: 17, weight: .bold)
             guard let rounded = base.fontDescriptor.withDesign(.rounded) else { return base }

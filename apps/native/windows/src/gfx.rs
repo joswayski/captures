@@ -411,7 +411,7 @@ pub struct Gfx {
     pub factory: ID2D1Factory1,
     pub dcomp: Option<IDCompositionDesktopDevice>,
     dwrite: IDWriteFactory,
-    /// Bundled cross-platform UI faces (`Figtree` + `JetBrains Mono`).
+    /// Bundled cross-platform UI faces (`Figtree` + `Paper Mono`).
     ui_fonts: Option<IDWriteFontCollection>,
     formats: Vec<(Style, IDWriteTextFormat)>,
     /// [`Gfx::text_sized`] formats by `(size, weight)` bits, newest last:
@@ -967,7 +967,7 @@ impl Gfx {
                 )
             };
             // Windows 10 1809+: weights as `wght` axis values for variable
-            // system faces; bundled Figtree/JetBrains Mono ship static weights.
+            // system faces; bundled Figtree/Paper Mono ship static weights.
             let axes: Option<IDWriteFactory6> = if using_bundled {
                 None
             } else {

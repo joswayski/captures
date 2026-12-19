@@ -1,4 +1,4 @@
-//! Bundled cross-platform UI typefaces (`Figtree` and `JetBrains Mono`) so
+//! Bundled cross-platform UI typefaces (`Figtree` and `Paper Mono`) so
 //! Captures renders with identical typography on macOS, Windows, and Linux
 //! without drifting across OS system fonts.
 
@@ -6,13 +6,13 @@
 pub const UI_SANS_FAMILY: &str = "Figtree";
 
 /// Monospace family bundled for pixel dimensions, shortcuts, and timecodes.
-pub const UI_MONO_FAMILY: &str = "JetBrains Mono";
+pub const UI_MONO_FAMILY: &str = "Paper Mono";
 
 /// Combined SIL OFL license notices for the bundled UI fonts.
 pub const NOTICE: &str = concat!(
     include_str!("../fonts/figtree/OFL.txt"),
     "\n\n",
-    include_str!("../fonts/jetbrains-mono/OFL.txt")
+    include_str!("../fonts/paper-mono/OFL.txt")
 );
 
 /// Static `(id, ttf_bytes)` entries for every bundled UI face.
@@ -40,16 +40,16 @@ pub fn files() -> &'static [(&'static str, &'static [u8])] {
             include_bytes!("../fonts/figtree/Figtree-SemiBoldItalic.ttf"),
         ),
         (
-            "jetbrains-mono-regular",
-            include_bytes!("../fonts/jetbrains-mono/JetBrainsMono-Regular.ttf"),
+            "paper-mono-regular",
+            include_bytes!("../fonts/paper-mono/PaperMono-Regular.ttf"),
         ),
         (
-            "jetbrains-mono-medium",
-            include_bytes!("../fonts/jetbrains-mono/JetBrainsMono-Medium.ttf"),
+            "paper-mono-medium",
+            include_bytes!("../fonts/paper-mono/PaperMono-Medium.ttf"),
         ),
         (
-            "jetbrains-mono-semibold",
-            include_bytes!("../fonts/jetbrains-mono/JetBrainsMono-SemiBold.ttf"),
+            "paper-mono-semibold",
+            include_bytes!("../fonts/paper-mono/PaperMono-SemiBold.ttf"),
         ),
     ]
 }
@@ -61,10 +61,10 @@ mod tests {
     #[test]
     fn bundled_ui_fonts_have_valid_truetype_headers_and_notices() {
         assert_eq!(UI_SANS_FAMILY, "Figtree");
-        assert_eq!(UI_MONO_FAMILY, "JetBrains Mono");
+        assert_eq!(UI_MONO_FAMILY, "Paper Mono");
         assert!(NOTICE.contains("SIL OPEN FONT LICENSE"));
         assert!(NOTICE.contains("Figtree"));
-        assert!(NOTICE.contains("JetBrains Mono"));
+        assert!(NOTICE.contains("paper-design/paper-mono"));
         assert_eq!(files().len(), 8);
         for (id, bytes) in files() {
             assert!(bytes.len() > 10_000, "{id} looks truncated");

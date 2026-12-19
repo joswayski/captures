@@ -7285,7 +7285,7 @@ final class ScreenshotEditorTests: XCTestCase {
             let outline: [[String: Double]] = [
                 ["x": 20, "y": 120], ["x": 220, "y": 120], ["x": 220, "y": 168], ["x": 20, "y": 168],
             ]
-            let fonts = ["sans": "Inter", "mono": "JetBrains Mono"]
+            let fonts = ["sans": "Inter", "mono": "Paper Mono"]
             let worker = FakeEditorWorker(snapshot: snapshot(id: "shot", fonts: fonts))
             worker.response = { request in
                 let operation = request["operation"] as? String ?? ""
