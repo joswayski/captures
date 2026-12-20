@@ -215,7 +215,11 @@ final class EditorPickersTests: XCTestCase {
             ["id": "rounded-box", "label": "Rounded Box", "fontFamily": "rounded", "background": "#111318",
              "outlined": false, "roundedBackground": true],
         ] as [[String: Any]]).map { try XCTUnwrap(NativeTextPreset($0)) }
-        XCTAssertTrue(TextStyleChip.font(for: presets[1]).isFixedPitch)
+        // Bundled Paper Mono leaves `post.isFixedPitch` unset (a few wide
+        // symbols), so check the chip sets its text at one width instead.
+        let mono = TextStyleChip.font(for: presets[1])
+        func width(_ text: String) -> CGFloat { (text as NSString).size(withAttributes: [.font: mono]).width }
+        XCTAssertEqual(width("iiii"), width("MMMM"), accuracy: 0.01, "the Mono Box chip uses a monospaced face")
         XCTAssertEqual(TextStyleChip.font(for: presets[1]).pointSize, 15)
         XCTAssertEqual(TextStyleChip.font(for: presets[0]).pointSize, 17)
         for preset in presets {
