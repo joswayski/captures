@@ -648,7 +648,8 @@ final class EditorDrawOverlay: EditorViewportGestureView {
 
     func begin(at point: NSPoint) {
         guard drawingEnabled, presentedImageRect.width > 0 else { return }
-        if (shape == .wand || shape == .text || shape.isBackgroundBrush)
+        if shape == .text && !bounds.contains(point) { return }
+        if (shape == .wand || shape.isBackgroundBrush)
             && (!bounds.contains(point) || !presentedImageRect.contains(point)) { return }
         cancelGesture()
         onBegin?()
@@ -700,7 +701,7 @@ final class EditorDrawOverlay: EditorViewportGestureView {
             return
         }
         if shape == .text {
-            guard arrowLength < 3, bounds.contains(point), presentedImageRect.contains(point) else { return }
+            guard arrowLength < 3, bounds.contains(point) else { return }
             onComplete?(shape, start, start, [])
             return
         }
@@ -7440,8 +7441,12 @@ final class ScreenshotEditorController: NSObject, NSWindowDelegate, NSTableViewD
         } else {
             contentWidth = acceptedWidth
         }
-        let trailingLine: CGFloat = text.hasSuffix("\n") ? lineHeight : 0
-        let contentHeight = max(lineHeight, ceil(bounds.height) + trailingLine)
+        // `boundingRect` with `.usesLineFragmentOrigin` already includes the
+        // extra line fragment for a trailing newline, so adding another line
+        // height would double-count it and shrink the box on the next key.
+        // Keep the explicit newline count as a floor to match `editor_text`.
+        let lineCount = text.utf8.reduce(into: 1) { if $1 == 0x0A { $0 += 1 } }
+        let contentHeight = max(ceil(CGFloat(lineCount) * lineHeight), ceil(bounds.height))
         let width = contentWidth + pad[1] + pad[3]
         let height = contentHeight + pad[0] + pad[2]
         let acceptedLeft = image.minX + layout.frame.minX * scale

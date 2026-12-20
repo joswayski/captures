@@ -8178,6 +8178,91 @@ final class ScreenshotEditorTests: XCTestCase {
         XCTAssertEqual(Double(corner.y), 150 + 100 * sin(angle) - 50 * cos(angle), accuracy: 0.5)
     }
 
+    func testInlineTextHeightDoesNotShrinkWhenTypingAfterNewline() throws {
+        _ = NSApplication.shared
+        for autoWidth in [true, false] {
+            let worker = FakeEditorWorker(snapshot: snapshot(id: "shot"))
+            let controller = ScreenshotEditorController(tokens: Tokens.variants["dark-mustard"]!, worker: worker)
+            defer { controller.window.orderOut(nil) }
+            var inputID = ""
+            func layer(text: String) -> [String: Any] {
+                var value = self.textLayer(id: "fresh", text: text)
+                value["autoWidth"] = autoWidth
+                value["align"] = "center"
+                value["background"] = "#ff3b5c"
+                value["roundedBackground"] = true
+                return value
+            }
+            worker.response = { request in
+                switch request["operation"] as? String {
+                case "begin_text_input":
+                    inputID = request["input_id"] as! String
+                    return self.snapshot(id: "shot", layers: [layer(text: "")],
+                        activeTextInput: ["input_id": inputID, "layer_id": "fresh", "is_new": true])
+                case "update_text_input":
+                    let text = request["text"] as? String ?? ""
+                    return self.snapshot(id: "shot", layers: [layer(text: text)],
+                        activeTextInput: ["input_id": inputID, "layer_id": "fresh", "is_new": true])
+                default: return nil
+                }
+            }
+            controller.present(artifact: artifact(id: "shot"), historyRoot: "/native/History")
+            controller.selectDrawTool(.text)
+            let point = NSPoint(x: controller.presentedImageRect.midX, y: controller.presentedImageRect.midY)
+            controller.drawOverlay.begin(at: point); controller.drawOverlay.end(at: point)
+            let editor = try textView("Edit text on canvas", in: controller.root)
+            let frame = try XCTUnwrap(editor.superview as? EditorInlineTextFrame)
+
+            try typeInline("first line\nsecond line", in: controller)
+            let twoLines = frame.frame.height
+            try typeInline("first line\nsecond line\n", in: controller)
+            let afterEnter = frame.frame.height
+            try typeInline("first line\nsecond line\ns", in: controller)
+            let afterTyping = frame.frame.height
+            XCTAssertGreaterThan(afterEnter, twoLines,
+                                 "pressing Enter must grow the inline text box for the new line (autoWidth=\(autoWidth))")
+            XCTAssertEqual(afterEnter, afterTyping, accuracy: 0.5,
+                           "typing on the new line must not shrink the inline text box (autoWidth=\(autoWidth))")
+
+            try typeInline("\n", in: controller)
+            let blankAfterEnter = frame.frame.height
+            try typeInline("\ns", in: controller)
+            let blankAfterTyping = frame.frame.height
+            XCTAssertEqual(blankAfterEnter, blankAfterTyping, accuracy: 0.5,
+                           "typing after a leading newline must keep the same height (autoWidth=\(autoWidth))")
+        }
+    }
+
+    func testTextToolClickOutsidePresentedImageBeginsOffCanvasText() throws {
+        _ = NSApplication.shared
+        let worker = FakeEditorWorker(snapshot: snapshot(id: "shot"))
+        let controller = fittedController(worker)
+        defer { controller.window.orderOut(nil) }
+        controller.selectDrawTool(.text)
+
+        let overlay = controller.drawOverlay
+        let bounds = overlay.bounds
+        let image = overlay.presentedImageRect
+        let outside = NSPoint(x: image.midX, y: (bounds.minY + image.minY) / 2)
+        XCTAssertTrue(bounds.contains(outside))
+        XCTAssertFalse(image.contains(outside))
+
+        // Clicks outside the overlay bounds itself are still ignored.
+        let outOfBounds = NSPoint(x: bounds.minX - 10, y: bounds.midY)
+        overlay.begin(at: outOfBounds); overlay.end(at: outOfBounds)
+        XCTAssertTrue(worker.requests.isEmpty)
+
+        overlay.begin(at: outside); overlay.end(at: outside)
+        let request = try XCTUnwrap(worker.requests.last)
+        XCTAssertEqual(request["operation"] as? String, "begin_text_input")
+        let target = try XCTUnwrap(request["target"] as? [String: Any])
+        XCTAssertEqual(target["kind"] as? String, "new")
+        let create = try XCTUnwrap(target["create"] as? [String: Any])
+        let point = try XCTUnwrap(create["point"] as? [String: CGFloat])
+        XCTAssertLessThan(try XCTUnwrap(point["y"]), 0,
+                          "off-image text click maps into negative document space so the session expands the canvas")
+    }
+
     func testTextShadowAppliesLiveAndOnlyPatchesTheEnabledFlag() throws {
         _ = NSApplication.shared
         let original = textLayer(id: "copy", text: "accepted")
