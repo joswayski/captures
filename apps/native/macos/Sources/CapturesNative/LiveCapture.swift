@@ -268,8 +268,11 @@ final class LiveCaptureController: NSObject {
         }
         return controller
     }()
-    private var screenshotEditor: ScreenshotEditorController?
-    private var recordingEditor: RecordingEditorController?
+    /// One editor window per capture, keyed by the artifact it opened, as
+    /// shipping (`screenshot-editor-{id}` / `recording-editor-{id}`), Windows
+    /// and GTK: opening another capture never replaces the one being edited.
+    private var screenshotEditors: [String: ScreenshotEditorController] = [:]
+    private var recordingEditors: [String: RecordingEditorController] = [:]
     private var editorTerminationPending = false
     private var pendingOpenImages: [String] = []
     private(set) var externalOpenPending = false
@@ -336,21 +339,18 @@ final class LiveCaptureController: NSObject {
     private var pendingUpdateRestart: [String: Any]?
 
     func snapshotUpdateWindows() -> [[String: Any]] {
-        var windows: [[String: Any]] = []
-        if let id = screenshotEditor?.presentArtifactID {
-            windows.append(["kind": "screenshot_editor", "artifact_id": id])
+        screenshotEditors.values.compactMap(\.presentArtifactID).sorted().map {
+            ["kind": "screenshot_editor", "artifact_id": $0]
+        } + recordingEditors.values.compactMap(\.presentArtifactID).sorted().map {
+            ["kind": "recording_editor", "artifact_id": $0]
         }
-        if let id = recordingEditor?.presentArtifactID {
-            windows.append(["kind": "recording_editor", "artifact_id": id])
-        }
-        return windows
     }
 
     /// The open editors' windows by artifact ID, for update-restart stacking.
     func updateEditorWindows() -> [String: NSWindow] {
         var windows: [String: NSWindow] = [:]
-        if let editor = screenshotEditor, let id = editor.presentArtifactID { windows[id] = editor.window }
-        if let editor = recordingEditor, let id = editor.presentArtifactID { windows[id] = editor.window }
+        for editor in screenshotEditors.values { if let id = editor.presentArtifactID { windows[id] = editor.window } }
+        for editor in recordingEditors.values { if let id = editor.presentArtifactID { windows[id] = editor.window } }
         return windows
     }
 
@@ -360,8 +360,8 @@ final class LiveCaptureController: NSObject {
     func resolveUpdateWindows(_ windows: [[String: Any]]) -> [[String: Any]] {
         windows.map { window in
             var resolved = window
-            if window["kind"] as? String == "screenshot_editor" {
-                resolved["source_artifact_id"] = screenshotEditor?.restartSourceArtifactID
+            if window["kind"] as? String == "screenshot_editor", let id = window["artifact_id"] as? String {
+                resolved["source_artifact_id"] = screenshotEditors[id]?.restartSourceArtifactID
             }
             return resolved
         }
@@ -402,8 +402,8 @@ final class LiveCaptureController: NSObject {
             guard index < windows.count else { return }
             let entry = windows[index]
             if let owner = entry["artifact_id"] as? String,
-               (entry["kind"] as? String == "screenshot_editor" && screenshotEditor?.presentArtifactID == owner)
-                || (entry["kind"] as? String == "recording_editor" && recordingEditor?.presentArtifactID == owner) {
+               (entry["kind"] as? String == "screenshot_editor" && screenshotEditors[owner]?.presentArtifactID == owner)
+                || (entry["kind"] as? String == "recording_editor" && recordingEditors[owner]?.presentArtifactID == owner) {
                 restoreWindow(index + 1); return
             }
             guard let owner = entry["artifact_id"] as? String,
@@ -3676,8 +3676,8 @@ final class LiveCaptureController: NSObject {
     }
 
     private func syncMiniPreviewEditorArtifacts() {
-        var ids = screenshotEditor?.presentArtifactIDs ?? []
-        if let id = recordingEditor?.presentArtifactID { ids.insert(id) }
+        var ids = screenshotEditors.values.reduce(into: Set<String>()) { $0.formUnion($1.presentArtifactIDs) }
+        ids.formUnion(recordingEditors.values.compactMap(\.presentArtifactID))
         miniPreviews?.setEditorArtifacts(ids)
     }
 
@@ -3712,8 +3712,9 @@ final class LiveCaptureController: NSObject {
             switch result {
             case .success(let (outputDirectory, recordingPreferences)):
                 if artifact.isRecording {
-                    if self.recordingEditor == nil {
-                        self.recordingEditor = RecordingEditorController(
+                    let recordingEditor = self.recordingEditors[artifact.id] ?? { () -> RecordingEditorController in
+                        let id = artifact.id
+                        let editor = RecordingEditorController(
                             tokens: self.tokens,
                             reportError: { [weak self] message in self?.reportError(message) },
                             didSaveCopy: { [weak self] in self?.loadHistory() },
@@ -3721,11 +3722,11 @@ final class LiveCaptureController: NSObject {
                                 self?.miniPreviews?.dismiss(artifactID, exit: nil)
                                 self?.loadHistory(select: artifactID)
                             })
-                        self.recordingEditor?.presenceChanged = { [weak self] _ in
+                        editor.presenceChanged = { [weak self] _ in
                             self?.syncMiniPreviewEditorArtifacts()
                             self?.editorsChanged()
                         }
-                        self.recordingEditor?.didClose = { [weak self] artifactID in
+                        editor.didClose = { [weak self] artifactID in
                             self?.recordingEditorClosed(artifactID)
                             self?.syncMiniPreviewEditorArtifacts()
                             self?.editorClosed()
@@ -3734,18 +3735,20 @@ final class LiveCaptureController: NSObject {
                             // its view tree once AppKit finishes the close, unless
                             // something reopened it meanwhile.
                             DispatchQueue.main.async { [weak self] in
-                                guard let self, self.recordingEditor?.isClosedAndIdle == true
+                                guard let self, self.recordingEditors[id]?.isClosedAndIdle == true
                                 else { return }
-                                self.recordingEditor = nil
+                                self.recordingEditors[id] = nil
                             }
                         }
-                    }
-                    self.recordingEditor?.present(artifact: artifact,
-                                                  historyRoot: self.historyRoot,
-                                                  outputDirectory: outputDirectory,
-                                                  recordingPreferences: recordingPreferences,
-                                                  reveal: reveal,
-                                                  completion: completion.map { finished in
+                        self.recordingEditors[id] = editor
+                        return editor
+                    }()
+                    recordingEditor.present(artifact: artifact,
+                                            historyRoot: self.historyRoot,
+                                            outputDirectory: outputDirectory,
+                                            recordingPreferences: recordingPreferences,
+                                            reveal: reveal,
+                                            completion: completion.map { finished in
                         { [weak self] accepted in
                             if !accepted {
                                 self?.externalOpenErrors.append("\(artifact.id): recording editor could not open; the History item remains available.")
@@ -3756,8 +3759,14 @@ final class LiveCaptureController: NSObject {
                     DispatchQueue.main.async { [weak self] in self?.editorsChanged() }
                     return
                 }
-                if self.screenshotEditor == nil {
-                    self.screenshotEditor = ScreenshotEditorController(
+                // A capture an editor already shows, opened or dragged in as a
+                // layer, is "In editor": that window comes forward. Any other
+                // capture gets a window of its own.
+                let screenshotEditor = self.screenshotEditors[artifact.id]
+                    ?? self.screenshotEditors.values.first { $0.presentArtifactIDs.contains(artifact.id) }
+                    ?? { () -> ScreenshotEditorController in
+                    let id = artifact.id
+                    let editor = ScreenshotEditorController(
                         tokens: self.tokens,
                         reportError: { [weak self] message in self?.reportError(message) },
                         didSaveCopy: { [weak self] in self?.loadHistory() },
@@ -3766,31 +3775,34 @@ final class LiveCaptureController: NSObject {
                             self?.loadHistory(select: artifactID)
                         })
                     // Mini previews show "In editor" while this window shows their capture.
-                    self.screenshotEditor?.presenceChanged = { [weak self] _ in
+                    editor.presenceChanged = { [weak self] _ in
                         self?.syncMiniPreviewEditorArtifacts()
                         self?.editorsChanged()
                     }
                     // Its mini preview follows the edit live, and its drag
                     // exports each saved draft.
-                    self.screenshotEditor?.needsCanvasThumbnail = { [weak self] artifactID in
+                    editor.needsCanvasThumbnail = { [weak self] artifactID in
                         self?.miniPreviews?.hasCard(for: artifactID) == true
                     }
-                    self.screenshotEditor?.canvasChanged = { [weak self] artifactID, image in
+                    editor.canvasChanged = { [weak self] artifactID, image in
                         self?.miniPreviews?.showEdited(image, for: artifactID)
                     }
-                    self.screenshotEditor?.draftSaved = { [weak self] artifactID in
+                    editor.draftSaved = { [weak self] artifactID in
                         self?.miniPreviews?.refreshFileDrag(for: artifactID)
                     }
                     // A closed editor is released and rebuilt on the next open,
                     // so its window and graphics memory are not kept idle.
-                    self.screenshotEditor?.didClose = { [weak self] in
-                        self?.screenshotEditor = nil
-                        self?.syncMiniPreviewEditorArtifacts()
-                        self?.editorClosed()
-                        self?.editorsChanged()
+                    editor.didClose = { [weak self, weak editor] in
+                        guard let self else { return }
+                        if let editor, self.screenshotEditors[id] === editor { self.screenshotEditors[id] = nil }
+                        self.syncMiniPreviewEditorArtifacts()
+                        self.editorClosed()
+                        self.editorsChanged()
                     }
-                }
-                self.screenshotEditor?.present(artifact: artifact, historyRoot: self.historyRoot,
+                    self.screenshotEditors[id] = editor
+                    return editor
+                }()
+                screenshotEditor.present(artifact: artifact, historyRoot: self.historyRoot,
                     outputDirectory: outputDirectory, sourceArtifactID: sourceArtifactID, reveal: reveal,
                     completion: completion.map { finished in
                         { [weak self] accepted in
@@ -3910,7 +3922,7 @@ final class LiveCaptureController: NSObject {
     /// The visible screenshot or recording editor window, which reopen focuses
     /// before History (shipping `primary_app_window_priority`).
     var visibleEditorWindow: NSWindow? {
-        [screenshotEditor?.window, recordingEditor?.window].compactMap { $0 }.first { $0.isVisible }
+        (screenshotEditors.values.map(\.window) + recordingEditors.values.map(\.window)).first { $0.isVisible }
     }
 
     func openImages(_ paths: [String]) {
@@ -3949,8 +3961,8 @@ final class LiveCaptureController: NSObject {
             case .success(let outputDirectory):
                 // Read active editors on the main thread immediately before
                 // dispatch, not before an asynchronous settings read.
-                let openIDs = (self.screenshotEditor?.activeArtifactID.map { [$0] } ?? [])
-                    + (self.recordingEditor?.activeArtifactID.map { [$0] } ?? [])
+                let openIDs = self.screenshotEditors.values.compactMap(\.activeArtifactID)
+                    + self.recordingEditors.values.compactMap(\.activeArtifactID)
                 self.run({ [transport = self.transport, historyRoot = self.historyRoot] in
                     var request: [String: Any] = ["operation": "open_media", "root": historyRoot,
                         "path": path, "open_artifact_ids": openIDs]
@@ -4053,7 +4065,8 @@ final class LiveCaptureController: NSObject {
     /// A style rebuild waits while an editor window is open, so a theme change
     /// never closes or interrupts edits; it runs once the editor closes.
     var hasOpenEditor: Bool {
-        screenshotEditor?.window.isVisible == true || recordingEditor?.window.isVisible == true
+        screenshotEditors.values.contains { $0.window.isVisible }
+            || recordingEditors.values.contains { $0.window.isVisible }
     }
     var editorClosed: () -> Void = {}
     /// An editor window opened or closed (the update notice's open-captures warning).
@@ -4062,14 +4075,14 @@ final class LiveCaptureController: NSObject {
     /// Shipping re-themes every window on `settings-changed`: open editors
     /// take the new tokens in place, keeping their sessions and edits.
     func restyleEditors(_ tokens: Tokens) {
-        screenshotEditor?.restyle(tokens)
-        recordingEditor?.restyle(tokens)
+        screenshotEditors.values.forEach { $0.restyle(tokens) }
+        recordingEditors.values.forEach { $0.restyle(tokens) }
     }
 
     func prepareEditorForTermination() -> Bool {
         guard !editorTerminationPending, canPrepareEditorsForTermination() else { return false }
-        guard screenshotEditor?.prepareForTermination() ?? true else { return false }
-        return recordingEditor?.prepareForTermination() ?? true
+        guard screenshotEditors.values.allSatisfy({ $0.prepareForTermination() }) else { return false }
+        return recordingEditors.values.allSatisfy { $0.prepareForTermination() }
     }
 
     func prepareEditorForTermination(completion: @escaping (Bool) -> Void) {
@@ -4080,14 +4093,21 @@ final class LiveCaptureController: NSObject {
             guard let self else { completion(false); return }
             // Media arriving during the drain remains queued and cancels Quit.
             let accepted = prepared && self.canPrepareEditorsForTermination()
-                && (self.recordingEditor?.prepareForTermination() ?? true)
+                && self.recordingEditors.values.allSatisfy({ $0.prepareForTermination() })
             self.editorTerminationPending = false
             self.updateActions()
             completion(accepted)
             if !accepted { self.processNextOpenImage() }
         }
-        if let screenshotEditor { screenshotEditor.prepareForTermination(completion: finished) }
-        else { finished(true) }
+        // Each screenshot editor drains in turn; the first refusal cancels Quit.
+        let editors = Array(screenshotEditors.values)
+        func prepare(_ index: Int) {
+            guard index < editors.count else { finished(true); return }
+            editors[index].prepareForTermination { prepared in
+                if prepared { prepare(index + 1) } else { finished(false) }
+            }
+        }
+        prepare(0)
     }
 
     private func canPrepareEditorsForTermination() -> Bool {

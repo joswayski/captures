@@ -252,6 +252,22 @@ final class OpenImageTests: XCTestCase {
         XCTAssertFalse(window.isVisible)
         XCTAssertEqual(table.selectedRow, selectedRow)
 
+        // Edit on another capture's preview opens that capture in a window of
+        // its own and leaves the first editor and its staged crop alone.
+        controller.openPreview(second)
+        func secondWindow() -> NSWindow? {
+            NSApp.windows.first { $0 !== editor && $0.title.hasPrefix(EditorWindowTitle.screenshot) && $0.isVisible }
+        }
+        try waitUntil { secondWindow() != nil }
+        let secondEditor = try XCTUnwrap(secondWindow())
+        defer { secondEditor.performClose(nil); secondEditor.orderOut(nil) }
+        let secondControls = try XCTUnwrap(secondEditor.contentView)
+        try waitUntil { (try? self.canvasSize(in: secondControls)) == "\(second.width)×\(second.height)" }
+        XCTAssertTrue(editor.isVisible, "opening another capture must not close the first editor")
+        XCTAssertTrue(cropped(), "opening another capture must not replace the first editor's edits")
+        secondEditor.performClose(nil)
+        try waitUntil { !secondEditor.isVisible }
+
         // Closing autosaves the draft and releases the editor; Edit from the
         // preview builds a new one that restores the crop from that draft.
         editor.performClose(nil)
@@ -449,11 +465,12 @@ final class OpenImageTests: XCTestCase {
         let table = try XCTUnwrap(root.subviews.compactMap { $0 as? NSScrollView }
             .first?.documentView as? HistoryGridView)
         try waitUntil { table.numberOfRows == 2 && !controller.externalOpenPending }
-        let editor = try XCTUnwrap(NSApp.windows.first { $0.title.hasPrefix(EditorWindowTitle.screenshot) && $0.isVisible })
-        defer { editor.performClose(nil) }
-        XCTAssertEqual(try canvasSize(in: try XCTUnwrap(editor.contentView)),
-                       "\(secondImage.width)×\(secondImage.height)",
-                       "the second distinct source must open after the first editor settles")
+        let editors = NSApp.windows.filter { $0.title.hasPrefix(EditorWindowTitle.screenshot) && $0.isVisible }
+        defer { editors.forEach { $0.performClose(nil) } }
+        XCTAssertEqual(editors.count, 2, "each distinct source opens its own editor window")
+        XCTAssertTrue(try editors.map { try canvasSize(in: try XCTUnwrap($0.contentView)) }
+                        .contains("\(secondImage.width)×\(secondImage.height)"),
+                      "the second distinct source must open after the first editor settles")
         let artifacts = try XCTUnwrap(AppBridge().request([
             "operation": "history", "root": history.path])["artifacts"] as? [[String: Any]])
         XCTAssertEqual(artifacts.count, 2)
