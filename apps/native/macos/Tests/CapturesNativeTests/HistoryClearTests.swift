@@ -826,6 +826,67 @@ final class HistoryClearTests: XCTestCase {
                       "The last card control leads back to the header")
     }
 
+    func testHoveredTopRowHistoryCardStaysInsideScrollClip() throws {
+        _ = NSApplication.shared
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let image = PreviewView.fixtureImage(scale: 1)
+        let path = directory.appendingPathComponent("fixture.png")
+        try XCTUnwrap(NSBitmapImageRep(cgImage: image).representation(using: .png, properties: [:])).write(to: path)
+        let frame = NSRect(x: 0, y: 0, width: 1000, height: 600)
+        let window = NSWindow(contentRect: frame, styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        defer { window.close() }
+        let root = Surface(frame: frame); window.contentView = root
+        let tokens = try XCTUnwrap(Tokens.variants["dark-mustard"])
+        root.wantsLayer = true; root.layer?.backgroundColor = tokens.color("surface-canvas").cgColor
+        window.appearance = NSAppearance(named: .darkAqua)
+        let transport = HistoryTransport(path: path.path, width: image.width, height: image.height,
+            failPartway: false, kinds: Array(repeating: "screenshot", count: 6))
+        let controller = LiveCaptureController(root: root, window: window, tokens: tokens,
+            historyRoot: directory.path, settingsPath: nil, transport: transport,
+            recoveryWorker: EmptyRecoveryWorker())
+        defer { withExtendedLifetime(controller) {} }
+        window.makeKeyAndOrderFront(nil)
+        let grid = try historyGrid(root)
+        try waitUntil { grid.numberOfRows == 6 && grid.visibleCards.count >= 3 }
+        try waitUntil { grid.card(at: 0)?.thumbnail.image != nil }
+        root.layoutSubtreeIfNeeded()
+
+        let scroll = try XCTUnwrap(grid.enclosingScrollView)
+        let card = try XCTUnwrap(grid.card(at: 0))
+        let topInset = tokens.number("s-6")
+        XCTAssertEqual(card.frame.minY, topInset, accuracy: 0.5,
+                       "row 0 carries top inset inside the scroll document")
+        XCTAssertEqual(card.frame.minX, 24, accuracy: 0.5,
+                       "column 0 carries side padding inside the scroll document")
+
+        grid.selectRowIndexes([0], byExtendingSelection: false)
+        let hover = try XCTUnwrap(NSEvent.enterExitEvent(with: .mouseEntered, location: .zero,
+            modifierFlags: [], timestamp: 0, windowNumber: window.windowNumber, context: nil,
+            eventNumber: 0, trackingNumber: 0, userData: nil))
+        card.mouseEntered(with: hover)
+        let layer = try XCTUnwrap(card.layer)
+        XCTAssertEqual(abs(layer.transform.m42), 2, accuracy: 0.01, "hovering lifts the card by 2 pt")
+
+        let lifted = card.frame.offsetBy(dx: 0, dy: -2)
+        let clipBounds = scroll.contentView.bounds
+        XCTAssertGreaterThanOrEqual(lifted.minY, clipBounds.minY + topInset - 2 - 0.5,
+                                    "lifted top-row card must stay completely inside the scroll clip view")
+        XCTAssertGreaterThanOrEqual(lifted.minX, clipBounds.minX + 24 - 0.5)
+        XCTAssertLessThanOrEqual(grid.visibleCards.map(\.frame.maxX).max() ?? 0, clipBounds.maxX - 24 + 0.5)
+        let liftedInRoot = grid.convert(lifted, to: root)
+        XCTAssertGreaterThanOrEqual(liftedInRoot.minY, scroll.frame.minY + topInset - 2 - 0.5,
+                                    "lifted top-row card must stay below the top bar divider")
+        XCTAssertGreaterThanOrEqual(grid.frame.height,
+                                    topInset + card.frame.height * 2 + tokens.number("s-6") + tokens.number("s-11") - 0.5,
+                                    "scroll document carries top and bottom padding for card shadows")
+        if let output = ProcessInfo.processInfo.environment["CAPTURES_TEST_ARTIFACTS"] {
+            try capture(root, to: URL(fileURLWithPath: output).appendingPathComponent("history-grid-hover-dark.png"))
+        }
+    }
+
     private func historyGrid(_ root: NSView) throws -> HistoryGridView {
         try XCTUnwrap(root.subviews.compactMap { $0 as? NSScrollView }.first?.documentView as? HistoryGridView)
     }

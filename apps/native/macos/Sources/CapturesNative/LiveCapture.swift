@@ -824,6 +824,8 @@ final class LiveCaptureController: NSObject {
         historyScroll.useTokenScrollers(tokens)
         historyScroll.drawsBackground = false
         grid = HistoryGridView(tokens: tokens)
+        grid.gridInsets = NSEdgeInsets(top: tokens.number("s-6"), left: 24,
+                                       bottom: tokens.number("s-11"), right: 24)
         grid.frame = NSRect(origin: .zero, size: historyScroll.contentSize)
         historyScroll.documentView = grid
         grid.onSelectionChange = { [weak self] in self?.gridSelectionChanged() }
@@ -935,10 +937,11 @@ final class LiveCaptureController: NSObject {
         filterTrack.isHidden = !showToolbar
         filterTrack.frame = NSRect(x: 24, y: contentTop, width: max(0, x - 24 + trackPad), height: trackHeight)
         filterTrack.layer?.cornerRadius = trackHeight / 2
+        let s6 = tokens.number("s-6")
         toolbarDivider.isHidden = !showToolbar
         toolbarDivider.frame = NSRect(x: 24, y: contentTop + trackHeight + tokens.number("s-5"),
                                       width: width, height: 1)
-        var y: CGFloat = showToolbar ? toolbarDivider.frame.maxY + tokens.number("s-6") : contentTop
+        var y: CGFloat = showToolbar ? toolbarDivider.frame.maxY + s6 : contentTop
         statusBackground.isHidden = !statusAlert
         status.isHidden = !statusAlert
         if statusAlert, let font = status.font {
@@ -947,18 +950,23 @@ final class LiveCaptureController: NSObject {
             let height = textHeight(status.stringValue, font: font, width: textWidth)
             statusBackground.frame = NSRect(x: 24, y: y, width: width, height: height + 2 * insetY)
             status.frame = NSRect(x: 24 + insetX, y: y + insetY, width: textWidth, height: height)
-            y = statusBackground.frame.maxY + tokens.number("s-6")
+            y = statusBackground.frame.maxY + s6
         }
         if !recoveryPanel.isHidden {
             recoveryPanel.frame.origin = NSPoint(x: 24, y: y)
-            y = recoveryPanel.frame.maxY + tokens.number("s-6")
+            y = recoveryPanel.frame.maxY + s6
         }
-        historyScroll.frame = NSRect(x: 24, y: y, width: width, height: max(0, root.bounds.height - y - 16))
+        // Start the scroll view right below the divider/banner and carry the
+        // `--s-6` top gap, 24 pt side margins and `--s-11` bottom padding inside
+        // `grid` so hovered cards lifting `-2 pt` (and their shadows) are not
+        // clipped by `historyScroll`'s clip view.
+        let scrollTop = max(0, y - s6)
+        historyScroll.frame = NSRect(x: 0, y: scrollTop, width: root.bounds.width,
+                                     height: max(0, root.bounds.height - scrollTop))
         grid.compact = AppWindowLayout.compact(width: root.bounds.width)
         grid.tile(force: true)
-        emptyState.frame = historyScroll.frame
-        filteredEmptyLabel.frame = NSRect(x: historyScroll.frame.minX, y: historyScroll.frame.minY,
-                                          width: width, height: 20)
+        emptyState.frame = NSRect(x: 24, y: y, width: width, height: max(0, root.bounds.height - y - s6))
+        filteredEmptyLabel.frame = NSRect(x: 24, y: y, width: width, height: 20)
     }
 
     /// Delete all sits at the header's bottom right, with Cancel while armed;

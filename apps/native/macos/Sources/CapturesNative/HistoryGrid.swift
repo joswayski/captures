@@ -298,7 +298,11 @@ final class HistoryButton: NSButton {
         needsDisplay = true
         guard super.becomeFirstResponder() else { return false }
         // A card control reached with Tab scrolls into view, like a focused DOM button.
-        scrollToVisible(bounds)
+        if let card = superview as? HistoryCardView, let grid = card.superview as? HistoryGridView {
+            grid.scrollCardToVisible(card)
+        } else {
+            scrollToVisible(bounds)
+        }
         return true
     }
     override func resignFirstResponder() -> Bool { needsDisplay = true; return super.resignFirstResponder() }
@@ -471,7 +475,13 @@ final class HistoryThumbnailView: NSView, NSDraggingSource {
     override var acceptsFirstResponder: Bool { openable }
     override func becomeFirstResponder() -> Bool {
         guard super.becomeFirstResponder() else { return false }
-        needsDisplay = true; scrollToVisible(bounds); return true
+        needsDisplay = true
+        if let card = superview as? HistoryCardView, let grid = card.superview as? HistoryGridView {
+            grid.scrollCardToVisible(card)
+        } else {
+            scrollToVisible(bounds)
+        }
+        return true
     }
     override func resignFirstResponder() -> Bool { needsDisplay = true; return super.resignFirstResponder() }
     override func keyDown(with event: NSEvent) {
@@ -1006,6 +1016,17 @@ final class HistoryGridView: NSView {
     var compact = false {
         didSet { if oldValue != compact { layoutCache = nil; tile(force: true) } }
     }
+    /// Padding around the card grid inside the document view, so the top row's
+    /// `-2 pt` hover lift and outer card shadows stay inside the scroll clip view.
+    var gridInsets = NSEdgeInsets(top: 0, left: 0, bottom: 0, right: 0) {
+        didSet {
+            if oldValue.top != gridInsets.top || oldValue.left != gridInsets.left
+                || oldValue.bottom != gridInsets.bottom || oldValue.right != gridInsets.right {
+                layoutCache = nil
+                tile(force: true)
+            }
+        }
+    }
     private var cards: [String: HistoryCardView] = [:]
     private var rowByID: [String: Int] = [:]
     private var observing = false
@@ -1095,9 +1116,22 @@ final class HistoryGridView: NSView {
         cards[id]?.thumbnail.image = nil
     }
 
+    private func itemFrame(_ index: Int, layout: HistoryGridLayout, extras: [Int: CGFloat]) -> NSRect {
+        layout.frame(index, extras: extras).offsetBy(dx: gridInsets.left, dy: gridInsets.top)
+    }
+
+    private func layoutRect(for rect: NSRect) -> NSRect {
+        rect.offsetBy(dx: -gridInsets.left, dy: -gridInsets.top)
+    }
+
+    func scrollCardToVisible(_ card: HistoryCardView) {
+        scrollToVisible(card.frame.insetBy(dx: 0, dy: -gridInsets.top))
+    }
+
     func scrollRowToVisible(_ row: Int) {
         guard let layout = currentLayout(), items.indices.contains(row) else { return }
-        scrollToVisible(layout.frame(row, extras: rowExtras(layout)))
+        let target = itemFrame(row, layout: layout, extras: rowExtras(layout))
+        scrollToVisible(target.insetBy(dx: 0, dy: -gridInsets.top))
     }
 
     /// Rows grown by a card error or dropped-frame warning, keeping each row's tallest card.
@@ -1122,7 +1156,8 @@ final class HistoryGridView: NSView {
     }
 
     private func currentLayout() -> HistoryGridLayout? {
-        let width = enclosingScrollView?.contentSize.width ?? bounds.width
+        let width = max(0, (enclosingScrollView?.contentSize.width ?? bounds.width)
+            - gridInsets.left - gridInsets.right)
         if let cache = layoutCache, cache.width == width { return cache.layout }
         guard let layout = HistoryGridLayout.make(width: width, compact: compact,
                                                   transport: SettingsBridge()) else { return nil }
@@ -1149,7 +1184,7 @@ final class HistoryGridView: NSView {
         guard let scroll = enclosingScrollView, let layout = currentLayout() else { return [] }
         let shown = visibleRect.isEmpty ? NSRect(origin: .zero, size: scroll.contentSize) : visibleRect
         let extras = rowExtras(layout)
-        return Set(layout.visibleItems(items.count, in: shown, extras: extras).map { items[$0].id })
+        return Set(layout.visibleItems(items.count, in: layoutRect(for: shown), extras: extras).map { items[$0].id })
     }
 
     /// Size the document to its rows and lay out only the visible cards.
@@ -1160,17 +1195,19 @@ final class HistoryGridView: NSView {
             // Hidden: no card views, but the first screen's thumbnails decode
             // now, so the next show draws its cards complete on the first frame.
             let shown = visibleRect.isEmpty ? NSRect(origin: .zero, size: scroll.contentSize) : visibleRect
-            for index in layout.visibleItems(items.count, in: shown, extras: extras) where items[index].image == nil {
+            for index in layout.visibleItems(items.count, in: layoutRect(for: shown), extras: extras) where items[index].image == nil {
                 onNeedsThumbnail(index)
             }
             return
         }
+        let contentHeight = layout.contentHeight(items.count, extras: extras)
+        let documentHeight = contentHeight > 0 ? gridInsets.top + contentHeight + gridInsets.bottom : 0
         let size = NSSize(width: scroll.contentSize.width,
-                          height: max(scroll.contentSize.height,
-                                      layout.contentHeight(items.count, extras: extras)))
+                          height: max(scroll.contentSize.height, documentHeight))
         if frame.size != size { setFrameSize(size) }
         // One extra row each way, so Tab can reach the next card before it scrolls in.
-        let visible = layout.visibleItems(items.count, in: visibleRect.insetBy(dx: 0, dy: -layout.cardHeight),
+        let visible = layout.visibleItems(items.count,
+                                          in: layoutRect(for: visibleRect.insetBy(dx: 0, dy: -layout.cardHeight)),
                                           extras: extras)
         var membershipChanged = false
         var retained = Set<String>(minimumCapacity: visible.count)
@@ -1190,7 +1227,7 @@ final class HistoryGridView: NSView {
             }
             if view.isHidden { view.isHidden = false }
             if view.baseHeight != layout.cardHeight { view.baseHeight = layout.cardHeight }
-            let cardFrame = layout.frame(index, extras: extras)
+            let cardFrame = itemFrame(index, layout: layout, extras: extras)
             let resized = view.frame.size != cardFrame.size
             if view.frame != cardFrame { view.frame = cardFrame }
             // A scroll only moves cards; every item, selection or enabled
