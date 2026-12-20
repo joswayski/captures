@@ -833,6 +833,8 @@ struct TransientTextInput {
     input_id: String,
     layer_id: String,
     is_new: bool,
+    origin_shift: (f64, f64),
+    expanded_on_begin: bool,
     document: Document,
     original_frame: DrawingPreview,
 }
@@ -2584,7 +2586,7 @@ impl EditorSession {
 
         let original_frame = self.frame.clone();
         let mut document = self.history.current().clone();
-        let (layer_id, is_new) = match target {
+        let (layer_id, is_new, expanded_on_begin, origin_shift) = match target {
             TextInputTarget::Existing { id } => {
                 let element = document
                     .elements
@@ -2597,14 +2599,15 @@ impl EditorSession {
                 if !text.base.visible || text.base.locked {
                     return Err("Inline text input requires a visible, unlocked text layer.".into());
                 }
-                (id, false)
+                (id, false, false, (0., 0.))
             }
             TextInputTarget::New { create } => {
-                let id = prepare_text_create(&mut document, create, self.fonts.as_mut())?;
-                (id, true)
+                let (id, expanded, origin_shift) =
+                    prepare_text_create(&mut document, create, self.fonts.as_mut())?;
+                (id, true, expanded, origin_shift)
             }
         };
-        let frame = if is_new {
+        let frame = if is_new && !expanded_on_begin {
             // The new layer is the only change and the preview hides it, so
             // the current frame already has the preview's pixels: share it
             // instead of compositing the whole canvas again and holding a
@@ -2617,6 +2620,8 @@ impl EditorSession {
             input_id,
             layer_id,
             is_new,
+            origin_shift,
+            expanded_on_begin,
             document,
             original_frame,
         });
@@ -2706,25 +2711,70 @@ impl EditorSession {
             return Ok(());
         }
 
+        let is_new = input.is_new;
+        let expanded_on_begin = input.expanded_on_begin;
+        let origin_shift = input.origin_shift;
+        let layer_id = input.layer_id.clone();
+        let original_frame = input.original_frame.clone();
         let mut document = input.document.clone();
         let index = document
             .elements
             .iter()
-            .position(|element| element.base().id == input.layer_id)
+            .position(|element| element.base().id == layer_id)
             .expect("active text input layer remains in its private document");
         let Element::Text(text) = &document.elements[index] else {
             unreachable!("active text input layer remains text")
         };
         let is_blank = crate::editor_text::is_blank(&text.text);
+        if is_new && is_blank {
+            self.frame = original_frame;
+            self.text_input = None;
+            return Ok(());
+        }
+        let mut canvas_rebuilt = false;
         if is_blank {
             document.elements.remove(index);
+        } else if is_new {
+            // Re-evaluate off-canvas expansion against the original canvas using
+            // the committed text: an off-canvas label fits its final typed text
+            // rather than the blank 8-em placeholder, and one whose placeholder
+            // overlapped an edge still grows the canvas if typing shrank it
+            // fully outside.
+            let mut final_text = text.clone();
+            if origin_shift.0 != 0. || origin_shift.1 != 0. {
+                final_text.base.x -= origin_shift.0;
+                final_text.base.y -= origin_shift.1;
+            }
+            let base_doc = self.history.current();
+            let final_element = Element::Text(final_text);
+            let final_bounds = {
+                let fonts = self
+                    .fonts
+                    .as_mut()
+                    .ok_or("Text requires explicit font bytes.")?;
+                final_element.painted_bounds_with(&mut |t| fonts.bounds(t))?
+            };
+            if expanded_on_begin
+                || fully_outside_canvas(final_bounds, base_doc.width, base_doc.height)
+            {
+                let mut rebuilt = base_doc.clone();
+                rebuilt.elements.push(final_element);
+                let fonts = self
+                    .fonts
+                    .as_mut()
+                    .ok_or("Text requires explicit font bytes.")?;
+                rebuilt.expand_canvas_to_fit_with(&layer_id, &mut |t| fonts.bounds(t))?;
+                document = rebuilt;
+                canvas_rebuilt = true;
+            }
         }
 
         let frame = if &document == self.history.current() {
-            input.original_frame.clone()
+            original_frame
         } else {
-            let can_incremental = input.is_new
+            let can_incremental = is_new
                 && !is_blank
+                && !canvas_rebuilt
                 && index + 1 == document.elements.len()
                 && document.width == f64::from(self.frame.pixels.width())
                 && document.height == f64::from(self.frame.pixels.height())
@@ -3927,7 +3977,7 @@ fn prepare_text_create(
     document: &mut Document,
     create: TextCreate,
     fonts: Option<&mut SessionFonts>,
-) -> Result<String, String> {
+) -> Result<(String, bool, (f64, f64)), String> {
     let id = fresh_id(|id| {
         document
             .elements
@@ -3950,7 +4000,14 @@ fn prepare_text_create(
     // is not lost, as new shapes, strokes and imports do.
     let bounds = element.painted_bounds_with(&mut |_| Ok(created_bounds))?;
     document.elements.push(element);
+    let mut expanded = false;
+    let mut origin_shift = (0., 0.);
     if fully_outside_canvas(bounds, document.width, document.height) {
+        let before_size = (document.width, document.height);
+        let before_origin = {
+            let base = document.elements.last().expect("pushed text").base();
+            (base.x, base.y)
+        };
         document.expand_canvas_to_fit_with(&id, &mut |text| {
             if text.base.id == id {
                 Ok(created_bounds)
@@ -3958,8 +4015,11 @@ fn prepare_text_create(
                 fonts.bounds(text)
             }
         })?;
+        let after = document.elements.last().expect("pushed text").base();
+        origin_shift = (after.x - before_origin.0, after.y - before_origin.1);
+        expanded = (document.width, document.height) != before_size || origin_shift != (0., 0.);
     }
-    Ok(id)
+    Ok((id, expanded, origin_shift))
 }
 
 /// Where an imported or dropped image lands relative to its target.

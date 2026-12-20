@@ -4343,6 +4343,134 @@ fn transient_blank_and_unchanged_finishes_have_shipping_commit_semantics() {
 }
 
 #[test]
+fn transient_off_canvas_text_renders_expanded_preview_reverts_blank_and_fits_commit() {
+    let (data, id, _) = setup();
+    let mut editor = open_text(data.path(), &id, text_fonts()).unwrap();
+    editor
+        .execute(Request::ResizeCanvas {
+            width: 240.,
+            height: 220.,
+        })
+        .unwrap();
+    editor
+        .execute(Request::SaveDraft { updated_at_ms: 93 })
+        .unwrap();
+    let before = editor.snapshot().document.clone();
+    let before_pixels = editor.pixels();
+
+    let begin_at = |input_id: &str, x: f64, y: f64, font_size: f64| -> Request {
+        serde_json::from_value(json!({
+            "operation": "begin_text_input",
+            "input_id": input_id,
+            "target": {
+                "kind": "new",
+                "create": {
+                    "point": {"x": x, "y": y},
+                    "text": "",
+                    "fontSize": font_size,
+                    "fontFamily": "sans",
+                    "color": "#ff0000"
+                }
+            }
+        }))
+        .unwrap()
+    };
+
+    // 1. Clicking fully above the canvas expands the transient document AND
+    // renders matching expanded pixels; committing while blank restores the
+    // original canvas without pushing an undo step.
+    editor
+        .execute(begin_at("above-blank", 40., -120., 32.))
+        .unwrap();
+    let expanded_doc = editor.snapshot().document.clone();
+    assert!(expanded_doc.height > before.height);
+    assert_eq!(
+        editor.pixels().dimensions(),
+        (expanded_doc.width as u32, expanded_doc.height as u32),
+        "begin_text_input must render expanded pixels instead of reusing the unexpanded frame"
+    );
+    assert!(expanded_doc.elements[0].base().y > before.elements[0].base().y);
+    editor
+        .execute(finish_text_input("above-blank", true))
+        .unwrap();
+    assert_eq!(editor.snapshot().document, &before);
+    assert!(Arc::ptr_eq(&before_pixels, &editor.pixels()));
+
+    // 2. Clicking above, typing, and committing fits the canvas and undoes in one step.
+    editor
+        .execute(begin_at("above-commit", 40., -120., 32.))
+        .unwrap();
+    editor
+        .execute(update_text_input("above-commit", "L\nL"))
+        .unwrap();
+    editor
+        .execute(finish_text_input("above-commit", true))
+        .unwrap();
+    let committed = editor.snapshot().document.clone();
+    assert!(committed.height > before.height);
+    assert_eq!(committed.elements.len(), before.elements.len() + 1);
+    assert_eq!(
+        editor.pixels().dimensions(),
+        (committed.width as u32, committed.height as u32)
+    );
+    editor.execute(Request::Undo).unwrap();
+    assert_eq!(editor.snapshot().document, &before);
+
+    // 3. Clicking below the canvas and typing multiple lines grows the final
+    // canvas height past the initial 1-line placeholder so later lines are not clipped.
+    editor
+        .execute(begin_at("below-multi", 40., 260., 32.))
+        .unwrap();
+    let placeholder_height = editor.snapshot().document.height;
+    assert!(placeholder_height > before.height);
+    editor
+        .execute(update_text_input("below-multi", "L\nL\nL"))
+        .unwrap();
+    editor
+        .execute(finish_text_input("below-multi", true))
+        .unwrap();
+    let multi_doc = editor.snapshot().document.clone();
+    assert!(
+        multi_doc.height > placeholder_height,
+        "committed multiline text below canvas should expand past the 1-line placeholder"
+    );
+    assert_eq!(
+        editor.pixels().dimensions(),
+        (multi_doc.width as u32, multi_doc.height as u32)
+    );
+    editor.execute(Request::Undo).unwrap();
+    assert_eq!(editor.snapshot().document, &before);
+
+    // 4. Clicking left of the canvas where the 8-em blank placeholder overlaps
+    // x = 0 does not expand on begin, but typing short text that shrinks fully
+    // outside x < 0 still expands the canvas on commit so the text is not lost.
+    editor
+        .execute(begin_at("left-shrink", -120., 40., 32.))
+        .unwrap();
+    assert_eq!(editor.snapshot().document.width, before.width);
+    editor
+        .execute(update_text_input("left-shrink", "L"))
+        .unwrap();
+    editor
+        .execute(finish_text_input("left-shrink", true))
+        .unwrap();
+    let left_doc = editor.snapshot().document.clone();
+    assert!(
+        left_doc.width > before.width,
+        "short text typed left of canvas must expand canvas on commit"
+    );
+    let placed = left_doc.elements.last().unwrap().base();
+    assert!(
+        placed.x >= 0.,
+        "placed text should sit inside expanded canvas"
+    );
+    assert_eq!(
+        editor.pixels().dimensions(),
+        (left_doc.width as u32, left_doc.height as u32)
+    );
+}
+
+#[test]
 fn transient_updates_preserve_anchor_metadata_and_last_accepted_preview() {
     let (data, id, _) = setup();
     let mut editor = open_text(data.path(), &id, text_fonts()).unwrap();

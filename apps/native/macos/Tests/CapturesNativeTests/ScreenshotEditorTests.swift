@@ -6837,6 +6837,46 @@ final class ScreenshotEditorTests: XCTestCase {
         XCTAssertTrue(controller.window.firstResponder === inlineEditor)
     }
 
+    func testTextClickOutsideCanvasEdgeCreatesAtOffCanvasPoint() throws {
+        _ = NSApplication.shared
+        let worker = FakeEditorWorker(snapshot: snapshot(id: "shot"))
+        let controller = ScreenshotEditorController(tokens: Tokens.variants["light-mustard"]!, worker: worker)
+        defer { controller.window.orderOut(nil) }
+        controller.present(artifact: artifact(id: "shot"), historyRoot: "/native/History")
+        worker.response = { request in
+            guard request["operation"] as? String == "begin_text_input",
+                  let inputID = request["input_id"] as? String else { return nil }
+            return self.snapshot(id: "shot", layers: [self.textLayer(id: "off-canvas-text", text: "")],
+                activeTextInput: ["input_id": inputID, "layer_id": "off-canvas-text", "is_new": true])
+        }
+        controller.selectDrawTool(.text)
+        let overlay = controller.drawOverlay
+        let image = overlay.presentedImageRect
+        XCTAssertGreaterThan(image.minY, 4, "16:9 canvas should leave stage margin above its top edge")
+        let outside = NSPoint(x: image.midX, y: image.minY / 2)
+        XCTAssertTrue(overlay.bounds.contains(outside))
+        XCTAssertFalse(image.contains(outside))
+
+        // Dragging past the click threshold or clicking outside the viewport bounds still ignores.
+        overlay.begin(at: outside); overlay.end(at: NSPoint(x: outside.x + 12, y: outside.y))
+        let outOfBounds = NSPoint(x: -10, y: -10)
+        overlay.begin(at: outOfBounds); overlay.end(at: outOfBounds)
+        XCTAssertTrue(worker.requests.isEmpty)
+
+        overlay.begin(at: outside); overlay.end(at: outside)
+        let request = try XCTUnwrap(worker.requests.last)
+        XCTAssertEqual(request["operation"] as? String, "begin_text_input")
+        let target = try XCTUnwrap(request["target"] as? [String: Any])
+        XCTAssertEqual(target["kind"] as? String, "new")
+        let create = try XCTUnwrap(target["create"] as? [String: Any])
+        let point = try XCTUnwrap(create["point"] as? [String: CGFloat])
+        XCTAssertEqual(try XCTUnwrap(point["x"]), 320, accuracy: 0.001)
+        XCTAssertLessThan(try XCTUnwrap(point["y"]), 0, "click above top canvas edge maps to negative document y")
+        XCTAssertEqual(controller.state.snapshot?.layers.first?.id, "off-canvas-text")
+        let inlineEditor = try textView("Edit text on canvas", in: controller.root)
+        XCTAssertTrue(controller.window.firstResponder === inlineEditor)
+    }
+
     func testNewTextDefaultsUsePinnedPresetAndRetainInputAcrossFailureAndSnapshots() throws {
         _ = NSApplication.shared
         let fonts = ["sans": "Liberation Sans", "mono": "Liberation Mono"]
