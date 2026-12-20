@@ -8,15 +8,18 @@
 use std::f64::consts::{PI, TAU};
 
 use captures_app::editor::{
-    Element, Point, ResizeHandle, TextMeasurer, rotation_angle, rotation_handle,
+    Element, Point, Rect as DocRect, ResizeHandle, TextMeasurer, rotation_angle, rotation_handle,
 };
 use captures_app::editor_canvas::{
-    self, CanvasEdge, CanvasExpandPreview, CanvasTrimPreview, CurveHandle, SNAP_BLOOM_OVERHANG,
-    SNAP_BLOOM_STOPS, SNAP_EDGE_BAR, TRIM_BLOOM, TRIM_BLOOM_STOPS, TRIM_EDGE_BAR, TRIM_KEEP_ALPHA,
-    TRIM_KEEP_GLOW_ALPHA, TRIM_KEEP_RADIUS, TRIM_KEEP_WIDTH, TRIM_REGION_ALPHA, TRIM_RGB,
+    self, CanvasEdge, CanvasExpandPreview, CanvasTrimPreview, CurveHandle, DROP_EDGE_BAR,
+    DROP_SLOT_BORDER_ALPHA, DROP_SLOT_BORDER_WIDTH, DROP_SLOT_FILL_ALPHA, DROP_SLOT_GAP,
+    DROP_SLOT_PLUS_ALPHA, DROP_SLOT_PLUS_ARM, DROP_SLOT_PLUS_MIN_SIDE, DROP_SLOT_PLUS_STROKE,
+    DROP_SLOT_RADIUS, DROP_TARGET_BORDER_ALPHA, DROP_TARGET_RADIUS, EDGE_BRACKET_ARM,
+    EDGE_RAIL_OUTLINE_ALPHA, EDGE_RAIL_THICKNESS, EXPAND_DASH_ALPHA, EXPAND_DASH_ARMED_ALPHA,
+    EXPAND_DASH_WIDTH, EXPAND_EXTENSION_ALPHA, EXPAND_EXTENSION_ARMED_ALPHA, EXPAND_GAP_ALPHA,
+    TRIM_EDGE_BAR, TRIM_KEEP_ALPHA, TRIM_KEEP_RADIUS, TRIM_KEEP_WIDTH, TRIM_REGION_ALPHA, TRIM_RGB,
 };
 use captures_app::editor_session::{ImageDropGuide, ImportPlacement};
-use captures_app::motion::SNAP_PARTICLES;
 use gtk::prelude::*;
 use gtk::{cairo, gdk, graphene, gsk};
 
@@ -361,21 +364,22 @@ pub(super) fn curve(
     }
 }
 
-/// The Expand canvas overflow, in screen pixels: an accent tint over each
-/// off-canvas gap and, when `armed` (the action is hovered, or a layer is
-/// being dragged past the edge), the dashed ghost of the grown canvas with a
-/// soft glow outside every crossed edge. `hovered_ms`, how long the action
-/// has been hovered with animations on, breathes the glow and sheds faint
-/// particles from it.
+/// The Expand canvas overflow, in screen pixels: a quiet wash over each
+/// off-canvas gap and, when `armed` (hovering the action or live-dragging past
+/// the edge), a subtle fill over only the newly added canvas strips, dashed
+/// connectors on unchanged sides, and crisp bracketed edge rails on crossed
+/// sides. `hovered_ms` gently breathes opacity while the action is hovered.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn expand(
     snapshot: &gtk::Snapshot,
     preview: &CanvasExpandPreview,
+    canvas: Option<DocRect>,
     to_screen: &dyn Fn(Point) -> Option<(f64, f64)>,
     armed: bool,
     hovered_ms: Option<f64>,
     accent: gdk::RGBA,
 ) {
-    let rect = |r: captures_app::editor::Rect| {
+    let rect = |r: DocRect| {
         let a = to_screen(Point { x: r.x, y: r.y })?;
         let b = to_screen(Point {
             x: r.x + r.width,
@@ -383,18 +387,11 @@ pub(super) fn expand(
         })?;
         Some((a.0, a.1, b.0 - a.0, b.1 - a.1))
     };
+    let mut gap_wash = accent;
+    gap_wash.set_alpha(EXPAND_GAP_ALPHA as f32);
     for gap in preview.gaps.iter().filter_map(|gap| rect(*gap)) {
         let bounds = graphene::Rect::new(gap.0 as f32, gap.1 as f32, gap.2 as f32, gap.3 as f32);
-        let mut tint = accent;
-        tint.set_alpha(0.16);
-        snapshot.append_color(&tint, &bounds);
-        let mut border = accent;
-        border.set_alpha(0.5);
-        snapshot.append_border(
-            &gtk::gsk::RoundedRect::from_rect(bounds, 0.),
-            &[1.; 4],
-            &[border; 4],
-        );
+        snapshot.append_color(&gap_wash, &bounds);
     }
     if !armed {
         return;
@@ -402,196 +399,181 @@ pub(super) fn expand(
     let Some((x, y, w, h)) = rect(preview.rect) else {
         return;
     };
-    let crossed = |edge| preview.edges.contains(&edge);
-    let glow = Glow {
-        color: accent,
-        stops: SNAP_BLOOM_STOPS
-            .map(|(offset, alpha)| (offset, alpha * editor_canvas::EXPAND_GLOW_ALPHA)),
-        depth: editor_canvas::EXPAND_GLOW_DEPTH,
-        overhang: 0.,
-        bar: editor_canvas::EXPAND_GLOW_BAR,
-        halo: EXPAND_HALO,
-    };
-    // `drop-snap-bloom-breathe`: 0.82 ↔ 1 over 1.6 s.
-    let breathe = hovered_ms.map_or(1., |t| 0.82 + 0.18 * (0.5 - 0.5 * (TAU * t / 1_600.).cos()));
+    // `expand_ghost_breathe`: calm 0.88 ↔ 1.0 over 1.7 s while hovering Expand.
+    let breathe = hovered_ms.map_or(1., |t| 0.88 + 0.12 * (0.5 - 0.5 * (TAU * t / 1_700.).cos()));
+    let action_armed = hovered_ms.is_some();
     snapshot.push_opacity(breathe);
-    for edge in &preview.edges {
-        bloom(snapshot, (x, y, w, h), *edge, &glow);
-    }
-    snapshot.pop();
-    if let Some(t) = hovered_ms {
-        // Pure GSK rounded-clip circles: avoids allocating and uploading a
-        // full-expanded-canvas CPU Cairo surface 60 times a second.
-        for edge in &preview.edges {
-            for seed in SNAP_PARTICLES {
-                let Some(pose) = seed.pose(t, false) else {
-                    continue;
-                };
-                let (cx, cy) = match edge {
-                    CanvasEdge::Top => (x + seed.along * w, y - pose.outward),
-                    CanvasEdge::Bottom => (x + seed.along * w, y + h + pose.outward),
-                    CanvasEdge::Left => (x - pose.outward, y + seed.along * h),
-                    CanvasEdge::Right => (x + w + pose.outward, y + seed.along * h),
-                };
-                let size = seed.size * pose.scale;
-                let alpha = pose.opacity * editor_canvas::EXPAND_PARTICLE_ALPHA;
-                for (radius, a) in [(size / 2. + 3., 0.25 * alpha), (size / 2., alpha)] {
-                    let r = radius as f32;
-                    let bounds = graphene::Rect::new(cx as f32 - r, cy as f32 - r, 2. * r, 2. * r);
-                    let circle = gsk::RoundedRect::from_rect(bounds, r);
-                    let color = gdk::RGBA::new(
-                        accent.red(),
-                        accent.green(),
-                        accent.blue(),
-                        accent.alpha() * a as f32,
-                    );
-                    snapshot.push_rounded_clip(&circle);
-                    snapshot.append_color(&color, &bounds);
-                    snapshot.pop();
-                }
+    if let Some(canvas) = canvas {
+        let mut strip_fill = accent;
+        strip_fill.set_alpha(if action_armed {
+            EXPAND_EXTENSION_ARMED_ALPHA as f32
+        } else {
+            EXPAND_EXTENSION_ALPHA as f32
+        });
+        for strip in editor_canvas::expand_extension_strips(preview.rect, canvas) {
+            if let Some((sx, sy, sw, sh)) = rect(strip) {
+                snapshot.append_color(
+                    &strip_fill,
+                    &graphene::Rect::new(sx as f32, sy as f32, sw as f32, sh as f32),
+                );
             }
         }
     }
+    let dash_alpha = if action_armed {
+        EXPAND_DASH_ARMED_ALPHA
+    } else {
+        EXPAND_DASH_ALPHA
+    };
     for (edge, from, to) in [
         (CanvasEdge::Top, (x, y), (x + w, y)),
         (CanvasEdge::Right, (x + w, y), (x + w, y + h)),
         (CanvasEdge::Bottom, (x + w, y + h), (x, y + h)),
         (CanvasEdge::Left, (x, y + h), (x, y)),
     ] {
+        if preview.edges.contains(&edge) {
+            continue;
+        }
         let Some(cr) = cairo_for(snapshot, &[from, to], 4.) else {
             continue;
         };
-        let on = crossed(edge);
-        source(&cr, accent, if on { 0.82 } else { 0.42 });
-        cr.set_line_width(if on { 2. } else { 1.5 });
-        cr.set_dash(&[6., 4.], 0.);
+        source(&cr, accent, dash_alpha);
+        cr.set_line_width(EXPAND_DASH_WIDTH);
+        cr.set_line_cap(cairo::LineCap::Round);
+        cr.set_dash(&[5., 4.], 0.);
         cr.move_to(from.0, from.1);
         cr.line_to(to.0, to.1);
         let _ = cr.stroke();
     }
-}
-
-/// An edge glow: shipping's `.screenshot-canvas-expand-edge` (accent) and
-/// `.screenshot-canvas-trim-edge` (red) share this shape.
-struct Glow {
-    color: gdk::RGBA,
-    stops: [(f64, f64); 4],
-    /// The bloom's depth, and how far it overhangs each end of the edge as a
-    /// fraction of its length.
-    depth: f64,
-    overhang: f64,
-    /// The pill's thickness, straddling the edge.
-    bar: f64,
-    /// The pill's `box-shadow` glows: blur radius and alpha.
-    halo: &'static [(f32, f32)],
-}
-
-/// The Expand canvas side's softer glows (`EXPAND_GLOW_HALO`).
-const EXPAND_HALO: &[(f32, f32)] = &{
-    let h = editor_canvas::EXPAND_GLOW_HALO;
-    [
-        (h[0].0 as f32, h[0].1 as f32),
-        (h[1].0 as f32, h[1].1 as f32),
-        (h[2].0 as f32, h[2].1 as f32),
-    ]
-};
-
-/// `.screenshot-drop-snap-guide::after` / `.screenshot-canvas-expand-edge::after`
-/// glows.
-const SNAP_HALO: &[(f32, f32)] = &[(8., 0.95), (20., 0.65), (36., 0.4)];
-
-/// The pill on a rectangle's `edge` and its outward bloom, faded at both ends.
-fn bloom(
-    snapshot: &gtk::Snapshot,
-    (x, y, w, h): (f64, f64, f64, f64),
-    edge: CanvasEdge,
-    glow: &Glow,
-) {
-    let depth = glow.depth;
-    let (ox, oy) = (w * glow.overhang, h * glow.overhang);
-    let (area, from, to) = match edge {
-        CanvasEdge::Top => (
-            (x - ox, y - depth, w + 2. * ox, depth),
-            (x, y),
-            (x, y - depth),
-        ),
-        CanvasEdge::Bottom => (
-            (x - ox, y + h, w + 2. * ox, depth),
-            (x, y + h),
-            (x, y + h + depth),
-        ),
-        CanvasEdge::Left => (
-            (x - depth, y - oy, depth, h + 2. * oy),
-            (x, y),
-            (x - depth, y),
-        ),
-        CanvasEdge::Right => (
-            (x + w, y - oy, depth, h + 2. * oy),
-            (x + w, y),
-            (x + w + depth, y),
-        ),
-    };
-    let color = glow.color;
-    let cr = snapshot.append_cairo(&graphene::Rect::new(
-        area.0 as f32,
-        area.1 as f32,
-        area.2 as f32,
-        area.3 as f32,
-    ));
-    let gradient = cairo::LinearGradient::new(from.0, from.1, to.0, to.1);
-    for (offset, alpha) in glow.stops {
-        gradient.add_color_stop_rgba(
-            offset,
-            color.red().into(),
-            color.green().into(),
-            color.blue().into(),
-            alpha,
+    for edge in &preview.edges {
+        edge_rail(
+            snapshot,
+            (x, y, w, h),
+            *edge,
+            accent,
+            EDGE_RAIL_THICKNESS,
+            EDGE_BRACKET_ARM,
+            EDGE_RAIL_OUTLINE_ALPHA,
         );
     }
-    // Fade along the edge: transparent, full from 12% to 88%, transparent.
-    let horizontal = matches!(edge, CanvasEdge::Top | CanvasEdge::Bottom);
-    let mask = if horizontal {
-        cairo::LinearGradient::new(area.0, 0., area.0 + area.2, 0.)
-    } else {
-        cairo::LinearGradient::new(0., area.1, 0., area.1 + area.3)
-    };
-    for (offset, alpha) in [(0., 0.), (0.12, 1.), (0.88, 1.), (1., 0.)] {
-        mask.add_color_stop_rgba(offset, 0., 0., 0., alpha);
-    }
-    let _ = cr.set_source(&gradient);
-    let _ = cr.mask(&mask);
-    drop(cr);
-    // The pill straddling the edge, 1 px past each end, with its glows.
-    let bar = glow.bar;
-    let (bx, by, bw, bh) = if horizontal {
-        (x - 1., from.1 - bar / 2., w + 2., bar)
-    } else {
-        (from.0 - bar / 2., y - 1., bar, h + 2.)
-    };
-    let radius = (bar / 2.) as f32;
-    let pill = gsk::RoundedRect::from_rect(
-        graphene::Rect::new(bx as f32, by as f32, bw as f32, bh as f32),
-        radius,
-    );
-    for (blur, alpha) in glow.halo {
-        let mut shadow = color;
-        shadow.set_alpha(*alpha);
-        snapshot.append_outset_shadow(&pill, &shadow, 0., 0., 0., *blur);
-    }
-    snapshot.push_rounded_clip(&pill);
-    snapshot.append_color(&color, pill.bounds());
     snapshot.pop();
 }
 
-/// Shipping's Trim edges hover preview (`.screenshot-canvas-trim-hint`), in
-/// screen pixels: the discarded margins tinted red, the dashed rectangle that
-/// stays, and a red pill with an outward bloom on each cut edge.
+/// Crisp solid edge rail along `edge` of `(x, y, w, h)` with a subtle dark
+/// contrast backing and optional inward L-corner brackets (`bracket_arm > 0`).
+fn edge_rail(
+    snapshot: &gtk::Snapshot,
+    (x, y, w, h): (f64, f64, f64, f64),
+    edge: CanvasEdge,
+    color: gdk::RGBA,
+    thickness: f64,
+    bracket_arm: f64,
+    outline_alpha: f64,
+) {
+    if w <= 0. || h <= 0. {
+        return;
+    }
+    let pts: Vec<(f64, f64)> = match edge {
+        CanvasEdge::Top => {
+            let arm = if bracket_arm > 0. {
+                editor_canvas::edge_bracket_arm(h).min(bracket_arm)
+            } else {
+                0.
+            };
+            if arm > 0. {
+                vec![(x, y + arm), (x, y), (x + w, y), (x + w, y + arm)]
+            } else {
+                vec![(x, y), (x + w, y)]
+            }
+        }
+        CanvasEdge::Bottom => {
+            let arm = if bracket_arm > 0. {
+                editor_canvas::edge_bracket_arm(h).min(bracket_arm)
+            } else {
+                0.
+            };
+            if arm > 0. {
+                vec![
+                    (x, y + h - arm),
+                    (x, y + h),
+                    (x + w, y + h),
+                    (x + w, y + h - arm),
+                ]
+            } else {
+                vec![(x, y + h), (x + w, y + h)]
+            }
+        }
+        CanvasEdge::Left => {
+            let arm = if bracket_arm > 0. {
+                editor_canvas::edge_bracket_arm(w).min(bracket_arm)
+            } else {
+                0.
+            };
+            if arm > 0. {
+                vec![(x + arm, y), (x, y), (x, y + h), (x + arm, y + h)]
+            } else {
+                vec![(x, y), (x, y + h)]
+            }
+        }
+        CanvasEdge::Right => {
+            let arm = if bracket_arm > 0. {
+                editor_canvas::edge_bracket_arm(w).min(bracket_arm)
+            } else {
+                0.
+            };
+            if arm > 0. {
+                vec![
+                    (x + w - arm, y),
+                    (x + w, y),
+                    (x + w, y + h),
+                    (x + w - arm, y + h),
+                ]
+            } else {
+                vec![(x + w, y), (x + w, y + h)]
+            }
+        }
+    };
+    let Some(cr) = cairo_for(snapshot, &pts, thickness + 4.) else {
+        return;
+    };
+    cr.set_line_cap(cairo::LineCap::Round);
+    cr.set_line_join(cairo::LineJoin::Round);
+    let trace = |cr: &cairo::Context| {
+        cr.move_to(pts[0].0, pts[0].1);
+        for &(px, py) in &pts[1..] {
+            cr.line_to(px, py);
+        }
+    };
+    if outline_alpha > 0. {
+        cr.set_source_rgba(0., 0., 0., outline_alpha * f64::from(color.alpha()));
+        cr.set_line_width(thickness + 2.);
+        trace(&cr);
+        let _ = cr.stroke();
+    }
+    source(&cr, color, 1.);
+    cr.set_line_width(thickness);
+    trace(&cr);
+    let _ = cr.stroke();
+}
+
+/// Trace a rounded rectangle into a Cairo context.
+fn rounded_rect(cr: &cairo::Context, (x, y, w, h): (f64, f64, f64, f64), radius: f64) {
+    let r = radius.clamp(0., w.min(h) / 2.);
+    cr.new_sub_path();
+    cr.arc(x + w - r, y + r, r, -PI / 2., 0.);
+    cr.arc(x + w - r, y + h - r, r, 0., PI / 2.);
+    cr.arc(x + r, y + h - r, r, PI / 2., PI);
+    cr.arc(x + r, y + r, r, PI, 3. * PI / 2.);
+    cr.close_path();
+}
+
+/// Trim edges hover preview, in screen pixels: clean red-tinted discarded
+/// margins, a crisp dashed keep outline, and bracketed signal-red cut rails.
 pub(super) fn trim(
     snapshot: &gtk::Snapshot,
     preview: &CanvasTrimPreview,
     to_screen: &dyn Fn(Point) -> Option<(f64, f64)>,
 ) {
-    let rect = |r: captures_app::editor::Rect| {
+    let rect = |r: DocRect| {
         let a = to_screen(Point { x: r.x, y: r.y })?;
         let b = to_screen(Point {
             x: r.x + r.width,
@@ -607,59 +589,44 @@ pub(super) fn trim(
         };
         let bounds = graphene::Rect::new(x as f32, y as f32, w as f32, h as f32);
         snapshot.append_color(&red(TRIM_REGION_ALPHA), &bounds);
-        // `box-shadow: inset 0 0 24px rgba(trim, .12)`.
-        snapshot.append_inset_shadow(
-            &gsk::RoundedRect::from_rect(bounds, 0.),
-            &red(0.12),
-            0.,
-            0.,
-            0.,
-            24.,
-        );
     }
     let Some((x, y, w, h)) = rect(preview.keep) else {
         return;
     };
-    // `.screenshot-canvas-trim-keep`: `0 0 0 1px .1, 0 0 22px .18` glows
-    // and a 1.5 px dashed border with a 3 px radius.
-    let keep = gsk::RoundedRect::from_rect(
-        graphene::Rect::new(x as f32, y as f32, w as f32, h as f32),
-        TRIM_KEEP_RADIUS as f32,
-    );
-    snapshot.append_outset_shadow(&keep, &red(0.1), 0., 0., 1., 0.);
-    snapshot.append_outset_shadow(&keep, &red(TRIM_KEEP_GLOW_ALPHA), 0., 0., 0., 22.);
-    if let Some(cr) = cairo_for(snapshot, &[(x, y), (x + w, y + h)], 2.) {
+    if w > TRIM_KEEP_WIDTH
+        && h > TRIM_KEEP_WIDTH
+        && let Some(cr) = cairo_for(snapshot, &[(x, y), (x + w, y + h)], 3.)
+    {
         let inset = TRIM_KEEP_WIDTH / 2.;
-        let (x, y, w, h) = (x + inset, y + inset, w - 2. * inset, h - 2. * inset);
-        let radius = (TRIM_KEEP_RADIUS - inset).max(0.);
-        cr.new_sub_path();
-        cr.arc(x + w - radius, y + radius, radius, -PI / 2., 0.);
-        cr.arc(x + w - radius, y + h - radius, radius, 0., PI / 2.);
-        cr.arc(x + radius, y + h - radius, radius, PI / 2., PI);
-        cr.arc(x + radius, y + radius, radius, PI, 3. * PI / 2.);
-        cr.close_path();
+        rounded_rect(
+            &cr,
+            (x + inset, y + inset, w - 2. * inset, h - 2. * inset),
+            (TRIM_KEEP_RADIUS - inset).max(0.),
+        );
         source(&cr, red(TRIM_KEEP_ALPHA), 1.);
         cr.set_line_width(TRIM_KEEP_WIDTH);
-        // A CSS dashed border's dashes are about three widths long.
-        cr.set_dash(&[3. * TRIM_KEEP_WIDTH, 3. * TRIM_KEEP_WIDTH], 0.);
+        cr.set_line_cap(cairo::LineCap::Round);
+        cr.set_dash(&[5., 4.], 0.);
         let _ = cr.stroke();
     }
-    let glow = Glow {
-        color: red(1.),
-        stops: TRIM_BLOOM_STOPS,
-        depth: TRIM_BLOOM,
-        overhang: 0.,
-        bar: TRIM_EDGE_BAR,
-        halo: &[(8., 0.95), (20., 0.55), (32., 0.32)],
-    };
+    let rail_color = red(1.);
     for edge in &preview.edges {
-        bloom(snapshot, (x, y, w, h), *edge, &glow);
+        edge_rail(
+            snapshot,
+            (x, y, w, h),
+            *edge,
+            rail_color,
+            TRIM_EDGE_BAR,
+            EDGE_BRACKET_ARM,
+            EDGE_RAIL_OUTLINE_ALPHA,
+        );
     }
 }
 
-/// Shipping's image drop guide (`.screenshot-drop-snap-guide`), in screen
-/// pixels: the accent target an edge drop joins, with a glowing pill and
-/// bloom on that edge, or the stack light where a stacked image lands.
+/// Image drop guide, in screen pixels: a subtle frame around the anchor target
+/// (keeping screenshot pixels untinted), a crisp insertion rail on the snapped
+/// edge, and a rounded dashed drop-zone slot peeking outward with a `+` cue —
+/// or the stack light where a stacked image lands.
 pub(super) fn drop_guide(
     snapshot: &gtk::Snapshot,
     guide: &ImageDropGuide,
@@ -667,7 +634,7 @@ pub(super) fn drop_guide(
     accent: gdk::RGBA,
     radius: f32,
 ) {
-    let rect = |r: captures_app::editor::Rect| {
+    let rect = |r: DocRect| {
         let a = to_screen(Point { x: r.x, y: r.y })?;
         let b = to_screen(Point {
             x: r.x + r.width,
@@ -700,39 +667,81 @@ pub(super) fn drop_guide(
     let Some(target) = rect(guide.target) else {
         return;
     };
-    // `border: 1px .78; background: .1; box-shadow: 0 0 0 1px rgba(0,0,0,.35),
-    // 0 0 22px .28, inset 0 0 28px .08`, with a 3 px radius.
-    let outline = gsk::RoundedRect::from_rect(target, 3.);
-    snapshot.append_outset_shadow(&outline, &gdk::RGBA::new(0., 0., 0., 0.35), 0., 0., 1., 0.);
-    snapshot.append_outset_shadow(&outline, &tint(0.28), 0., 0., 0., 22.);
-    snapshot.push_rounded_clip(&outline);
-    snapshot.append_color(&tint(0.1), &target);
-    snapshot.pop();
-    snapshot.append_inset_shadow(&outline, &tint(0.08), 0., 0., 0., 28.);
-    snapshot.append_border(&outline, &[1.; 4], &[tint(0.78); 4]);
-    let across = match edge {
-        CanvasEdge::Top | CanvasEdge::Bottom => target.height(),
-        CanvasEdge::Left | CanvasEdge::Right => target.width(),
-    };
-    let glow = Glow {
-        color: accent,
-        stops: SNAP_BLOOM_STOPS,
-        depth: editor_canvas::drop_bloom_depth(f64::from(across)),
-        overhang: SNAP_BLOOM_OVERHANG,
-        bar: SNAP_EDGE_BAR,
-        halo: SNAP_HALO,
-    };
-    bloom(
-        snapshot,
-        (
-            f64::from(target.x()),
-            f64::from(target.y()),
-            f64::from(target.width()),
-            f64::from(target.height()),
-        ),
-        edge,
-        &glow,
+    let outline = gsk::RoundedRect::from_rect(target, DROP_TARGET_RADIUS as f32);
+    snapshot.append_border(
+        &outline,
+        &[1.; 4],
+        &[tint(DROP_TARGET_BORDER_ALPHA as f32); 4],
     );
+
+    let (tx, ty, tw, th) = (
+        f64::from(target.x()),
+        f64::from(target.y()),
+        f64::from(target.width()),
+        f64::from(target.height()),
+    );
+    edge_rail(
+        snapshot,
+        (tx, ty, tw, th),
+        edge,
+        accent,
+        DROP_EDGE_BAR,
+        0.,
+        EDGE_RAIL_OUTLINE_ALPHA,
+    );
+
+    let across = match edge {
+        CanvasEdge::Top | CanvasEdge::Bottom => th,
+        CanvasEdge::Left | CanvasEdge::Right => tw,
+    };
+    let depth = editor_canvas::drop_slot_depth(across);
+    if depth <= 0. {
+        return;
+    }
+    let gap = DROP_SLOT_GAP;
+    let (sx, sy, sw, sh) = match edge {
+        CanvasEdge::Top => (tx, ty - gap - depth, tw, depth),
+        CanvasEdge::Bottom => (tx, ty + th + gap, tw, depth),
+        CanvasEdge::Left => (tx - gap - depth, ty, depth, th),
+        CanvasEdge::Right => (tx + tw + gap, ty, depth, th),
+    };
+    if sw <= 1. || sh <= 1. {
+        return;
+    }
+    let slot_radius = DROP_SLOT_RADIUS.min(sw.min(sh) / 2.);
+    let slot_bounds = graphene::Rect::new(sx as f32, sy as f32, sw as f32, sh as f32);
+    let slot_rounded = gsk::RoundedRect::from_rect(slot_bounds, slot_radius as f32);
+    snapshot.push_rounded_clip(&slot_rounded);
+    snapshot.append_color(&tint(DROP_SLOT_FILL_ALPHA as f32), &slot_bounds);
+    snapshot.pop();
+
+    if let Some(cr) = cairo_for(snapshot, &[(sx, sy), (sx + sw, sy + sh)], 3.) {
+        let inset = DROP_SLOT_BORDER_WIDTH / 2.;
+        if sw > DROP_SLOT_BORDER_WIDTH && sh > DROP_SLOT_BORDER_WIDTH {
+            rounded_rect(
+                &cr,
+                (sx + inset, sy + inset, sw - 2. * inset, sh - 2. * inset),
+                (slot_radius - inset).max(0.),
+            );
+            source(&cr, accent, DROP_SLOT_BORDER_ALPHA);
+            cr.set_line_width(DROP_SLOT_BORDER_WIDTH);
+            cr.set_line_cap(cairo::LineCap::Round);
+            cr.set_dash(&[5., 4.], 0.);
+            let _ = cr.stroke();
+        }
+        if sw.min(sh) >= DROP_SLOT_PLUS_MIN_SIDE {
+            let (cx, cy) = (sx + sw / 2., sy + sh / 2.);
+            source(&cr, accent, DROP_SLOT_PLUS_ALPHA);
+            cr.set_line_width(DROP_SLOT_PLUS_STROKE);
+            cr.set_line_cap(cairo::LineCap::Round);
+            cr.set_dash(&[], 0.);
+            cr.move_to(cx - DROP_SLOT_PLUS_ARM, cy);
+            cr.line_to(cx + DROP_SLOT_PLUS_ARM, cy);
+            cr.move_to(cx, cy - DROP_SLOT_PLUS_ARM);
+            cr.line_to(cx, cy + DROP_SLOT_PLUS_ARM);
+            let _ = cr.stroke();
+        }
+    }
 }
 
 /// `StackDropLight`: a warm pool, a contact shadow and a thin white rim on

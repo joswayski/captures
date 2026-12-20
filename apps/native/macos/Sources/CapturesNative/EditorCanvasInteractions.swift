@@ -234,19 +234,18 @@ final class EditorDropGuideView: NSView {
             if guide.placement == "stack" {
                 drawStackLight(project(guide.focus))
             } else {
-                accent.withAlphaComponent(0.1).setFill()
-                let plate = NSBezierPath(roundedRect: target, xRadius: 3, yRadius: 3)
-                plate.fill()
-                accent.withAlphaComponent(0.78).setStroke(); plate.lineWidth = 1; plate.stroke()
-                if let edge = NativeCanvasExpand.Edge(rawValue: guide.placement),
-                   let context = NSGraphicsContext.current?.cgContext {
-                    // `min(96px, 42%)` deep, overhanging each end by 8 %.
-                    let across = edge == .top || edge == .bottom ? target.height : target.width
-                    let depth = min(NativeEditorPreviewPaint.snap("bloom", 96),
-                                    NativeEditorPreviewPaint.snap("bloom_fraction", 0.42) * max(0, across))
-                    NativeEdgeEffects.drawAccentEdge(context, target: target, edge: edge, depth: depth,
-                        overhang: NativeEditorPreviewPaint.snap("bloom_overhang", 0.08), accent: accent,
-                        tokens: motionTokens, elapsed: effectClock.elapsed, reduced: reducedMotion())
+                let paint = NativeEditorPreviewPaint.self
+                let radius = paint.snap("target_radius", 3)
+                let frame = target.insetBy(dx: 0.5, dy: 0.5)
+                if frame.width > 0, frame.height > 0 {
+                    let plate = NSBezierPath(roundedRect: frame, xRadius: radius, yRadius: radius)
+                    accent.withAlphaComponent(paint.snap("target_border_alpha", 0.38)).setStroke()
+                    plate.lineWidth = 1
+                    plate.stroke()
+                }
+                if let edge = NativeCanvasExpand.Edge(rawValue: guide.placement) {
+                    NativeEdgeEffects.drawDropEdge(target, edge: edge, accent: accent, tokens: motionTokens,
+                                                   elapsed: effectClock.elapsed, reduced: reducedMotion())
                 }
             }
         }

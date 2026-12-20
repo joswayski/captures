@@ -10960,42 +10960,31 @@ extension ScreenshotEditorTests {
     func testDropAndExpandEdgesBreatheAndHoldStillUnderReducedMotion() throws {
         _ = NSApplication.shared
         let tokens = Tokens.variants["light-mustard"]!
-        // `drop-snap-bloom-breathe 1.6s`: 0.82 ↔ 1 opacity, 1 ↔ 1.04 scale.
-        let start = NativeEdgeEffects.bloomPose(at: 0, tokens: tokens, reduced: false)
-        XCTAssertEqual(start.opacity, 0.82, accuracy: 0.01)
-        XCTAssertEqual(start.scale, 1, accuracy: 0.001)
-        let peak = NativeEdgeEffects.bloomPose(at: 0.8, tokens: tokens, reduced: false)
-        XCTAssertEqual(peak.opacity, 1, accuracy: 0.01)
-        XCTAssertEqual(peak.scale, 1.04, accuracy: 0.001)
-        let rest = NativeEdgeEffects.bloomPose(at: 0.8, tokens: tokens, reduced: true)
-        XCTAssertEqual(rest.opacity, 0.95, accuracy: 0.001, "reduced motion rests on the bloom's own opacity")
-        XCTAssertEqual(rest.scale, 1)
-        XCTAssertEqual(NativeEdgeEffects.loopOpacity("snap_edge_pulse", at: 0.7, tokens: tokens, reduced: false),
-                       0.88, accuracy: 0.01)
         XCTAssertEqual(NativeEdgeEffects.loopOpacity("expand_ghost_breathe", at: 0, tokens: tokens, reduced: false),
                        0.88, accuracy: 0.01)
-        XCTAssertEqual(NativeEdgeEffects.loopOpacity("snap_edge_pulse", at: 0.7, tokens: tokens, reduced: true), 1)
-        // The bar pulse's `brightness()` crosses the ABI and brightens the fill.
-        XCTAssertEqual(NativeEdgeEffects.loopBrightness("snap_edge_pulse", at: 0.7, tokens: tokens, reduced: false),
-                       1.15, accuracy: 0.01)
-        XCTAssertEqual(NativeEdgeEffects.loopBrightness("trim_edge_pulse", at: 0.7, tokens: tokens, reduced: false),
-                       1.12, accuracy: 0.01)
-        XCTAssertEqual(NativeEdgeEffects.loopBrightness("snap_edge_pulse", at: 0.7, tokens: tokens, reduced: true), 1)
-        let brightened = NativeEdgeEffects.brighten(NSColor(srgbRed: 0.5, green: 0.9, blue: 0.2, alpha: 0.4), by: 1.15)
-        XCTAssertEqual(brightened.redComponent, 0.575, accuracy: 0.001)
-        XCTAssertEqual(brightened.greenComponent, 1, accuracy: 0.001, "channels clamp")
-        XCTAssertEqual(brightened.alphaComponent, 0.4, accuracy: 0.001)
-        XCTAssertEqual(NativeEditorPreviewPaint.snapBloomStops.first?.1 ?? 0, 0.55, accuracy: 0.001)
+        XCTAssertEqual(NativeEdgeEffects.loopOpacity("expand_ghost_breathe", at: 0.85, tokens: tokens, reduced: false),
+                       1, accuracy: 0.01)
+        XCTAssertEqual(NativeEdgeEffects.loopOpacity("expand_ghost_breathe", at: 0, tokens: tokens, reduced: true), 1)
 
-        // The drop guide's bloom overhangs each end by 8 % and scales about its center.
+        // Drop slot depth clamps to [slot_min, slot_max] and aligns flush with the target edge.
+        XCTAssertEqual(NativeEdgeEffects.dropSlotDepth(across: 0), 0, accuracy: 0.001)
+        XCTAssertEqual(NativeEdgeEffects.dropSlotDepth(across: 50), 24, accuracy: 0.001)
+        XCTAssertEqual(NativeEdgeEffects.dropSlotDepth(across: 150), 33, accuracy: 0.001)
+        XCTAssertEqual(NativeEdgeEffects.dropSlotDepth(across: 500), 40, accuracy: 0.001)
         let target = CGRect(x: 100, y: 100, width: 200, height: 50)
-        let band = NativeEdgeEffects.bloomBand(target, edge: .top, depth: 21, overhang: 0.08, scale: 1)
-        XCTAssertEqual(band.minX, 84, accuracy: 0.001); XCTAssertEqual(band.width, 232, accuracy: 0.001)
-        XCTAssertEqual(band.minY, 79, accuracy: 0.001); XCTAssertEqual(band.maxY, 100, accuracy: 0.001)
-        let grown = NativeEdgeEffects.bloomBand(target, edge: .right, depth: 96, overhang: 0, scale: 1.04)
-        XCTAssertEqual(grown.midX, 348, accuracy: 0.001)
-        XCTAssertEqual(grown.width, 96 * 1.04, accuracy: 0.001)
-        XCTAssertEqual(grown.height, 50 * 1.04, accuracy: 0.001)
+        let topSlot = NativeEdgeEffects.dropSlotRect(target, edge: .top, gap: 5, depth: 24)
+        XCTAssertEqual(topSlot, CGRect(x: 100, y: 71, width: 200, height: 24))
+        let rightSlot = NativeEdgeEffects.dropSlotRect(target, edge: .right, gap: 5, depth: 32)
+        XCTAssertEqual(rightSlot, CGRect(x: 305, y: 100, width: 32, height: 50))
+        XCTAssertEqual(NativeEdgeEffects.bracketArm(8, along: 100), 8, accuracy: 0.001)
+        XCTAssertEqual(NativeEdgeEffects.bracketArm(8, along: 10), 3.5, accuracy: 0.001)
+
+        // Extension strips cover only the added canvas margins without overlapping.
+        let canvas = CGRect(x: 0, y: 0, width: 100, height: 80)
+        let grown = CGRect(x: -20, y: -30, width: 120, height: 110)
+        XCTAssertEqual(NativeEdgeEffects.extensionStrips(grown: grown, canvas: canvas),
+                       [CGRect(x: -20, y: -30, width: 120, height: 30),
+                        CGRect(x: -20, y: 0, width: 20, height: 80)])
 
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 400, height: 240),
                               styleMask: [.borderless], backing: .buffered, defer: false)
@@ -11138,16 +11127,6 @@ extension ScreenshotEditorTests {
         XCTAssertEqual(rest.keep, 1)
         XCTAssertEqual(rest.edge, 1)
         view.display()
-
-        let particles = NativeSnapParticles.shipping
-        XCTAssertEqual(particles.seeds.count, 14)
-        let seed = try XCTUnwrap(particles.seeds.first)
-        XCTAssertNil(particles.pose(seed, at: 0, reduced: false), "invisible at the first frame")
-        let early = try XCTUnwrap(particles.pose(seed, at: 0.12 * seed.duration, reduced: false))
-        XCTAssertEqual(early.opacity, 1, accuracy: 0.01)
-        XCTAssertGreaterThan(early.outward, 0)
-        XCTAssertLessThan(early.outward, seed.travel * 72)
-        XCTAssertNil(particles.pose(seed, at: 0.12 * seed.duration, reduced: true), "no particles when reduced")
 
         view.trimPreview = nil
         XCTAssertTrue(view.isHidden)

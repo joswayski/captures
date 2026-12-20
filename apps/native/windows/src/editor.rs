@@ -924,15 +924,11 @@ pub struct Editor {
     /// Something other than the brush ring changed since the last overlay
     /// draw (a staged crop can change inside the same bounds).
     overlay_rest_dirty: bool,
-    /// The Expand canvas glow layer, what it last drew, and its pending
-    /// compositor work: restart its breathing, rebuild its particles.
+    /// The Expand canvas preview layer, what it last drew, and whether to
+    /// update its compositor breathing animation.
     glow_node: usize,
     glow_key: Option<canvas_hint::GlowKey>,
     glow_breathe: bool,
-    glow_particles_dirty: bool,
-    glow_particles: Vec<IDCompositionVisual3>,
-    /// The particles' shared dot surface and its pixel size.
-    glow_dot: Option<(IDCompositionSurface, u32)>,
     /// Whether the overlay last drew the Trim edges preview.
     trim_shown: bool,
     /// The Expand canvas preview and armed state the overlay last drew.
@@ -1736,9 +1732,6 @@ impl Editor {
             glow_node: 0,
             glow_key: None,
             glow_breathe: false,
-            glow_particles_dirty: false,
-            glow_particles: Vec::new(),
-            glow_dot: None,
             trim_shown: false,
             tip_node: 0,
             tips: tips::Tips::default(),
@@ -6460,9 +6453,6 @@ impl Editor {
             }
             self.page_key = (f32::NAN, 0., 0., 0.);
             self.page_solid_edges_outside = None;
-            // The particles' dot carries the accent.
-            self.glow_dot = None;
-            self.glow_particles_dirty = true;
             self.relayout = true;
             self.need = true;
         }
@@ -6602,7 +6592,6 @@ impl Editor {
                     self.reduced_motion = reduced;
                     self.pulse_fresh = true;
                     self.glow_breathe = self.glow_key.is_some();
-                    self.glow_particles_dirty = true;
                     self.need = true;
                 }
                 self.retheme();

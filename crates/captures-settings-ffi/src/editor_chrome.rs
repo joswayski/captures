@@ -152,6 +152,7 @@ fn copy() -> Value {
         },
         "trim": trim(),
         "snap": snap(),
+        "expand": expand(),
         "wand_loupe": wand_loupe(),
         "draw_preview": {
             "viewbox": chrome::draw_preview::VIEWBOX, "height": chrome::draw_preview::HEIGHT,
@@ -227,25 +228,54 @@ fn text_quick_bar() -> Value {
     })
 }
 
-/// Trim edges hover preview paint (`.screenshot-canvas-trim-*`).
+/// Trim edges hover preview paint.
 fn trim() -> Value {
     use captures_app::editor_canvas as c;
     json!({
         "rgb": c::TRIM_RGB, "region_alpha": c::TRIM_REGION_ALPHA,
         "keep_alpha": c::TRIM_KEEP_ALPHA, "keep_width": c::TRIM_KEEP_WIDTH,
-        "keep_radius": c::TRIM_KEEP_RADIUS, "keep_glow_alpha": c::TRIM_KEEP_GLOW_ALPHA,
-        "edge_bar": c::TRIM_EDGE_BAR, "bloom": c::TRIM_BLOOM, "bloom_stops": c::TRIM_BLOOM_STOPS,
+        "keep_radius": c::TRIM_KEEP_RADIUS,
+        "edge_bar": c::TRIM_EDGE_BAR, "bracket_arm": c::EDGE_BRACKET_ARM,
+        "outline_alpha": c::EDGE_RAIL_OUTLINE_ALPHA,
     })
 }
 
-/// Image-drop snap and Expand canvas edge paint (`.screenshot-drop-snap-*`,
-/// `.screenshot-canvas-expand-*`).
+/// Image-drop edge guide paint.
 fn snap() -> Value {
     use captures_app::editor_canvas as c;
     json!({
-        "bloom": c::SNAP_BLOOM, "bloom_fraction": c::SNAP_BLOOM_FRACTION,
-        "bloom_overhang": c::SNAP_BLOOM_OVERHANG, "bloom_stops": c::SNAP_BLOOM_STOPS,
-        "edge_bar": c::SNAP_EDGE_BAR,
+        "target_border_alpha": c::DROP_TARGET_BORDER_ALPHA,
+        "target_radius": c::DROP_TARGET_RADIUS,
+        "edge_bar": c::DROP_EDGE_BAR,
+        "slot_gap": c::DROP_SLOT_GAP,
+        "slot_min": c::DROP_SLOT_MIN,
+        "slot_max": c::DROP_SLOT_MAX,
+        "slot_fraction": c::DROP_SLOT_FRACTION,
+        "slot_radius": c::DROP_SLOT_RADIUS,
+        "slot_fill_alpha": c::DROP_SLOT_FILL_ALPHA,
+        "slot_border_alpha": c::DROP_SLOT_BORDER_ALPHA,
+        "slot_border_width": c::DROP_SLOT_BORDER_WIDTH,
+        "slot_plus_arm": c::DROP_SLOT_PLUS_ARM,
+        "slot_plus_stroke": c::DROP_SLOT_PLUS_STROKE,
+        "slot_plus_alpha": c::DROP_SLOT_PLUS_ALPHA,
+        "slot_plus_min_side": c::DROP_SLOT_PLUS_MIN_SIDE,
+        "outline_alpha": c::EDGE_RAIL_OUTLINE_ALPHA,
+    })
+}
+
+/// Expand canvas overflow and edge rail paint.
+fn expand() -> Value {
+    use captures_app::editor_canvas as c;
+    json!({
+        "gap_alpha": c::EXPAND_GAP_ALPHA,
+        "extension_alpha": c::EXPAND_EXTENSION_ALPHA,
+        "extension_armed_alpha": c::EXPAND_EXTENSION_ARMED_ALPHA,
+        "dash_width": c::EXPAND_DASH_WIDTH,
+        "dash_alpha": c::EXPAND_DASH_ALPHA,
+        "dash_armed_alpha": c::EXPAND_DASH_ARMED_ALPHA,
+        "edge_bar": c::EDGE_RAIL_THICKNESS,
+        "bracket_arm": c::EDGE_BRACKET_ARM,
+        "outline_alpha": c::EDGE_RAIL_OUTLINE_ALPHA,
     })
 }
 
@@ -496,10 +526,13 @@ mod tests {
     fn draw_previews_trim_paint_and_wand_loupe_round_trip() {
         let result = &call(json!({"operation": "copy"}))["result"];
         assert_eq!(result["trim"]["rgb"], json!([255, 92, 106]));
-        assert_eq!(result["trim"]["keep_width"], 1.5);
-        assert_eq!(result["snap"]["bloom"], 96.);
-        assert_eq!(result["snap"]["edge_bar"], 5.);
-        assert_eq!(result["snap"]["bloom_stops"][0], json!([0., 0.55]));
+        assert_eq!(result["trim"]["keep_width"], 1.25);
+        assert_eq!(result["trim"]["edge_bar"], 2.);
+        assert_eq!(result["snap"]["edge_bar"], 2.5);
+        assert_eq!(result["snap"]["slot_gap"], 5.);
+        assert_eq!(result["snap"]["slot_max"], 40.);
+        assert_eq!(result["expand"]["edge_bar"], 2.);
+        assert_eq!(result["expand"]["bracket_arm"], 8.);
         assert_eq!(result["wand_loupe"]["size"], 84.);
         assert_eq!(result["wand_loupe"]["extent"], 11);
         assert_eq!(result["draw_preview"]["height"], 88.);

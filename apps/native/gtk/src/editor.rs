@@ -5298,9 +5298,16 @@ impl State {
         let expand = live.or_else(|| idle_expand.clone());
         snapshot.push_clip(&graphene::Rect::new(0., 0., width, height));
         if let Some(preview) = &expand {
+            let canvas = self.document_size().map(|(width, height)| Rect {
+                x: 0.,
+                y: 0.,
+                width,
+                height,
+            });
             canvas_chrome::expand(
                 snapshot,
                 preview,
+                canvas,
                 &|point| self.to_screen(point),
                 armed,
                 hovered_ms,

@@ -19,19 +19,78 @@ pub const EXPAND_ACTION_INSET: f64 = 22.;
 /// Screen pixels between an overflowing layer's far side and the Expand
 /// canvas action, so the action never covers the layer or its grips.
 pub const EXPAND_ACTION_GAP: f64 = 12.;
-/// The native Expand canvas glow on each crossed side, in screen pixels: a
-/// soft bloom fading outward from a thin glowing bar, gentler than the
-/// image-drop snap's. It breathes with [`crate::motion::Motion::SnapBloomBreathe`]
-/// and, while the action is hovered, sheds sparse
-/// [`crate::motion::SNAP_PARTICLES`] at [`EXPAND_PARTICLE_ALPHA`].
-pub const EXPAND_GLOW_DEPTH: f64 = 72.;
-pub const EXPAND_GLOW_BAR: f64 = 4.;
-/// Strength of the bloom against [`SNAP_BLOOM_STOPS`].
-pub const EXPAND_GLOW_ALPHA: f64 = 0.8;
-/// The bar's glows: blur in screen pixels and alpha.
-pub const EXPAND_GLOW_HALO: [(f64, f64); 3] = [(6., 0.7), (16., 0.4), (30., 0.2)];
-/// Expand canvas particles are fainter than the drop snap's.
-pub const EXPAND_PARTICLE_ALPHA: f64 = 0.6;
+/// Shared precision canvas-edge rail metrics (used by Expand canvas, Image
+/// drop, and Trim edges): crisp solid edge rail with a dark contrast backing
+/// and inward L-corner brackets — no neon blooms or particles.
+pub const EDGE_RAIL_THICKNESS: f64 = 2.;
+pub const EDGE_RAIL_OUTLINE_ALPHA: f64 = 0.42;
+pub const EDGE_BRACKET_ARM: f64 = 8.;
+pub const EDGE_BRACKET_MAX_FRACTION: f64 = 0.35;
+
+/// Translucent accent wash on the overflowing portion of a layer.
+pub const EXPAND_GAP_ALPHA: f64 = 0.08;
+/// Quiet accent fill inside the newly added canvas strips outside the
+/// existing canvas (live drag vs. hovering the Expand canvas action).
+pub const EXPAND_EXTENSION_ALPHA: f64 = 0.045;
+pub const EXPAND_EXTENSION_ARMED_ALPHA: f64 = 0.085;
+/// Dashed perimeter of the grown canvas on non-expanded sides.
+pub const EXPAND_DASH_WIDTH: f64 = 1.25;
+pub const EXPAND_DASH_ALPHA: f64 = 0.38;
+pub const EXPAND_DASH_ARMED_ALPHA: f64 = 0.56;
+
+/// Length of an L-corner bracket arm along an edge of length `side`.
+#[must_use]
+pub fn edge_bracket_arm(side: f64) -> f64 {
+    EDGE_BRACKET_ARM.min(side.max(0.) * EDGE_BRACKET_MAX_FRACTION)
+}
+
+/// Non-overlapping margin strips inside `grown` that lie outside `canvas`
+/// (top, bottom, left, right), so only newly added canvas space is tinted.
+#[must_use]
+pub fn expand_extension_strips(grown: Rect, canvas: Rect) -> Vec<Rect> {
+    let mut strips = Vec::with_capacity(4);
+    let gx1 = grown.x + grown.width;
+    let gy1 = grown.y + grown.height;
+    let cx1 = canvas.x + canvas.width;
+    let cy1 = canvas.y + canvas.height;
+    if grown.y < canvas.y - OVERFLOW_EPSILON {
+        strips.push(Rect {
+            x: grown.x,
+            y: grown.y,
+            width: grown.width,
+            height: canvas.y - grown.y,
+        });
+    }
+    if gy1 > cy1 + OVERFLOW_EPSILON {
+        strips.push(Rect {
+            x: grown.x,
+            y: cy1,
+            width: grown.width,
+            height: gy1 - cy1,
+        });
+    }
+    let mid_top = grown.y.max(canvas.y);
+    let mid_bottom = gy1.min(cy1);
+    if mid_bottom > mid_top + OVERFLOW_EPSILON {
+        if grown.x < canvas.x - OVERFLOW_EPSILON {
+            strips.push(Rect {
+                x: grown.x,
+                y: mid_top,
+                width: canvas.x - grown.x,
+                height: mid_bottom - mid_top,
+            });
+        }
+        if gx1 > cx1 + OVERFLOW_EPSILON {
+            strips.push(Rect {
+                x: cx1,
+                y: mid_top,
+                width: gx1 - cx1,
+                height: mid_bottom - mid_top,
+            });
+        }
+    }
+    strips
+}
 
 /// Shipping Curve inspector copy.
 pub const CURVE_LABEL: &str = "Curve";
@@ -352,44 +411,45 @@ impl Document {
     }
 }
 
-/// Shipping `.screenshot-canvas-trim-hint` `--trim-rgb`: the red "negative"
-/// of the accent expand glow. Shipping hard-codes it, so hosts do too.
+/// Signal-red palette for the Trim edges hover preview.
 pub const TRIM_RGB: [u8; 3] = [255, 92, 106];
-/// `.screenshot-canvas-trim-region` fill alpha over the discarded margins.
+/// Translucent red fill over the discarded margin strips.
 pub const TRIM_REGION_ALPHA: f64 = 0.14;
-/// `.screenshot-canvas-trim-keep`: `1.5px dashed` border at this alpha, 3 px
-/// radius, with a 22 px glow at [`TRIM_KEEP_GLOW_ALPHA`].
-pub const TRIM_KEEP_ALPHA: f64 = 0.72;
-pub const TRIM_KEEP_WIDTH: f64 = 1.5;
-pub const TRIM_KEEP_RADIUS: f64 = 3.;
-pub const TRIM_KEEP_GLOW_ALPHA: f64 = 0.18;
-/// `.screenshot-canvas-trim-edge::after`: a 4 px pill straddling each cut edge.
-pub const TRIM_EDGE_BAR: f64 = 4.;
-/// `.screenshot-canvas-trim-bloom`: a 96 px outward gradient from each cut
-/// edge (0.5 → 0.2 at 38 % → 0.06 at 72 % → clear).
-pub const TRIM_BLOOM: f64 = 96.;
-pub const TRIM_BLOOM_STOPS: [(f64, f64); 4] = [(0., 0.5), (0.38, 0.2), (0.72, 0.06), (1., 0.)];
+/// Dashed outline of the kept canvas area.
+pub const TRIM_KEEP_ALPHA: f64 = 0.62;
+pub const TRIM_KEEP_WIDTH: f64 = 1.25;
+pub const TRIM_KEEP_RADIUS: f64 = 2.;
+/// Crisp cut rail along each trimmed edge of the kept area.
+pub const TRIM_EDGE_BAR: f64 = EDGE_RAIL_THICKNESS;
 
-/// `.screenshot-drop-snap-bloom` / `.screenshot-canvas-expand-bloom`: an
-/// accent gradient outward from a glowing edge (0.55 → 0.22 at 38 % → 0.06
-/// at 72 % → clear), faded along the edge by the 12 %/88 % mask. Expand
-/// canvas blooms are [`SNAP_BLOOM`] deep and span the edge; the drop guide's
-/// are `min(SNAP_BLOOM, SNAP_BLOOM_FRACTION × target)` deep and overhang each
-/// end by [`SNAP_BLOOM_OVERHANG`] of the edge's length.
-pub const SNAP_BLOOM: f64 = 96.;
-pub const SNAP_BLOOM_FRACTION: f64 = 0.42;
-pub const SNAP_BLOOM_OVERHANG: f64 = 0.08;
-pub const SNAP_BLOOM_STOPS: [(f64, f64); 4] = [(0., 0.55), (0.38, 0.22), (0.72, 0.06), (1., 0.)];
-/// `.screenshot-drop-snap-guide::after` / `.screenshot-canvas-expand-edge::after`:
-/// a 5 px accent pill straddling the edge, with `0 0 8px .95, 0 0 20px .65,
-/// 0 0 36px .4` glows.
-pub const SNAP_EDGE_BAR: f64 = 5.;
+/// Subtle frame around the anchor target during an edge image drop —
+/// keeps the existing screenshot pixels untinted.
+pub const DROP_TARGET_BORDER_ALPHA: f64 = 0.38;
+pub const DROP_TARGET_RADIUS: f64 = 3.;
+/// Crisp insertion rail along the snapped edge during an image drop.
+pub const DROP_EDGE_BAR: f64 = 2.5;
+/// Rounded dashed drop-zone slot peeking outward from the snapped edge.
+pub const DROP_SLOT_GAP: f64 = 5.;
+pub const DROP_SLOT_MIN: f64 = 24.;
+pub const DROP_SLOT_MAX: f64 = 40.;
+pub const DROP_SLOT_FRACTION: f64 = 0.22;
+pub const DROP_SLOT_RADIUS: f64 = 7.;
+pub const DROP_SLOT_FILL_ALPHA: f64 = 0.08;
+pub const DROP_SLOT_BORDER_ALPHA: f64 = 0.65;
+pub const DROP_SLOT_BORDER_WIDTH: f64 = 1.25;
+pub const DROP_SLOT_PLUS_ARM: f64 = 5.;
+pub const DROP_SLOT_PLUS_STROKE: f64 = 1.6;
+pub const DROP_SLOT_PLUS_ALPHA: f64 = 0.9;
+pub const DROP_SLOT_PLUS_MIN_SIDE: f64 = 20.;
 
-/// Depth of the drop guide's bloom on a target `across` points deep
-/// perpendicular to the edge: shipping's `min(96px, 42%)`.
+/// Depth of the drop-zone slot on a target `across` points deep perpendicular
+/// to the snapped edge, clamped to [`DROP_SLOT_MIN`]..=[`DROP_SLOT_MAX`].
 #[must_use]
-pub fn drop_bloom_depth(across: f64) -> f64 {
-    SNAP_BLOOM.min(SNAP_BLOOM_FRACTION * across.max(0.))
+pub fn drop_slot_depth(across: f64) -> f64 {
+    if across <= 0. {
+        return 0.;
+    }
+    (across * DROP_SLOT_FRACTION).clamp(DROP_SLOT_MIN, DROP_SLOT_MAX)
 }
 
 /// Pixel strips Trim edges removes from each side of the current canvas.
@@ -1101,10 +1161,25 @@ mod tests {
     }
 
     #[test]
-    fn drop_bloom_depth_is_capped_like_shipping() {
-        assert_eq!(drop_bloom_depth(100.), 42.);
-        assert_eq!(drop_bloom_depth(1_000.), SNAP_BLOOM);
-        assert_eq!(drop_bloom_depth(-4.), 0.);
+    fn drop_slot_depth_bracket_arm_and_extension_strips() {
+        assert_eq!(drop_slot_depth(-4.), 0.);
+        assert_eq!(drop_slot_depth(0.), 0.);
+        assert_eq!(drop_slot_depth(50.), DROP_SLOT_MIN);
+        assert_eq!(drop_slot_depth(150.), 33.);
+        assert_eq!(drop_slot_depth(1_000.), DROP_SLOT_MAX);
+
+        assert_eq!(edge_bracket_arm(100.), EDGE_BRACKET_ARM);
+        assert_eq!(edge_bracket_arm(10.), 3.5);
+        assert_eq!(edge_bracket_arm(-2.), 0.);
+
+        // Corner overflow (top + left) yields two non-overlapping strips outside canvas.
+        let canvas = rect(0., 0., 100., 80.);
+        let grown = rect(-20., -30., 120., 110.);
+        assert_eq!(
+            expand_extension_strips(grown, canvas),
+            vec![rect(-20., -30., 120., 30.), rect(-20., 0., 20., 80.)]
+        );
+        assert!(expand_extension_strips(canvas, canvas).is_empty());
     }
 
     #[test]

@@ -42,9 +42,14 @@ enum NativeEditorPreviewPaint {
         previewNumber(group("trim")[key]) ?? fallback
     }
 
-    /// Image-drop snap and Expand canvas edge metrics (`snap`).
+    /// Image-drop edge guide metrics (`snap`).
     static func snap(_ key: String, _ fallback: CGFloat) -> CGFloat {
         previewNumber(group("snap")[key]) ?? fallback
+    }
+
+    /// Expand canvas overflow and edge rail metrics (`expand`).
+    static func expand(_ key: String, _ fallback: CGFloat) -> CGFloat {
+        previewNumber(group("expand")[key]) ?? fallback
     }
 
     static func wandLoupe(_ key: String, _ fallback: CGFloat) -> CGFloat {
@@ -59,22 +64,6 @@ enum NativeEditorPreviewPaint {
     static func trimColor(_ alpha: CGFloat) -> NSColor {
         previewColor(group("trim")["rgb"], alpha: alpha)
             ?? NSColor(srgbRed: 1, green: 92.0 / 255, blue: 106.0 / 255, alpha: alpha)
-    }
-
-    /// `trim_bloom` gradient stops (offset from the edge, alpha).
-    static var trimBloomStops: [(CGFloat, CGFloat)] {
-        let stops = (group("trim")["bloom_stops"] as? [[NSNumber]] ?? []).compactMap { stop -> (CGFloat, CGFloat)? in
-            stop.count == 2 ? (CGFloat(stop[0].doubleValue), CGFloat(stop[1].doubleValue)) : nil
-        }
-        return stops.isEmpty ? [(0, 0.5), (0.38, 0.2), (0.72, 0.06), (1, 0)] : stops
-    }
-
-    /// `snap.bloom_stops`: the accent drop/expand bloom (offset, alpha).
-    static var snapBloomStops: [(CGFloat, CGFloat)] {
-        let stops = (group("snap")["bloom_stops"] as? [[NSNumber]] ?? []).compactMap { stop -> (CGFloat, CGFloat)? in
-            stop.count == 2 ? (CGFloat(stop[0].doubleValue), CGFloat(stop[1].doubleValue)) : nil
-        }
-        return stops.isEmpty ? [(0, 0.55), (0.38, 0.22), (0.72, 0.06), (1, 0)] : stops
     }
 
     static func loupeChecker(dark: Bool) -> NSColor {
@@ -265,75 +254,6 @@ struct NativeDrawToolPreview: Equatable {
     }
 }
 
-/// `DROP_SNAP_PARTICLES` from the motion catalog (`snap_particles`): sparks
-/// streaming outward from a glowing canvas edge.
-struct NativeSnapParticles {
-    struct Seed: Equatable {
-        let along: CGFloat
-        let travel: CGFloat
-        /// Seconds.
-        let delay: Double
-        let duration: Double
-        let size: CGFloat
-    }
-
-    let seeds: [Seed]
-    let travel: CGFloat
-    let easing: CAMediaTimingFunction
-    let opacity: [(Double, Double)]
-    let scale: (CGFloat, CGFloat)
-    /// `snap_bloom.rest_opacity`: the blooms' own opacity, shown while the
-    /// breathing loop does not run (reduced motion).
-    let bloomRestOpacity: CGFloat
-
-    static let shipping = NativeSnapParticles(
-        (try? SettingsBridge().request(["operation": "motion"]))?["motion"] as? [String: Any])
-
-    init(_ motion: [String: Any]?) {
-        let value = motion?["snap_particles"] as? [String: Any] ?? [:]
-        seeds = (value["seeds"] as? [[String: Any]] ?? []).compactMap { seed in
-            guard let along = previewNumber(seed["along"]), let travel = previewNumber(seed["travel"]),
-                  let delay = previewNumber(seed["delay_ms"]), let duration = previewNumber(seed["duration_ms"]),
-                  let size = previewNumber(seed["size"]) else { return nil }
-            return Seed(along: along, travel: travel, delay: Double(delay) / 1000,
-                        duration: Double(duration) / 1000, size: size)
-        }
-        travel = previewNumber(value["travel"]) ?? 72
-        let points = (value["easing"] as? [NSNumber] ?? []).map { Float($0.doubleValue) }
-        easing = points.count == 4
-            ? CAMediaTimingFunction(controlPoints: points[0], points[1], points[2], points[3])
-            : CAMediaTimingFunction(controlPoints: 0.2, 0.65, 0.25, 1)
-        let frames = (value["opacity"] as? [[NSNumber]] ?? []).compactMap { frame -> (Double, Double)? in
-            frame.count == 2 ? (frame[0].doubleValue, frame[1].doubleValue) : nil
-        }
-        opacity = frames.count >= 2 ? frames : [(0, 0), (0.12, 1), (0.7, 0.55), (1, 0)]
-        let scales = (value["scale"] as? [NSNumber] ?? []).map { CGFloat($0.doubleValue) }
-        scale = scales.count == 2 ? (scales[0], scales[1]) : (0.55, 0.2)
-        bloomRestOpacity = previewNumber((motion?["snap_bloom"] as? [String: Any])?["rest_opacity"]) ?? 0.95
-    }
-
-    /// One particle `elapsed` seconds into its edge's glow, or nil while it is
-    /// invisible (before its delay, and always under reduced motion).
-    func pose(_ seed: Seed, at elapsed: Double, reduced: Bool)
-        -> (outward: CGFloat, scale: CGFloat, opacity: CGFloat)? {
-        guard !reduced, seed.duration > 0, elapsed.isFinite, elapsed >= seed.delay else { return nil }
-        let progress = (elapsed - seed.delay).truncatingRemainder(dividingBy: seed.duration) / seed.duration
-        let moved = CGFloat(NativeMotion.ease(easing, progress))
-        var alpha = 0.0
-        for index in 0..<(opacity.count - 1) {
-            let (start, from) = opacity[index]
-            let (end, to) = opacity[index + 1]
-            if progress <= end {
-                let local = end > start ? (progress - start) / (end - start) : 1
-                alpha = from + (to - from) * NativeMotion.ease(easing, local)
-                break
-            }
-        }
-        guard alpha > 0.001 else { return nil }
-        return (seed.travel * travel * moved, scale.0 + (scale.1 - scale.0) * moved, CGFloat(alpha))
-    }
-}
-
 /// Drives a looping canvas-edge effect: redraws `view` at 60 Hz while the
 /// effect runs, the view is in a window and motion is not reduced.
 final class NativeEdgeEffectClock {
@@ -390,189 +310,177 @@ final class NativeEdgeEffectClock {
     }
 }
 
-/// Shipping's glowing canvas edges (`.screenshot-drop-snap-guide.edge-*`,
-/// `.screenshot-canvas-expand-edge`, `.screenshot-canvas-trim-edge`): a
-/// breathing outward bloom, a pulsing bar and `DROP_SNAP_PARTICLES`. The
-/// loops have no fill mode, so reduced motion rests on each element's own
-/// style and shows no particles.
+/// Precision canvas-edge cues shared by Expand canvas, Image drop, and Trim
+/// edges: crisp vector edge rails with dark contrast backing, inward corner
+/// brackets, and a rounded dashed drop-zone slot (no blooms or particles).
 enum NativeEdgeEffects {
-    private static let srgbSpace = CGColorSpace(name: CGColorSpace.sRGB)
-    private static let bloomMask: CGGradient? = srgbSpace.flatMap { space in
-        CGGradient(colorsSpace: space,
-                   colors: [0.0, 1, 1, 0].map { NSColor(white: 0, alpha: $0).cgColor } as CFArray,
-                   locations: [0, 0.12, 0.88, 1])
-    }
-
-    /// `drop-snap-bloom-breathe` (opacity, scale) `elapsed` seconds in.
-    static func bloomPose(at elapsed: Double, tokens: Tokens?, reduced: Bool) -> (opacity: CGFloat, scale: CGFloat) {
-        guard !reduced, let tokens,
-              let pose = NativeMotion.poseRepeating("snap_bloom_breathe", at: elapsed, tokens: tokens, reduced: false)
-        else { return (NativeSnapParticles.shipping.bloomRestOpacity, 1) }
-        return (CGFloat(pose.opacity), CGFloat(pose.scale))
-    }
-
     /// Opacity of a looping catalog animation, 1 when it does not run.
     static func loopOpacity(_ name: String, at elapsed: Double, tokens: Tokens?, reduced: Bool) -> CGFloat {
         guard !reduced, let tokens else { return 1 }
         return CGFloat(NativeMotion.poseRepeating(name, at: elapsed, tokens: tokens, reduced: false)?.opacity ?? 1)
     }
 
-    /// A looping pulse's `filter: brightness()`; 1 under reduced motion.
-    static func loopBrightness(_ name: String, at elapsed: Double, tokens: Tokens?, reduced: Bool) -> CGFloat {
-        guard !reduced, let tokens else { return 1 }
-        return CGFloat(NativeMotion.poseRepeating(name, at: elapsed, tokens: tokens, reduced: false)?.brightness ?? 1)
+    /// Length of an inward L-corner bracket arm along an adjacent edge of length `side`.
+    static func bracketArm(_ maxArm: CGFloat, along side: CGFloat) -> CGFloat {
+        min(maxArm, max(0, side) * 0.35)
     }
 
-    /// CSS `filter: brightness()`: scale the sRGB channels, clamped.
-    static func brighten(_ color: NSColor, by factor: CGFloat) -> NSColor {
-        guard factor != 1, let rgb = color.usingColorSpace(.sRGB) else { return color }
-        return NSColor(srgbRed: min(1, rgb.redComponent * factor), green: min(1, rgb.greenComponent * factor),
-                       blue: min(1, rgb.blueComponent * factor), alpha: rgb.alphaComponent)
-    }
-
-    /// A bar `thickness` thick centered on one side of `rect`, 1 point past each end.
-    static func strip(_ rect: CGRect, edge: NativeCanvasExpand.Edge, thickness: CGFloat) -> CGRect {
-        switch edge {
-        case .top: return CGRect(x: rect.minX - 1, y: rect.minY - thickness / 2, width: rect.width + 2, height: thickness)
-        case .bottom: return CGRect(x: rect.minX - 1, y: rect.maxY - thickness / 2, width: rect.width + 2, height: thickness)
-        case .left: return CGRect(x: rect.minX - thickness / 2, y: rect.minY - 1, width: thickness, height: rect.height + 2)
-        case .right: return CGRect(x: rect.maxX - thickness / 2, y: rect.minY - 1, width: thickness, height: rect.height + 2)
+    /// Non-overlapping margin strips inside `grown` that lie outside `canvas`
+    /// (top, bottom, left, right), matching `editor_canvas::expand_extension_strips`.
+    static func extensionStrips(grown: CGRect, canvas: CGRect) -> [CGRect] {
+        let eps: CGFloat = 0.5
+        var strips: [CGRect] = []
+        if grown.minY < canvas.minY - eps {
+            strips.append(CGRect(x: grown.minX, y: grown.minY,
+                                 width: grown.width, height: canvas.minY - grown.minY))
         }
-    }
-
-    /// The bloom's band outward from one side of `rect`, `overhang` of the
-    /// edge's length past each end, scaled by `scale` about its center.
-    static func bloomBand(_ rect: CGRect, edge: NativeCanvasExpand.Edge, depth: CGFloat,
-                          overhang: CGFloat, scale: CGFloat) -> CGRect {
-        let band: CGRect
-        switch edge {
-        case .top:
-            band = CGRect(x: rect.minX - overhang * rect.width, y: rect.minY - depth,
-                          width: rect.width * (1 + 2 * overhang), height: depth)
-        case .bottom:
-            band = CGRect(x: rect.minX - overhang * rect.width, y: rect.maxY,
-                          width: rect.width * (1 + 2 * overhang), height: depth)
-        case .left:
-            band = CGRect(x: rect.minX - depth, y: rect.minY - overhang * rect.height,
-                          width: depth, height: rect.height * (1 + 2 * overhang))
-        case .right:
-            band = CGRect(x: rect.maxX, y: rect.minY - overhang * rect.height,
-                          width: depth, height: rect.height * (1 + 2 * overhang))
+        if grown.maxY > canvas.maxY + eps {
+            strips.append(CGRect(x: grown.minX, y: canvas.maxY,
+                                 width: grown.width, height: grown.maxY - canvas.maxY))
         }
-        return band.insetBy(dx: -band.width * (scale - 1) / 2, dy: -band.height * (scale - 1) / 2)
-    }
-
-    /// A gradient across the band (`stops`, 0 at the edge) faded along the
-    /// edge by shipping's 12 %/88 % mask.
-    static func drawBloom(_ context: CGContext, rect: CGRect, edge: NativeCanvasExpand.Edge, depth: CGFloat,
-                          overhang: CGFloat, stops: [(CGFloat, CGFloat)], strength: CGFloat, scale: CGFloat,
-                          color: (CGFloat) -> NSColor) {
-        let band = bloomBand(rect, edge: edge, depth: depth, overhang: overhang, scale: scale)
-        let start: CGPoint, end: CGPoint, alongStart: CGPoint, alongEnd: CGPoint
-        switch edge {
-        case .top:
-            start = CGPoint(x: band.minX, y: band.maxY); end = CGPoint(x: band.minX, y: band.minY)
-            alongStart = CGPoint(x: band.minX, y: 0); alongEnd = CGPoint(x: band.maxX, y: 0)
-        case .bottom:
-            start = CGPoint(x: band.minX, y: band.minY); end = CGPoint(x: band.minX, y: band.maxY)
-            alongStart = CGPoint(x: band.minX, y: 0); alongEnd = CGPoint(x: band.maxX, y: 0)
-        case .left:
-            start = CGPoint(x: band.maxX, y: band.minY); end = CGPoint(x: band.minX, y: band.minY)
-            alongStart = CGPoint(x: 0, y: band.minY); alongEnd = CGPoint(x: 0, y: band.maxY)
-        case .right:
-            start = CGPoint(x: band.minX, y: band.minY); end = CGPoint(x: band.maxX, y: band.minY)
-            alongStart = CGPoint(x: 0, y: band.minY); alongEnd = CGPoint(x: 0, y: band.maxY)
-        }
-        guard band.width > 0, band.height > 0, !stops.isEmpty,
-              let space = Self.srgbSpace, let mask = Self.bloomMask else { return }
-        guard let across = CGGradient(colorsSpace: space,
-                                      colors: stops.map { color($0.1 * strength).cgColor } as CFArray,
-                                      locations: stops.map { $0.0 }) else { return }
-        context.saveGState()
-        context.clip(to: band)
-        context.beginTransparencyLayer(auxiliaryInfo: nil)
-        context.drawLinearGradient(across, start: start, end: end, options: [])
-        context.setBlendMode(.destinationIn)
-        context.drawLinearGradient(mask, start: alongStart, end: alongEnd, options: [])
-        context.endTransparencyLayer()
-        context.restoreGState()
-    }
-
-    /// A pill with layered `(grow, alpha)` glows, all scaled by `opacity`.
-    /// The pulsing pill and its glows; `brightness` is the pulse's
-    /// `filter: brightness()`, which covers the element's glows too.
-    static func drawBar(_ strip: CGRect, halos: [(CGFloat, CGFloat)], opacity: CGFloat,
-                        brightness: CGFloat = 1, color: (CGFloat) -> NSColor) {
-        let radius = min(strip.width, strip.height) / 2
-        for (grow, alpha) in halos {
-            brighten(color(alpha * opacity), by: brightness).setFill()
-            NSBezierPath(roundedRect: strip.insetBy(dx: -grow, dy: -grow),
-                         xRadius: radius + grow, yRadius: radius + grow).fill()
-        }
-        brighten(color(opacity), by: brightness).setFill()
-        NSBezierPath(roundedRect: strip, xRadius: radius, yRadius: radius).fill()
-    }
-
-    /// `DROP_SNAP_PARTICLES` streaming outward from one side of `rect`.
-    static func drawParticles(_ rect: CGRect, edge: NativeCanvasExpand.Edge, elapsed: Double, reduced: Bool,
-                              color: (CGFloat) -> NSColor) {
-        let particles = NativeSnapParticles.shipping
-        for seed in particles.seeds {
-            guard let particle = particles.pose(seed, at: elapsed, reduced: reduced) else { continue }
-            let center: CGPoint
-            switch edge {
-            case .top: center = CGPoint(x: rect.minX + seed.along * rect.width, y: rect.minY - particle.outward)
-            case .bottom: center = CGPoint(x: rect.minX + seed.along * rect.width, y: rect.maxY + particle.outward)
-            case .left: center = CGPoint(x: rect.minX - particle.outward, y: rect.minY + seed.along * rect.height)
-            case .right: center = CGPoint(x: rect.maxX + particle.outward, y: rect.minY + seed.along * rect.height)
+        let midTop = max(grown.minY, canvas.minY)
+        let midBottom = min(grown.maxY, canvas.maxY)
+        if midBottom > midTop + eps {
+            if grown.minX < canvas.minX - eps {
+                strips.append(CGRect(x: grown.minX, y: midTop,
+                                     width: canvas.minX - grown.minX, height: midBottom - midTop))
             }
-            let size = seed.size * particle.scale
-            color(0.25 * particle.opacity).setFill()
-            NSBezierPath(ovalIn: CGRect(x: center.x - size / 2 - 3, y: center.y - size / 2 - 3,
-                                        width: size + 6, height: size + 6)).fill()
-            color(particle.opacity).setFill()
-            NSBezierPath(ovalIn: CGRect(x: center.x - size / 2, y: center.y - size / 2,
-                                        width: size, height: size)).fill()
+            if grown.maxX > canvas.maxX + eps {
+                strips.append(CGRect(x: canvas.maxX, y: midTop,
+                                     width: grown.maxX - canvas.maxX, height: midBottom - midTop))
+            }
+        }
+        return strips
+    }
+
+    /// Depth of the image-drop slot on a target `across` points perpendicular to the edge.
+    static func dropSlotDepth(across: CGFloat) -> CGFloat {
+        guard across > 0 else { return 0 }
+        let paint = NativeEditorPreviewPaint.self
+        let minDepth = paint.snap("slot_min", 24)
+        let maxDepth = paint.snap("slot_max", 40)
+        let fraction = paint.snap("slot_fraction", 0.22)
+        return min(maxDepth, max(minDepth, across * fraction))
+    }
+
+    /// Rounded dashed drop-zone slot rectangle peeking outward from `edge` of `target`.
+    static func dropSlotRect(_ target: CGRect, edge: NativeCanvasExpand.Edge,
+                             gap: CGFloat, depth: CGFloat) -> CGRect {
+        switch edge {
+        case .top:
+            return CGRect(x: target.minX, y: target.minY - gap - depth, width: target.width, height: depth)
+        case .bottom:
+            return CGRect(x: target.minX, y: target.maxY + gap, width: target.width, height: depth)
+        case .left:
+            return CGRect(x: target.minX - gap - depth, y: target.minY, width: depth, height: target.height)
+        case .right:
+            return CGRect(x: target.maxX + gap, y: target.minY, width: depth, height: target.height)
         }
     }
 
-    /// The accent edge of an image-drop snap or an armed Expand canvas side:
-    /// bloom `depth` deep, pulsing 5 pt bar with `0 0 8px .95, 0 0 20px .65,
-    /// 0 0 36px .4` glows, and particles.
-    static func drawAccentEdge(_ context: CGContext, target: CGRect, edge: NativeCanvasExpand.Edge,
-                               depth: CGFloat, overhang: CGFloat, accent: NSColor, tokens: Tokens?,
-                               elapsed: Double, reduced: Bool) {
-        let color: (CGFloat) -> NSColor = { accent.withAlphaComponent(max(0, min(1, $0))) }
-        let bloom = bloomPose(at: elapsed, tokens: tokens, reduced: reduced)
-        drawBloom(context, rect: target, edge: edge, depth: depth, overhang: overhang,
-                  stops: NativeEditorPreviewPaint.snapBloomStops, strength: bloom.opacity,
-                  scale: bloom.scale, color: color)
-        let bar = strip(target, edge: edge, thickness: NativeEditorPreviewPaint.snap("edge_bar", 5))
-        drawBar(bar, halos: [(16, 0.08), (9, 0.16), (3.5, 0.36)],
-                opacity: loopOpacity("snap_edge_pulse", at: elapsed, tokens: tokens, reduced: reduced),
-                brightness: loopBrightness("snap_edge_pulse", at: elapsed, tokens: tokens, reduced: reduced),
-                color: color)
-        drawParticles(target, edge: edge, elapsed: elapsed, reduced: reduced, color: color)
-    }
-}
-
-extension NativeEdgeEffects {
-    /// The Expand canvas side (`editor_canvas::EXPAND_GLOW_*`): a soft bloom
-    /// fading 72 pt outward from a thin glowing bar, gentler than the drop
-    /// snap's. Armed, the bloom breathes and sheds faint particles.
-    static func drawSoftEdge(_ context: CGContext, target: CGRect, edge: NativeCanvasExpand.Edge,
-                             accent: NSColor, intensity: CGFloat, armed: Bool, elapsed: Double,
-                             tokens: Tokens?, reduced: Bool) {
-        let color: (CGFloat) -> NSColor = { accent.withAlphaComponent(max(0, min(1, $0))) }
-        let breathe = armed ? bloomPose(at: elapsed, tokens: tokens, reduced: reduced).opacity : 1
-        drawBloom(context, rect: target, edge: edge, depth: 72, overhang: 0,
-                  stops: NativeEditorPreviewPaint.snapBloomStops, strength: 0.8 * intensity * breathe, scale: 1,
-                  color: color)
-        drawBar(strip(target, edge: edge, thickness: 4), halos: [(30, 0.2), (16, 0.4), (6, 0.7)],
-                opacity: intensity, color: color)
-        if armed {
-            drawParticles(target, edge: edge, elapsed: elapsed, reduced: reduced, color: { color(0.6 * $0) })
+    /// Crisp solid edge rail along `edge` of `rect` with a dark contrast backing
+    /// and optional inward L-corner brackets (`bracketArm > 0`).
+    static func drawRail(_ rect: CGRect, edge: NativeCanvasExpand.Edge, thickness: CGFloat,
+                         bracketArm maxArm: CGFloat, opacity: CGFloat, outlineAlpha: CGFloat,
+                         color: (CGFloat) -> NSColor) {
+        let clamped = max(0, min(1, opacity))
+        guard clamped > 0.001, rect.width > 0, rect.height > 0 else { return }
+        let path = NSBezierPath()
+        path.lineCapStyle = .round
+        path.lineJoinStyle = .round
+        let arm: CGFloat
+        switch edge {
+        case .top:
+            arm = maxArm > 0 ? bracketArm(maxArm, along: rect.height) : 0
+            if arm > 0 { path.move(to: CGPoint(x: rect.minX, y: rect.minY + arm)); path.line(to: CGPoint(x: rect.minX, y: rect.minY)) }
+            else { path.move(to: CGPoint(x: rect.minX, y: rect.minY)) }
+            path.line(to: CGPoint(x: rect.maxX, y: rect.minY))
+            if arm > 0 { path.line(to: CGPoint(x: rect.maxX, y: rect.minY + arm)) }
+        case .bottom:
+            arm = maxArm > 0 ? bracketArm(maxArm, along: rect.height) : 0
+            if arm > 0 { path.move(to: CGPoint(x: rect.minX, y: rect.maxY - arm)); path.line(to: CGPoint(x: rect.minX, y: rect.maxY)) }
+            else { path.move(to: CGPoint(x: rect.minX, y: rect.maxY)) }
+            path.line(to: CGPoint(x: rect.maxX, y: rect.maxY))
+            if arm > 0 { path.line(to: CGPoint(x: rect.maxX, y: rect.maxY - arm)) }
+        case .left:
+            arm = maxArm > 0 ? bracketArm(maxArm, along: rect.width) : 0
+            if arm > 0 { path.move(to: CGPoint(x: rect.minX + arm, y: rect.minY)); path.line(to: CGPoint(x: rect.minX, y: rect.minY)) }
+            else { path.move(to: CGPoint(x: rect.minX, y: rect.minY)) }
+            path.line(to: CGPoint(x: rect.minX, y: rect.maxY))
+            if arm > 0 { path.line(to: CGPoint(x: rect.minX + arm, y: rect.maxY)) }
+        case .right:
+            arm = maxArm > 0 ? bracketArm(maxArm, along: rect.width) : 0
+            if arm > 0 { path.move(to: CGPoint(x: rect.maxX - arm, y: rect.minY)); path.line(to: CGPoint(x: rect.maxX, y: rect.minY)) }
+            else { path.move(to: CGPoint(x: rect.maxX, y: rect.minY)) }
+            path.line(to: CGPoint(x: rect.maxX, y: rect.maxY))
+            if arm > 0 { path.line(to: CGPoint(x: rect.maxX - arm, y: rect.maxY)) }
         }
+        if outlineAlpha > 0 {
+            NSColor(white: 0, alpha: outlineAlpha * clamped).setStroke()
+            path.lineWidth = thickness + 2
+            path.stroke()
+        }
+        color(clamped).setStroke()
+        path.lineWidth = thickness
+        path.stroke()
+    }
+
+    /// Image-drop edge indicator: a crisp accent insertion rail on the snapped
+    /// seam and a rounded dashed drop-zone slot peeking outward with a `+` cue.
+    static func drawDropEdge(_ target: CGRect, edge: NativeCanvasExpand.Edge, accent: NSColor,
+                             tokens: Tokens?, elapsed: Double, reduced: Bool) {
+        let paint = NativeEditorPreviewPaint.self
+        let opacity = loopOpacity("expand_ghost_breathe", at: elapsed, tokens: tokens, reduced: reduced)
+        let color: (CGFloat) -> NSColor = { accent.withAlphaComponent(max(0, min(1, $0))) }
+        drawRail(target, edge: edge, thickness: paint.snap("edge_bar", 2.5), bracketArm: 0,
+                 opacity: opacity, outlineAlpha: paint.snap("outline_alpha", 0.42), color: color)
+
+        let across = (edge == .top || edge == .bottom) ? target.height : target.width
+        let depth = dropSlotDepth(across: across)
+        guard depth > 0 else { return }
+        let slot = dropSlotRect(target, edge: edge, gap: paint.snap("slot_gap", 5), depth: depth)
+        guard slot.width > 1, slot.height > 1 else { return }
+
+        let radius = min(paint.snap("slot_radius", 7), min(slot.width, slot.height) / 2)
+        color(paint.snap("slot_fill_alpha", 0.08) * opacity).setFill()
+        NSBezierPath(roundedRect: slot, xRadius: radius, yRadius: radius).fill()
+
+        let borderWidth = paint.snap("slot_border_width", 1.25)
+        let inset = borderWidth / 2
+        let borderRect = slot.insetBy(dx: inset, dy: inset)
+        if borderRect.width > 0, borderRect.height > 0 {
+            let border = NSBezierPath(roundedRect: borderRect,
+                                      xRadius: max(0, radius - inset), yRadius: max(0, radius - inset))
+            border.lineWidth = borderWidth
+            border.lineCapStyle = .round
+            border.setLineDash([5, 4], count: 2, phase: 0)
+            color(paint.snap("slot_border_alpha", 0.65) * opacity).setStroke()
+            border.stroke()
+        }
+
+        let minSide = paint.snap("slot_plus_min_side", 20)
+        if min(slot.width, slot.height) >= minSide {
+            let arm = paint.snap("slot_plus_arm", 5)
+            let plus = NSBezierPath()
+            plus.lineCapStyle = .round
+            plus.lineWidth = paint.snap("slot_plus_stroke", 1.6)
+            plus.move(to: CGPoint(x: slot.midX - arm, y: slot.midY))
+            plus.line(to: CGPoint(x: slot.midX + arm, y: slot.midY))
+            plus.move(to: CGPoint(x: slot.midX, y: slot.midY - arm))
+            plus.line(to: CGPoint(x: slot.midX, y: slot.midY + arm))
+            color(paint.snap("slot_plus_alpha", 0.9) * opacity).setStroke()
+            plus.stroke()
+        }
+    }
+
+    /// Expand canvas edge rail with inward corner brackets on one crossed side.
+    static func drawExpandEdge(_ target: CGRect, edge: NativeCanvasExpand.Edge,
+                               accent: NSColor, opacity: CGFloat) {
+        let paint = NativeEditorPreviewPaint.self
+        let color: (CGFloat) -> NSColor = { accent.withAlphaComponent(max(0, min(1, $0))) }
+        drawRail(target, edge: edge, thickness: paint.expand("edge_bar", 2),
+                 bracketArm: paint.expand("bracket_arm", 8), opacity: opacity,
+                 outlineAlpha: paint.expand("outline_alpha", 0.42), color: color)
     }
 }
 
@@ -678,7 +586,7 @@ final class EditorTrimPreviewView: NSView {
 
     override func draw(_ dirtyRect: NSRect) {
         super.draw(dirtyRect)
-        guard let trimPreview, let context = NSGraphicsContext.current?.cgContext else { return }
+        guard let trimPreview else { return }
         let reduced = reducedMotion()
         let elapsed = CACurrentMediaTime() - (trimStarted ?? CACurrentMediaTime())
         let pose = breathing(at: elapsed, reduced: reduced)
@@ -687,42 +595,29 @@ final class EditorTrimPreviewView: NSView {
             let rect = project(region)
             paint.trimColor(paint.trim("region_alpha", 0.14) * pose.region).setFill()
             NSBezierPath(rect: rect).fill()
-            // `inset 0 0 24px rgba(trim, 0.12)`.
-            for (width, alpha) in [(CGFloat(12), CGFloat(0.04)), (5, 0.05)] {
-                let inset = NSBezierPath(rect: rect.insetBy(dx: min(width / 2, rect.width / 2),
-                                                            dy: min(width / 2, rect.height / 2)))
-                inset.lineWidth = width
-                paint.trimColor(alpha * pose.region).setStroke(); inset.stroke()
-            }
         }
         let keep = project(trimPreview.keep)
-        let radius = paint.trim("keep_radius", 3)
-        for (grow, alpha) in [(CGFloat(11), CGFloat(0.03)), (6, 0.06), (1, 0.1)] {
-            let glow = NSBezierPath(roundedRect: keep.insetBy(dx: -grow / 2, dy: -grow / 2),
-                                    xRadius: radius + grow / 2, yRadius: radius + grow / 2)
-            glow.lineWidth = grow
-            paint.trimColor(alpha * pose.keep).setStroke(); glow.stroke()
+        let radius = paint.trim("keep_radius", 2)
+        let keepWidth = paint.trim("keep_width", 1.25)
+        let keepInset = keepWidth / 2
+        let keepRect = keep.insetBy(dx: keepInset, dy: keepInset)
+        if keepRect.width > 0, keepRect.height > 0 {
+            let outline = NSBezierPath(roundedRect: keepRect,
+                                       xRadius: max(0, radius - keepInset), yRadius: max(0, radius - keepInset))
+            outline.lineWidth = keepWidth
+            outline.lineCapStyle = .round
+            outline.setLineDash([5, 4], count: 2, phase: 0)
+            paint.trimColor(paint.trim("keep_alpha", 0.62) * pose.keep).setStroke()
+            outline.stroke()
         }
-        let outline = NSBezierPath(roundedRect: keep, xRadius: radius, yRadius: radius)
-        outline.lineWidth = paint.trim("keep_width", 1.5)
-        outline.setLineDash([4.5, 3], count: 2, phase: 0)
-        paint.trimColor(paint.trim("keep_alpha", 0.72) * pose.keep).setStroke(); outline.stroke()
 
-        let bar = paint.trim("edge_bar", 4)
-        let depth = paint.trim("bloom", 96)
-        let bloom = NativeEdgeEffects.bloomPose(at: elapsed, tokens: tokens, reduced: reduced)
+        let bar = paint.trim("edge_bar", 2)
+        let bracket = paint.trim("bracket_arm", 8)
+        let outlineAlpha = paint.trim("outline_alpha", 0.42)
         let color: (CGFloat) -> NSColor = { paint.trimColor($0) }
         for edge in trimPreview.edges {
-            NativeEdgeEffects.drawBloom(context, rect: keep, edge: edge, depth: depth, overhang: 0,
-                                        stops: paint.trimBloomStops, strength: bloom.opacity,
-                                        scale: bloom.scale, color: color)
-            // `0 0 8px .95, 0 0 20px .55, 0 0 32px .32` around the pill.
-            NativeEdgeEffects.drawBar(NativeEdgeEffects.strip(keep, edge: edge, thickness: bar),
-                                      halos: [(14, 0.06), (8, 0.12), (3, 0.3)], opacity: pose.edge,
-                                      brightness: NativeEdgeEffects.loopBrightness("trim_edge_pulse", at: elapsed,
-                                                                                   tokens: tokens, reduced: reduced),
-                                      color: color)
-            NativeEdgeEffects.drawParticles(keep, edge: edge, elapsed: elapsed, reduced: reduced, color: color)
+            NativeEdgeEffects.drawRail(keep, edge: edge, thickness: bar, bracketArm: bracket,
+                                       opacity: pose.edge, outlineAlpha: outlineAlpha, color: color)
         }
     }
 }

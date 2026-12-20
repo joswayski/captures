@@ -1555,11 +1555,12 @@ final class EditorSelectionOverlay: EditorViewportGestureView {
         if startPoint != nil, curveLayerID == nil {
             // Live while moving, resizing or rotating past the canvas edge.
             if let live = liveExpand() {
-                drawExpandHint(edges: live.edges, ghost: mapRect(live.ghost), gaps: live.gaps.map(mapRect), armed: false)
+                drawExpandHint(edges: live.edges, ghost: mapRect(live.ghost), canvas: image,
+                               gaps: live.gaps.map(mapRect), armed: false)
             }
         } else if let expandPreview, expandButton?.isHidden == false {
             drawExpandHint(edges: expandPreview.edges, ghost: expandArmed ? mapRect(expandPreview.rect) : nil,
-                           gaps: expandPreview.gaps.map(mapRect), armed: expandArmed)
+                           canvas: image, gaps: expandPreview.gaps.map(mapRect), armed: expandArmed)
         }
         if let handles = curvePreview ?? (startPoint == nil ? curveHandles : nil) {
             if curvePreview != nil, !pixelPreviewVisible, handles.path.count >= 2 {
@@ -1623,36 +1624,41 @@ extension EditorSelectionOverlay {
         return (edges, CGRect(x: 0, y: 0, width: width, height: height).union(b), gaps)
     }
 
-    /// Overflow tint, then (live or armed) a dashed ghost of the grown canvas
-    /// with a soft glow on each crossed side. View coordinates.
-    func drawExpandHint(edges: [NativeCanvasExpand.Edge], ghost: CGRect?, gaps: [CGRect], armed: Bool) {
+    /// Overflow wash, then (live or armed) the newly added canvas strips,
+    /// dashed perimeter connectors, and crisp bracketed edge rails. View coordinates.
+    func drawExpandHint(edges: [NativeCanvasExpand.Edge], ghost: CGRect?, canvas: CGRect,
+                        gaps: [CGRect], armed: Bool) {
+        let paint = NativeEditorPreviewPaint.self
+        let gapAlpha = paint.expand("gap_alpha", 0.08)
         for rect in gaps {
-            strokeColor.withAlphaComponent(0.16).setFill(); NSBezierPath(rect: rect).fill()
-            let border = NSBezierPath(rect: rect.insetBy(dx: 0.5, dy: 0.5))
-            strokeColor.withAlphaComponent(0.5).setStroke(); border.lineWidth = 1; border.stroke()
+            strokeColor.withAlphaComponent(gapAlpha).setFill()
+            NSBezierPath(rect: rect).fill()
         }
         guard let ghost else { return }
-        // `.screenshot-canvas-expand-ghost`: a dashed outline whose crossed
-        // sides are brighter; armed, it breathes.
         let breathe = armed ? NativeEdgeEffects.loopOpacity("expand_ghost_breathe", at: expandElapsed,
-                                                             tokens: motionTokens, reduced: reducedMotion()) : 0.85
+                                                            tokens: motionTokens, reduced: reducedMotion()) : 1
+        let stripAlpha = (armed ? paint.expand("extension_armed_alpha", 0.085)
+            : paint.expand("extension_alpha", 0.045)) * breathe
+        strokeColor.withAlphaComponent(stripAlpha).setFill()
+        for strip in NativeEdgeEffects.extensionStrips(grown: ghost, canvas: canvas) {
+            NSBezierPath(rect: strip).fill()
+        }
+        let dashAlpha = (armed ? paint.expand("dash_armed_alpha", 0.56) : paint.expand("dash_alpha", 0.38)) * breathe
+        let dashWidth = paint.expand("dash_width", 1.25)
         let sides: [(NativeCanvasExpand.Edge, CGPoint, CGPoint)] = [
             (.top, CGPoint(x: ghost.minX, y: ghost.minY), CGPoint(x: ghost.maxX, y: ghost.minY)),
             (.right, CGPoint(x: ghost.maxX, y: ghost.minY), CGPoint(x: ghost.maxX, y: ghost.maxY)),
             (.bottom, CGPoint(x: ghost.maxX, y: ghost.maxY), CGPoint(x: ghost.minX, y: ghost.maxY)),
             (.left, CGPoint(x: ghost.minX, y: ghost.maxY), CGPoint(x: ghost.minX, y: ghost.minY)),
         ]
-        for (edge, from, to) in sides {
-            let crossed = edges.contains(edge)
+        for (edge, from, to) in sides where !edges.contains(edge) {
             let side = NSBezierPath(); side.move(to: from); side.line(to: to)
-            side.lineWidth = crossed ? 2 : 1.5; side.setLineDash([6, 4], count: 2, phase: 0)
-            strokeColor.withAlphaComponent((crossed ? 0.82 : 0.42) * breathe).setStroke(); side.stroke()
+            side.lineWidth = dashWidth; side.lineCapStyle = .round
+            side.setLineDash([5, 4], count: 2, phase: 0)
+            strokeColor.withAlphaComponent(dashAlpha).setStroke(); side.stroke()
         }
-        guard let context = NSGraphicsContext.current?.cgContext else { return }
         for edge in edges {
-            NativeEdgeEffects.drawSoftEdge(context, target: ghost, edge: edge, accent: strokeColor, intensity: breathe,
-                                           armed: armed, elapsed: expandElapsed, tokens: motionTokens,
-                                           reduced: reducedMotion())
+            NativeEdgeEffects.drawExpandEdge(ghost, edge: edge, accent: strokeColor, opacity: breathe)
         }
     }
 }

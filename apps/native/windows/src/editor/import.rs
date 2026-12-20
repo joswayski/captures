@@ -416,13 +416,14 @@ impl Editor {
                 }
                 _ => {
                     if let Some(r) = self.doc_rect(guide.target) {
-                        // Covers outward bloom (`min(96, 42%)`), 8% end overhang,
-                        // 36 px edge bar halo + 2 px offset, and 22 px target glow.
-                        let px = (r.w * 0.42).clamp(40., 96.) + r.w * 0.08 + 6.;
-                        let py = (r.h * 0.42).clamp(40., 96.) + r.h * 0.08 + 6.;
+                        // Covers the drop-zone slot (gap + max depth) and seam rail.
+                        let pad = (captures_app::editor_canvas::DROP_SLOT_GAP
+                            + captures_app::editor_canvas::DROP_SLOT_MAX)
+                            as f32
+                            + 8.;
                         bounds = super::cover(
                             bounds,
-                            Rect::new(r.x - px, r.y - py, r.w + 2. * px, r.h + 2. * py),
+                            Rect::new(r.x - pad, r.y - pad, r.w + 2. * pad, r.h + 2. * pad),
                         );
                     }
                 }
@@ -457,8 +458,8 @@ impl Editor {
         Rect::new((self.l.well.w - w) / 2., 18., w, h)
     }
 
-    /// Shipping's drop snap guide (edge bar and bloom, or the stack light)
-    /// and the "Drop image" toast, at rest.
+    /// Drop placement guide (subtle target frame, crisp insertion rail, dashed
+    /// drop-zone slot, or the stack light) and the "Drop image" toast.
     pub(super) fn draw_drop(&self, dc: &ID2D1DeviceContext) -> Result<()> {
         if !self.drop_active {
             return Ok(());
@@ -500,10 +501,15 @@ impl Editor {
                     }
                 }
                 edge => {
-                    gfx::glow(dc, b, 3., 22., t.color_alpha("theme-accent", 0.28))?;
-                    gfx::fill_round(dc, b, 3., t.color_alpha("theme-accent", 0.1))?;
-                    gfx::border(dc, b, 3., 1., t.color_alpha("theme-accent", 0.78))?;
-                    edge_glow(dc, t, b, edge)?;
+                    use captures_app::editor_canvas as c;
+                    gfx::border(
+                        dc,
+                        b,
+                        c::DROP_TARGET_RADIUS as f32,
+                        1.,
+                        t.color_alpha("theme-accent", c::DROP_TARGET_BORDER_ALPHA as f32),
+                    )?;
+                    draw_drop_edge(dc, &self.g.factory, t, b, edge)?;
                 }
             }
         }
@@ -535,163 +541,113 @@ impl Editor {
     }
 }
 
-/// `.screenshot-drop-snap-guide.edge-*::after` and its outward bloom: a
-/// 5 px accent bar on the snapped edge with a glow, and a gradient fading
-/// away from it (`min(96px, 42%)` deep, 8% wider each side).
-fn edge_glow(
+/// Crisp insertion rail on the snapped edge and a rounded dashed drop-zone slot
+/// peeking outward with a centered `+` cue.
+fn draw_drop_edge(
     dc: &ID2D1DeviceContext,
+    factory: &ID2D1Factory1,
     t: &crate::tokens::Tokens,
     b: windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F,
-    edge: ImportPlacement,
+    placement: ImportPlacement,
 ) -> Result<()> {
-    let (w, h) = (b.right - b.left, b.bottom - b.top);
-    let deep = |side: f32| (side * 0.42).min(96.);
-    let (bar, bloom, angle) = match edge {
-        ImportPlacement::Top => (
-            rect(b.left - 1., b.top - 2., b.right + 1., b.top + 3.),
-            rect(
-                b.left - 0.08 * w,
-                b.top - deep(h),
-                b.right + 0.08 * w,
-                b.top,
-            ),
-            0.,
-        ),
-        ImportPlacement::Bottom => (
-            rect(b.left - 1., b.bottom - 3., b.right + 1., b.bottom + 2.),
-            rect(
-                b.left - 0.08 * w,
-                b.bottom,
-                b.right + 0.08 * w,
-                b.bottom + deep(h),
-            ),
-            180.,
-        ),
-        ImportPlacement::Left => (
-            rect(b.left - 2., b.top - 1., b.left + 3., b.bottom + 1.),
-            rect(
-                b.left - deep(w),
-                b.top - 0.08 * h,
-                b.left,
-                b.bottom + 0.08 * h,
-            ),
-            270.,
-        ),
-        _ => (
-            rect(b.right - 3., b.top - 1., b.right + 2., b.bottom + 1.),
-            rect(
-                b.right,
-                b.top - 0.08 * h,
-                b.right + deep(w),
-                b.bottom + 0.08 * h,
-            ),
-            90.,
-        ),
+    use captures_app::editor_canvas::{self as c, CanvasEdge};
+    let edge = match placement {
+        ImportPlacement::Top => CanvasEdge::Top,
+        ImportPlacement::Bottom => CanvasEdge::Bottom,
+        ImportPlacement::Left => CanvasEdge::Left,
+        _ => CanvasEdge::Right,
     };
-    hint_bloom(
+    super::canvas_hint::edge_rail(
         dc,
+        factory,
+        b,
+        edge,
         t.color("theme-accent"),
-        bloom,
-        angle,
-        captures_app::editor_canvas::SNAP_BLOOM_STOPS,
+        c::DROP_EDGE_BAR as f32,
+        0.,
+        c::EDGE_RAIL_OUTLINE_ALPHA as f32,
     )?;
-    for (blur, alpha) in [(36., 0.4), (20., 0.65), (8., 0.95)] {
-        gfx::glow(dc, bar, 2.5, blur, t.color_alpha("theme-accent", alpha))?;
+    let (w, h) = (b.right - b.left, b.bottom - b.top);
+    let across = match edge {
+        CanvasEdge::Top | CanvasEdge::Bottom => f64::from(h),
+        CanvasEdge::Left | CanvasEdge::Right => f64::from(w),
+    };
+    let depth = c::drop_slot_depth(across) as f32;
+    if depth <= 0. {
+        return Ok(());
     }
-    gfx::fill_round(dc, bar, 2.5, t.color("theme-accent"))
-}
-
-/// `.screenshot-drop-snap-bloom` (and the Expand/Trim blooms): `color`
-/// fading out across `r` along `angle` (CSS degrees; 0 starts at the bottom
-/// edge) through `(position, alpha)` stops, faded at both ends along the edge.
-pub(super) fn hint_bloom(
-    dc: &ID2D1DeviceContext,
-    color: D2D1_COLOR_F,
-    r: windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F,
-    angle: f32,
-    stops: [(f64, f64); 4],
-) -> Result<()> {
-    use windows::Win32::Graphics::Direct2D::Common::D2D1_GRADIENT_STOP;
-    let stops = stops.map(|(position, alpha)| D2D1_GRADIENT_STOP {
-        position: position as f32,
-        color: D2D1_COLOR_F {
-            a: color.a * alpha as f32,
-            ..color
-        },
-    });
-    let (w, h) = (r.right - r.left, r.bottom - r.top);
-    let a = angle.to_radians();
-    let (dx, dy) = (a.sin(), -a.cos());
-    let half = (w * dx.abs() + h * dy.abs()) / 2.;
-    let (cx, cy) = (r.left + w / 2., r.top + h / 2.);
-    let point = |x: f32, y: f32| windows_numerics::Vector2 { X: x, Y: y };
-    unsafe {
-        let target: &ID2D1RenderTarget = dc;
-        let linear = |stops: &[D2D1_GRADIENT_STOP], from, to| -> Result<_> {
-            let collection = target.CreateGradientStopCollection(
-                stops,
-                D2D1_GAMMA_2_2,
-                D2D1_EXTEND_MODE_CLAMP,
-            )?;
-            target.CreateLinearGradientBrush(
-                &D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
-                    startPoint: from,
-                    endPoint: to,
+    let gap = c::DROP_SLOT_GAP as f32;
+    let slot = match edge {
+        CanvasEdge::Top => rect(b.left, b.top - gap - depth, b.right, b.top - gap),
+        CanvasEdge::Bottom => rect(b.left, b.bottom + gap, b.right, b.bottom + gap + depth),
+        CanvasEdge::Left => rect(b.left - gap - depth, b.top, b.left - gap, b.bottom),
+        CanvasEdge::Right => rect(b.right + gap, b.top, b.right + gap + depth, b.bottom),
+    };
+    let (sw, sh) = (slot.right - slot.left, slot.bottom - slot.top);
+    if sw <= 1. || sh <= 1. {
+        return Ok(());
+    }
+    let radius = (c::DROP_SLOT_RADIUS as f32).min(sw.min(sh) / 2.);
+    gfx::fill_round(
+        dc,
+        slot,
+        radius,
+        t.color_alpha("theme-accent", c::DROP_SLOT_FILL_ALPHA as f32),
+    )?;
+    let bw = c::DROP_SLOT_BORDER_WIDTH as f32;
+    let inset = bw / 2.;
+    if sw > bw && sh > bw {
+        unsafe {
+            let style = factory.CreateStrokeStyle(
+                &D2D1_STROKE_STYLE_PROPERTIES1 {
+                    startCap: D2D1_CAP_STYLE_ROUND,
+                    endCap: D2D1_CAP_STYLE_ROUND,
+                    dashCap: D2D1_CAP_STYLE_ROUND,
+                    dashStyle: D2D1_DASH_STYLE_CUSTOM,
+                    miterLimit: 10.,
+                    ..Default::default()
                 },
-                None,
-                &collection,
-            )
-        };
-        let brush = linear(
-            &stops,
-            point(cx - dx * half, cy - dy * half),
-            point(cx + dx * half, cy + dy * half),
-        )?;
-        // `mask-image: linear-gradient(to right, transparent, #000 12%,
-        // #000 88%, transparent)` across the bloom.
-        let ink = |a: f32| D2D1_COLOR_F {
-            r: 0.,
-            g: 0.,
-            b: 0.,
-            a,
-        };
-        let mask_stops = [
-            D2D1_GRADIENT_STOP {
-                position: 0.,
-                color: ink(0.),
-            },
-            D2D1_GRADIENT_STOP {
-                position: 0.12,
-                color: ink(1.),
-            },
-            D2D1_GRADIENT_STOP {
-                position: 0.88,
-                color: ink(1.),
-            },
-            D2D1_GRADIENT_STOP {
-                position: 1.,
-                color: ink(0.),
-            },
-        ];
-        let across = (dy.abs(), dx.abs());
-        let reach = (w * across.0 + h * across.1) / 2.;
-        let mask = linear(
-            &mask_stops,
-            point(cx - across.0 * reach, cy - across.1 * reach),
-            point(cx + across.0 * reach, cy + across.1 * reach),
-        )?;
-        let mask: ID2D1Brush = mask.cast()?;
-        let mut layer = D2D1_LAYER_PARAMETERS1 {
-            contentBounds: r,
-            opacity: 1.,
-            opacityBrush: std::mem::ManuallyDrop::new(Some(mask)),
-            maskTransform: windows_numerics::Matrix3x2::identity(),
+                Some(&[5. / bw, 4. / bw]),
+            )?;
+            dc.DrawRoundedRectangle(
+                &D2D1_ROUNDED_RECT {
+                    rect: rect(
+                        slot.left + inset,
+                        slot.top + inset,
+                        slot.right - inset,
+                        slot.bottom - inset,
+                    ),
+                    radiusX: (radius - inset).max(0.),
+                    radiusY: (radius - inset).max(0.),
+                },
+                &gfx::brush(
+                    dc,
+                    t.color_alpha("theme-accent", c::DROP_SLOT_BORDER_ALPHA as f32),
+                )?,
+                bw,
+                &style,
+            );
+        }
+    }
+    if sw.min(sh) >= c::DROP_SLOT_PLUS_MIN_SIDE as f32 {
+        let (cx, cy) = ((slot.left + slot.right) / 2., (slot.top + slot.bottom) / 2.);
+        let arm = c::DROP_SLOT_PLUS_ARM as f32;
+        let at = |x: f32, y: f32| windows_numerics::Vector2 { X: x, Y: y };
+        let round = D2D1_STROKE_STYLE_PROPERTIES1 {
+            startCap: D2D1_CAP_STYLE_ROUND,
+            endCap: D2D1_CAP_STYLE_ROUND,
             ..Default::default()
         };
-        dc.PushLayer(&layer, None);
-        dc.FillRectangle(&r, &brush);
-        dc.PopLayer();
-        std::mem::ManuallyDrop::drop(&mut layer.opacityBrush);
+        unsafe {
+            let style = factory.CreateStrokeStyle(&round, None)?;
+            let brush = gfx::brush(
+                dc,
+                t.color_alpha("theme-accent", c::DROP_SLOT_PLUS_ALPHA as f32),
+            )?;
+            let stroke = c::DROP_SLOT_PLUS_STROKE as f32;
+            dc.DrawLine(at(cx - arm, cy), at(cx + arm, cy), &brush, stroke, &style);
+            dc.DrawLine(at(cx, cy - arm), at(cx, cy + arm), &brush, stroke, &style);
+        }
     }
     Ok(())
 }

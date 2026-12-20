@@ -1,30 +1,24 @@
-//! Shipping's canvas size hints over the page: the Trim edges hover preview
-//! (`.screenshot-canvas-trim-hint`), shown while Trim edges is hovered or
-//! focused, and the Expand canvas action for a selected layer hanging past
-//! the canvas, with its overflow tint and, while the action is hovered, the
-//! dashed ghost of the grown canvas and its edge blooms. The shared
-//! `trim_preview` and `canvas_expand_preview` own the geometry and the
-//! `TRIM_*` / `SNAP_*` constants the look, as for GTK and AppKit, which also
-//! tint the overflow rather than repainting the layer's off-canvas pixels.
-//! The grown canvas's glow is its own composition layer, breathed and
-//! sprinkled with particles by the compositor (`glow_motion`).
+//! Canvas size hints over the editor page: the Trim edges hover preview and
+//! the Expand canvas overflow preview for a selected layer hanging past the
+//! canvas. Both use the shared `editor_canvas` geometry and precision edge-rail
+//! metrics (no neon blooms or particles). The grown canvas preview sits on its
+//! own composition layer so armed breathing runs on the compositor.
 use captures_app::editor::{LayerEdit, Point, Rect as DocRect};
 use captures_app::editor_canvas::{
-    self as editor_canvas, CanvasEdge, CanvasExpandPreview, CanvasTrimPreview, EXPAND_CANVAS,
-    EXPAND_GLOW_ALPHA, EXPAND_GLOW_BAR, EXPAND_GLOW_DEPTH, EXPAND_GLOW_HALO, EXPAND_PARTICLE_ALPHA,
-    SNAP_BLOOM_STOPS, TRIM_BLOOM, TRIM_BLOOM_STOPS, TRIM_EDGE_BAR, TRIM_KEEP_ALPHA,
-    TRIM_KEEP_GLOW_ALPHA, TRIM_KEEP_RADIUS, TRIM_KEEP_WIDTH, TRIM_REGION_ALPHA, TRIM_RGB,
+    self as editor_canvas, CanvasEdge, CanvasExpandPreview, CanvasTrimPreview, EDGE_BRACKET_ARM,
+    EDGE_RAIL_OUTLINE_ALPHA, EDGE_RAIL_THICKNESS, EXPAND_CANVAS, EXPAND_DASH_ALPHA,
+    EXPAND_DASH_ARMED_ALPHA, EXPAND_DASH_WIDTH, EXPAND_EXTENSION_ALPHA,
+    EXPAND_EXTENSION_ARMED_ALPHA, EXPAND_GAP_ALPHA, TRIM_EDGE_BAR, TRIM_KEEP_ALPHA,
+    TRIM_KEEP_RADIUS, TRIM_KEEP_WIDTH, TRIM_REGION_ALPHA, TRIM_RGB,
 };
 use captures_app::editor_session::Request;
-use captures_app::motion::{SNAP_BLOOM_REST_OPACITY, SNAP_PARTICLES, SnapParticlePose};
 use windows::Win32::Graphics::Direct2D::Common::*;
 use windows::Win32::Graphics::Direct2D::*;
 use windows::Win32::Graphics::DirectComposition::*;
 use windows::Win32::Graphics::DirectWrite::*;
 use windows::core::*;
 
-use super::import::hint_bloom;
-use super::{Editor, Gesture, Layer, SEGMENTS, Target};
+use super::{Editor, Gesture, Layer, Target};
 use crate::gfx::{self, Style, rect};
 use crate::scene::Rect;
 
@@ -39,101 +33,122 @@ fn trim_red(alpha: f64) -> D2D1_COLOR_F {
     }
 }
 
-/// A CSS `box-shadow: inset 0 0 <blur> <color>` on a square box, as 2 px
-/// bands inside it following the Gaussian tail, like `gfx::glow` outside.
-fn inset_glow(
+/// Crisp solid edge rail along `edge` of `b` with a subtle dark contrast
+/// backing and optional inward L-corner brackets (`bracket_arm > 0`).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn edge_rail(
     dc: &ID2D1DeviceContext,
-    r: D2D_RECT_F,
-    blur: f32,
-    color: D2D1_COLOR_F,
-) -> Result<()> {
-    let room = ((r.right - r.left).min(r.bottom - r.top) / 2.).max(0.);
-    let sigma = (blur / 2.).max(0.5);
-    let band = 2.;
-    let mut d = 0.;
-    while d < blur.min(room) {
-        let z = (d + band / 2.) / sigma / std::f32::consts::SQRT_2;
-        let a = 0.147;
-        let z2 = z * z;
-        let erf = (1. - (-z2 * (4. / std::f32::consts::PI + a * z2) / (1. + a * z2)).exp()).sqrt();
-        let alpha = color.a * 0.5 * (1. - erf);
-        let to = (d + band).min(room);
-        gfx::ring(dc, r, 0., -to, -d, D2D1_COLOR_F { a: alpha, ..color })?;
-        d += band;
-    }
-    Ok(())
-}
-
-/// An edge light's look: shipping's `-expand-edge` (accent) and
-/// `-trim-edge` (red) share its shape.
-#[derive(Clone, Copy)]
-pub(super) struct Light<'a> {
-    pub color: D2D1_COLOR_F,
-    /// The pill's thickness and the bloom's depth.
-    pub bar: f32,
-    pub depth: f32,
-    pub stops: [(f64, f64); 4],
-    /// The pill's `box-shadow` glows: blur and alpha.
-    pub halo: &'a [(f32, f32)],
-}
-
-/// The pill straddling `edge` of `b` (1 px past each end) with its glows,
-/// and the bloom outward from it.
-pub(super) fn edge_light(
-    dc: &ID2D1DeviceContext,
+    factory: &ID2D1Factory1,
     b: D2D_RECT_F,
     edge: CanvasEdge,
-    light: &Light<'_>,
+    color: D2D1_COLOR_F,
+    thickness: f32,
+    bracket_arm: f32,
+    outline_alpha: f32,
 ) -> Result<()> {
-    let Light {
-        color,
-        bar,
-        depth,
-        stops,
-        halo,
-    } = *light;
-    // Shipping offsets each `::after` 2 px out from the edge.
-    let (pill, bloom, angle) = match edge {
-        CanvasEdge::Top => (
-            rect(b.left - 1., b.top - 2., b.right + 1., b.top - 2. + bar),
-            rect(b.left, b.top - depth, b.right, b.top),
-            0.,
-        ),
-        CanvasEdge::Bottom => (
-            rect(
-                b.left - 1.,
-                b.bottom + 2. - bar,
-                b.right + 1.,
-                b.bottom + 2.,
-            ),
-            rect(b.left, b.bottom, b.right, b.bottom + depth),
-            180.,
-        ),
-        CanvasEdge::Left => (
-            rect(b.left - 2., b.top - 1., b.left - 2. + bar, b.bottom + 1.),
-            rect(b.left - depth, b.top, b.left, b.bottom),
-            270.,
-        ),
-        CanvasEdge::Right => (
-            rect(b.right + 2. - bar, b.top - 1., b.right + 2., b.bottom + 1.),
-            rect(b.right, b.top, b.right + depth, b.bottom),
-            90.,
-        ),
-    };
-    hint_bloom(dc, color, bloom, angle, stops)?;
-    for &(blur, alpha) in halo.iter().rev() {
-        gfx::glow(
-            dc,
-            pill,
-            bar / 2.,
-            blur,
-            D2D1_COLOR_F {
-                a: color.a * alpha,
-                ..color
-            },
-        )?;
+    let (w, h) = (b.right - b.left, b.bottom - b.top);
+    if w <= 0. || h <= 0. || color.a <= 0.001 {
+        return Ok(());
     }
-    gfx::fill_round(dc, pill, bar / 2., color)
+    let at = |x: f32, y: f32| windows_numerics::Vector2 { X: x, Y: y };
+    let pts: Vec<windows_numerics::Vector2> = match edge {
+        CanvasEdge::Top => {
+            let arm = if bracket_arm > 0. {
+                (editor_canvas::edge_bracket_arm(f64::from(h)) as f32).min(bracket_arm)
+            } else {
+                0.
+            };
+            if arm > 0. {
+                vec![
+                    at(b.left, b.top + arm),
+                    at(b.left, b.top),
+                    at(b.right, b.top),
+                    at(b.right, b.top + arm),
+                ]
+            } else {
+                vec![at(b.left, b.top), at(b.right, b.top)]
+            }
+        }
+        CanvasEdge::Bottom => {
+            let arm = if bracket_arm > 0. {
+                (editor_canvas::edge_bracket_arm(f64::from(h)) as f32).min(bracket_arm)
+            } else {
+                0.
+            };
+            if arm > 0. {
+                vec![
+                    at(b.left, b.bottom - arm),
+                    at(b.left, b.bottom),
+                    at(b.right, b.bottom),
+                    at(b.right, b.bottom - arm),
+                ]
+            } else {
+                vec![at(b.left, b.bottom), at(b.right, b.bottom)]
+            }
+        }
+        CanvasEdge::Left => {
+            let arm = if bracket_arm > 0. {
+                (editor_canvas::edge_bracket_arm(f64::from(w)) as f32).min(bracket_arm)
+            } else {
+                0.
+            };
+            if arm > 0. {
+                vec![
+                    at(b.left + arm, b.top),
+                    at(b.left, b.top),
+                    at(b.left, b.bottom),
+                    at(b.left + arm, b.bottom),
+                ]
+            } else {
+                vec![at(b.left, b.top), at(b.left, b.bottom)]
+            }
+        }
+        CanvasEdge::Right => {
+            let arm = if bracket_arm > 0. {
+                (editor_canvas::edge_bracket_arm(f64::from(w)) as f32).min(bracket_arm)
+            } else {
+                0.
+            };
+            if arm > 0. {
+                vec![
+                    at(b.right - arm, b.top),
+                    at(b.right, b.top),
+                    at(b.right, b.bottom),
+                    at(b.right - arm, b.bottom),
+                ]
+            } else {
+                vec![at(b.right, b.top), at(b.right, b.bottom)]
+            }
+        }
+    };
+    let round = D2D1_STROKE_STYLE_PROPERTIES1 {
+        startCap: D2D1_CAP_STYLE_ROUND,
+        endCap: D2D1_CAP_STYLE_ROUND,
+        lineJoin: D2D1_LINE_JOIN_ROUND,
+        ..Default::default()
+    };
+    unsafe {
+        let style = factory.CreateStrokeStyle(&round, None)?;
+        let geometry = factory.CreatePathGeometry()?;
+        let sink = geometry.Open()?;
+        sink.BeginFigure(pts[0], D2D1_FIGURE_BEGIN_HOLLOW);
+        for &pt in &pts[1..] {
+            sink.AddLine(pt);
+        }
+        sink.EndFigure(D2D1_FIGURE_END_OPEN);
+        sink.Close()?;
+        if outline_alpha > 0. {
+            let backing = D2D1_COLOR_F {
+                r: 0.,
+                g: 0.,
+                b: 0.,
+                a: outline_alpha * color.a,
+            };
+            dc.DrawGeometry(&geometry, &gfx::brush(dc, backing)?, thickness + 2., &style);
+        }
+        dc.DrawGeometry(&geometry, &gfx::brush(dc, color)?, thickness, &style);
+    }
+    Ok(())
 }
 
 impl Editor {
@@ -157,9 +172,8 @@ impl Editor {
         Some(rect(a.0, a.1, b.0, b.1))
     }
 
-    /// `.screenshot-canvas-trim-hint`: the discarded margins tinted red, the
-    /// dashed rectangle that stays, and a red pill with an outward bloom on
-    /// each cut edge.
+    /// Trim edges hover preview: translucent red discard margins, a crisp
+    /// dashed keep outline, and bracketed signal-red cut rails on trimmed edges.
     pub(super) fn draw_trim_hint(&self, dc: &ID2D1DeviceContext) -> Result<()> {
         let Some(preview) = self.trim_hint() else {
             return Ok(());
@@ -169,55 +183,53 @@ impl Editor {
                 continue;
             };
             gfx::fill(dc, r, trim_red(TRIM_REGION_ALPHA))?;
-            inset_glow(dc, r, 24., trim_red(0.12))?;
         }
         let Some(keep) = self.well_rect(preview.keep) else {
             return Ok(());
         };
         let radius = TRIM_KEEP_RADIUS as f32;
-        // `0 0 0 1px .1, 0 0 22px .18` and the 1.5 px dashed border.
-        gfx::glow(dc, keep, radius, 22., trim_red(TRIM_KEEP_GLOW_ALPHA))?;
-        gfx::ring(dc, keep, radius, 0., 1., trim_red(0.1))?;
         let width = TRIM_KEEP_WIDTH as f32;
         let inset = width / 2.;
-        unsafe {
-            // A CSS dashed border's dashes are about three widths long.
-            let style = self.g.factory.CreateStrokeStyle(
-                &D2D1_STROKE_STYLE_PROPERTIES1 {
-                    dashStyle: D2D1_DASH_STYLE_CUSTOM,
-                    miterLimit: 10.,
-                    ..Default::default()
-                },
-                Some(&[3., 3.]),
-            )?;
-            dc.DrawRoundedRectangle(
-                &D2D1_ROUNDED_RECT {
-                    rect: rect(
-                        keep.left + inset,
-                        keep.top + inset,
-                        keep.right - inset,
-                        keep.bottom - inset,
-                    ),
-                    radiusX: (radius - inset).max(0.),
-                    radiusY: (radius - inset).max(0.),
-                },
-                &gfx::brush(dc, trim_red(TRIM_KEEP_ALPHA))?,
-                width,
-                &style,
-            );
+        if keep.right - keep.left > width && keep.bottom - keep.top > width {
+            unsafe {
+                let style = self.g.factory.CreateStrokeStyle(
+                    &D2D1_STROKE_STYLE_PROPERTIES1 {
+                        startCap: D2D1_CAP_STYLE_ROUND,
+                        endCap: D2D1_CAP_STYLE_ROUND,
+                        dashCap: D2D1_CAP_STYLE_ROUND,
+                        dashStyle: D2D1_DASH_STYLE_CUSTOM,
+                        miterLimit: 10.,
+                        ..Default::default()
+                    },
+                    Some(&[5. / width, 4. / width]),
+                )?;
+                dc.DrawRoundedRectangle(
+                    &D2D1_ROUNDED_RECT {
+                        rect: rect(
+                            keep.left + inset,
+                            keep.top + inset,
+                            keep.right - inset,
+                            keep.bottom - inset,
+                        ),
+                        radiusX: (radius - inset).max(0.),
+                        radiusY: (radius - inset).max(0.),
+                    },
+                    &gfx::brush(dc, trim_red(TRIM_KEEP_ALPHA))?,
+                    width,
+                    &style,
+                );
+            }
         }
         for edge in &preview.edges {
-            edge_light(
+            edge_rail(
                 dc,
+                &self.g.factory,
                 keep,
                 *edge,
-                &Light {
-                    color: trim_red(1.),
-                    bar: TRIM_EDGE_BAR as f32,
-                    depth: TRIM_BLOOM as f32,
-                    stops: TRIM_BLOOM_STOPS,
-                    halo: &[(8., 0.95), (20., 0.55), (32., 0.32)],
-                },
+                trim_red(1.),
+                TRIM_EDGE_BAR as f32,
+                EDGE_BRACKET_ARM as f32,
+                EDGE_RAIL_OUTLINE_ALPHA as f32,
             )?;
         }
         Ok(())
@@ -323,9 +335,8 @@ impl Editor {
             }
         }
         if let Some(keep) = self.doc_rect(preview.keep) {
-            // Covers TRIM_BLOOM (32 px), 32 px edge halo, 22 px keep glow and
-            // the 2 px outward edge bar.
-            let pad = (TRIM_BLOOM as f32).max(36.) + 4.;
+            // Covers the 2 px cut rail and its dark contrast backing.
+            let pad = 6.;
             include(
                 &mut bounds,
                 Rect::new(
@@ -412,8 +423,8 @@ impl Editor {
         self.submit(request);
     }
 
-    /// The overflow tint over each off-canvas gap; the glow layer draws the
-    /// rest (`draw_expand_glow`).
+    /// Quiet overflow wash over each off-canvas gap; the expand layer draws the
+    /// added canvas strips, dashed connectors, and bracketed rails (`draw_expand_glow`).
     pub(super) fn draw_expand_hint(&self, dc: &ID2D1DeviceContext) -> Result<()> {
         let live = self.live_expand();
         let Some(preview) = live
@@ -423,23 +434,21 @@ impl Editor {
             return Ok(());
         };
         let accent = self.t.color("theme-accent");
-        let tint = |a: f32| D2D1_COLOR_F {
-            a: accent.a * a,
+        let wash = D2D1_COLOR_F {
+            a: accent.a * EXPAND_GAP_ALPHA as f32,
             ..accent
         };
         for gap in &preview.gaps {
             let Some(r) = self.well_rect(*gap) else {
                 continue;
             };
-            gfx::fill(dc, r, tint(0.16))?;
-            gfx::border(dc, r, 0., 1., tint(0.5))?;
+            gfx::fill(dc, r, wash)?;
         }
         Ok(())
     }
 
-    /// What the glow layer shows: the grown canvas while a layer is dragged
-    /// past the edge or the action is hovered, with particles only for the
-    /// hovered action (shipping's armed hint).
+    /// What the expand layer shows: the grown canvas while a layer is dragged
+    /// past the edge or the action is hovered, plus whether the action is armed.
     pub(super) fn expand_glow(&self) -> Option<(CanvasExpandPreview, bool)> {
         if let Some(live) = self.live_expand() {
             return Some((live, false));
@@ -449,17 +458,16 @@ impl Editor {
             .flatten()
     }
 
-    /// The glow's ghost in well DIPs.
+    /// The grown canvas ghost in well DIPs.
     pub(super) fn expand_ghost(&self, preview: &CanvasExpandPreview) -> Option<D2D_RECT_F> {
         self.well_rect(preview.rect)
     }
 
-    /// The glow layer: an accent bloom and bar outside every crossed edge
-    /// of the grown canvas and its dashed outline. The compositor breathes
-    /// the whole layer and moves the particles, so none of it redraws
-    /// while it animates.
+    /// The expand layer: subtle fill over only the newly added canvas strips,
+    /// crisp dashed perimeter on non-expanded sides, and bracketed accent rails
+    /// on every crossed side. When armed, the compositor breathes opacity gently.
     pub(super) fn draw_expand_glow(&self, dc: &ID2D1DeviceContext) -> Result<()> {
-        let Some((preview, _)) = self.expand_glow() else {
+        let Some((preview, armed)) = self.expand_glow() else {
             return Ok(());
         };
         let Some(ghost) = self.expand_ghost(&preview) else {
@@ -470,58 +478,78 @@ impl Editor {
             a: accent.a * a,
             ..accent
         };
-        let halo = EXPAND_GLOW_HALO.map(|(blur, alpha)| (blur as f32, alpha as f32));
-        let light = Light {
-            color: accent,
-            bar: EXPAND_GLOW_BAR as f32,
-            depth: EXPAND_GLOW_DEPTH as f32,
-            stops: SNAP_BLOOM_STOPS.map(|(at, alpha)| (at, alpha * EXPAND_GLOW_ALPHA)),
-            halo: &halo,
-        };
-        for edge in &preview.edges {
-            edge_light(dc, ghost, *edge, &light)?;
+        if let Some((width, height)) = self.document_size() {
+            let canvas = DocRect {
+                x: 0.,
+                y: 0.,
+                width,
+                height,
+            };
+            let fill = tint(if armed {
+                EXPAND_EXTENSION_ARMED_ALPHA as f32
+            } else {
+                EXPAND_EXTENSION_ALPHA as f32
+            });
+            for strip in editor_canvas::expand_extension_strips(preview.rect, canvas) {
+                if let Some(r) = self.well_rect(strip) {
+                    gfx::fill(dc, r, fill)?;
+                }
+            }
         }
-        // `.screenshot-canvas-expand-ghost`: `0 0 0 1px .08` and a 1.5 px
-        // dashed border at .42, 2 px at .82 on the crossed sides.
-        gfx::ring(dc, ghost, 3., 0., 1., tint(0.08))?;
+        let dash_width = EXPAND_DASH_WIDTH as f32;
+        let dash_alpha = if armed {
+            EXPAND_DASH_ARMED_ALPHA as f32
+        } else {
+            EXPAND_DASH_ALPHA as f32
+        };
         unsafe {
             let style = self.g.factory.CreateStrokeStyle(
                 &D2D1_STROKE_STYLE_PROPERTIES1 {
+                    startCap: D2D1_CAP_STYLE_ROUND,
+                    endCap: D2D1_CAP_STYLE_ROUND,
+                    dashCap: D2D1_CAP_STYLE_ROUND,
                     dashStyle: D2D1_DASH_STYLE_CUSTOM,
                     miterLimit: 10.,
                     ..Default::default()
                 },
-                Some(&[3., 3.]),
+                Some(&[5. / dash_width, 4. / dash_width]),
             )?;
             let at = |x: f32, y: f32| windows_numerics::Vector2 { X: x, Y: y };
             let (l, t, r, b) = (ghost.left, ghost.top, ghost.right, ghost.bottom);
+            let brush = gfx::brush(dc, tint(dash_alpha))?;
             for (edge, from, to) in [
                 (CanvasEdge::Top, (l, t), (r, t)),
                 (CanvasEdge::Right, (r, t), (r, b)),
                 (CanvasEdge::Bottom, (r, b), (l, b)),
                 (CanvasEdge::Left, (l, b), (l, t)),
             ] {
-                let crossed = preview.edges.contains(&edge);
-                let width = if crossed { 2. } else { 1.5 };
-                // Inside the border box, as CSS draws a border.
-                let inset = width / 2.;
-                let (dx, dy) = match edge {
-                    CanvasEdge::Top => (0., inset),
-                    CanvasEdge::Right => (-inset, 0.),
-                    CanvasEdge::Bottom => (0., -inset),
-                    CanvasEdge::Left => (inset, 0.),
-                };
+                if preview.edges.contains(&edge) {
+                    continue;
+                }
                 dc.DrawLine(
-                    at(from.0 + dx, from.1 + dy),
-                    at(to.0 + dx, to.1 + dy),
-                    &gfx::brush(dc, tint(if crossed { 0.82 } else { 0.42 }))?,
-                    width,
+                    at(from.0, from.1),
+                    at(to.0, to.1),
+                    &brush,
+                    dash_width,
                     &style,
                 );
             }
         }
+        for edge in &preview.edges {
+            edge_rail(
+                dc,
+                &self.g.factory,
+                ghost,
+                *edge,
+                accent,
+                EDGE_RAIL_THICKNESS as f32,
+                EDGE_BRACKET_ARM as f32,
+                EDGE_RAIL_OUTLINE_ALPHA as f32,
+            )?;
+        }
         Ok(())
     }
+
     /// `.screenshot-canvas-expand-action`: accent with `shadow-md`, the label
     /// in `theme-accent-ink`; hover and keyboard focus brighten it 8 %.
     pub(super) fn draw_expand_action(
@@ -567,68 +595,36 @@ impl Editor {
     }
 }
 
-/// What the glow layer last drew: its edges, its ghost in quarter pixels
-/// and whether it sheds particles.
+/// What the expand layer last drew: its crossed edges, its ghost in quarter
+/// pixels, and whether the Expand canvas action is armed.
 #[derive(Clone, PartialEq)]
 pub(super) struct GlowKey {
     edges: Vec<CanvasEdge>,
     ghost: [i32; 4],
-    particles: bool,
-}
-
-/// The particle dot's size in DIPs: a 4 DIP core in a soft 8 DIP halo,
-/// scaled to each seed's diameter.
-const DOT: f32 = 8.;
-const DOT_CORE: f32 = 4.;
-
-/// A repeating compositor animation through `values` sampled evenly over
-/// `period` seconds after holding `values[0]` for `delay`, as straight
-/// segments.
-fn looped(
-    dcomp: &IDCompositionDesktopDevice,
-    delay: f32,
-    period: f32,
-    values: &[f32],
-) -> Result<IDCompositionAnimation> {
-    let step = period / (values.len() - 1) as f32;
-    unsafe {
-        let animation = dcomp.CreateAnimation()?;
-        if delay > 0. {
-            animation.AddCubic(0., values[0], 0., 0., 0.)?;
-        }
-        for (k, pair) in values.windows(2).enumerate() {
-            let at = delay + step * k as f32;
-            animation.AddCubic(f64::from(at), pair[0], (pair[1] - pair[0]) / step, 0., 0.)?;
-        }
-        animation.AddRepeat(f64::from(delay + period), f64::from(period))?;
-        Ok(animation)
-    }
+    armed: bool,
 }
 
 impl Editor {
-    /// Show, hide and redraw the glow layer when what it shows changed;
+    /// Show, hide and redraw the expand layer when what it shows changed;
     /// runs before every frame with `place_expand`.
     fn sync_glow(&mut self) {
-        let key = self.expand_glow().and_then(|(preview, particles)| {
+        let key = self.expand_glow().and_then(|(preview, armed)| {
             let g = self.expand_ghost(&preview)?;
             let q = |v: f32| (v * self.scale * 4.).round() as i32;
             Some(GlowKey {
                 edges: preview.edges,
                 ghost: [q(g.left), q(g.top), q(g.right), q(g.bottom)],
-                particles,
+                armed,
             })
         });
         if key == self.glow_key {
             return;
         }
         let shown = key.is_some();
-        if shown != self.glow_key.is_some() {
-            // A newly shown glow starts breathing from its dim end.
+        let was_armed = self.glow_key.as_ref().is_some_and(|k| k.armed);
+        let is_armed = key.as_ref().is_some_and(|k| k.armed);
+        if shown != self.glow_key.is_some() || is_armed != was_armed {
             self.glow_breathe = shown;
-        }
-        let particles = |k: &Option<GlowKey>| k.as_ref().is_some_and(|k| k.particles);
-        if particles(&key) || particles(&self.glow_key) {
-            self.glow_particles_dirty = true;
         }
         self.glow_key = key;
         let node = self.glow_node;
@@ -637,110 +633,27 @@ impl Editor {
         self.need = true;
     }
 
-    /// Start the glow's breathing and (re)build its particles on the
-    /// compositor: no redraw, no timer.
+    /// Set the expand layer's compositor opacity: static 1.0 during live drag or
+    /// reduced motion, and a calm 0.88 ↔ 1.0 breath when hovering Expand canvas.
     pub(super) fn glow_motion(&mut self, dcomp: &IDCompositionDesktopDevice) -> Result<()> {
         let Some(visual) = self.visuals[self.glow_node].clone() else {
             return Ok(());
         };
         if std::mem::take(&mut self.glow_breathe) {
+            let armed = self.glow_key.as_ref().is_some_and(|k| k.armed);
             unsafe {
-                if self.reduced_motion {
-                    visual.SetOpacity2(SNAP_BLOOM_REST_OPACITY as f32)?;
+                if self.reduced_motion || !armed {
+                    visual.SetOpacity2(1.)?;
                 } else {
-                    // `drop-snap-bloom-breathe`: 0.82 ↔ 1 over 1.6 s, eased.
-                    let half = 0.8;
+                    // `expand_ghost_breathe`: 0.88 ↔ 1.0 over 1.7 s, eased.
+                    let half = 0.85_f32;
                     let (q, c) = (3. / (half * half), -2. / (half * half * half));
-                    let d = 1. - 0.82;
+                    let d = 1. - 0.88;
                     let animation = dcomp.CreateAnimation()?;
-                    animation.AddCubic(0., 0.82, 0., d * q, d * c)?;
+                    animation.AddCubic(0., 0.88, 0., d * q, d * c)?;
                     animation.AddCubic(f64::from(half), 1., 0., -d * q, -d * c)?;
                     animation.AddRepeat(f64::from(2. * half), f64::from(2. * half))?;
                     visual.SetOpacity(&animation)?;
-                }
-            }
-        }
-        if !std::mem::take(&mut self.glow_particles_dirty) {
-            return Ok(());
-        }
-        for particle in self.glow_particles.drain(..) {
-            unsafe { visual.RemoveVisual(&particle)? };
-        }
-        let Some(key) = self.glow_key.clone().filter(|k| k.particles) else {
-            return Ok(());
-        };
-        if self.reduced_motion {
-            return Ok(());
-        }
-        let s = self.scale;
-        let px = (DOT * s).ceil().max(1.) as u32;
-        if self.glow_dot.as_ref().is_none_or(|(_, size)| *size != px) {
-            let surface = self.g.surface(px, px)?;
-            let accent = self.t.color("theme-accent");
-            let at = |a: f32| D2D1_COLOR_F {
-                a: accent.a * a,
-                ..accent
-            };
-            gfx::draw_surface(&surface, (px, px), (s, s), 0., |dc| {
-                let ring = |d: f32, a: f32| {
-                    let o = (DOT - d) / 2.;
-                    gfx::fill_round(dc, rect(o, o, o + d, o + d), d / 2., at(a))
-                };
-                ring(DOT, 0.12)?;
-                ring(DOT * 0.75, 0.25)?;
-                ring(DOT_CORE, 1.)
-            })?;
-            self.glow_dot = Some((surface, px));
-        }
-        let dot = self.glow_dot.as_ref().expect("dot").0.clone();
-        let [l, t, r, b] = key.ghost.map(|v| v as f32 / 4.);
-        let half = px as f32 / 2.;
-        const SAMPLES: usize = SEGMENTS;
-        for edge in &key.edges {
-            for seed in SNAP_PARTICLES {
-                let (base, dir) = match edge {
-                    CanvasEdge::Top => ((l + (r - l) * seed.along as f32, t), (0., -1.)),
-                    CanvasEdge::Bottom => ((l + (r - l) * seed.along as f32, b), (0., 1.)),
-                    CanvasEdge::Left => ((l, t + (b - t) * seed.along as f32), (-1., 0.)),
-                    CanvasEdge::Right => ((r, t + (b - t) * seed.along as f32), (1., 0.)),
-                };
-                let poses: Vec<_> = (0..=SAMPLES)
-                    .map(|k| {
-                        let p = (k as f64 / SAMPLES as f64).min(0.9999);
-                        seed.pose(seed.delay_ms + p * seed.duration_ms, false)
-                    })
-                    .collect();
-                let track = |f: &dyn Fn(Option<&SnapParticlePose>) -> f32| -> Vec<f32> {
-                    poses.iter().map(|p| f(p.as_ref())).collect()
-                };
-                let outward = |p: Option<&SnapParticlePose>| p.map_or(0., |p| p.outward as f32) * s;
-                let xs = track(&|p| base.0 - half + dir.0 * outward(p));
-                let ys = track(&|p| base.1 - half + dir.1 * outward(p));
-                let scales =
-                    track(&|p| p.map_or(0.2, |p| p.scale as f32) * seed.size as f32 / DOT_CORE);
-                let alphas =
-                    track(&|p| p.map_or(0., |p| p.opacity as f32) * EXPAND_PARTICLE_ALPHA as f32);
-                let (delay, period) = (
-                    (seed.delay_ms / 1000.) as f32,
-                    (seed.duration_ms / 1000.) as f32,
-                );
-                unsafe {
-                    let particle: IDCompositionVisual3 = dcomp.CreateVisual()?.cast()?;
-                    particle.SetContent(&dot)?;
-                    particle.SetOffsetX(&looped(dcomp, delay, period, &xs)?)?;
-                    particle.SetOffsetY(&looped(dcomp, delay, period, &ys)?)?;
-                    particle.SetOpacity(&looped(dcomp, delay, period, &alphas)?)?;
-                    let scale = dcomp.CreateScaleTransform()?;
-                    scale.SetCenterX2(half)?;
-                    scale.SetCenterY2(half)?;
-                    let grow = looped(dcomp, delay, period, &scales)?;
-                    scale.SetScaleX(&grow)?;
-                    scale.SetScaleY(&grow)?;
-                    // IDCompositionVisual's 2D overload, not Visual3's 4×4 one.
-                    let flat: &IDCompositionVisual = &particle;
-                    flat.SetTransform(&scale)?;
-                    visual.AddVisual(&particle, true, None::<&IDCompositionVisual>)?;
-                    self.glow_particles.push(particle);
                 }
             }
         }
