@@ -474,7 +474,7 @@ pub enum Kind {
     /// An item's title and description.
     Copy(Item),
     TrackOff(usize),
-    TrackOn,
+    TrackOn(usize),
     KnobOff,
     KnobOn,
     /// `.ui-segmented` and its sliding `.capture-segmented-indicator`.
@@ -1326,7 +1326,7 @@ impl Scene {
                         let switch = self.add(Some(node), Kind::Group, 0.);
                         self.nodes[switch].group_opacity = true;
                         let track_off = self.add(Some(switch), Kind::TrackOff(row), 0.);
-                        let track_on = self.add(Some(switch), Kind::TrackOn, 0.);
+                        let track_on = self.add(Some(switch), Kind::TrackOn(row), 0.);
                         let knob = self.add(Some(switch), Kind::Group, 0.);
                         let knob_off = self.add(Some(knob), Kind::KnobOff, 3.);
                         let knob_on = self.add(Some(knob), Kind::KnobOn, 0.);
@@ -2947,13 +2947,16 @@ impl Scene {
         if let Some(Target::Option(_, index)) = hover {
             self.set_list_active(index);
         }
-        // The off track's border lightens; the only hover repaint.
+        // The off track's border lightens and the on track brightens.
         for target in [old, hover].into_iter().flatten() {
+            // Both tracks repaint, so a click under the pointer fades in a
+            // track that already shows hover.
             if let Target::Row(row) = target
                 && self.rows[row].enabled
-                && !self.rows[row].on
             {
-                self.nodes[self.row_nodes[row].track_off].dirty = true;
+                let (off, on) = (self.row_nodes[row].track_off, self.row_nodes[row].track_on);
+                self.nodes[off].dirty = true;
+                self.nodes[on].dirty = true;
             }
             // `.mini-preview-placement-corner:hover` borders the corner.
             if let Target::Placement(index) = target {
@@ -3533,12 +3536,14 @@ impl Scene {
         }
         self.rows[row].enabled = enabled;
         let nodes = &self.row_nodes[row];
-        let (switch, copy, track_off) = (nodes.switch, nodes.copy, nodes.track_off);
+        let (switch, copy, track_off, track_on) =
+            (nodes.switch, nodes.copy, nodes.track_off, nodes.track_on);
         self.nodes[switch].opacity = if enabled { 1. } else { 0.4 };
         self.nodes[copy].opacity = if enabled { 1. } else { 0.55 };
         self.nodes[switch].props = true;
         self.nodes[copy].props = true;
         self.nodes[track_off].dirty = true;
+        self.nodes[track_on].dirty = true;
         if !enabled && self.focus == Some(Target::Row(row)) {
             self.set_focus(None, false);
         }
@@ -5254,7 +5259,15 @@ impl Scene {
                 };
                 gfx::border(dc, all, h / 2., 1., c(edge))?;
             }
-            Kind::TrackOn => gfx::fill_round(dc, all, h / 2., c("theme-accent"))?,
+            Kind::TrackOn(row) => {
+                let hovered = self.rows[row].enabled && self.hover == Some(Target::Row(row));
+                let fill = if hovered {
+                    "theme-accent-hover"
+                } else {
+                    "theme-accent"
+                };
+                gfx::fill_round(dc, all, h / 2., c(fill))?;
+            }
             Kind::KnobOff => {
                 gfx::shadow(dc, all, w / 2., t.shadow("shadow-xs"))?;
                 gfx::fill_round(dc, all, w / 2., c("text-subtle"))?;

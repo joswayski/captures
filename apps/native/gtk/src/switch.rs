@@ -129,9 +129,10 @@ mod imp {
                     (a.alpha() + (b.alpha() - a.alpha()) * p) * alpha,
                 )
             };
+            let hovered = enabled && self.hovered.get();
             let mut off_border = t.rgba(if self.glass.get() {
                 "glass-border-strong"
-            } else if enabled && self.hovered.get() {
+            } else if hovered {
                 "text-faint"
             } else {
                 "border-strong"
@@ -147,7 +148,11 @@ mod imp {
                     } else {
                         t.rgba("surface-sunken")
                     },
-                    t.rgba("theme-accent"),
+                    t.rgba(if hovered {
+                        "theme-accent-hover"
+                    } else {
+                        "theme-accent"
+                    }),
                 ),
                 &track,
             );
