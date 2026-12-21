@@ -1,15 +1,15 @@
 //! Canvas size hints over the editor page: the Trim edges hover preview and
 //! the Expand canvas overflow preview for a selected layer hanging past the
-//! canvas. Both use the shared `editor_canvas` geometry and precision edge-rail
-//! metrics (no neon blooms or particles). The grown canvas preview sits on its
-//! own composition layer so armed breathing runs on the compositor.
+//! canvas. Both share the Interstellar photon-horizon optical edge system
+//! (layered elliptical coronas, incandescent core filament, and radial-gradient
+//! accretion embers) from `captures_app::editor_canvas`.
 use captures_app::editor::{LayerEdit, Point, Rect as DocRect};
 use captures_app::editor_canvas::{
-    self as editor_canvas, CanvasEdge, CanvasExpandPreview, CanvasTrimPreview, EDGE_BRACKET_ARM,
-    EDGE_RAIL_OUTLINE_ALPHA, EDGE_RAIL_THICKNESS, EXPAND_CANVAS, EXPAND_DASH_ALPHA,
-    EXPAND_DASH_ARMED_ALPHA, EXPAND_DASH_WIDTH, EXPAND_EXTENSION_ALPHA,
-    EXPAND_EXTENSION_ARMED_ALPHA, EXPAND_GAP_ALPHA, TRIM_EDGE_BAR, TRIM_KEEP_ALPHA,
-    TRIM_KEEP_RADIUS, TRIM_KEEP_WIDTH, TRIM_REGION_ALPHA, TRIM_RGB,
+    self as editor_canvas, CanvasEdge, CanvasExpandPreview, CanvasTrimPreview, EXPAND_CANVAS,
+    EXPAND_DASH_ALPHA, EXPAND_DASH_ARMED_ALPHA, EXPAND_DASH_WIDTH, EXPAND_EXTENSION_ALPHA,
+    EXPAND_EXTENSION_ARMED_ALPHA, EXPAND_GAP_ALPHA, HORIZON_EXPAND_DEPTH, HORIZON_PARTICLE_COUNT,
+    HORIZON_TRIM_DEPTH, TRIM_KEEP_ALPHA, TRIM_KEEP_RADIUS, TRIM_KEEP_WIDTH, TRIM_REGION_ALPHA,
+    TRIM_RGB,
 };
 use captures_app::editor_session::Request;
 use windows::Win32::Graphics::Direct2D::Common::*;
@@ -17,6 +17,7 @@ use windows::Win32::Graphics::Direct2D::*;
 use windows::Win32::Graphics::DirectComposition::*;
 use windows::Win32::Graphics::DirectWrite::*;
 use windows::core::*;
+use windows_numerics::{Matrix3x2, Vector2};
 
 use super::{Editor, Gesture, Layer, Target};
 use crate::gfx::{self, Style, rect};
@@ -33,125 +34,359 @@ fn trim_red(alpha: f64) -> D2D1_COLOR_F {
     }
 }
 
-/// Crisp solid edge rail along `edge` of `b` with a subtle dark contrast
-/// backing and optional inward L-corner brackets (`bracket_arm > 0`).
+fn rgba(rgb: [f64; 3], alpha: f32) -> D2D1_COLOR_F {
+    D2D1_COLOR_F {
+        r: rgb[0] as f32,
+        g: rgb[1] as f32,
+        b: rgb[2] as f32,
+        a: alpha.clamp(0., 1.),
+    }
+}
+
+fn stop(position: f32, rgb: [f64; 3], alpha: f32) -> D2D1_GRADIENT_STOP {
+    D2D1_GRADIENT_STOP {
+        position,
+        color: rgba(rgb, alpha),
+    }
+}
+
+/// Interstellar photon-horizon edge effect: layered elliptical optical coronas,
+/// tapered silky plasma sheath, razor-hot incandescent core filament, and fine
+/// radial-gradient accretion embers drifting outward from `edge` of `b`.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn edge_rail(
+pub(super) fn horizon_edge(
     dc: &ID2D1DeviceContext,
     factory: &ID2D1Factory1,
     b: D2D_RECT_F,
     edge: CanvasEdge,
-    color: D2D1_COLOR_F,
-    thickness: f32,
-    bracket_arm: f32,
-    outline_alpha: f32,
+    accent: D2D1_COLOR_F,
+    depth: f32,
+    intensity: f32,
+    elapsed_s: f64,
+    dark: bool,
+    reduced_motion: bool,
+    particles: bool,
 ) -> Result<()> {
     let (w, h) = (b.right - b.left, b.bottom - b.top);
-    if w <= 0. || h <= 0. || color.a <= 0.001 {
+    let len = match edge {
+        CanvasEdge::Top | CanvasEdge::Bottom => w,
+        CanvasEdge::Left | CanvasEdge::Right => h,
+    };
+    if len <= 1. || depth <= 1. || intensity <= 0.001 {
         return Ok(());
     }
-    let at = |x: f32, y: f32| windows_numerics::Vector2 { X: x, Y: y };
-    let pts: Vec<windows_numerics::Vector2> = match edge {
-        CanvasEdge::Top => {
-            let arm = if bracket_arm > 0. {
-                (editor_canvas::edge_bracket_arm(f64::from(h)) as f32).min(bracket_arm)
-            } else {
-                0.
-            };
-            if arm > 0. {
-                vec![
-                    at(b.left, b.top + arm),
-                    at(b.left, b.top),
-                    at(b.right, b.top),
-                    at(b.right, b.top + arm),
-                ]
-            } else {
-                vec![at(b.left, b.top), at(b.right, b.top)]
+    let pal = editor_canvas::horizon_palette(
+        [
+            f64::from(accent.r),
+            f64::from(accent.g),
+            f64::from(accent.b),
+        ],
+        dark,
+    );
+    let breathe = if reduced_motion {
+        1.
+    } else {
+        (0.92 + 0.08 * (elapsed_s * std::f64::consts::TAU / 2.2).sin()) as f32
+    };
+    let strength = (intensity * breathe).clamp(0., 1.);
+    let half = len * 0.5;
+    let alpha_scale = if dark { 1.0_f32 } else { 0.88_f32 };
+    let (cx, cy) = (b.left + w * 0.5, b.top + h * 0.5);
+    // Transform into edge-local space where the edge spans [-half, +half] on X
+    // and outward points along +Y.
+    let local = match edge {
+        CanvasEdge::Top => Matrix3x2 {
+            M11: 1.,
+            M12: 0.,
+            M21: 0.,
+            M22: -1.,
+            M31: cx,
+            M32: b.top,
+        },
+        CanvasEdge::Bottom => Matrix3x2::translation(cx, b.bottom),
+        CanvasEdge::Right => Matrix3x2 {
+            M11: 0.,
+            M12: -1.,
+            M21: 1.,
+            M22: 0.,
+            M31: b.right,
+            M32: cy,
+        },
+        CanvasEdge::Left => Matrix3x2 {
+            M11: 0.,
+            M12: 1.,
+            M21: -1.,
+            M22: 0.,
+            M31: b.left,
+            M32: cy,
+        },
+    };
+    let target: &ID2D1RenderTarget = dc;
+    let draw_ellipse =
+        |rx: f32, ry: f32, offset_y: f32, stops: &[D2D1_GRADIENT_STOP]| -> Result<()> {
+            if rx <= 0.5 || ry <= 0.5 {
+                return Ok(());
             }
-        }
-        CanvasEdge::Bottom => {
-            let arm = if bracket_arm > 0. {
-                (editor_canvas::edge_bracket_arm(f64::from(h)) as f32).min(bracket_arm)
-            } else {
-                0.
-            };
-            if arm > 0. {
-                vec![
-                    at(b.left, b.bottom - arm),
-                    at(b.left, b.bottom),
-                    at(b.right, b.bottom),
-                    at(b.right, b.bottom - arm),
-                ]
-            } else {
-                vec![at(b.left, b.bottom), at(b.right, b.bottom)]
+            unsafe {
+                let collection = target.CreateGradientStopCollection(
+                    stops,
+                    D2D1_GAMMA_2_2,
+                    D2D1_EXTEND_MODE_CLAMP,
+                )?;
+                let center = Vector2 { X: 0., Y: offset_y };
+                let brush = target.CreateRadialGradientBrush(
+                    &D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES {
+                        center,
+                        gradientOriginOffset: Vector2::default(),
+                        radiusX: rx,
+                        radiusY: ry,
+                    },
+                    None,
+                    &collection,
+                )?;
+                dc.FillEllipse(
+                    &D2D1_ELLIPSE {
+                        point: center,
+                        radiusX: rx,
+                        radiusY: ry,
+                    },
+                    &brush,
+                );
             }
-        }
-        CanvasEdge::Left => {
-            let arm = if bracket_arm > 0. {
-                (editor_canvas::edge_bracket_arm(f64::from(w)) as f32).min(bracket_arm)
-            } else {
-                0.
-            };
-            if arm > 0. {
-                vec![
-                    at(b.left + arm, b.top),
-                    at(b.left, b.top),
-                    at(b.left, b.bottom),
-                    at(b.left + arm, b.bottom),
-                ]
-            } else {
-                vec![at(b.left, b.top), at(b.left, b.bottom)]
-            }
-        }
-        CanvasEdge::Right => {
-            let arm = if bracket_arm > 0. {
-                (editor_canvas::edge_bracket_arm(f64::from(w)) as f32).min(bracket_arm)
-            } else {
-                0.
-            };
-            if arm > 0. {
-                vec![
-                    at(b.right - arm, b.top),
-                    at(b.right, b.top),
-                    at(b.right, b.bottom),
-                    at(b.right - arm, b.bottom),
-                ]
-            } else {
-                vec![at(b.right, b.top), at(b.right, b.bottom)]
-            }
+            Ok(())
+        };
+    let linear = |stops: &[D2D1_GRADIENT_STOP],
+                  from: Vector2,
+                  to: Vector2|
+     -> Result<ID2D1LinearGradientBrush> {
+        unsafe {
+            let collection = target.CreateGradientStopCollection(
+                stops,
+                D2D1_GAMMA_2_2,
+                D2D1_EXTEND_MODE_CLAMP,
+            )?;
+            target.CreateLinearGradientBrush(
+                &D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+                    startPoint: from,
+                    endPoint: to,
+                },
+                None,
+                &collection,
+            )
         }
     };
-    let round = D2D1_STROKE_STYLE_PROPERTIES1 {
-        startCap: D2D1_CAP_STYLE_ROUND,
-        endCap: D2D1_CAP_STYLE_ROUND,
-        lineJoin: D2D1_LINE_JOIN_ROUND,
-        ..Default::default()
-    };
+
+    let mut prev = Matrix3x2::default();
     unsafe {
-        let style = factory.CreateStrokeStyle(&round, None)?;
-        let geometry = factory.CreatePathGeometry()?;
-        let sink = geometry.Open()?;
-        sink.BeginFigure(pts[0], D2D1_FIGURE_BEGIN_HOLLOW);
-        for &pt in &pts[1..] {
-            sink.AddLine(pt);
-        }
-        sink.EndFigure(D2D1_FIGURE_END_OPEN);
-        sink.Close()?;
-        if outline_alpha > 0. {
-            let backing = D2D1_COLOR_F {
-                r: 0.,
-                g: 0.,
-                b: 0.,
-                a: outline_alpha * color.a,
-            };
-            dc.DrawGeometry(&geometry, &gfx::brush(dc, backing)?, thickness + 2., &style);
-        }
-        dc.DrawGeometry(&geometry, &gfx::brush(dc, color)?, thickness, &style);
+        dc.GetTransform(&mut prev);
+        dc.SetTransform(&(local * prev));
     }
-    Ok(())
+    let result = (|| -> Result<()> {
+        // 1-3. Layered elliptical optical coronas clipped to the outward half-plane.
+        let clip = rect(-half * 1.22, -3., half * 1.22, depth * 1.25);
+        unsafe { dc.PushAxisAlignedClip(&clip, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE) };
+        let coronas = (|| -> Result<()> {
+            draw_ellipse(
+                half * 1.15,
+                depth * 1.15,
+                0.,
+                &[
+                    stop(0.00, pal.bright, 0.36 * strength * alpha_scale),
+                    stop(0.22, pal.mid, 0.22 * strength * alpha_scale),
+                    stop(0.48, pal.mid, 0.095 * strength * alpha_scale),
+                    stop(0.74, pal.deep, 0.03 * strength * alpha_scale),
+                    stop(1.00, pal.deep, 0.),
+                ],
+            )?;
+            draw_ellipse(
+                half * 1.02,
+                depth * 0.44,
+                0.,
+                &[
+                    stop(0.00, pal.hot, 0.46 * strength * alpha_scale),
+                    stop(0.25, pal.bright, 0.28 * strength * alpha_scale),
+                    stop(0.58, pal.mid, 0.08 * strength * alpha_scale),
+                    stop(1.00, pal.mid, 0.),
+                ],
+            )?;
+            draw_ellipse(
+                half * 0.88,
+                depth * 0.16,
+                2.,
+                &[
+                    stop(0.00, pal.hot, 0.55 * strength * alpha_scale),
+                    stop(0.35, pal.bright, 0.22 * strength * alpha_scale),
+                    stop(0.72, pal.mid, 0.05 * strength * alpha_scale),
+                    stop(1.00, pal.mid, 0.),
+                ],
+            )
+        })();
+        unsafe { dc.PopAxisAlignedClip() };
+        coronas?;
+
+        // 4. Tapered optical sheath + razor-hot incandescent core filament.
+        let sheath_rect = rect(-half, -5., half, 8.);
+        let sheath = linear(
+            &[
+                stop(0.00, pal.mid, 0.),
+                stop(0.34, pal.bright, 0.42 * strength),
+                stop(0.44, pal.hot, 0.72 * strength),
+                stop(0.58, pal.bright, 0.32 * strength),
+                stop(1.00, pal.mid, 0.),
+            ],
+            Vector2 { X: 0., Y: -5. },
+            Vector2 { X: 0., Y: 8. },
+        )?;
+        let taper = linear(
+            &[
+                stop(0.00, [0., 0., 0.], 0.),
+                stop(0.08, [0., 0., 0.], 0.65),
+                stop(0.25, [0., 0., 0.], 1.),
+                stop(0.75, [0., 0., 0.], 1.),
+                stop(0.92, [0., 0., 0.], 0.65),
+                stop(1.00, [0., 0., 0.], 0.),
+            ],
+            Vector2 { X: -half, Y: 0. },
+            Vector2 { X: half, Y: 0. },
+        )?;
+        let mask: ID2D1Brush = taper.cast()?;
+        unsafe {
+            let mut layer = D2D1_LAYER_PARAMETERS1 {
+                contentBounds: sheath_rect,
+                opacity: 1.,
+                opacityBrush: std::mem::ManuallyDrop::new(Some(mask)),
+                maskTransform: Matrix3x2::identity(),
+                ..Default::default()
+            };
+            dc.PushLayer(&layer, None);
+            dc.FillRectangle(&sheath_rect, &sheath);
+            dc.PopLayer();
+            std::mem::ManuallyDrop::drop(&mut layer.opacityBrush);
+        }
+
+        let round = D2D1_STROKE_STYLE_PROPERTIES1 {
+            startCap: D2D1_CAP_STYLE_ROUND,
+            endCap: D2D1_CAP_STYLE_ROUND,
+            ..Default::default()
+        };
+        let style = unsafe { factory.CreateStrokeStyle(&round, None)? };
+        if !dark {
+            let rim = linear(
+                &[
+                    stop(0.00, pal.deep, 0.),
+                    stop(0.10, pal.deep, 0.45 * strength),
+                    stop(0.90, pal.deep, 0.45 * strength),
+                    stop(1.00, pal.deep, 0.),
+                ],
+                Vector2 { X: -half, Y: 0. },
+                Vector2 { X: half, Y: 0. },
+            )?;
+            unsafe {
+                dc.DrawLine(
+                    Vector2 { X: -half, Y: 0. },
+                    Vector2 { X: half, Y: 0. },
+                    &rim,
+                    3.,
+                    &style,
+                );
+            }
+        }
+        let core = linear(
+            &[
+                stop(0.00, pal.mid, 0.),
+                stop(0.07, pal.bright, 0.85 * strength),
+                stop(0.28, pal.hot, 0.98 * strength),
+                stop(0.50, [1., 0.995, 0.98], strength),
+                stop(0.72, pal.hot, 0.98 * strength),
+                stop(0.93, pal.bright, 0.85 * strength),
+                stop(1.00, pal.mid, 0.),
+            ],
+            Vector2 { X: -half, Y: 0. },
+            Vector2 { X: half, Y: 0. },
+        )?;
+        unsafe {
+            dc.DrawLine(
+                Vector2 { X: -half, Y: 0. },
+                Vector2 { X: half, Y: 0. },
+                &core,
+                1.8,
+                &style,
+            );
+        }
+
+        // 5. Fine glowing accretion embers drifting outward along curved paths.
+        if particles && !reduced_motion {
+            for index in 0..HORIZON_PARTICLE_COUNT {
+                let Some(pose) = editor_canvas::horizon_particle_pose(
+                    index,
+                    elapsed_s,
+                    f64::from(len),
+                    f64::from(depth),
+                    f64::from(intensity),
+                    dark,
+                ) else {
+                    continue;
+                };
+                let a = pose.alpha as f32;
+                let r = pose.radius as f32;
+                let mote_stops = if dark {
+                    [
+                        stop(0.00, [1., 0.995, 0.97], a),
+                        stop(0.24, pal.hot, a * 0.75),
+                        stop(0.52, pal.mid, a * 0.26),
+                        stop(1.00, pal.mid, 0.),
+                    ]
+                } else {
+                    [
+                        stop(0.00, pal.hot, a),
+                        stop(0.28, pal.mid, a * 0.82),
+                        stop(0.58, pal.deep, a * 0.26),
+                        stop(1.00, pal.mid, 0.),
+                    ]
+                };
+                let center = Vector2 {
+                    X: pose.along as f32,
+                    Y: pose.outward as f32,
+                };
+                unsafe {
+                    let collection = target.CreateGradientStopCollection(
+                        &mote_stops,
+                        D2D1_GAMMA_2_2,
+                        D2D1_EXTEND_MODE_CLAMP,
+                    )?;
+                    let brush = target.CreateRadialGradientBrush(
+                        &D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES {
+                            center,
+                            gradientOriginOffset: Vector2::default(),
+                            radiusX: r,
+                            radiusY: r,
+                        },
+                        None,
+                        &collection,
+                    )?;
+                    dc.FillEllipse(
+                        &D2D1_ELLIPSE {
+                            point: center,
+                            radiusX: r,
+                            radiusY: r,
+                        },
+                        &brush,
+                    );
+                }
+            }
+        }
+        Ok(())
+    })();
+    unsafe { dc.SetTransform(&prev) };
+    result
 }
 
 impl Editor {
+    /// True when the editor is currently using a dark appearance.
+    pub(super) fn is_dark_theme(&self) -> bool {
+        self.t.color("text").r > 0.5
+    }
+
     /// The Trim edges preview to draw: while the enabled button is hovered
     /// or focused (shipping's `onPointerEnter` / `onFocus`).
     pub(super) fn trim_hint(&self) -> Option<&CanvasTrimPreview> {
@@ -173,7 +408,7 @@ impl Editor {
     }
 
     /// Trim edges hover preview: translucent red discard margins, a crisp
-    /// dashed keep outline, and bracketed signal-red cut rails on trimmed edges.
+    /// dashed keep outline, and crimson photon-horizon light on trimmed edges.
     pub(super) fn draw_trim_hint(&self, dc: &ID2D1DeviceContext) -> Result<()> {
         let Some(preview) = self.trim_hint() else {
             return Ok(());
@@ -220,16 +455,20 @@ impl Editor {
                 );
             }
         }
+        let dark = self.is_dark_theme();
         for edge in &preview.edges {
-            edge_rail(
+            horizon_edge(
                 dc,
                 &self.g.factory,
                 keep,
                 *edge,
                 trim_red(1.),
-                TRIM_EDGE_BAR as f32,
-                EDGE_BRACKET_ARM as f32,
-                EDGE_RAIL_OUTLINE_ALPHA as f32,
+                HORIZON_TRIM_DEPTH as f32,
+                0.95,
+                1.35,
+                dark,
+                self.reduced_motion,
+                true,
             )?;
         }
         Ok(())
@@ -335,8 +574,8 @@ impl Editor {
             }
         }
         if let Some(keep) = self.doc_rect(preview.keep) {
-            // Covers the 2 px cut rail and its dark contrast backing.
-            let pad = 6.;
+            // Covers the outward elliptical photon corona and accretion embers.
+            let pad = (HORIZON_TRIM_DEPTH as f32 * 1.25).ceil() + 12.;
             include(
                 &mut bounds,
                 Rect::new(
@@ -424,7 +663,7 @@ impl Editor {
     }
 
     /// Quiet overflow wash over each off-canvas gap; the expand layer draws the
-    /// added canvas strips, dashed connectors, and bracketed rails (`draw_expand_glow`).
+    /// added canvas strips, dashed connectors, and photon-horizon edge light.
     pub(super) fn draw_expand_hint(&self, dc: &ID2D1DeviceContext) -> Result<()> {
         let live = self.live_expand();
         let Some(preview) = live
@@ -464,7 +703,7 @@ impl Editor {
     }
 
     /// The expand layer: subtle fill over only the newly added canvas strips,
-    /// crisp dashed perimeter on non-expanded sides, and bracketed accent rails
+    /// crisp dashed perimeter on non-expanded sides, and photon-horizon light
     /// on every crossed side. When armed, the compositor breathes opacity gently.
     pub(super) fn draw_expand_glow(&self, dc: &ID2D1DeviceContext) -> Result<()> {
         let Some((preview, armed)) = self.expand_glow() else {
@@ -514,7 +753,7 @@ impl Editor {
                 },
                 Some(&[5. / dash_width, 4. / dash_width]),
             )?;
-            let at = |x: f32, y: f32| windows_numerics::Vector2 { X: x, Y: y };
+            let at = |x: f32, y: f32| Vector2 { X: x, Y: y };
             let (l, t, r, b) = (ghost.left, ghost.top, ghost.right, ghost.bottom);
             let brush = gfx::brush(dc, tint(dash_alpha))?;
             for (edge, from, to) in [
@@ -535,16 +774,20 @@ impl Editor {
                 );
             }
         }
+        let dark = self.is_dark_theme();
         for edge in &preview.edges {
-            edge_rail(
+            horizon_edge(
                 dc,
                 &self.g.factory,
                 ghost,
                 *edge,
                 accent,
-                EDGE_RAIL_THICKNESS as f32,
-                EDGE_BRACKET_ARM as f32,
-                EDGE_RAIL_OUTLINE_ALPHA as f32,
+                HORIZON_EXPAND_DEPTH as f32,
+                if armed { 1. } else { 0.92 },
+                1.35,
+                dark,
+                self.reduced_motion,
+                true,
             )?;
         }
         Ok(())

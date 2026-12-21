@@ -19,29 +19,152 @@ pub const EXPAND_ACTION_INSET: f64 = 22.;
 /// Screen pixels between an overflowing layer's far side and the Expand
 /// canvas action, so the action never covers the layer or its grips.
 pub const EXPAND_ACTION_GAP: f64 = 12.;
-/// Shared precision canvas-edge rail metrics (used by Expand canvas, Image
-/// drop, and Trim edges): crisp solid edge rail with a dark contrast backing
-/// and inward L-corner brackets — no neon blooms or particles.
-pub const EDGE_RAIL_THICKNESS: f64 = 2.;
-pub const EDGE_RAIL_OUTLINE_ALPHA: f64 = 0.42;
-pub const EDGE_BRACKET_ARM: f64 = 8.;
-pub const EDGE_BRACKET_MAX_FRACTION: f64 = 0.35;
+/// Interstellar / photon-horizon canvas-edge light metrics shared by Expand
+/// canvas, Image drop, and Trim edges: an incandescent white-tinted core
+/// filament fading outward through layered elliptical optical coronas and
+/// drifting accretion embers.
+pub const HORIZON_DROP_DEPTH: f64 = 92.;
+pub const HORIZON_DROP_MIN_DEPTH: f64 = 44.;
+pub const HORIZON_DROP_FRACTION: f64 = 0.42;
+pub const HORIZON_EXPAND_DEPTH: f64 = 68.;
+pub const HORIZON_TRIM_DEPTH: f64 = 74.;
+pub const HORIZON_PARTICLE_COUNT: usize = 34;
 
 /// Translucent accent wash on the overflowing portion of a layer.
-pub const EXPAND_GAP_ALPHA: f64 = 0.08;
+pub const EXPAND_GAP_ALPHA: f64 = 0.07;
 /// Quiet accent fill inside the newly added canvas strips outside the
 /// existing canvas (live drag vs. hovering the Expand canvas action).
-pub const EXPAND_EXTENSION_ALPHA: f64 = 0.045;
-pub const EXPAND_EXTENSION_ARMED_ALPHA: f64 = 0.085;
+pub const EXPAND_EXTENSION_ALPHA: f64 = 0.04;
+pub const EXPAND_EXTENSION_ARMED_ALPHA: f64 = 0.075;
 /// Dashed perimeter of the grown canvas on non-expanded sides.
 pub const EXPAND_DASH_WIDTH: f64 = 1.25;
-pub const EXPAND_DASH_ALPHA: f64 = 0.38;
-pub const EXPAND_DASH_ARMED_ALPHA: f64 = 0.56;
+pub const EXPAND_DASH_ALPHA: f64 = 0.36;
+pub const EXPAND_DASH_ARMED_ALPHA: f64 = 0.54;
 
-/// Length of an L-corner bracket arm along an edge of length `side`.
+/// Blackbody-inspired luminous color ramp derived from any theme accent.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct HorizonPalette {
+    /// White-hot core filament.
+    pub hot: [f64; 3],
+    /// Vibrant inner plasma corona.
+    pub bright: [f64; 3],
+    /// True theme accent mid-glow.
+    pub mid: [f64; 3],
+    /// Atmospheric outer tail (deepened in dark mode, pure accent in light mode).
+    pub deep: [f64; 3],
+}
+
+fn mix_rgb(a: [f64; 3], b: [f64; 3], t: f64) -> [f64; 3] {
+    [
+        a[0] + (b[0] - a[0]) * t,
+        a[1] + (b[1] - a[1]) * t,
+        a[2] + (b[2] - a[2]) * t,
+    ]
+}
+
+/// Build the incandescent photon-horizon palette from normalized sRGB `accent`.
 #[must_use]
-pub fn edge_bracket_arm(side: f64) -> f64 {
-    EDGE_BRACKET_ARM.min(side.max(0.) * EDGE_BRACKET_MAX_FRACTION)
+pub fn horizon_palette(accent: [f64; 3], dark: bool) -> HorizonPalette {
+    let warm_white = [1., 0.99, 0.96];
+    let soft_white = [1., 0.98, 0.94];
+    HorizonPalette {
+        hot: mix_rgb(accent, warm_white, if dark { 0.84 } else { 0.65 }),
+        bright: mix_rgb(accent, soft_white, if dark { 0.36 } else { 0.16 }),
+        mid: accent,
+        deep: if dark {
+            mix_rgb(accent, [0., 0., 0.], 0.24)
+        } else {
+            accent
+        },
+    }
+}
+
+/// One accretion ember's position and size in edge-local coordinates:
+/// `along` is signed offset from the edge midpoint (`[-L/2, +L/2]`),
+/// `outward` is perpendicular distance outward from the edge (`> 0`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct HorizonParticlePose {
+    pub along: f64,
+    pub outward: f64,
+    pub radius: f64,
+    pub alpha: f64,
+}
+
+fn horizon_hash(n: u32) -> f64 {
+    let mut x = n.wrapping_mul(747_796_405).wrapping_add(2_891_336_453);
+    x = ((x >> ((x >> 28) + 4)) ^ x).wrapping_mul(277_803_737);
+    x = (x >> 22) ^ x;
+    f64::from(x) / 4_294_967_296.
+}
+
+/// Evaluate particle `index` (`0..HORIZON_PARTICLE_COUNT`) at `elapsed_s`
+/// seconds for an edge of screen length `edge_len` and aura `depth`.
+#[must_use]
+pub fn horizon_particle_pose(
+    index: usize,
+    elapsed_s: f64,
+    edge_len: f64,
+    depth: f64,
+    intensity: f64,
+    dark: bool,
+) -> Option<HorizonParticlePose> {
+    if !elapsed_s.is_finite() || edge_len <= 1. || depth <= 1. || intensity <= 0.001 {
+        return None;
+    }
+    let i = index as u32;
+    let u1 = horizon_hash(i.wrapping_mul(17).wrapping_add(3));
+    let u2 = horizon_hash(i.wrapping_mul(31).wrapping_add(7));
+    // Triangular bell concentration toward the luminous center of the horizon.
+    let centered = (u1 + u2 - 1.) * 0.94;
+    let duration = 1.6 + horizon_hash(i.wrapping_mul(43).wrapping_add(11)) * 1.9;
+    let phase = (elapsed_s.max(0.) + horizon_hash(i.wrapping_mul(59).wrapping_add(19)) * duration)
+        .rem_euclid(duration)
+        / duration;
+    let moved = 1. - (1. - phase).powf(2.1);
+    let edge_falloff = (centered * std::f64::consts::FRAC_PI_2).cos().max(0.35);
+    let travel =
+        depth * (0.45 + horizon_hash(i.wrapping_mul(71).wrapping_add(23)) * 0.72) * edge_falloff;
+    let outward = 2. + travel * moved;
+    let drift_dir = (if centered >= 0. { 1. } else { -1. }) * (0.4 + 0.6 * centered.abs());
+    let sway = (phase * std::f64::consts::PI * 1.5
+        + horizon_hash(i.wrapping_mul(89).wrapping_add(5)) * std::f64::consts::TAU)
+        .sin()
+        * 4.5;
+    let along = centered * (edge_len * 0.5) + drift_dir * 16. * moved * moved + sway * moved;
+    let fade_in = (phase / 0.14).min(1.);
+    let fade_out = (1. - ((phase - 0.18) / 0.82).max(0.)).max(0.).powf(1.65);
+    let twinkle = 0.72
+        + 0.28
+            * (elapsed_s * (4. + horizon_hash(i.wrapping_mul(97).wrapping_add(13)) * 5.)
+                + f64::from(i) * 2.1)
+                .sin();
+    let alpha = fade_in * fade_out * twinkle * intensity * if dark { 0.95 } else { 0.85 };
+    if alpha < 0.015 {
+        return None;
+    }
+    let size_seed = horizon_hash(i.wrapping_mul(107).wrapping_add(29));
+    let base_r = if size_seed > 0.80 {
+        2.2 + (size_seed - 0.80) * 6.0
+    } else {
+        0.9 + size_seed * 1.3
+    };
+    let radius = (base_r * (2.6 - 0.8 * moved)).max(1.2);
+    Some(HorizonParticlePose {
+        along,
+        outward,
+        radius,
+        alpha,
+    })
+}
+
+/// Depth of the image-drop horizon aura on a target `across` points deep
+/// perpendicular to the snapped edge.
+#[must_use]
+pub fn drop_horizon_depth(across: f64) -> f64 {
+    if across <= 0. {
+        return 0.;
+    }
+    (across * HORIZON_DROP_FRACTION).clamp(HORIZON_DROP_MIN_DEPTH, HORIZON_DROP_DEPTH)
 }
 
 /// Non-overlapping margin strips inside `grown` that lie outside `canvas`
@@ -414,43 +537,16 @@ impl Document {
 /// Signal-red palette for the Trim edges hover preview.
 pub const TRIM_RGB: [u8; 3] = [255, 92, 106];
 /// Translucent red fill over the discarded margin strips.
-pub const TRIM_REGION_ALPHA: f64 = 0.14;
+pub const TRIM_REGION_ALPHA: f64 = 0.12;
 /// Dashed outline of the kept canvas area.
-pub const TRIM_KEEP_ALPHA: f64 = 0.62;
+pub const TRIM_KEEP_ALPHA: f64 = 0.55;
 pub const TRIM_KEEP_WIDTH: f64 = 1.25;
 pub const TRIM_KEEP_RADIUS: f64 = 2.;
-/// Crisp cut rail along each trimmed edge of the kept area.
-pub const TRIM_EDGE_BAR: f64 = EDGE_RAIL_THICKNESS;
 
 /// Subtle frame around the anchor target during an edge image drop —
 /// keeps the existing screenshot pixels untinted.
-pub const DROP_TARGET_BORDER_ALPHA: f64 = 0.38;
+pub const DROP_TARGET_BORDER_ALPHA: f64 = 0.34;
 pub const DROP_TARGET_RADIUS: f64 = 3.;
-/// Crisp insertion rail along the snapped edge during an image drop.
-pub const DROP_EDGE_BAR: f64 = 2.5;
-/// Rounded dashed drop-zone slot peeking outward from the snapped edge.
-pub const DROP_SLOT_GAP: f64 = 5.;
-pub const DROP_SLOT_MIN: f64 = 24.;
-pub const DROP_SLOT_MAX: f64 = 40.;
-pub const DROP_SLOT_FRACTION: f64 = 0.22;
-pub const DROP_SLOT_RADIUS: f64 = 7.;
-pub const DROP_SLOT_FILL_ALPHA: f64 = 0.08;
-pub const DROP_SLOT_BORDER_ALPHA: f64 = 0.65;
-pub const DROP_SLOT_BORDER_WIDTH: f64 = 1.25;
-pub const DROP_SLOT_PLUS_ARM: f64 = 5.;
-pub const DROP_SLOT_PLUS_STROKE: f64 = 1.6;
-pub const DROP_SLOT_PLUS_ALPHA: f64 = 0.9;
-pub const DROP_SLOT_PLUS_MIN_SIDE: f64 = 20.;
-
-/// Depth of the drop-zone slot on a target `across` points deep perpendicular
-/// to the snapped edge, clamped to [`DROP_SLOT_MIN`]..=[`DROP_SLOT_MAX`].
-#[must_use]
-pub fn drop_slot_depth(across: f64) -> f64 {
-    if across <= 0. {
-        return 0.;
-    }
-    (across * DROP_SLOT_FRACTION).clamp(DROP_SLOT_MIN, DROP_SLOT_MAX)
-}
 
 /// Pixel strips Trim edges removes from each side of the current canvas.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize)]
@@ -1161,16 +1257,29 @@ mod tests {
     }
 
     #[test]
-    fn drop_slot_depth_bracket_arm_and_extension_strips() {
-        assert_eq!(drop_slot_depth(-4.), 0.);
-        assert_eq!(drop_slot_depth(0.), 0.);
-        assert_eq!(drop_slot_depth(50.), DROP_SLOT_MIN);
-        assert_eq!(drop_slot_depth(150.), 33.);
-        assert_eq!(drop_slot_depth(1_000.), DROP_SLOT_MAX);
+    fn horizon_optics_particles_and_extension_strips() {
+        assert_eq!(drop_horizon_depth(-4.), 0.);
+        assert_eq!(drop_horizon_depth(0.), 0.);
+        assert_eq!(drop_horizon_depth(50.), HORIZON_DROP_MIN_DEPTH);
+        assert_eq!(drop_horizon_depth(150.), 63.);
+        assert_eq!(drop_horizon_depth(1_000.), HORIZON_DROP_DEPTH);
 
-        assert_eq!(edge_bracket_arm(100.), EDGE_BRACKET_ARM);
-        assert_eq!(edge_bracket_arm(10.), 3.5);
-        assert_eq!(edge_bracket_arm(-2.), 0.);
+        let dark = horizon_palette([0.7, 0.85, 0.25], true);
+        assert!(dark.hot[0] > dark.bright[0] && dark.bright[0] > dark.mid[0]);
+        assert!(dark.deep[0] < dark.mid[0]);
+        let light = horizon_palette([1.0, 0.72, 0.0], false);
+        assert_eq!(light.deep, light.mid, "light mode avoids muddy black fade");
+
+        let active = (0..HORIZON_PARTICLE_COUNT)
+            .filter_map(|i| horizon_particle_pose(i, 1.35, 480., 88., 1.0, true))
+            .collect::<Vec<_>>();
+        assert!(!active.is_empty());
+        assert!(
+            active
+                .iter()
+                .all(|p| p.outward > 0. && p.radius >= 1.2 && p.alpha > 0.)
+        );
+        assert_eq!(horizon_particle_pose(0, 1.0, 0., 88., 1.0, true), None);
 
         // Corner overflow (top + left) yields two non-overlapping strips outside canvas.
         let canvas = rect(0., 0., 100., 80.);

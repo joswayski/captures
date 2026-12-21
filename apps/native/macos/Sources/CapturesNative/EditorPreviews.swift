@@ -310,19 +310,108 @@ final class NativeEdgeEffectClock {
     }
 }
 
-/// Precision canvas-edge cues shared by Expand canvas, Image drop, and Trim
-/// edges: crisp vector edge rails with dark contrast backing, inward corner
-/// brackets, and a rounded dashed drop-zone slot (no blooms or particles).
+/// Interstellar / photon-horizon canvas-edge light shared by Expand canvas,
+/// Image drop, and Trim edges: an incandescent white-hot core filament fading
+/// smoothly outward through layered elliptical optical coronas and drifting
+/// accretion embers. Under reduced motion, particles are omitted and the
+/// luminous horizon holds still.
 enum NativeEdgeEffects {
+    private static let srgbSpace = CGColorSpace(name: CGColorSpace.sRGB)
+    private static let sheathMask: CGGradient? = srgbSpace.flatMap { space in
+        CGGradient(colorsSpace: space,
+                   colors: [0.0, 0.65, 1.0, 1.0, 0.65, 0.0].map { NSColor(white: 0, alpha: $0).cgColor } as CFArray,
+                   locations: [0.0, 0.08, 0.25, 0.75, 0.92, 1.0])
+    }
+
+    struct HorizonPalette: Equatable {
+        let hot: (CGFloat, CGFloat, CGFloat)
+        let bright: (CGFloat, CGFloat, CGFloat)
+        let mid: (CGFloat, CGFloat, CGFloat)
+        let deep: (CGFloat, CGFloat, CGFloat)
+
+        static func == (lhs: HorizonPalette, rhs: HorizonPalette) -> Bool {
+            lhs.hot == rhs.hot && lhs.bright == rhs.bright && lhs.mid == rhs.mid && lhs.deep == rhs.deep
+        }
+    }
+
+    struct HorizonParticlePose: Equatable {
+        let along: CGFloat
+        let outward: CGFloat
+        let radius: CGFloat
+        let alpha: CGFloat
+    }
+
     /// Opacity of a looping catalog animation, 1 when it does not run.
     static func loopOpacity(_ name: String, at elapsed: Double, tokens: Tokens?, reduced: Bool) -> CGFloat {
         guard !reduced, let tokens else { return 1 }
         return CGFloat(NativeMotion.poseRepeating(name, at: elapsed, tokens: tokens, reduced: false)?.opacity ?? 1)
     }
 
-    /// Length of an inward L-corner bracket arm along an adjacent edge of length `side`.
-    static func bracketArm(_ maxArm: CGFloat, along side: CGFloat) -> CGFloat {
-        min(maxArm, max(0, side) * 0.35)
+    /// True when `tokens` represents a dark appearance (default true when nil).
+    static func isDark(_ tokens: Tokens?) -> Bool {
+        guard let tokens, let rgb = tokens.color("text").usingColorSpace(.sRGB) else { return true }
+        return rgb.brightnessComponent > 0.5
+    }
+
+    private static func mixRGB(_ a: (CGFloat, CGFloat, CGFloat),
+                               _ b: (CGFloat, CGFloat, CGFloat),
+                               _ t: CGFloat) -> (CGFloat, CGFloat, CGFloat) {
+        (a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t, a.2 + (b.2 - a.2) * t)
+    }
+
+    private static func srgb(_ rgb: (CGFloat, CGFloat, CGFloat), _ alpha: CGFloat) -> CGColor {
+        NSColor(srgbRed: rgb.0, green: rgb.1, blue: rgb.2, alpha: max(0, min(1, alpha))).cgColor
+    }
+
+    /// Incandescent photon-horizon palette matching `editor_canvas::horizon_palette`.
+    static func horizonPalette(_ accent: NSColor, dark: Bool) -> HorizonPalette {
+        let rgb = accent.usingColorSpace(.sRGB) ?? accent
+        let mid = (rgb.redComponent, rgb.greenComponent, rgb.blueComponent)
+        let warmWhite: (CGFloat, CGFloat, CGFloat) = (1, 0.99, 0.96)
+        let softWhite: (CGFloat, CGFloat, CGFloat) = (1, 0.98, 0.94)
+        return HorizonPalette(
+            hot: mixRGB(mid, warmWhite, dark ? 0.84 : 0.65),
+            bright: mixRGB(mid, softWhite, dark ? 0.36 : 0.16),
+            mid: mid,
+            deep: dark ? mixRGB(mid, (0, 0, 0), 0.24) : mid
+        )
+    }
+
+    private static func hash01(_ n: UInt32) -> Double {
+        var x = n &* 747_796_405 &+ 2_891_336_453
+        x = ((x >> ((x >> 28) &+ 4)) ^ x) &* 277_803_737
+        x = (x >> 22) ^ x
+        return Double(x) / 4_294_967_296.0
+    }
+
+    /// Deterministic accretion ember pose matching `editor_canvas::horizon_particle_pose`.
+    static func particlePose(index: Int, elapsed: Double, edgeLength: CGFloat, depth: CGFloat,
+                             intensity: CGFloat, dark: Bool) -> HorizonParticlePose? {
+        guard elapsed.isFinite, edgeLength > 1, depth > 1, intensity > 0.001 else { return nil }
+        let i = UInt32(truncatingIfNeeded: index)
+        let u1 = hash01(i &* 17 &+ 3)
+        let u2 = hash01(i &* 31 &+ 7)
+        let centered = (u1 + u2 - 1.0) * 0.94
+        let duration = 1.6 + hash01(i &* 43 &+ 11) * 1.9
+        let t = max(0, elapsed) + hash01(i &* 59 &+ 19) * duration
+        let phase = t.truncatingRemainder(dividingBy: duration) / duration
+        let moved = 1.0 - pow(1.0 - phase, 2.1)
+        let edgeFalloff = max(0.35, cos(centered * .pi * 0.5))
+        let travel = Double(depth) * (0.45 + hash01(i &* 71 &+ 23) * 0.72) * edgeFalloff
+        let outward = 2.0 + travel * moved
+        let driftDir = (centered >= 0 ? 1.0 : -1.0) * (0.4 + 0.6 * abs(centered))
+        let sway = sin(phase * .pi * 1.5 + hash01(i &* 89 &+ 5) * .pi * 2.0) * 4.5
+        let along = centered * Double(edgeLength) * 0.5 + driftDir * 16.0 * moved * moved + sway * moved
+        let fadeIn = min(1.0, phase / 0.14)
+        let fadeOut = pow(max(0.0, 1.0 - max(0.0, (phase - 0.18) / 0.82)), 1.65)
+        let twinkle = 0.72 + 0.28 * sin(elapsed * (4.0 + hash01(i &* 97 &+ 13) * 5.0) + Double(i) * 2.1)
+        let alpha = fadeIn * fadeOut * twinkle * Double(intensity) * (dark ? 0.95 : 0.85)
+        guard alpha >= 0.015 else { return nil }
+        let sizeSeed = hash01(i &* 107 &+ 29)
+        let baseR = sizeSeed > 0.80 ? (2.2 + (sizeSeed - 0.80) * 6.0) : (0.9 + sizeSeed * 1.3)
+        let radius = max(1.2, baseR * (2.6 - 0.8 * moved))
+        return HorizonParticlePose(along: CGFloat(along), outward: CGFloat(outward),
+                                   radius: CGFloat(radius), alpha: CGFloat(alpha))
     }
 
     /// Non-overlapping margin strips inside `grown` that lie outside `canvas`
@@ -353,134 +442,220 @@ enum NativeEdgeEffects {
         return strips
     }
 
-    /// Depth of the image-drop slot on a target `across` points perpendicular to the edge.
-    static func dropSlotDepth(across: CGFloat) -> CGFloat {
+    /// Depth of the image-drop horizon aura on a target `across` points deep.
+    static func dropHorizonDepth(across: CGFloat) -> CGFloat {
         guard across > 0 else { return 0 }
         let paint = NativeEditorPreviewPaint.self
-        let minDepth = paint.snap("slot_min", 24)
-        let maxDepth = paint.snap("slot_max", 40)
-        let fraction = paint.snap("slot_fraction", 0.22)
+        let minDepth = paint.snap("horizon_min_depth", 44)
+        let maxDepth = paint.snap("horizon_depth", 92)
+        let fraction = paint.snap("horizon_fraction", 0.42)
         return min(maxDepth, max(minDepth, across * fraction))
     }
 
-    /// Rounded dashed drop-zone slot rectangle peeking outward from `edge` of `target`.
-    static func dropSlotRect(_ target: CGRect, edge: NativeCanvasExpand.Edge,
-                             gap: CGFloat, depth: CGFloat) -> CGRect {
+    /// Draw the Interstellar photon-horizon light field and drifting accretion
+    /// embers outward from one `edge` of `target`.
+    static func drawHorizonEdge(_ context: CGContext, target: CGRect, edge: NativeCanvasExpand.Edge,
+                                accent: NSColor, depth: CGFloat, intensity: CGFloat,
+                                elapsed: Double, dark: Bool, reduced: Bool, particles: Bool) {
+        let len = (edge == .top || edge == .bottom) ? target.width : target.height
+        guard len > 1, depth > 1, intensity > 0.001, let space = srgbSpace else { return }
+
+        let pal = horizonPalette(accent, dark: dark)
+        let breathe: CGFloat = reduced ? 1 : CGFloat(0.92 + 0.08 * sin(elapsed * 2.0 * .pi / 2.2))
+        let strength = max(0, min(1, intensity * breathe))
+        let half = len * 0.5
+        let blendMode: CGBlendMode = dark ? .plusLighter : .normal
+        let alphaScale: CGFloat = dark ? 1.0 : 0.88
+
+        context.saveGState()
         switch edge {
         case .top:
-            return CGRect(x: target.minX, y: target.minY - gap - depth, width: target.width, height: depth)
+            context.translateBy(x: target.midX, y: target.minY)
+            context.scaleBy(x: 1, y: -1)
         case .bottom:
-            return CGRect(x: target.minX, y: target.maxY + gap, width: target.width, height: depth)
-        case .left:
-            return CGRect(x: target.minX - gap - depth, y: target.minY, width: depth, height: target.height)
+            context.translateBy(x: target.midX, y: target.maxY)
         case .right:
-            return CGRect(x: target.maxX + gap, y: target.minY, width: depth, height: target.height)
+            context.translateBy(x: target.maxX, y: target.midY)
+            context.rotate(by: -.pi / 2)
+        case .left:
+            context.translateBy(x: target.minX, y: target.midY)
+            context.rotate(by: .pi / 2)
         }
+
+        // 1-3. Layered elliptical optical coronas clipped to the outward half-plane.
+        context.saveGState()
+        context.clip(to: CGRect(x: -half * 1.22, y: -3, width: len * 1.22, height: depth * 1.25 + 3))
+        context.setBlendMode(blendMode)
+
+        func drawEllipseAura(rx: CGFloat, ry: CGFloat, offsetY: CGFloat = 0,
+                             colors: [CGColor], locations: [CGFloat]) {
+            guard rx > 0.5, ry > 0.5,
+                  let grad = CGGradient(colorsSpace: space, colors: colors as CFArray, locations: locations)
+            else { return }
+            context.saveGState()
+            if offsetY != 0 { context.translateBy(x: 0, y: offsetY) }
+            context.scaleBy(x: rx, y: ry)
+            context.drawRadialGradient(grad, startCenter: .zero, startRadius: 0,
+                                       endCenter: .zero, endRadius: 1, options: [])
+            context.restoreGState()
+        }
+
+        // Deep atmospheric corona
+        drawEllipseAura(
+            rx: half * 1.15, ry: depth * 1.15,
+            colors: [
+                srgb(pal.bright, 0.36 * strength * alphaScale),
+                srgb(pal.mid, 0.22 * strength * alphaScale),
+                srgb(pal.mid, 0.095 * strength * alphaScale),
+                srgb(pal.deep, 0.03 * strength * alphaScale),
+                srgb(pal.deep, 0),
+            ],
+            locations: [0.0, 0.22, 0.48, 0.74, 1.0]
+        )
+
+        // Inner accretion disk glow
+        drawEllipseAura(
+            rx: half * 1.02, ry: depth * 0.44,
+            colors: [
+                srgb(pal.hot, 0.46 * strength * alphaScale),
+                srgb(pal.bright, 0.28 * strength * alphaScale),
+                srgb(pal.mid, 0.08 * strength * alphaScale),
+                srgb(pal.mid, 0),
+            ],
+            locations: [0.0, 0.25, 0.58, 1.0]
+        )
+
+        // Tight gravitational-lensing arch
+        drawEllipseAura(
+            rx: half * 0.88, ry: depth * 0.16, offsetY: 2,
+            colors: [
+                srgb(pal.hot, 0.55 * strength * alphaScale),
+                srgb(pal.bright, 0.22 * strength * alphaScale),
+                srgb(pal.mid, 0.05 * strength * alphaScale),
+                srgb(pal.mid, 0),
+            ],
+            locations: [0.0, 0.35, 0.72, 1.0]
+        )
+        context.restoreGState()
+
+        // 4. Tapered silky optical sheath + razor-hot incandescent core filament.
+        if let sheath = CGGradient(
+            colorsSpace: space,
+            colors: [
+                srgb(pal.mid, 0),
+                srgb(pal.bright, 0.42 * strength),
+                srgb(pal.hot, 0.72 * strength),
+                srgb(pal.bright, 0.32 * strength),
+                srgb(pal.mid, 0),
+            ] as CFArray,
+            locations: [0.0, 0.34, 0.44, 0.58, 1.0]
+        ), let mask = sheathMask {
+            context.saveGState()
+            context.setBlendMode(blendMode)
+            context.clip(to: CGRect(x: -half, y: -5, width: len, height: 13))
+            context.beginTransparencyLayer(auxiliaryInfo: nil)
+            context.drawLinearGradient(sheath, start: CGPoint(x: 0, y: -5), end: CGPoint(x: 0, y: 8), options: [])
+            context.setBlendMode(.destinationIn)
+            context.drawLinearGradient(mask, start: CGPoint(x: -half, y: 0), end: CGPoint(x: half, y: 0), options: [])
+            context.endTransparencyLayer()
+            context.restoreGState()
+        }
+
+        if !dark, let rim = CGGradient(
+            colorsSpace: space,
+            colors: [
+                srgb(pal.deep, 0),
+                srgb(pal.deep, 0.45 * strength),
+                srgb(pal.deep, 0.45 * strength),
+                srgb(pal.deep, 0),
+            ] as CFArray,
+            locations: [0.0, 0.10, 0.90, 1.0]
+        ) {
+            context.saveGState()
+            context.setLineWidth(3.0)
+            context.setLineCap(.round)
+            context.move(to: CGPoint(x: -half, y: 0))
+            context.addLine(to: CGPoint(x: half, y: 0))
+            context.replacePathWithStrokedPath()
+            context.clip()
+            context.drawLinearGradient(rim, start: CGPoint(x: -half, y: 0), end: CGPoint(x: half, y: 0), options: [])
+            context.restoreGState()
+        }
+
+        if let core = CGGradient(
+            colorsSpace: space,
+            colors: [
+                srgb(pal.mid, 0),
+                srgb(pal.bright, 0.85 * strength),
+                srgb(pal.hot, 0.98 * strength),
+                srgb((1, 0.995, 0.98), strength),
+                srgb(pal.hot, 0.98 * strength),
+                srgb(pal.bright, 0.85 * strength),
+                srgb(pal.mid, 0),
+            ] as CFArray,
+            locations: [0.0, 0.07, 0.28, 0.50, 0.72, 0.93, 1.0]
+        ) {
+            context.saveGState()
+            context.setBlendMode(blendMode)
+            context.setLineWidth(1.8)
+            context.setLineCap(.round)
+            context.move(to: CGPoint(x: -half, y: 0))
+            context.addLine(to: CGPoint(x: half, y: 0))
+            context.replacePathWithStrokedPath()
+            context.clip()
+            context.drawLinearGradient(core, start: CGPoint(x: -half, y: 0), end: CGPoint(x: half, y: 0), options: [])
+            context.restoreGState()
+        }
+
+        // 5. Fine glowing accretion embers & micro-motes drifting outward along curved orbital paths.
+        if particles && !reduced {
+            let count = max(1, Int(NativeEditorPreviewPaint.snap("particle_count", 34)))
+            context.saveGState()
+            context.setBlendMode(blendMode)
+            for index in 0..<count {
+                guard let pose = particlePose(index: index, elapsed: elapsed, edgeLength: len,
+                                              depth: depth, intensity: intensity, dark: dark)
+                else { continue }
+                let moteColors: [CGColor] = dark
+                    ? [srgb((1, 0.995, 0.97), pose.alpha),
+                       srgb(pal.hot, pose.alpha * 0.75),
+                       srgb(pal.mid, pose.alpha * 0.26),
+                       srgb(pal.mid, 0)]
+                    : [srgb(pal.hot, pose.alpha),
+                       srgb(pal.mid, pose.alpha * 0.82),
+                       srgb(pal.deep, pose.alpha * 0.26),
+                       srgb(pal.mid, 0)]
+                let locations: [CGFloat] = dark ? [0.0, 0.24, 0.52, 1.0] : [0.0, 0.28, 0.58, 1.0]
+                guard let mote = CGGradient(colorsSpace: space, colors: moteColors as CFArray,
+                                            locations: locations)
+                else { continue }
+                let center = CGPoint(x: pose.along, y: pose.outward)
+                context.drawRadialGradient(mote, startCenter: center, startRadius: 0,
+                                           endCenter: center, endRadius: pose.radius, options: [])
+            }
+            context.restoreGState()
+        }
+
+        context.restoreGState()
     }
 
-    /// Crisp solid edge rail along `edge` of `rect` with a dark contrast backing
-    /// and optional inward L-corner brackets (`bracketArm > 0`).
-    static func drawRail(_ rect: CGRect, edge: NativeCanvasExpand.Edge, thickness: CGFloat,
-                         bracketArm maxArm: CGFloat, opacity: CGFloat, outlineAlpha: CGFloat,
-                         color: (CGFloat) -> NSColor) {
-        let clamped = max(0, min(1, opacity))
-        guard clamped > 0.001, rect.width > 0, rect.height > 0 else { return }
-        let path = NSBezierPath()
-        path.lineCapStyle = .round
-        path.lineJoinStyle = .round
-        let arm: CGFloat
-        switch edge {
-        case .top:
-            arm = maxArm > 0 ? bracketArm(maxArm, along: rect.height) : 0
-            if arm > 0 { path.move(to: CGPoint(x: rect.minX, y: rect.minY + arm)); path.line(to: CGPoint(x: rect.minX, y: rect.minY)) }
-            else { path.move(to: CGPoint(x: rect.minX, y: rect.minY)) }
-            path.line(to: CGPoint(x: rect.maxX, y: rect.minY))
-            if arm > 0 { path.line(to: CGPoint(x: rect.maxX, y: rect.minY + arm)) }
-        case .bottom:
-            arm = maxArm > 0 ? bracketArm(maxArm, along: rect.height) : 0
-            if arm > 0 { path.move(to: CGPoint(x: rect.minX, y: rect.maxY - arm)); path.line(to: CGPoint(x: rect.minX, y: rect.maxY)) }
-            else { path.move(to: CGPoint(x: rect.minX, y: rect.maxY)) }
-            path.line(to: CGPoint(x: rect.maxX, y: rect.maxY))
-            if arm > 0 { path.line(to: CGPoint(x: rect.maxX, y: rect.maxY - arm)) }
-        case .left:
-            arm = maxArm > 0 ? bracketArm(maxArm, along: rect.width) : 0
-            if arm > 0 { path.move(to: CGPoint(x: rect.minX + arm, y: rect.minY)); path.line(to: CGPoint(x: rect.minX, y: rect.minY)) }
-            else { path.move(to: CGPoint(x: rect.minX, y: rect.minY)) }
-            path.line(to: CGPoint(x: rect.minX, y: rect.maxY))
-            if arm > 0 { path.line(to: CGPoint(x: rect.minX + arm, y: rect.maxY)) }
-        case .right:
-            arm = maxArm > 0 ? bracketArm(maxArm, along: rect.width) : 0
-            if arm > 0 { path.move(to: CGPoint(x: rect.maxX - arm, y: rect.minY)); path.line(to: CGPoint(x: rect.maxX, y: rect.minY)) }
-            else { path.move(to: CGPoint(x: rect.maxX, y: rect.minY)) }
-            path.line(to: CGPoint(x: rect.maxX, y: rect.maxY))
-            if arm > 0 { path.line(to: CGPoint(x: rect.maxX - arm, y: rect.maxY)) }
-        }
-        if outlineAlpha > 0 {
-            NSColor(white: 0, alpha: outlineAlpha * clamped).setStroke()
-            path.lineWidth = thickness + 2
-            path.stroke()
-        }
-        color(clamped).setStroke()
-        path.lineWidth = thickness
-        path.stroke()
-    }
-
-    /// Image-drop edge indicator: a crisp accent insertion rail on the snapped
-    /// seam and a rounded dashed drop-zone slot peeking outward with a `+` cue.
-    static func drawDropEdge(_ target: CGRect, edge: NativeCanvasExpand.Edge, accent: NSColor,
-                             tokens: Tokens?, elapsed: Double, reduced: Bool) {
-        let paint = NativeEditorPreviewPaint.self
-        let opacity = loopOpacity("expand_ghost_breathe", at: elapsed, tokens: tokens, reduced: reduced)
-        let color: (CGFloat) -> NSColor = { accent.withAlphaComponent(max(0, min(1, $0))) }
-        drawRail(target, edge: edge, thickness: paint.snap("edge_bar", 2.5), bracketArm: 0,
-                 opacity: opacity, outlineAlpha: paint.snap("outline_alpha", 0.42), color: color)
-
+    /// Image-drop photon-horizon edge cue.
+    static func drawDropEdge(_ context: CGContext, target: CGRect, edge: NativeCanvasExpand.Edge,
+                             accent: NSColor, tokens: Tokens?, elapsed: Double, reduced: Bool) {
         let across = (edge == .top || edge == .bottom) ? target.height : target.width
-        let depth = dropSlotDepth(across: across)
-        guard depth > 0 else { return }
-        let slot = dropSlotRect(target, edge: edge, gap: paint.snap("slot_gap", 5), depth: depth)
-        guard slot.width > 1, slot.height > 1 else { return }
-
-        let radius = min(paint.snap("slot_radius", 7), min(slot.width, slot.height) / 2)
-        color(paint.snap("slot_fill_alpha", 0.08) * opacity).setFill()
-        NSBezierPath(roundedRect: slot, xRadius: radius, yRadius: radius).fill()
-
-        let borderWidth = paint.snap("slot_border_width", 1.25)
-        let inset = borderWidth / 2
-        let borderRect = slot.insetBy(dx: inset, dy: inset)
-        if borderRect.width > 0, borderRect.height > 0 {
-            let border = NSBezierPath(roundedRect: borderRect,
-                                      xRadius: max(0, radius - inset), yRadius: max(0, radius - inset))
-            border.lineWidth = borderWidth
-            border.lineCapStyle = .round
-            border.setLineDash([5, 4], count: 2, phase: 0)
-            color(paint.snap("slot_border_alpha", 0.65) * opacity).setStroke()
-            border.stroke()
-        }
-
-        let minSide = paint.snap("slot_plus_min_side", 20)
-        if min(slot.width, slot.height) >= minSide {
-            let arm = paint.snap("slot_plus_arm", 5)
-            let plus = NSBezierPath()
-            plus.lineCapStyle = .round
-            plus.lineWidth = paint.snap("slot_plus_stroke", 1.6)
-            plus.move(to: CGPoint(x: slot.midX - arm, y: slot.midY))
-            plus.line(to: CGPoint(x: slot.midX + arm, y: slot.midY))
-            plus.move(to: CGPoint(x: slot.midX, y: slot.midY - arm))
-            plus.line(to: CGPoint(x: slot.midX, y: slot.midY + arm))
-            color(paint.snap("slot_plus_alpha", 0.9) * opacity).setStroke()
-            plus.stroke()
-        }
+        let depth = dropHorizonDepth(across: across)
+        drawHorizonEdge(context, target: target, edge: edge, accent: accent, depth: depth,
+                        intensity: 1, elapsed: elapsed, dark: isDark(tokens), reduced: reduced, particles: true)
     }
 
-    /// Expand canvas edge rail with inward corner brackets on one crossed side.
-    static func drawExpandEdge(_ target: CGRect, edge: NativeCanvasExpand.Edge,
-                               accent: NSColor, opacity: CGFloat) {
-        let paint = NativeEditorPreviewPaint.self
-        let color: (CGFloat) -> NSColor = { accent.withAlphaComponent(max(0, min(1, $0))) }
-        drawRail(target, edge: edge, thickness: paint.expand("edge_bar", 2),
-                 bracketArm: paint.expand("bracket_arm", 8), opacity: opacity,
-                 outlineAlpha: paint.expand("outline_alpha", 0.42), color: color)
+    /// Expand canvas photon-horizon edge cue.
+    static func drawExpandEdge(_ context: CGContext, target: CGRect, edge: NativeCanvasExpand.Edge,
+                               accent: NSColor, tokens: Tokens?, intensity: CGFloat,
+                               elapsed: Double, reduced: Bool, particles: Bool) {
+        let depth = NativeEditorPreviewPaint.expand("horizon_depth", 68)
+        drawHorizonEdge(context, target: target, edge: edge, accent: accent, depth: depth,
+                        intensity: intensity, elapsed: elapsed, dark: isDark(tokens),
+                        reduced: reduced, particles: particles)
     }
 }
 
@@ -586,14 +761,14 @@ final class EditorTrimPreviewView: NSView {
 
     override func draw(_ dirtyRect: NSRect) {
         super.draw(dirtyRect)
-        guard let trimPreview else { return }
+        guard let trimPreview, let context = NSGraphicsContext.current?.cgContext else { return }
         let reduced = reducedMotion()
         let elapsed = CACurrentMediaTime() - (trimStarted ?? CACurrentMediaTime())
         let pose = breathing(at: elapsed, reduced: reduced)
         let paint = NativeEditorPreviewPaint.self
         for region in trimPreview.regions {
             let rect = project(region)
-            paint.trimColor(paint.trim("region_alpha", 0.14) * pose.region).setFill()
+            paint.trimColor(paint.trim("region_alpha", 0.12) * pose.region).setFill()
             NSBezierPath(rect: rect).fill()
         }
         let keep = project(trimPreview.keep)
@@ -607,17 +782,17 @@ final class EditorTrimPreviewView: NSView {
             outline.lineWidth = keepWidth
             outline.lineCapStyle = .round
             outline.setLineDash([5, 4], count: 2, phase: 0)
-            paint.trimColor(paint.trim("keep_alpha", 0.62) * pose.keep).setStroke()
+            paint.trimColor(paint.trim("keep_alpha", 0.55) * pose.keep).setStroke()
             outline.stroke()
         }
 
-        let bar = paint.trim("edge_bar", 2)
-        let bracket = paint.trim("bracket_arm", 8)
-        let outlineAlpha = paint.trim("outline_alpha", 0.42)
-        let color: (CGFloat) -> NSColor = { paint.trimColor($0) }
+        let depth = paint.trim("horizon_depth", 74)
+        let dark = NativeEdgeEffects.isDark(tokens)
+        let red = paint.trimColor(1)
         for edge in trimPreview.edges {
-            NativeEdgeEffects.drawRail(keep, edge: edge, thickness: bar, bracketArm: bracket,
-                                       opacity: pose.edge, outlineAlpha: outlineAlpha, color: color)
+            NativeEdgeEffects.drawHorizonEdge(context, target: keep, edge: edge, accent: red,
+                                              depth: depth, intensity: pose.edge, elapsed: elapsed,
+                                              dark: dark, reduced: reduced, particles: true)
         }
     }
 }

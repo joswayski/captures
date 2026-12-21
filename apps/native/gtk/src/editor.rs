@@ -5285,6 +5285,8 @@ impl State {
         self.draw_compare(snapshot, &bounds);
 
         let accent = t.rgba("theme-accent");
+        let dark = t.rgba("text").red() > 0.5;
+        let reduced_motion = !self.canvas.settings().is_gtk_enable_animations();
         let gesture = self.gesture.borrow();
         // Expand canvas: the overflow tint and, while the action is hovered,
         // the ghost of the grown canvas.
@@ -5312,6 +5314,8 @@ impl State {
                 armed,
                 hovered_ms,
                 accent,
+                dark,
+                reduced_motion,
             );
         }
         // A file drag: where the image will land.
@@ -5322,6 +5326,8 @@ impl State {
                 &|point| self.to_screen(point),
                 accent,
                 t.number("r-md"),
+                dark,
+                reduced_motion,
             );
         }
         // Trim edges: the margins it would cut, while its button is hovered.
@@ -5333,7 +5339,13 @@ impl State {
                 .filter(|presented| presented.can_trim)
                 .and_then(|presented| presented.trim_preview.clone());
             if let Some(preview) = preview {
-                canvas_chrome::trim(snapshot, &preview, &|point| self.to_screen(point));
+                canvas_chrome::trim(
+                    snapshot,
+                    &preview,
+                    &|point| self.to_screen(point),
+                    dark,
+                    reduced_motion,
+                );
             }
         }
         snapshot.pop();

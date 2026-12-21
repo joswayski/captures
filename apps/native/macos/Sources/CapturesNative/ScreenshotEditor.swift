@@ -1625,25 +1625,27 @@ extension EditorSelectionOverlay {
     }
 
     /// Overflow wash, then (live or armed) the newly added canvas strips,
-    /// dashed perimeter connectors, and crisp bracketed edge rails. View coordinates.
+    /// dashed perimeter connectors, and photon-horizon edge light. View coordinates.
     func drawExpandHint(edges: [NativeCanvasExpand.Edge], ghost: CGRect?, canvas: CGRect,
                         gaps: [CGRect], armed: Bool) {
         let paint = NativeEditorPreviewPaint.self
-        let gapAlpha = paint.expand("gap_alpha", 0.08)
+        let gapAlpha = paint.expand("gap_alpha", 0.07)
         for rect in gaps {
             strokeColor.withAlphaComponent(gapAlpha).setFill()
             NSBezierPath(rect: rect).fill()
         }
         guard let ghost else { return }
+        let reduced = reducedMotion()
+        let elapsed = armed ? expandElapsed : CACurrentMediaTime()
         let breathe = armed ? NativeEdgeEffects.loopOpacity("expand_ghost_breathe", at: expandElapsed,
-                                                            tokens: motionTokens, reduced: reducedMotion()) : 1
-        let stripAlpha = (armed ? paint.expand("extension_armed_alpha", 0.085)
-            : paint.expand("extension_alpha", 0.045)) * breathe
+                                                            tokens: motionTokens, reduced: reduced) : 0.92
+        let stripAlpha = (armed ? paint.expand("extension_armed_alpha", 0.075)
+            : paint.expand("extension_alpha", 0.04)) * breathe
         strokeColor.withAlphaComponent(stripAlpha).setFill()
         for strip in NativeEdgeEffects.extensionStrips(grown: ghost, canvas: canvas) {
             NSBezierPath(rect: strip).fill()
         }
-        let dashAlpha = (armed ? paint.expand("dash_armed_alpha", 0.56) : paint.expand("dash_alpha", 0.38)) * breathe
+        let dashAlpha = (armed ? paint.expand("dash_armed_alpha", 0.54) : paint.expand("dash_alpha", 0.36)) * breathe
         let dashWidth = paint.expand("dash_width", 1.25)
         let sides: [(NativeCanvasExpand.Edge, CGPoint, CGPoint)] = [
             (.top, CGPoint(x: ghost.minX, y: ghost.minY), CGPoint(x: ghost.maxX, y: ghost.minY)),
@@ -1657,8 +1659,11 @@ extension EditorSelectionOverlay {
             side.setLineDash([5, 4], count: 2, phase: 0)
             strokeColor.withAlphaComponent(dashAlpha).setStroke(); side.stroke()
         }
+        guard let context = NSGraphicsContext.current?.cgContext else { return }
         for edge in edges {
-            NativeEdgeEffects.drawExpandEdge(ghost, edge: edge, accent: strokeColor, opacity: breathe)
+            NativeEdgeEffects.drawExpandEdge(context, target: ghost, edge: edge, accent: strokeColor,
+                                             tokens: motionTokens, intensity: breathe, elapsed: elapsed,
+                                             reduced: reduced, particles: true)
         }
     }
 }

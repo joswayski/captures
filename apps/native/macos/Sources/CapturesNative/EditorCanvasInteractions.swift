@@ -239,13 +239,15 @@ final class EditorDropGuideView: NSView {
                 let frame = target.insetBy(dx: 0.5, dy: 0.5)
                 if frame.width > 0, frame.height > 0 {
                     let plate = NSBezierPath(roundedRect: frame, xRadius: radius, yRadius: radius)
-                    accent.withAlphaComponent(paint.snap("target_border_alpha", 0.38)).setStroke()
+                    accent.withAlphaComponent(paint.snap("target_border_alpha", 0.34)).setStroke()
                     plate.lineWidth = 1
                     plate.stroke()
                 }
-                if let edge = NativeCanvasExpand.Edge(rawValue: guide.placement) {
-                    NativeEdgeEffects.drawDropEdge(target, edge: edge, accent: accent, tokens: motionTokens,
-                                                   elapsed: effectClock.elapsed, reduced: reducedMotion())
+                if let edge = NativeCanvasExpand.Edge(rawValue: guide.placement),
+                   let context = NSGraphicsContext.current?.cgContext {
+                    NativeEdgeEffects.drawDropEdge(context, target: target, edge: edge, accent: accent,
+                                                   tokens: motionTokens, elapsed: effectClock.elapsed,
+                                                   reduced: reducedMotion())
                 }
             }
         }
@@ -253,9 +255,10 @@ final class EditorDropGuideView: NSView {
         let plate = NSBezierPath(roundedRect: toast, xRadius: 12, yRadius: 12)
         glassFill.setFill(); plate.fill()
         accent.withAlphaComponent(0.72).setStroke(); plate.lineWidth = 1; plate.stroke()
-        let icon = NSBezierPath(roundedRect: CGRect(x: toast.minX + 15, y: toast.midY - 8, width: 18, height: 16),
-                                xRadius: 3, yRadius: 3)
-        accent.setStroke(); icon.lineWidth = 1.7; icon.stroke()
+        accent.setStroke()
+        ShippingIcons.stroke("image",
+                             in: NSRect(x: toast.minX + 13, y: toast.midY - 11, width: 22, height: 22),
+                             width: 1.7)
         let font = NSFont.capturesUI(ofSize: 13, weight: .semibold)
         let text = toastLabel as NSString
         let size = text.size(withAttributes: [.font: font])

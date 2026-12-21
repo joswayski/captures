@@ -11,13 +11,11 @@ use captures_app::editor::{
     Element, Point, Rect as DocRect, ResizeHandle, TextMeasurer, rotation_angle, rotation_handle,
 };
 use captures_app::editor_canvas::{
-    self, CanvasEdge, CanvasExpandPreview, CanvasTrimPreview, CurveHandle, DROP_EDGE_BAR,
-    DROP_SLOT_BORDER_ALPHA, DROP_SLOT_BORDER_WIDTH, DROP_SLOT_FILL_ALPHA, DROP_SLOT_GAP,
-    DROP_SLOT_PLUS_ALPHA, DROP_SLOT_PLUS_ARM, DROP_SLOT_PLUS_MIN_SIDE, DROP_SLOT_PLUS_STROKE,
-    DROP_SLOT_RADIUS, DROP_TARGET_BORDER_ALPHA, DROP_TARGET_RADIUS, EDGE_BRACKET_ARM,
-    EDGE_RAIL_OUTLINE_ALPHA, EDGE_RAIL_THICKNESS, EXPAND_DASH_ALPHA, EXPAND_DASH_ARMED_ALPHA,
+    self, CanvasEdge, CanvasExpandPreview, CanvasTrimPreview, CurveHandle,
+    DROP_TARGET_BORDER_ALPHA, DROP_TARGET_RADIUS, EXPAND_DASH_ALPHA, EXPAND_DASH_ARMED_ALPHA,
     EXPAND_DASH_WIDTH, EXPAND_EXTENSION_ALPHA, EXPAND_EXTENSION_ARMED_ALPHA, EXPAND_GAP_ALPHA,
-    TRIM_EDGE_BAR, TRIM_KEEP_ALPHA, TRIM_KEEP_RADIUS, TRIM_KEEP_WIDTH, TRIM_REGION_ALPHA, TRIM_RGB,
+    HORIZON_EXPAND_DEPTH, HORIZON_PARTICLE_COUNT, HORIZON_TRIM_DEPTH, TRIM_KEEP_ALPHA,
+    TRIM_KEEP_RADIUS, TRIM_KEEP_WIDTH, TRIM_REGION_ALPHA, TRIM_RGB,
 };
 use captures_app::editor_session::{ImageDropGuide, ImportPlacement};
 use gtk::prelude::*;
@@ -367,8 +365,8 @@ pub(super) fn curve(
 /// The Expand canvas overflow, in screen pixels: a quiet wash over each
 /// off-canvas gap and, when `armed` (hovering the action or live-dragging past
 /// the edge), a subtle fill over only the newly added canvas strips, dashed
-/// connectors on unchanged sides, and crisp bracketed edge rails on crossed
-/// sides. `hovered_ms` gently breathes opacity while the action is hovered.
+/// connectors on unchanged sides, and Interstellar photon-horizon edge light
+/// with glowing accretion embers on crossed sides.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn expand(
     snapshot: &gtk::Snapshot,
@@ -378,6 +376,8 @@ pub(super) fn expand(
     armed: bool,
     hovered_ms: Option<f64>,
     accent: gdk::RGBA,
+    dark: bool,
+    reduced_motion: bool,
 ) {
     let rect = |r: DocRect| {
         let a = to_screen(Point { x: r.x, y: r.y })?;
@@ -402,6 +402,7 @@ pub(super) fn expand(
     // `expand_ghost_breathe`: calm 0.88 ↔ 1.0 over 1.7 s while hovering Expand.
     let breathe = hovered_ms.map_or(1., |t| 0.88 + 0.12 * (0.5 - 0.5 * (TAU * t / 1_700.).cos()));
     let action_armed = hovered_ms.is_some();
+    let elapsed_s = hovered_ms.map_or(1.35, |ms| ms / 1_000.);
     snapshot.push_opacity(breathe);
     if let Some(canvas) = canvas {
         let mut strip_fill = accent;
@@ -445,114 +446,317 @@ pub(super) fn expand(
         let _ = cr.stroke();
     }
     for edge in &preview.edges {
-        edge_rail(
+        horizon_edge(
             snapshot,
             (x, y, w, h),
             *edge,
             accent,
-            EDGE_RAIL_THICKNESS,
-            EDGE_BRACKET_ARM,
-            EDGE_RAIL_OUTLINE_ALPHA,
+            HORIZON_EXPAND_DEPTH,
+            if action_armed { 1. } else { 0.92 },
+            elapsed_s,
+            dark,
+            reduced_motion,
+            true,
         );
     }
     snapshot.pop();
 }
 
-/// Crisp solid edge rail along `edge` of `(x, y, w, h)` with a subtle dark
-/// contrast backing and optional inward L-corner brackets (`bracket_arm > 0`).
-fn edge_rail(
+/// Interstellar photon-horizon optical edge effect: layered elliptical coronas
+/// fading smoothly into the surrounding dark/light well, a tapered optical
+/// plasma sheath, a razor-hot incandescent core filament, and fine
+/// radial-gradient accretion embers drifting outward along curved trajectories.
+#[allow(clippy::too_many_arguments)]
+fn horizon_edge(
     snapshot: &gtk::Snapshot,
     (x, y, w, h): (f64, f64, f64, f64),
     edge: CanvasEdge,
     color: gdk::RGBA,
-    thickness: f64,
-    bracket_arm: f64,
-    outline_alpha: f64,
+    depth: f64,
+    intensity: f64,
+    elapsed_s: f64,
+    dark: bool,
+    reduced_motion: bool,
+    particles: bool,
 ) {
-    if w <= 0. || h <= 0. {
+    let len = match edge {
+        CanvasEdge::Top | CanvasEdge::Bottom => w,
+        CanvasEdge::Left | CanvasEdge::Right => h,
+    };
+    if w <= 1. || h <= 1. || len <= 1. || depth <= 1. || intensity <= 0.001 {
         return;
     }
-    let pts: Vec<(f64, f64)> = match edge {
+    let half = len * 0.5;
+    let overhang = half * 0.25 + 12.;
+    let out_pad = depth * 1.28 + 12.;
+    let in_pad = 12.;
+    let bounds = match edge {
+        CanvasEdge::Top => graphene::Rect::new(
+            (x - overhang) as f32,
+            (y - out_pad) as f32,
+            (w + 2. * overhang) as f32,
+            (out_pad + in_pad) as f32,
+        ),
+        CanvasEdge::Bottom => graphene::Rect::new(
+            (x - overhang) as f32,
+            (y + h - in_pad) as f32,
+            (w + 2. * overhang) as f32,
+            (out_pad + in_pad) as f32,
+        ),
+        CanvasEdge::Left => graphene::Rect::new(
+            (x - out_pad) as f32,
+            (y - overhang) as f32,
+            (out_pad + in_pad) as f32,
+            (h + 2. * overhang) as f32,
+        ),
+        CanvasEdge::Right => graphene::Rect::new(
+            (x + w - in_pad) as f32,
+            (y - overhang) as f32,
+            (out_pad + in_pad) as f32,
+            (h + 2. * overhang) as f32,
+        ),
+    };
+    let cr = snapshot.append_cairo(&bounds);
+    let pal = editor_canvas::horizon_palette(
+        [
+            f64::from(color.red()),
+            f64::from(color.green()),
+            f64::from(color.blue()),
+        ],
+        dark,
+    );
+    let breathe = if reduced_motion {
+        1.
+    } else {
+        0.92 + 0.08 * (elapsed_s * TAU / 2.2).sin()
+    };
+    let strength = (intensity * breathe).clamp(0., 1.);
+    let alpha_scale = if dark { 1. } else { 0.88 };
+
+    // Transform into edge-local coordinates: edge spans [-half, +half] on X,
+    // outward points along +Y.
+    let _ = cr.save();
+    match edge {
         CanvasEdge::Top => {
-            let arm = if bracket_arm > 0. {
-                editor_canvas::edge_bracket_arm(h).min(bracket_arm)
-            } else {
-                0.
-            };
-            if arm > 0. {
-                vec![(x, y + arm), (x, y), (x + w, y), (x + w, y + arm)]
-            } else {
-                vec![(x, y), (x + w, y)]
-            }
+            cr.translate(x + w / 2., y);
+            cr.scale(1., -1.);
         }
         CanvasEdge::Bottom => {
-            let arm = if bracket_arm > 0. {
-                editor_canvas::edge_bracket_arm(h).min(bracket_arm)
-            } else {
-                0.
-            };
-            if arm > 0. {
-                vec![
-                    (x, y + h - arm),
-                    (x, y + h),
-                    (x + w, y + h),
-                    (x + w, y + h - arm),
-                ]
-            } else {
-                vec![(x, y + h), (x + w, y + h)]
-            }
-        }
-        CanvasEdge::Left => {
-            let arm = if bracket_arm > 0. {
-                editor_canvas::edge_bracket_arm(w).min(bracket_arm)
-            } else {
-                0.
-            };
-            if arm > 0. {
-                vec![(x + arm, y), (x, y), (x, y + h), (x + arm, y + h)]
-            } else {
-                vec![(x, y), (x, y + h)]
-            }
+            cr.translate(x + w / 2., y + h);
         }
         CanvasEdge::Right => {
-            let arm = if bracket_arm > 0. {
-                editor_canvas::edge_bracket_arm(w).min(bracket_arm)
-            } else {
-                0.
-            };
-            if arm > 0. {
-                vec![
-                    (x + w - arm, y),
-                    (x + w, y),
-                    (x + w, y + h),
-                    (x + w - arm, y + h),
-                ]
-            } else {
-                vec![(x + w, y), (x + w, y + h)]
-            }
+            cr.translate(x + w, y + h / 2.);
+            cr.rotate(-PI / 2.);
         }
+        CanvasEdge::Left => {
+            cr.translate(x, y + h / 2.);
+            cr.rotate(PI / 2.);
+        }
+    }
+
+    let draw_ellipse = |rx: f64, ry: f64, offset_y: f64, stops: &[(f64, [f64; 3], f64)]| {
+        if rx <= 0.5 || ry <= 0.5 {
+            return;
+        }
+        let _ = cr.save();
+        cr.translate(0., offset_y);
+        cr.scale(rx, ry);
+        let grad = cairo::RadialGradient::new(0., 0., 0., 0., 0., 1.);
+        for &(pos, rgb, a) in stops {
+            grad.add_color_stop_rgba(pos, rgb[0], rgb[1], rgb[2], a.clamp(0., 1.));
+        }
+        let _ = cr.set_source(&grad);
+        cr.arc(0., 0., 1., 0., TAU);
+        let _ = cr.fill();
+        let _ = cr.restore();
     };
-    let Some(cr) = cairo_for(snapshot, &pts, thickness + 4.) else {
-        return;
-    };
+
+    // 1-3. Layered elliptical optical coronas clipped to the outward half-plane.
+    let _ = cr.save();
+    cr.rectangle(-half * 1.22, -3., len * 1.22, depth * 1.25 + 3.);
+    cr.clip();
+    cr.set_operator(if dark {
+        cairo::Operator::Add
+    } else {
+        cairo::Operator::Over
+    });
+    draw_ellipse(
+        half * 1.15,
+        depth * 1.15,
+        0.,
+        &[
+            (0.00, pal.bright, 0.36 * strength * alpha_scale),
+            (0.22, pal.mid, 0.22 * strength * alpha_scale),
+            (0.48, pal.mid, 0.095 * strength * alpha_scale),
+            (0.74, pal.deep, 0.03 * strength * alpha_scale),
+            (1.00, pal.deep, 0.),
+        ],
+    );
+    draw_ellipse(
+        half * 1.02,
+        depth * 0.44,
+        0.,
+        &[
+            (0.00, pal.hot, 0.46 * strength * alpha_scale),
+            (0.25, pal.bright, 0.28 * strength * alpha_scale),
+            (0.58, pal.mid, 0.08 * strength * alpha_scale),
+            (1.00, pal.mid, 0.),
+        ],
+    );
+    draw_ellipse(
+        half * 0.88,
+        depth * 0.16,
+        2.,
+        &[
+            (0.00, pal.hot, 0.55 * strength * alpha_scale),
+            (0.35, pal.bright, 0.22 * strength * alpha_scale),
+            (0.72, pal.mid, 0.05 * strength * alpha_scale),
+            (1.00, pal.mid, 0.),
+        ],
+    );
+    let _ = cr.restore();
+
+    // 4. Tapered optical sheath + razor-hot incandescent core filament.
+    let _ = cr.save();
+    cr.rectangle(-half, -5., len, 13.);
+    cr.clip();
+    cr.set_operator(if dark {
+        cairo::Operator::Add
+    } else {
+        cairo::Operator::Over
+    });
+    let sheath = cairo::LinearGradient::new(0., -5., 0., 8.);
+    sheath.add_color_stop_rgba(0.00, pal.mid[0], pal.mid[1], pal.mid[2], 0.);
+    sheath.add_color_stop_rgba(
+        0.34,
+        pal.bright[0],
+        pal.bright[1],
+        pal.bright[2],
+        0.42 * strength,
+    );
+    sheath.add_color_stop_rgba(0.44, pal.hot[0], pal.hot[1], pal.hot[2], 0.72 * strength);
+    sheath.add_color_stop_rgba(
+        0.58,
+        pal.bright[0],
+        pal.bright[1],
+        pal.bright[2],
+        0.32 * strength,
+    );
+    sheath.add_color_stop_rgba(1.00, pal.mid[0], pal.mid[1], pal.mid[2], 0.);
+
+    let taper = cairo::LinearGradient::new(-half, 0., half, 0.);
+    taper.add_color_stop_rgba(0.00, 0., 0., 0., 0.);
+    taper.add_color_stop_rgba(0.08, 0., 0., 0., 0.65);
+    taper.add_color_stop_rgba(0.25, 0., 0., 0., 1.);
+    taper.add_color_stop_rgba(0.75, 0., 0., 0., 1.);
+    taper.add_color_stop_rgba(0.92, 0., 0., 0., 0.65);
+    taper.add_color_stop_rgba(1.00, 0., 0., 0., 0.);
+    let _ = cr.set_source(&sheath);
+    let _ = cr.mask(&taper);
+    let _ = cr.restore();
+
+    cr.set_operator(cairo::Operator::Over);
     cr.set_line_cap(cairo::LineCap::Round);
-    cr.set_line_join(cairo::LineJoin::Round);
-    let trace = |cr: &cairo::Context| {
-        cr.move_to(pts[0].0, pts[0].1);
-        for &(px, py) in &pts[1..] {
-            cr.line_to(px, py);
-        }
-    };
-    if outline_alpha > 0. {
-        cr.set_source_rgba(0., 0., 0., outline_alpha * f64::from(color.alpha()));
-        cr.set_line_width(thickness + 2.);
-        trace(&cr);
+    if !dark {
+        let rim = cairo::LinearGradient::new(-half, 0., half, 0.);
+        rim.add_color_stop_rgba(0.00, pal.deep[0], pal.deep[1], pal.deep[2], 0.);
+        rim.add_color_stop_rgba(0.10, pal.deep[0], pal.deep[1], pal.deep[2], 0.45 * strength);
+        rim.add_color_stop_rgba(0.90, pal.deep[0], pal.deep[1], pal.deep[2], 0.45 * strength);
+        rim.add_color_stop_rgba(1.00, pal.deep[0], pal.deep[1], pal.deep[2], 0.);
+        let _ = cr.set_source(&rim);
+        cr.set_line_width(3.);
+        cr.move_to(-half, 0.);
+        cr.line_to(half, 0.);
         let _ = cr.stroke();
     }
-    source(&cr, color, 1.);
-    cr.set_line_width(thickness);
-    trace(&cr);
+    let core = cairo::LinearGradient::new(-half, 0., half, 0.);
+    core.add_color_stop_rgba(0.00, pal.mid[0], pal.mid[1], pal.mid[2], 0.);
+    core.add_color_stop_rgba(
+        0.07,
+        pal.bright[0],
+        pal.bright[1],
+        pal.bright[2],
+        0.85 * strength,
+    );
+    core.add_color_stop_rgba(0.28, pal.hot[0], pal.hot[1], pal.hot[2], 0.98 * strength);
+    core.add_color_stop_rgba(0.50, 1., 0.995, 0.98, strength);
+    core.add_color_stop_rgba(0.72, pal.hot[0], pal.hot[1], pal.hot[2], 0.98 * strength);
+    core.add_color_stop_rgba(
+        0.93,
+        pal.bright[0],
+        pal.bright[1],
+        pal.bright[2],
+        0.85 * strength,
+    );
+    core.add_color_stop_rgba(1.00, pal.mid[0], pal.mid[1], pal.mid[2], 0.);
+    let _ = cr.set_source(&core);
+    cr.set_line_width(1.8);
+    cr.move_to(-half, 0.);
+    cr.line_to(half, 0.);
     let _ = cr.stroke();
+
+    // 5. Fine glowing accretion embers drifting outward along curved paths.
+    if particles && !reduced_motion {
+        cr.set_operator(if dark {
+            cairo::Operator::Add
+        } else {
+            cairo::Operator::Over
+        });
+        for index in 0..HORIZON_PARTICLE_COUNT {
+            let Some(pose) =
+                editor_canvas::horizon_particle_pose(index, elapsed_s, len, depth, intensity, dark)
+            else {
+                continue;
+            };
+            let grad = cairo::RadialGradient::new(
+                pose.along,
+                pose.outward,
+                0.,
+                pose.along,
+                pose.outward,
+                pose.radius,
+            );
+            if dark {
+                grad.add_color_stop_rgba(0.00, 1., 0.995, 0.97, pose.alpha);
+                grad.add_color_stop_rgba(
+                    0.24,
+                    pal.hot[0],
+                    pal.hot[1],
+                    pal.hot[2],
+                    pose.alpha * 0.75,
+                );
+                grad.add_color_stop_rgba(
+                    0.52,
+                    pal.mid[0],
+                    pal.mid[1],
+                    pal.mid[2],
+                    pose.alpha * 0.26,
+                );
+                grad.add_color_stop_rgba(1.00, pal.mid[0], pal.mid[1], pal.mid[2], 0.);
+            } else {
+                grad.add_color_stop_rgba(0.00, pal.hot[0], pal.hot[1], pal.hot[2], pose.alpha);
+                grad.add_color_stop_rgba(
+                    0.28,
+                    pal.mid[0],
+                    pal.mid[1],
+                    pal.mid[2],
+                    pose.alpha * 0.82,
+                );
+                grad.add_color_stop_rgba(
+                    0.58,
+                    pal.deep[0],
+                    pal.deep[1],
+                    pal.deep[2],
+                    pose.alpha * 0.26,
+                );
+                grad.add_color_stop_rgba(1.00, pal.mid[0], pal.mid[1], pal.mid[2], 0.);
+            }
+            let _ = cr.set_source(&grad);
+            cr.arc(pose.along, pose.outward, pose.radius, 0., TAU);
+            let _ = cr.fill();
+        }
+    }
+    let _ = cr.restore();
 }
 
 /// Trace a rounded rectangle into a Cairo context.
@@ -567,11 +771,13 @@ fn rounded_rect(cr: &cairo::Context, (x, y, w, h): (f64, f64, f64, f64), radius:
 }
 
 /// Trim edges hover preview, in screen pixels: clean red-tinted discarded
-/// margins, a crisp dashed keep outline, and bracketed signal-red cut rails.
+/// margins, a crisp dashed keep outline, and crimson photon-horizon cut edges.
 pub(super) fn trim(
     snapshot: &gtk::Snapshot,
     preview: &CanvasTrimPreview,
     to_screen: &dyn Fn(Point) -> Option<(f64, f64)>,
+    dark: bool,
+    reduced_motion: bool,
 ) {
     let rect = |r: DocRect| {
         let a = to_screen(Point { x: r.x, y: r.y })?;
@@ -609,23 +815,26 @@ pub(super) fn trim(
         cr.set_dash(&[5., 4.], 0.);
         let _ = cr.stroke();
     }
-    let rail_color = red(1.);
+    let crimson = red(1.);
     for edge in &preview.edges {
-        edge_rail(
+        horizon_edge(
             snapshot,
             (x, y, w, h),
             *edge,
-            rail_color,
-            TRIM_EDGE_BAR,
-            EDGE_BRACKET_ARM,
-            EDGE_RAIL_OUTLINE_ALPHA,
+            crimson,
+            HORIZON_TRIM_DEPTH,
+            0.95,
+            1.35,
+            dark,
+            reduced_motion,
+            true,
         );
     }
 }
 
 /// Image drop guide, in screen pixels: a subtle frame around the anchor target
-/// (keeping screenshot pixels untinted), a crisp insertion rail on the snapped
-/// edge, and a rounded dashed drop-zone slot peeking outward with a `+` cue —
+/// (keeping screenshot pixels untinted) and an Interstellar photon-horizon edge
+/// corona with glowing accretion embers radiating outward into the drop zone —
 /// or the stack light where a stacked image lands.
 pub(super) fn drop_guide(
     snapshot: &gtk::Snapshot,
@@ -633,6 +842,8 @@ pub(super) fn drop_guide(
     to_screen: &dyn Fn(Point) -> Option<(f64, f64)>,
     accent: gdk::RGBA,
     radius: f32,
+    dark: bool,
+    reduced_motion: bool,
 ) {
     let rect = |r: DocRect| {
         let a = to_screen(Point { x: r.x, y: r.y })?;
@@ -680,68 +891,23 @@ pub(super) fn drop_guide(
         f64::from(target.width()),
         f64::from(target.height()),
     );
-    edge_rail(
-        snapshot,
-        (tx, ty, tw, th),
-        edge,
-        accent,
-        DROP_EDGE_BAR,
-        0.,
-        EDGE_RAIL_OUTLINE_ALPHA,
-    );
-
     let across = match edge {
         CanvasEdge::Top | CanvasEdge::Bottom => th,
         CanvasEdge::Left | CanvasEdge::Right => tw,
     };
-    let depth = editor_canvas::drop_slot_depth(across);
-    if depth <= 0. {
-        return;
-    }
-    let gap = DROP_SLOT_GAP;
-    let (sx, sy, sw, sh) = match edge {
-        CanvasEdge::Top => (tx, ty - gap - depth, tw, depth),
-        CanvasEdge::Bottom => (tx, ty + th + gap, tw, depth),
-        CanvasEdge::Left => (tx - gap - depth, ty, depth, th),
-        CanvasEdge::Right => (tx + tw + gap, ty, depth, th),
-    };
-    if sw <= 1. || sh <= 1. {
-        return;
-    }
-    let slot_radius = DROP_SLOT_RADIUS.min(sw.min(sh) / 2.);
-    let slot_bounds = graphene::Rect::new(sx as f32, sy as f32, sw as f32, sh as f32);
-    let slot_rounded = gsk::RoundedRect::from_rect(slot_bounds, slot_radius as f32);
-    snapshot.push_rounded_clip(&slot_rounded);
-    snapshot.append_color(&tint(DROP_SLOT_FILL_ALPHA as f32), &slot_bounds);
-    snapshot.pop();
-
-    if let Some(cr) = cairo_for(snapshot, &[(sx, sy), (sx + sw, sy + sh)], 3.) {
-        let inset = DROP_SLOT_BORDER_WIDTH / 2.;
-        if sw > DROP_SLOT_BORDER_WIDTH && sh > DROP_SLOT_BORDER_WIDTH {
-            rounded_rect(
-                &cr,
-                (sx + inset, sy + inset, sw - 2. * inset, sh - 2. * inset),
-                (slot_radius - inset).max(0.),
-            );
-            source(&cr, accent, DROP_SLOT_BORDER_ALPHA);
-            cr.set_line_width(DROP_SLOT_BORDER_WIDTH);
-            cr.set_line_cap(cairo::LineCap::Round);
-            cr.set_dash(&[5., 4.], 0.);
-            let _ = cr.stroke();
-        }
-        if sw.min(sh) >= DROP_SLOT_PLUS_MIN_SIDE {
-            let (cx, cy) = (sx + sw / 2., sy + sh / 2.);
-            source(&cr, accent, DROP_SLOT_PLUS_ALPHA);
-            cr.set_line_width(DROP_SLOT_PLUS_STROKE);
-            cr.set_line_cap(cairo::LineCap::Round);
-            cr.set_dash(&[], 0.);
-            cr.move_to(cx - DROP_SLOT_PLUS_ARM, cy);
-            cr.line_to(cx + DROP_SLOT_PLUS_ARM, cy);
-            cr.move_to(cx, cy - DROP_SLOT_PLUS_ARM);
-            cr.line_to(cx, cy + DROP_SLOT_PLUS_ARM);
-            let _ = cr.stroke();
-        }
-    }
+    let depth = editor_canvas::drop_horizon_depth(across);
+    horizon_edge(
+        snapshot,
+        (tx, ty, tw, th),
+        edge,
+        accent,
+        depth,
+        1.,
+        1.35,
+        dark,
+        reduced_motion,
+        true,
+    );
 }
 
 /// `StackDropLight`: a warm pool, a contact shadow and a thin white rim on

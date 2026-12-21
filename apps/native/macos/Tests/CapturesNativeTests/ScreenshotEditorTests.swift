@@ -10965,19 +10965,27 @@ extension ScreenshotEditorTests {
         XCTAssertEqual(NativeEdgeEffects.loopOpacity("expand_ghost_breathe", at: 0.85, tokens: tokens, reduced: false),
                        1, accuracy: 0.01)
         XCTAssertEqual(NativeEdgeEffects.loopOpacity("expand_ghost_breathe", at: 0, tokens: tokens, reduced: true), 1)
+        XCTAssertFalse(NativeEdgeEffects.isDark(tokens))
+        XCTAssertTrue(NativeEdgeEffects.isDark(Tokens.variants["dark-mustard"]!))
 
-        // Drop slot depth clamps to [slot_min, slot_max] and aligns flush with the target edge.
-        XCTAssertEqual(NativeEdgeEffects.dropSlotDepth(across: 0), 0, accuracy: 0.001)
-        XCTAssertEqual(NativeEdgeEffects.dropSlotDepth(across: 50), 24, accuracy: 0.001)
-        XCTAssertEqual(NativeEdgeEffects.dropSlotDepth(across: 150), 33, accuracy: 0.001)
-        XCTAssertEqual(NativeEdgeEffects.dropSlotDepth(across: 500), 40, accuracy: 0.001)
-        let target = CGRect(x: 100, y: 100, width: 200, height: 50)
-        let topSlot = NativeEdgeEffects.dropSlotRect(target, edge: .top, gap: 5, depth: 24)
-        XCTAssertEqual(topSlot, CGRect(x: 100, y: 71, width: 200, height: 24))
-        let rightSlot = NativeEdgeEffects.dropSlotRect(target, edge: .right, gap: 5, depth: 32)
-        XCTAssertEqual(rightSlot, CGRect(x: 305, y: 100, width: 32, height: 50))
-        XCTAssertEqual(NativeEdgeEffects.bracketArm(8, along: 100), 8, accuracy: 0.001)
-        XCTAssertEqual(NativeEdgeEffects.bracketArm(8, along: 10), 3.5, accuracy: 0.001)
+        // Horizon aura depth clamps to [horizon_min_depth, horizon_depth].
+        XCTAssertEqual(NativeEdgeEffects.dropHorizonDepth(across: 0), 0, accuracy: 0.001)
+        XCTAssertEqual(NativeEdgeEffects.dropHorizonDepth(across: 50), 44, accuracy: 0.001)
+        XCTAssertEqual(NativeEdgeEffects.dropHorizonDepth(across: 150), 63, accuracy: 0.001)
+        XCTAssertEqual(NativeEdgeEffects.dropHorizonDepth(across: 500), 92, accuracy: 0.001)
+
+        let darkPal = NativeEdgeEffects.horizonPalette(NSColor(srgbRed: 0.7, green: 0.85, blue: 0.25, alpha: 1), dark: true)
+        XCTAssertGreaterThan(darkPal.hot.0, darkPal.bright.0)
+        XCTAssertGreaterThan(darkPal.bright.0, darkPal.mid.0)
+        XCTAssertLessThan(darkPal.deep.0, darkPal.mid.0)
+        let lightPal = NativeEdgeEffects.horizonPalette(NSColor(srgbRed: 1, green: 0.72, blue: 0, alpha: 1), dark: false)
+        XCTAssertEqual(lightPal.deep.0, lightPal.mid.0, accuracy: 0.001)
+
+        let activeParticles = (0..<34).compactMap {
+            NativeEdgeEffects.particlePose(index: $0, elapsed: 1.35, edgeLength: 480, depth: 88, intensity: 1, dark: true)
+        }
+        XCTAssertFalse(activeParticles.isEmpty)
+        XCTAssertTrue(activeParticles.allSatisfy { $0.outward > 0 && $0.radius >= 1.2 && $0.alpha > 0 })
 
         // Extension strips cover only the added canvas margins without overlapping.
         let canvas = CGRect(x: 0, y: 0, width: 100, height: 80)
