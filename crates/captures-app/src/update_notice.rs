@@ -20,10 +20,12 @@ const UPDATE_HEADER_HEIGHT: f64 = 67.0;
 const NOTES_CHROME: f64 = 85.0;
 /// The footer bar's open-captures note above its buttons.
 pub const FOOTER_NOTE_HEIGHT: f64 = 40.0;
-/// A plain bullet (about two lines) and its gap.
-const NOTE_HEIGHT: f64 = 44.0;
-/// A highlight: its bold title over a two-line description, and its gap.
-const HIGHLIGHT_HEIGHT: f64 = 66.0;
+/// Room for a plain bullet (up to about five lines) and its gap. Hosts
+/// shrink the card to the painted list, so a shorter note takes less.
+const NOTE_HEIGHT: f64 = 110.0;
+/// Room for a highlight: its bold title over a description of up to about
+/// six lines, and its gap. Release highlights often run four or five lines.
+const HIGHLIGHT_HEIGHT: f64 = 165.0;
 /// Past this the notes scroll inside the box.
 const MAX_HEIGHT: f64 = 560.0;
 pub const WARNING_HEIGHT: f64 = 56.0;
@@ -1878,7 +1880,7 @@ mod tests {
         assert_eq!(
             card_height(Some(&status), true),
             // Header, list chrome and footer bar, a highlight, two bullets.
-            67.0 + 85.0 + 66.0 + 2.0 * 44.0
+            67.0 + 85.0 + 165.0 + 2.0 * 110.0
         );
         assert_eq!(version_link("0.1.0"), None);
         assert_eq!(version_link("2026.11.2202"), None);
@@ -2115,7 +2117,7 @@ mod tests {
         assert!(p.footer_note.is_none());
         assert!(!p.dismiss_blocked);
         // Header, list chrome and footer bar, two bullets.
-        assert_eq!(p.card_height, 67.0 + 85.0 + 2.0 * 44.0);
+        assert_eq!(p.card_height, 67.0 + 85.0 + 2.0 * 110.0);
         let link = p.version_link.unwrap();
         assert_eq!(link.text, "Version 2026.08.27.5");
         assert!(p.description.starts_with(&link.text));
@@ -2139,12 +2141,12 @@ mod tests {
         );
         assert_eq!(p.card_height, 67.0 + 85.0 + 40.0);
         let shown = present(Some(&status), &view(true));
-        assert_eq!(shown.card_height, 67.0 + 85.0 + 88.0 + 40.0);
+        assert_eq!(shown.card_height, 67.0 + 85.0 + 220.0 + 40.0);
         let single = present(fixture("single").as_ref(), &view(true));
         let notes = single.notes.as_ref().unwrap();
         assert!(!notes.stacked);
         assert!(notes.groups.iter().all(|group| group.tag.is_none()));
-        assert_eq!(single.card_height, 67.0 + 85.0 + 44.0);
+        assert_eq!(single.card_height, 67.0 + 85.0 + 110.0);
         let manual = present(fixture("manual").as_ref(), &view(true));
         assert_eq!(manual.description, "Version 2026.08.27.5");
         // Nothing open and nothing restarts: no note.
