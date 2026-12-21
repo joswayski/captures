@@ -1226,13 +1226,17 @@ impl Notice {
         let restart = if let Some(shown) = &mut self.presentation.restart {
             let at = *self.restart_at.get_or_insert_with(Instant::now);
             let left = 1. - at.elapsed().as_secs_f32() / RESTART_SECONDS;
-            // "Restarting in N…" counts down with the bar, and still counts
-            // when motion is reduced and the bar stays full.
+            // "Restarting in N…" counts down with the bar. Reduced motion
+            // steps the bar once a second with the copy, as on macOS.
             let seconds = (left.clamp(0., 1.) * RESTART_SECONDS).ceil().max(1.) as u8;
             if shown.seconds_remaining != seconds {
                 *shown = captures_app::update_notice::Restart::counting(seconds);
             }
-            if reduced { 1. } else { left }
+            if reduced {
+                f32::from(seconds) / RESTART_SECONDS
+            } else {
+                left
+            }
         } else {
             self.restart_at = None;
             1.

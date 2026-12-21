@@ -571,11 +571,14 @@ available|highlights|long|single|closing|manual|downloading|restarting|error|che
 (its buttons reach no worker). It pops in with shipping's `ui-pop-in` and,
 once the 3 s restart countdown ends, crumbles into the mini previews' Delete
 dust (shared `update_notice::restart_dust_particles`, from where the restart
-bar drained) in a window grown by `DUST_LAYER_PAD` around the card, and
-Captures quits once the dust has gone (`update_notice::restart_hold_ms`); a
-failed restart puts the card back. `--update restarting --dust-at MS` renders
-the card that far into its dust. Under reduced motion the pop-in is a single
-step and the card leaves as the countdown ends, without dust. A Windows 11 recheck at
+bar drained) in its own window, `DUST_LAYER_PAD` larger than the card, shown
+over it before the card's window hides (growing the card's window showed the
+old frame up and left for a moment), and Captures quits once the dust has gone
+(`update_notice::restart_hold_ms`); a failed restart puts the card back.
+`--update restarting --dust-at MS` renders the card that far into its dust.
+Under reduced motion the pop-in is a single step, the restart bar steps down
+once a second with the copy, as on macOS, and the card leaves as the
+countdown ends, without dust. A Windows 11 recheck at
 8ce4447b found caret, placement, announcement and live-fixture defects, fixed
 since and not yet rechecked; a real installed update is still untested.
 
