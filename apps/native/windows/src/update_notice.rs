@@ -1353,7 +1353,9 @@ impl Notice {
         }
         let (glow, on, _) = self.glow;
         // The spinner, an indeterminate bar, the restart bar and the version
-        // link's hover fade move; the restart countdown's copy ticks.
+        // link's hover fade move; the restart countdown's copy ticks. Its
+        // timer runs past "1", also under reduced motion, until the dust
+        // begins: only a frame starts it (or, reduced, hides the card).
         let animating = !reduced
             && (glow != if on { 1. } else { 0. }
                 || self.presentation.icon == Icon::Spinner
@@ -1363,11 +1365,7 @@ impl Notice {
                     .as_ref()
                     .is_some_and(|d| d.percent.is_none())
                 || (self.presentation.restart.is_some() && restart > 0.))
-            || self
-                .presentation
-                .restart
-                .as_ref()
-                .is_some_and(|r| r.seconds_remaining > 1);
+            || (self.presentation.restart.is_some() && self.dust.is_none());
         if animating != self.animating {
             self.animating = animating;
             unsafe {
