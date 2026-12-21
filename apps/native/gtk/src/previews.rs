@@ -816,7 +816,20 @@ impl State {
             return;
         };
         let still = gtk::WidgetPaintable::new(Some(&card.image)).current_image();
-        gtk::DragIcon::set_from_paintable(&drag, &still, hot_x as i32, hot_y as i32);
+        let (hx, hy) = (hot_x as i32, hot_y as i32);
+        gtk::DragIcon::set_from_paintable(&drag, &still, hx, hy);
+        let (w, h) = (
+            f64::from(still.intrinsic_width()),
+            f64::from(still.intrinsic_height()),
+        );
+        crate::live::set_file_drag_preview((w > 2. && h > 2.).then_some(
+            crate::live::DragPreviewGeometry {
+                width: w,
+                height: h,
+                hot_x: f64::from(hx),
+                hot_y: f64::from(hy),
+            },
+        ));
         self.file_drag_began(card, departing);
         let done = Rc::new(Cell::new(false));
         let (weak, weak_card, ended) = (Rc::downgrade(self), Rc::downgrade(card), done.clone());
@@ -1406,7 +1419,20 @@ impl State {
             };
             let still = gtk::WidgetPaintable::new(Some(&card.image)).current_image();
             let (x, y) = grab.get();
-            source.set_icon(Some(&still), x as i32, y as i32);
+            let (hx, hy) = (x as i32, y as i32);
+            source.set_icon(Some(&still), hx, hy);
+            let (w, h) = (
+                f64::from(still.intrinsic_width()),
+                f64::from(still.intrinsic_height()),
+            );
+            crate::live::set_file_drag_preview((w > 2. && h > 2.).then_some(
+                crate::live::DragPreviewGeometry {
+                    width: w,
+                    height: h,
+                    hot_x: f64::from(hx),
+                    hot_y: f64::from(hy),
+                },
+            ));
             // The press was on the card: the drag departs from its slot.
             let departing = card
                 .image

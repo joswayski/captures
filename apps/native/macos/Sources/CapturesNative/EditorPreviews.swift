@@ -803,14 +803,19 @@ enum NativeEdgeEffects {
     /// Redesigned "Place on top" landing frame: crystal-clear interior with an
     /// even-odd outside-only feathered shadow and photon corona, luminous
     /// contrast-backed perimeter border, four incandescent corner brackets,
-    /// and fine drifting perimeter accretion embers.
+    /// and fine drifting perimeter accretion embers. When `huggingDrag` is
+    /// true, `focus` is the live dragged preview rectangle itself, so the
+    /// luminous border and corner brackets wrap tightly outside its perimeter
+    /// with no redundant interior veil.
     static func drawStackLanding(_ context: CGContext, focus: CGRect, accent: NSColor,
-                                 tokens: Tokens?, elapsed: Double, reduced: Bool) {
+                                 tokens: Tokens?, elapsed: Double, reduced: Bool,
+                                 huggingDrag: Bool = false) {
         guard focus.width > 2, focus.height > 2, let space = srgbSpace else { return }
         let dark = isDark(tokens)
         let pal = horizonPalette(accent, dark: dark)
         let breathe: CGFloat = reduced ? 1 : CGFloat(0.94 + 0.06 * sin(elapsed * 2.0 * .pi / 2.2))
-        let r = min(10, min(focus.width, focus.height) * 0.25)
+        let maxR: CGFloat = huggingDrag ? 2 : 10
+        let r = min(maxR, min(focus.width, focus.height) * 0.25)
         let cx = focus.midX, cy = focus.midY
         let pad: CGFloat = 56
         let blendMode: CGBlendMode = dark ? .plusLighter : .normal
@@ -868,8 +873,9 @@ enum NativeEdgeEffects {
         }
         context.restoreGState()
 
-        // 3. Whisper-clean translucent landing surface inside focus.
-        if let veil = CGGradient(
+        // 3. Whisper-clean translucent landing surface inside fallback focus only
+        // (when hugging the live dragged thumbnail, the thumbnail itself fills the interior).
+        if !huggingDrag, let veil = CGGradient(
             colorsSpace: space,
             colors: [
                 srgb(pal.hot, dark ? 0.09 : 0.07),
@@ -886,14 +892,17 @@ enum NativeEdgeEffects {
             context.restoreGState()
         }
 
-        // 4. Sleek contrast-backed luminous perimeter frame.
-        let insetRect = focus.insetBy(dx: 0.5, dy: 0.5)
-        let insetR = max(0, r - 0.5)
-        let insetPath = CGPath(roundedRect: insetRect, cornerWidth: insetR, cornerHeight: insetR, transform: nil)
+        // 4. Sleek contrast-backed luminous perimeter frame (outset when hugging a live drag image
+        // so the floating OS drag preview never covers the glowing border or corner brackets).
+        let strokeRect = huggingDrag ? focus.insetBy(dx: -1.0, dy: -1.0) : focus.insetBy(dx: 0.5, dy: 0.5)
+        let strokeR = huggingDrag
+            ? min(r + 1.0, min(strokeRect.width, strokeRect.height) * 0.25)
+            : max(0, r - 0.5)
+        let strokePath = CGPath(roundedRect: strokeRect, cornerWidth: strokeR, cornerHeight: strokeR, transform: nil)
         context.saveGState()
-        context.addPath(insetPath)
-        context.setStrokeColor(srgb((0, 0, 0), 0.14))
-        context.setLineWidth(2.4)
+        context.addPath(strokePath)
+        context.setStrokeColor(srgb((0, 0, 0), 0.16))
+        context.setLineWidth(huggingDrag ? 2.6 : 2.4)
         context.strokePath()
 
         if let borderGrad = CGGradient(
@@ -904,39 +913,39 @@ enum NativeEdgeEffects {
             ) as CFArray,
             locations: dark ? [0.0, 0.45, 1.0] : [0.0, 1.0]
         ) {
-            context.addPath(insetPath)
-            context.setLineWidth(1.5)
+            context.addPath(strokePath)
+            context.setLineWidth(huggingDrag ? 1.6 : 1.5)
             context.replacePathWithStrokedPath()
             context.clip()
-            context.drawLinearGradient(borderGrad, start: CGPoint(x: focus.minX, y: focus.minY),
-                                       end: CGPoint(x: focus.minX, y: focus.maxY), options: [])
+            context.drawLinearGradient(borderGrad, start: CGPoint(x: strokeRect.minX, y: strokeRect.minY),
+                                       end: CGPoint(x: strokeRect.minX, y: strokeRect.maxY), options: [])
         }
         context.restoreGState()
 
         // 5. Four crisp illuminated corner brackets.
-        let arm = min(14, min(focus.width, focus.height) * 0.25)
+        let arm = min(14, min(strokeRect.width, strokeRect.height) * 0.25)
         let bracketColor = dark ? pal.hot : (pal.mid.0 * 0.78, pal.mid.1 * 0.78, pal.mid.2 * 0.78)
-        let minX = insetRect.minX, maxX = insetRect.maxX, minY = insetRect.minY, maxY = insetRect.maxY
+        let minX = strokeRect.minX, maxX = strokeRect.maxX, minY = strokeRect.minY, maxY = strokeRect.maxY
         context.saveGState()
         context.setStrokeColor(srgb(bracketColor, 0.98 * breathe))
-        context.setLineWidth(2.2)
+        context.setLineWidth(huggingDrag ? 2.4 : 2.2)
         context.setLineCap(.round)
         context.setLineJoin(.round)
         // Top-left
         context.move(to: CGPoint(x: minX, y: minY + arm))
-        context.addArc(tangent1End: CGPoint(x: minX, y: minY), tangent2End: CGPoint(x: minX + arm, y: minY), radius: insetR)
+        context.addArc(tangent1End: CGPoint(x: minX, y: minY), tangent2End: CGPoint(x: minX + arm, y: minY), radius: strokeR)
         context.addLine(to: CGPoint(x: minX + arm, y: minY))
         // Top-right
         context.move(to: CGPoint(x: maxX - arm, y: minY))
-        context.addArc(tangent1End: CGPoint(x: maxX, y: minY), tangent2End: CGPoint(x: maxX, y: minY + arm), radius: insetR)
+        context.addArc(tangent1End: CGPoint(x: maxX, y: minY), tangent2End: CGPoint(x: maxX, y: minY + arm), radius: strokeR)
         context.addLine(to: CGPoint(x: maxX, y: minY + arm))
         // Bottom-right
         context.move(to: CGPoint(x: maxX, y: maxY - arm))
-        context.addArc(tangent1End: CGPoint(x: maxX, y: maxY), tangent2End: CGPoint(x: maxX - arm, y: maxY), radius: insetR)
+        context.addArc(tangent1End: CGPoint(x: maxX, y: maxY), tangent2End: CGPoint(x: maxX - arm, y: maxY), radius: strokeR)
         context.addLine(to: CGPoint(x: maxX - arm, y: maxY))
         // Bottom-left
         context.move(to: CGPoint(x: minX + arm, y: maxY))
-        context.addArc(tangent1End: CGPoint(x: minX, y: maxY), tangent2End: CGPoint(x: minX, y: maxY - arm), radius: insetR)
+        context.addArc(tangent1End: CGPoint(x: minX, y: maxY), tangent2End: CGPoint(x: minX, y: maxY - arm), radius: strokeR)
         context.addLine(to: CGPoint(x: minX, y: maxY - arm))
         context.strokePath()
         context.restoreGState()

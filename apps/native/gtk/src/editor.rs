@@ -457,8 +457,9 @@ struct State {
     /// under reduced motion); a canvas tick redraws it until then.
     expand_since: Cell<Option<std::time::Instant>>,
     /// The live drop guide while image files are dragged over the window,
-    /// and the toast that names it.
+    /// its dragged preview bounds when known, and the toast that names it.
     drop_guide: RefCell<Option<ImageDropGuide>>,
+    drop_preview: RefCell<Option<graphene::Rect>>,
     drop_toast: gtk::Box,
     drop_label: gtk::Label,
     /// Shipping `trimEdgesHover`: Trim edges is hovered or focused.
@@ -1269,6 +1270,7 @@ pub fn build(
         expand_armed: Cell::default(),
         expand_since: Cell::default(),
         drop_guide: RefCell::default(),
+        drop_preview: RefCell::default(),
         drop_toast,
         drop_label,
         trim_hover: Cell::default(),
@@ -2115,7 +2117,21 @@ impl State {
 
     /// Follow a file drag with shipping's drop guide and toast.
     fn drag_over(&self, target: &gtk::DropTarget, x: f64, y: f64) {
-        let point = self.drop_point(target, x, y);
+        let canvas_at = target.widget().and_then(|window| {
+            window.compute_point(&self.canvas, &graphene::Point::new(x as f32, y as f32))
+        });
+        let point = canvas_at.and_then(|at| self.to_document(at.x().into(), at.y().into()));
+        let preview = canvas_at
+            .zip(crate::live::file_drag_preview())
+            .filter(|(_, p)| p.width > 2. && p.height > 2.)
+            .map(|(at, p)| {
+                graphene::Rect::new(
+                    (f64::from(at.x()) - p.hot_x) as f32,
+                    (f64::from(at.y()) - p.hot_y) as f32,
+                    p.width as f32,
+                    p.height as f32,
+                )
+            });
         let guide = self.presented.borrow().as_ref().map(|presented| {
             captures_app::editor_session::image_drop_guide(
                 &presented.document,
@@ -2133,12 +2149,14 @@ impl State {
         }
         self.drop_toast.set_visible(true);
         *self.drop_guide.borrow_mut() = guide;
+        *self.drop_preview.borrow_mut() = preview;
         self.canvas.queue_draw();
     }
 
     fn end_drag_over(&self) {
         self.drop_toast.set_visible(false);
         self.drop_guide.borrow_mut().take();
+        self.drop_preview.borrow_mut().take();
         self.canvas.queue_draw();
     }
 
@@ -5344,6 +5362,7 @@ impl State {
             canvas_chrome::drop_guide(
                 snapshot,
                 guide,
+                *self.drop_preview.borrow(),
                 &|point| self.to_screen(point),
                 accent,
                 elapsed_s,

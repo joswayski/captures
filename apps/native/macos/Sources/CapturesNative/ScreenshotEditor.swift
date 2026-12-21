@@ -389,31 +389,68 @@ class EditorViewportGestureView: NSView {
     }
 
     /// Image file drops onto the canvas. Every visible canvas gesture view
-    /// forwards to one controller handler with points in its own coordinates.
+    /// forwards to one controller handler with points and optional live drag
+    /// preview frames in its own coordinates.
     enum FileDropPhase { case hover, exit, drop }
-    var fileDropHandler: ((FileDropPhase, [URL], NSPoint) -> Bool)? {
+    var fileDropHandler: ((FileDropPhase, [URL], NSPoint, CGRect?) -> Bool)? {
         didSet { if fileDropHandler != nil { registerForDraggedTypes([.fileURL]) } else { unregisterDraggedTypes() } }
     }
     private func draggedFileURLs(_ sender: NSDraggingInfo) -> [URL] {
         sender.draggingPasteboard.readObjects(forClasses: [NSURL.self],
             options: [.urlReadingFileURLsOnly: true]) as? [URL] ?? []
     }
+    private func draggedPreviewFrame(_ sender: NSDraggingInfo) -> CGRect? {
+        var combined = CGRect.null
+        sender.enumerateDraggingItems(
+            options: [],
+            for: self,
+            classes: [NSURL.self],
+            searchOptions: [.urlReadingFileURLsOnly: true]
+        ) { item, _, _ in
+            let base = item.draggingFrame
+            guard base.width > 1, base.height > 1 else { return }
+            let resolved: CGRect
+            if let components = item.imageComponents, !components.isEmpty {
+                let iconComponents = components.filter { $0.key == .icon }
+                let chosen = iconComponents.isEmpty ? components : iconComponents
+                var local = CGRect.null
+                for component in chosen {
+                    let f = component.frame
+                    if f.width > 1, f.height > 1 { local = local.union(f) }
+                }
+                if !local.isNull {
+                    // `component.frame` is in `item.draggingFrame`'s unflipped local
+                    // coordinate system (origin at bottom-left of `base`).
+                    let y = self.isFlipped ? (base.maxY - local.maxY) : (base.minY + local.minY)
+                    resolved = CGRect(x: base.minX + local.minX, y: y,
+                                      width: local.width, height: local.height)
+                } else {
+                    resolved = base
+                }
+            } else {
+                resolved = base
+            }
+            combined = combined.union(resolved)
+        }
+        return combined.isNull ? nil : combined
+    }
     private func fileDrag(_ sender: NSDraggingInfo) -> NSDragOperation {
         let urls = draggedFileURLs(sender)
         guard !urls.isEmpty, let fileDropHandler,
-              fileDropHandler(.hover, urls, convert(sender.draggingLocation, from: nil)) else { return [] }
+              fileDropHandler(.hover, urls, convert(sender.draggingLocation, from: nil),
+                              draggedPreviewFrame(sender)) else { return [] }
         return .copy
     }
     override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation { fileDrag(sender) }
     override func draggingUpdated(_ sender: NSDraggingInfo) -> NSDragOperation { fileDrag(sender) }
-    override func draggingExited(_ sender: NSDraggingInfo?) { _ = fileDropHandler?(.exit, [], .zero) }
+    override func draggingExited(_ sender: NSDraggingInfo?) { _ = fileDropHandler?(.exit, [], .zero, nil) }
     override func prepareForDragOperation(_ sender: NSDraggingInfo) -> Bool { fileDropHandler != nil }
     override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
         let urls = draggedFileURLs(sender)
         guard !urls.isEmpty, let fileDropHandler else { return false }
-        return fileDropHandler(.drop, urls, convert(sender.draggingLocation, from: nil))
+        return fileDropHandler(.drop, urls, convert(sender.draggingLocation, from: nil), nil)
     }
-    override func concludeDragOperation(_ sender: NSDraggingInfo?) { _ = fileDropHandler?(.exit, [], .zero) }
+    override func concludeDragOperation(_ sender: NSDraggingInfo?) { _ = fileDropHandler?(.exit, [], .zero, nil) }
 
     override var acceptsFirstResponder: Bool { true }
     override func keyDown(with event: NSEvent) {
@@ -7104,9 +7141,12 @@ final class ScreenshotEditorController: NSObject, NSWindowDelegate, NSTableViewD
     }
 
     private func configureViewportGestures(_ view: EditorViewportGestureView) {
-        view.fileDropHandler = { [weak self, weak view] phase, urls, point in
+        view.fileDropHandler = { [weak self, weak view] phase, urls, point, dragFrame in
             guard let self, let view else { return false }
-            return self.handleFileDrop(phase, urls: urls, at: view.convert(point, to: self.viewportInput))
+            let convertedFrame = dragFrame.map { view.convert($0, to: self.viewportInput) }
+            return self.handleFileDrop(phase, urls: urls,
+                                       at: view.convert(point, to: self.viewportInput),
+                                       dragFrame: convertedFrame)
         }
         view.onViewportZoom = { [weak self] factor, anchor in self?.scaleViewport(by: factor, anchor: anchor) }
         view.onViewportPan = { [weak self] delta in self?.panViewport(by: delta) }
@@ -7752,28 +7792,32 @@ final class ScreenshotEditorController: NSObject, NSWindowDelegate, NSTableViewD
         return "Click to select · double-click path to add curve points"
     }
 
-    /// File drags over any canvas gesture view. Points are in viewport coordinates.
-    func handleFileDrop(_ phase: EditorViewportGestureView.FileDropPhase, urls: [URL], at point: NSPoint) -> Bool {
+    /// File drags over any canvas gesture view. Points and optional drag preview
+    /// frames are in viewport coordinates.
+    func handleFileDrop(_ phase: EditorViewportGestureView.FileDropPhase, urls: [URL],
+                        at point: NSPoint, dragFrame: CGRect? = nil) -> Bool {
         switch phase {
         case .exit:
-            dropGuideView.active = false; dropGuideView.guide = nil
+            dropGuideView.active = false; dropGuideView.guide = nil; dropGuideView.dragPreviewFrame = nil
             return true
         case .hover:
             guard let snapshot = state.snapshot, state.artifactID != nil, inlineTextInput == nil else {
-                dropGuideView.active = false; dropGuideView.guide = nil; return false
+                dropGuideView.active = false; dropGuideView.guide = nil; dropGuideView.dragPreviewFrame = nil
+                return false
             }
             let image = presentedImageRect
             let documentPoint = image.width > 0 && image.height > 0
                 ? CGPoint(x: (point.x - image.minX) * snapshot.width / image.width,
                           y: (point.y - image.minY) * snapshot.height / image.height) : nil
             dropGuideView.canvasSize = NSSize(width: snapshot.width, height: snapshot.height)
+            dropGuideView.dragPreviewFrame = dragFrame
             dropGuideView.guide = try? NativeEditorCanvas.dropGuide(documentJSON: snapshot.documentJSON,
                 selectedID: selectedLayerID, point: documentPoint)
             dropGuideView.active = true
             return true
         case .drop:
             let guide = dropGuideView.guide
-            dropGuideView.active = false; dropGuideView.guide = nil
+            dropGuideView.active = false; dropGuideView.guide = nil; dropGuideView.dragPreviewFrame = nil
             guard acceptsImageImports else { return false }
             let images = urls.filter(NativeEditorCanvas.isSupportedImage)
             guard !images.isEmpty else { showError(NativeEditorCanvas.dropUnsupported); return false }

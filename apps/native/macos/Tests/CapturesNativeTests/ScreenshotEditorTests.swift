@@ -11024,7 +11024,14 @@ extension ScreenshotEditorTests {
         view.guide = stack
         XCTAssertNil(view.glowingEdge)
         XCTAssertTrue(view.isAnimating, "the stack landing frame animates its perimeter embers")
+        XCTAssertEqual(view.stackFocusFrame, view.project(stack.focus))
         view.display()
+        let draggedThumb = CGRect(x: 112, y: 76, width: 168, height: 102)
+        view.dragPreviewFrame = draggedThumb
+        XCTAssertEqual(view.stackFocusFrame, draggedThumb,
+                       "Place on top hugs the live dragged preview frame instead of a separate fallback box")
+        view.display()
+        view.dragPreviewFrame = nil
         view.guide = nil
         XCTAssertFalse(view.isAnimating, "clearing the guide stops the animation loop")
         view.active = false

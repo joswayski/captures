@@ -359,10 +359,46 @@ impl Editor {
         }
     }
 
+    pub(super) fn set_drop_drag_image(&mut self, metrics: Option<crate::drag::DragImageMetrics>) {
+        self.drop_drag_image = metrics;
+    }
+
+    /// Well-relative DIP bounds of the live dragged preview image at client DIP
+    /// point `at`, when drag image metrics were provided by OLE or `drag::run`.
+    fn preview_rect_at(&self, at: Option<(f32, f32)>) -> Option<Rect> {
+        let (cx, cy) = at?;
+        let metrics = self.drop_drag_image?;
+        let scale = self.scale.max(0.5);
+        let w = metrics.width as f32 / scale;
+        let h = metrics.height as f32 / scale;
+        let ox = metrics.offset_x as f32 / scale;
+        let oy = metrics.offset_y as f32 / scale;
+        (w > 2. && h > 2.)
+            .then(|| Rect::new(cx - self.l.well.x - ox, cy - self.l.well.y - oy, w, h))
+    }
+
+    fn stack_drop_rect(&self, guide: &ImageDropGuide) -> Option<(Rect, bool)> {
+        self.drop_preview_rect
+            .map(|r| (r, true))
+            .or_else(|| self.doc_rect(guide.focus).map(|r| (r, false)))
+    }
+
+    fn update_drop_hover(&mut self, at: Option<(f32, f32)>) {
+        let guide = self.drop_guide_at(at);
+        let preview = self.preview_rect_at(at);
+        if guide != self.drop_guide || preview != self.drop_preview_rect {
+            self.drop_guide = guide;
+            self.drop_preview_rect = preview;
+            self.drop_active = true;
+            self.overlay_changed();
+        }
+    }
+
     /// Files entered the window at a client point (none: shipping's
     /// `defaultImageDropGuide`).
     pub(super) fn drag_enter(&mut self, at: Option<(f32, f32)>) {
         self.drop_active = true;
+        self.drop_preview_rect = self.preview_rect_at(at);
         let guide = self.drop_guide_at(at);
         self.drop_guide = None;
         self.set_drop_guide(guide);
@@ -372,6 +408,8 @@ impl Editor {
     fn drag_leave(&mut self) {
         self.drop_active = false;
         self.drop_guide = None;
+        self.drop_drag_image = None;
+        self.drop_preview_rect = None;
         self.overlay_changed();
     }
 
@@ -404,7 +442,7 @@ impl Editor {
         if let Some(guide) = &self.drop_guide {
             match guide.placement {
                 ImportPlacement::Stack => {
-                    if let Some(f) = self.doc_rect(guide.focus) {
+                    if let Some((f, _)) = self.stack_drop_rect(guide) {
                         // Covers outer photon corona, ambient halo, and perimeter embers.
                         let pad = 64.;
                         bounds = super::cover(
@@ -470,7 +508,7 @@ impl Editor {
             let b = rect(r.x, r.y, r.x + r.w, r.y + r.h);
             match guide.placement {
                 ImportPlacement::Stack => {
-                    if let Some(f) = self.doc_rect(guide.focus) {
+                    if let Some((f, hugging_drag)) = self.stack_drop_rect(guide) {
                         let focus = rect(f.x, f.y, f.x + f.w, f.y + f.h);
                         super::canvas_hint::stack_landing(
                             dc,
@@ -480,6 +518,7 @@ impl Editor {
                             1.35,
                             self.is_dark_theme(),
                             self.reduced_motion,
+                            hugging_drag,
                         )?;
                     }
                 }
@@ -582,6 +621,63 @@ fn hdrop_format() -> FORMATETC {
     }
 }
 
+/// Read physical pixel size and cursor offset of the dragged preview image,
+/// either from Captures' own active drag or from the shell's `DragImageBits`
+/// `SHDRAGIMAGE` header (works for Explorer drags too).
+fn drag_image_metrics(data: Option<&IDataObject>) -> Option<crate::drag::DragImageMetrics> {
+    if let Some(metrics) = crate::drag::active_image_metrics() {
+        return Some(metrics);
+    }
+    let data = data?;
+    unsafe {
+        let format = RegisterClipboardFormatW(w!("DragImageBits"));
+        if format == 0 {
+            return None;
+        }
+        let etc = FORMATETC {
+            cfFormat: format as u16,
+            ptd: std::ptr::null_mut(),
+            dwAspect: DVASPECT_CONTENT.0,
+            lindex: -1,
+            tymed: TYMED_HGLOBAL.0 as u32,
+        };
+        let Ok(mut medium) = data.GetData(&etc) else {
+            return None;
+        };
+        let memory = HGLOBAL(medium.u.hGlobal.0);
+        let metrics = if GlobalSize(memory) >= 16 {
+            let ptr = GlobalLock(memory) as *const u8;
+            let parsed = if ptr.is_null() {
+                None
+            } else {
+                let header = std::slice::from_raw_parts(ptr, 16);
+                let width = i32::from_le_bytes([header[0], header[1], header[2], header[3]]);
+                let height = i32::from_le_bytes([header[4], header[5], header[6], header[7]]);
+                let offset_x = i32::from_le_bytes([header[8], header[9], header[10], header[11]]);
+                let offset_y = i32::from_le_bytes([header[12], header[13], header[14], header[15]]);
+                (width > 1
+                    && height > 1
+                    && width <= 1024
+                    && height <= 1024
+                    && offset_x.abs() <= width * 2
+                    && offset_y.abs() <= height * 2)
+                    .then_some(crate::drag::DragImageMetrics {
+                        width,
+                        height,
+                        offset_x,
+                        offset_y,
+                    })
+            };
+            let _ = GlobalUnlock(memory);
+            parsed
+        } else {
+            None
+        };
+        ReleaseStgMedium(&mut medium);
+        metrics
+    }
+}
+
 fn data_files(data: &IDataObject) -> Vec<PathBuf> {
     unsafe {
         let Ok(mut medium) = data.GetData(&hdrop_format()) else {
@@ -605,7 +701,11 @@ impl IDropTarget_Impl for DropTarget_Impl {
         let accept = has_files(data.as_ref());
         if accept {
             let at = self.client(pt);
-            with_editor(self.hwnd, |e| e.drag_enter(Some(at)));
+            let metrics = drag_image_metrics(data.as_ref());
+            with_editor(self.hwnd, |e| {
+                e.set_drop_drag_image(metrics);
+                e.drag_enter(Some(at));
+            });
             // Paint immediately: when dragging a mini preview or History card
             // from this process, OLE's modal `DoDragDrop` blocks the main host
             // loop so `WM_APP_WAKE` would otherwise wait until drop.
@@ -635,8 +735,7 @@ impl IDropTarget_Impl for DropTarget_Impl {
         let at = self.client(pt);
         let active = with_editor(self.hwnd, |e| {
             if e.drop_active {
-                let guide = e.drop_guide_at(Some(at));
-                e.set_drop_guide(guide);
+                e.update_drop_hover(Some(at));
             }
             e.drop_active
         })

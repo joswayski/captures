@@ -28,6 +28,19 @@ thread_local! {
     /// The shared global capture shortcuts (X11 keys or the Wayland
     /// GlobalShortcuts portal), once setup is finished.
     static SHORTCUTS: RefCell<Option<CaptureShortcuts>> = RefCell::default();
+    /// Active in-app drag icon geometry so the editor's "Place on top" glow
+    /// can hug the dragged preview itself.
+    static DRAG_PREVIEW: std::cell::Cell<Option<DragPreviewGeometry>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Logical size and cursor hotspot of an active in-app drag preview icon.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct DragPreviewGeometry {
+    pub width: f64,
+    pub height: f64,
+    pub hot_x: f64,
+    pub hot_y: f64,
 }
 
 /// A tray menu row, on the main loop. Until setup finishes, every row but
@@ -316,11 +329,24 @@ pub(crate) fn route_shortcuts_to_selector(generation: Option<u64>) {
 /// A file drag out of a mini preview or History started or ended, so capture
 /// shortcuts keep working while it holds the X11 keyboard.
 pub(crate) fn file_drag(active: bool) {
+    if !active {
+        DRAG_PREVIEW.with(|cell| cell.set(None));
+    }
     SHORTCUTS.with(|cell| {
         if let Some(shortcuts) = cell.borrow().as_ref() {
             shortcuts.watch_keyboard(active);
         }
     });
+}
+
+/// Record the logical size and cursor hotspot of the active in-app drag icon.
+pub(crate) fn set_file_drag_preview(preview: Option<DragPreviewGeometry>) {
+    DRAG_PREVIEW.with(|cell| cell.set(preview));
+}
+
+/// Logical size and cursor hotspot of the active in-app drag icon, if any.
+pub(crate) fn file_drag_preview() -> Option<DragPreviewGeometry> {
+    DRAG_PREVIEW.with(|cell| cell.get())
 }
 
 /// A hidden HUD retains New Capture as its restoration chord.

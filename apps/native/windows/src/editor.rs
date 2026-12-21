@@ -795,6 +795,8 @@ pub struct Editor {
     /// Files are being dragged over the window, and where they would land.
     drop_active: bool,
     drop_guide: Option<captures_app::editor_session::ImageDropGuide>,
+    drop_drag_image: Option<crate::drag::DragImageMetrics>,
+    drop_preview_rect: Option<Rect>,
     /// Numbers each label Size or Text change, so none fold into another.
     edit_seq: u64,
     /// A custom color to ask for once the window is released.
@@ -1644,6 +1646,8 @@ impl Editor {
             layer_marker: None,
             drop_active: false,
             drop_guide: None,
+            drop_drag_image: None,
+            drop_preview_rect: None,
             edit_seq: 0,
             pick_color: None,
             pick_images: false,

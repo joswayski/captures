@@ -841,6 +841,7 @@ pub(super) fn trim(
 pub(super) fn drop_guide(
     snapshot: &gtk::Snapshot,
     guide: &ImageDropGuide,
+    drag_preview: Option<graphene::Rect>,
     to_screen: &dyn Fn(Point) -> Option<(f64, f64)>,
     accent: gdk::RGBA,
     elapsed_s: f64,
@@ -871,8 +872,26 @@ pub(super) fn drop_guide(
         ImportPlacement::Bottom => CanvasEdge::Bottom,
         ImportPlacement::Left => CanvasEdge::Left,
         ImportPlacement::Stack => {
-            if let Some(focus) = rect(guide.focus) {
-                stack_landing(snapshot, focus, accent, elapsed_s, dark, reduced_motion);
+            if let Some(preview) = drag_preview.filter(|r| r.width() > 2. && r.height() > 2.) {
+                stack_landing(
+                    snapshot,
+                    preview,
+                    accent,
+                    elapsed_s,
+                    dark,
+                    reduced_motion,
+                    true,
+                );
+            } else if let Some(focus) = rect(guide.focus) {
+                stack_landing(
+                    snapshot,
+                    focus,
+                    accent,
+                    elapsed_s,
+                    dark,
+                    reduced_motion,
+                    false,
+                );
             }
             return;
         }
@@ -915,7 +934,9 @@ pub(super) fn drop_guide(
 /// Redesigned "Place on top" landing frame: crystal-clear interior with an
 /// even-odd outside-only feathered shadow and photon corona, luminous
 /// contrast-backed perimeter border, four incandescent corner brackets, and
-/// fine drifting perimeter accretion embers.
+/// fine drifting perimeter accretion embers. When `hugging_drag` is true,
+/// `focus` is the live dragged preview rectangle itself, so the border and
+/// corner brackets wrap tightly outside its perimeter without an interior veil.
 fn stack_landing(
     snapshot: &gtk::Snapshot,
     focus: graphene::Rect,
@@ -923,6 +944,7 @@ fn stack_landing(
     elapsed_s: f64,
     dark: bool,
     reduced_motion: bool,
+    hugging_drag: bool,
 ) {
     let (fx, fy, fw, fh) = (
         f64::from(focus.x()),
@@ -954,7 +976,8 @@ fn stack_landing(
     } else {
         0.94 + 0.06 * (elapsed_s * TAU / 2.2).sin()
     };
-    let r = (fw.min(fh) * 0.25).min(10.);
+    let max_r = if hugging_drag { 2. } else { 10. };
+    let r = (fw.min(fh) * 0.25).min(max_r);
     let (cx, cy) = (fx + fw / 2., fy + fh / 2.);
 
     // 1-2. Outside-only feathered shadow + dual photon coronas (even-odd cutout).
@@ -1025,38 +1048,51 @@ fn stack_landing(
     );
     let _ = cr.restore();
 
-    // 3. Whisper-clean translucent landing surface inside focus.
-    let _ = cr.save();
-    rounded_rect(&cr, (fx, fy, fw, fh), r);
-    let veil = cairo::LinearGradient::new(fx, fy, fx, fy + fh);
-    veil.add_color_stop_rgba(
-        0.00,
-        pal.hot[0],
-        pal.hot[1],
-        pal.hot[2],
-        if dark { 0.09 } else { 0.07 },
-    );
-    veil.add_color_stop_rgba(
-        0.40,
-        pal.mid[0],
-        pal.mid[1],
-        pal.mid[2],
-        if dark { 0.03 } else { 0.04 },
-    );
-    veil.add_color_stop_rgba(1.00, pal.mid[0], pal.mid[1], pal.mid[2], 0.06);
-    let _ = cr.set_source(&veil);
-    let _ = cr.fill();
-    let _ = cr.restore();
+    // 3. Whisper-clean translucent landing surface inside fallback focus only
+    // (when hugging a live dragged thumbnail, the thumbnail itself fills the interior).
+    if !hugging_drag {
+        let _ = cr.save();
+        rounded_rect(&cr, (fx, fy, fw, fh), r);
+        let veil = cairo::LinearGradient::new(fx, fy, fx, fy + fh);
+        veil.add_color_stop_rgba(
+            0.00,
+            pal.hot[0],
+            pal.hot[1],
+            pal.hot[2],
+            if dark { 0.09 } else { 0.07 },
+        );
+        veil.add_color_stop_rgba(
+            0.40,
+            pal.mid[0],
+            pal.mid[1],
+            pal.mid[2],
+            if dark { 0.03 } else { 0.04 },
+        );
+        veil.add_color_stop_rgba(1.00, pal.mid[0], pal.mid[1], pal.mid[2], 0.06);
+        let _ = cr.set_source(&veil);
+        let _ = cr.fill();
+        let _ = cr.restore();
+    }
 
-    // 4. Sleek contrast-backed luminous perimeter frame.
-    let inset_r = (r - 0.5).max(0.);
+    // 4. Sleek contrast-backed luminous perimeter frame (outset when hugging a live drag image
+    // so the floating OS drag preview never covers the glowing border or corner brackets).
+    let (sx, sy, sw, sh) = if hugging_drag {
+        (fx - 1., fy - 1., fw + 2., fh + 2.)
+    } else {
+        (fx + 0.5, fy + 0.5, fw - 1., fh - 1.)
+    };
+    let sr = if hugging_drag {
+        (r + 1.).min(sw.min(sh) * 0.25)
+    } else {
+        (r - 0.5).max(0.)
+    };
     let _ = cr.save();
-    rounded_rect(&cr, (fx + 0.5, fy + 0.5, fw - 1., fh - 1.), inset_r);
-    cr.set_source_rgba(0., 0., 0., 0.14);
-    cr.set_line_width(2.4);
+    rounded_rect(&cr, (sx, sy, sw, sh), sr);
+    cr.set_source_rgba(0., 0., 0., 0.16);
+    cr.set_line_width(if hugging_drag { 2.6 } else { 2.4 });
     let _ = cr.stroke();
-    rounded_rect(&cr, (fx + 0.5, fy + 0.5, fw - 1., fh - 1.), inset_r);
-    let border = cairo::LinearGradient::new(fx, fy, fx, fy + fh);
+    rounded_rect(&cr, (sx, sy, sw, sh), sr);
+    let border = cairo::LinearGradient::new(sx, sy, sx, sy + sh);
     if dark {
         border.add_color_stop_rgba(0.00, pal.hot[0], pal.hot[1], pal.hot[2], 0.95 * breathe);
         border.add_color_stop_rgba(
@@ -1078,12 +1114,12 @@ fn stack_landing(
         );
     }
     let _ = cr.set_source(&border);
-    cr.set_line_width(1.5);
+    cr.set_line_width(if hugging_drag { 1.6 } else { 1.5 });
     let _ = cr.stroke();
     let _ = cr.restore();
 
     // 5. Four crisp illuminated corner brackets.
-    let arm = (fw.min(fh) * 0.25).min(14.);
+    let arm = (sw.min(sh) * 0.25).min(14.);
     let br = if dark {
         pal.hot
     } else {
@@ -1091,32 +1127,32 @@ fn stack_landing(
     };
     let _ = cr.save();
     cr.set_source_rgba(br[0], br[1], br[2], 0.98 * breathe);
-    cr.set_line_width(2.2);
+    cr.set_line_width(if hugging_drag { 2.4 } else { 2.2 });
     cr.set_line_cap(cairo::LineCap::Round);
     cr.set_line_join(cairo::LineJoin::Round);
     // Top-left
-    cr.move_to(fx + 0.5, fy + arm);
-    cr.line_to(fx + 0.5, fy + r);
-    cr.arc(fx + r, fy + r, inset_r, PI, 3. * PI / 2.);
-    cr.line_to(fx + arm, fy + 0.5);
+    cr.move_to(sx, sy + arm);
+    cr.line_to(sx, sy + sr);
+    cr.arc(sx + sr, sy + sr, sr, PI, 3. * PI / 2.);
+    cr.line_to(sx + arm, sy);
     let _ = cr.stroke();
     // Top-right
-    cr.move_to(fx + fw - arm, fy + 0.5);
-    cr.line_to(fx + fw - r, fy + 0.5);
-    cr.arc(fx + fw - r, fy + r, inset_r, -PI / 2., 0.);
-    cr.line_to(fx + fw - 0.5, fy + arm);
+    cr.move_to(sx + sw - arm, sy);
+    cr.line_to(sx + sw - sr, sy);
+    cr.arc(sx + sw - sr, sy + sr, sr, -PI / 2., 0.);
+    cr.line_to(sx + sw, sy + arm);
     let _ = cr.stroke();
     // Bottom-right
-    cr.move_to(fx + fw - 0.5, fy + fh - arm);
-    cr.line_to(fx + fw - 0.5, fy + fh - r);
-    cr.arc(fx + fw - r, fy + fh - r, inset_r, 0., PI / 2.);
-    cr.line_to(fx + fw - arm, fy + fh - 0.5);
+    cr.move_to(sx + sw, sy + sh - arm);
+    cr.line_to(sx + sw, sy + sh - sr);
+    cr.arc(sx + sw - sr, sy + sh - sr, sr, 0., PI / 2.);
+    cr.line_to(sx + sw - arm, sy + sh);
     let _ = cr.stroke();
     // Bottom-left
-    cr.move_to(fx + arm, fy + fh - 0.5);
-    cr.line_to(fx + r, fy + fh - 0.5);
-    cr.arc(fx + r, fy + fh - r, inset_r, PI / 2., PI);
-    cr.line_to(fx + 0.5, fy + fh - arm);
+    cr.move_to(sx + arm, sy + sh);
+    cr.line_to(sx + sr, sy + sh);
+    cr.arc(sx + sr, sy + sh - sr, sr, PI / 2., PI);
+    cr.line_to(sx, sy + sh - arm);
     let _ = cr.stroke();
     let _ = cr.restore();
 

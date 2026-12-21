@@ -394,6 +394,7 @@ pub(super) fn stack_landing(
     elapsed_s: f64,
     dark: bool,
     reduced_motion: bool,
+    hugging_drag: bool,
 ) -> Result<()> {
     let (fw, fh) = (focus.right - focus.left, focus.bottom - focus.top);
     if fw <= 2. || fh <= 2. {
@@ -412,7 +413,8 @@ pub(super) fn stack_landing(
     } else {
         (0.94 + 0.06 * (elapsed_s * std::f64::consts::TAU / 2.2).sin()) as f32
     };
-    let r = (fw.min(fh) * 0.25).min(10.);
+    let max_r = if hugging_drag { 2.0_f32 } else { 10.0_f32 };
+    let r = (fw.min(fh) * 0.25).min(max_r);
     let (cx, cy) = (focus.left + fw * 0.5, focus.top + fh * 0.5);
     let pad = 56.0_f32;
     let outer = rect(
@@ -519,58 +521,84 @@ pub(super) fn stack_landing(
         outer_paint?;
     }
 
-    // 3. Whisper-clean translucent landing surface inside focus.
-    unsafe {
-        let veil_stops = [
-            stop(0.00, pal.hot, if dark { 0.09 } else { 0.07 }),
-            stop(0.40, pal.mid, if dark { 0.03 } else { 0.04 }),
-            stop(1.00, pal.mid, 0.06),
-        ];
-        let collection = target.CreateGradientStopCollection(
-            &veil_stops,
-            D2D1_GAMMA_2_2,
-            D2D1_EXTEND_MODE_CLAMP,
-        )?;
-        let veil = target.CreateLinearGradientBrush(
-            &D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
-                startPoint: Vector2 {
-                    X: focus.left,
-                    Y: focus.top,
+    // 3. Whisper-clean translucent landing surface inside fallback focus only
+    // (when hugging a live dragged thumbnail, the thumbnail itself fills the interior).
+    if !hugging_drag {
+        unsafe {
+            let veil_stops = [
+                stop(0.00, pal.hot, if dark { 0.09 } else { 0.07 }),
+                stop(0.40, pal.mid, if dark { 0.03 } else { 0.04 }),
+                stop(1.00, pal.mid, 0.06),
+            ];
+            let collection = target.CreateGradientStopCollection(
+                &veil_stops,
+                D2D1_GAMMA_2_2,
+                D2D1_EXTEND_MODE_CLAMP,
+            )?;
+            let veil = target.CreateLinearGradientBrush(
+                &D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+                    startPoint: Vector2 {
+                        X: focus.left,
+                        Y: focus.top,
+                    },
+                    endPoint: Vector2 {
+                        X: focus.left,
+                        Y: focus.bottom,
+                    },
                 },
-                endPoint: Vector2 {
-                    X: focus.left,
-                    Y: focus.bottom,
+                None,
+                &collection,
+            )?;
+            dc.FillRoundedRectangle(
+                &D2D1_ROUNDED_RECT {
+                    rect: focus,
+                    radiusX: r,
+                    radiusY: r,
                 },
-            },
-            None,
-            &collection,
-        )?;
-        dc.FillRoundedRectangle(
-            &D2D1_ROUNDED_RECT {
-                rect: focus,
-                radiusX: r,
-                radiusY: r,
-            },
-            &veil,
-        );
+                &veil,
+            );
+        }
     }
 
-    // 4. Sleek contrast-backed luminous perimeter frame.
-    let inset = rect(
-        focus.left + 0.5,
-        focus.top + 0.5,
-        focus.right - 0.5,
-        focus.bottom - 0.5,
+    // 4. Sleek contrast-backed luminous perimeter frame (outset when hugging a live drag image
+    // so the floating OS drag preview never covers the glowing border or corner brackets).
+    let stroke_rect = if hugging_drag {
+        rect(
+            focus.left - 1.,
+            focus.top - 1.,
+            focus.right + 1.,
+            focus.bottom + 1.,
+        )
+    } else {
+        rect(
+            focus.left + 0.5,
+            focus.top + 0.5,
+            focus.right - 0.5,
+            focus.bottom - 0.5,
+        )
+    };
+    let (sw, sh) = (
+        stroke_rect.right - stroke_rect.left,
+        stroke_rect.bottom - stroke_rect.top,
     );
-    let inset_r = (r - 0.5).max(0.);
+    let stroke_r = if hugging_drag {
+        (r + 1.).min(sw.min(sh) * 0.25)
+    } else {
+        (r - 0.5).max(0.)
+    };
     let rr = D2D1_ROUNDED_RECT {
-        rect: inset,
-        radiusX: inset_r,
-        radiusY: inset_r,
+        rect: stroke_rect,
+        radiusX: stroke_r,
+        radiusY: stroke_r,
     };
     unsafe {
-        let shadow_brush = gfx::brush(dc, rgba([0., 0., 0.], 0.14))?;
-        dc.DrawRoundedRectangle(&rr, &shadow_brush, 2.4, None);
+        let shadow_brush = gfx::brush(dc, rgba([0., 0., 0.], 0.16))?;
+        dc.DrawRoundedRectangle(
+            &rr,
+            &shadow_brush,
+            if hugging_drag { 2.6 } else { 2.4 },
+            None,
+        );
         let dark_mid = [pal.mid[0] * 0.82, pal.mid[1] * 0.82, pal.mid[2] * 0.82];
         let border_stops = if dark {
             vec![
@@ -592,22 +620,27 @@ pub(super) fn stack_landing(
         let border_brush = target.CreateLinearGradientBrush(
             &D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
                 startPoint: Vector2 {
-                    X: focus.left,
-                    Y: focus.top,
+                    X: stroke_rect.left,
+                    Y: stroke_rect.top,
                 },
                 endPoint: Vector2 {
-                    X: focus.left,
-                    Y: focus.bottom,
+                    X: stroke_rect.left,
+                    Y: stroke_rect.bottom,
                 },
             },
             None,
             &collection,
         )?;
-        dc.DrawRoundedRectangle(&rr, &border_brush, 1.5, None);
+        dc.DrawRoundedRectangle(
+            &rr,
+            &border_brush,
+            if hugging_drag { 1.6 } else { 1.5 },
+            None,
+        );
     }
 
     // 5. Four crisp illuminated corner brackets.
-    let arm = (fw.min(fh) * 0.25).min(14.);
+    let arm = (sw.min(sh) * 0.25).min(14.);
     let bracket_rgb = if dark {
         pal.hot
     } else {
@@ -621,20 +654,25 @@ pub(super) fn stack_landing(
     };
     let style = unsafe { factory.CreateStrokeStyle(&round, None)? };
     let bracket_brush = gfx::brush(dc, rgba(bracket_rgb, 0.98 * breathe))?;
-    let (l, t, ri, b) = (inset.left, inset.top, inset.right, inset.bottom);
+    let (l, t, ri, b) = (
+        stroke_rect.left,
+        stroke_rect.top,
+        stroke_rect.right,
+        stroke_rect.bottom,
+    );
     let arc_size = D2D_SIZE_F {
-        width: inset_r,
-        height: inset_r,
+        width: stroke_r,
+        height: stroke_r,
     };
     for (p0, p1, p2, p3) in [
         (
             Vector2 { X: l, Y: t + arm },
             Vector2 {
                 X: l,
-                Y: t + inset_r,
+                Y: t + stroke_r,
             },
             Vector2 {
-                X: l + inset_r,
+                X: l + stroke_r,
                 Y: t,
             },
             Vector2 { X: l + arm, Y: t },
@@ -642,12 +680,12 @@ pub(super) fn stack_landing(
         (
             Vector2 { X: ri - arm, Y: t },
             Vector2 {
-                X: ri - inset_r,
+                X: ri - stroke_r,
                 Y: t,
             },
             Vector2 {
                 X: ri,
-                Y: t + inset_r,
+                Y: t + stroke_r,
             },
             Vector2 { X: ri, Y: t + arm },
         ),
@@ -655,10 +693,10 @@ pub(super) fn stack_landing(
             Vector2 { X: ri, Y: b - arm },
             Vector2 {
                 X: ri,
-                Y: b - inset_r,
+                Y: b - stroke_r,
             },
             Vector2 {
-                X: ri - inset_r,
+                X: ri - stroke_r,
                 Y: b,
             },
             Vector2 { X: ri - arm, Y: b },
@@ -666,12 +704,12 @@ pub(super) fn stack_landing(
         (
             Vector2 { X: l + arm, Y: b },
             Vector2 {
-                X: l + inset_r,
+                X: l + stroke_r,
                 Y: b,
             },
             Vector2 {
                 X: l,
-                Y: b - inset_r,
+                Y: b - stroke_r,
             },
             Vector2 { X: l, Y: b - arm },
         ),
@@ -681,7 +719,7 @@ pub(super) fn stack_landing(
             let sink = geo.Open()?;
             sink.BeginFigure(p0, D2D1_FIGURE_BEGIN_HOLLOW);
             sink.AddLine(p1);
-            if inset_r > 0.5 {
+            if stroke_r > 0.5 {
                 sink.AddArc(&D2D1_ARC_SEGMENT {
                     point: p2,
                     size: arc_size,
@@ -693,7 +731,12 @@ pub(super) fn stack_landing(
             sink.AddLine(p3);
             sink.EndFigure(D2D1_FIGURE_END_OPEN);
             sink.Close()?;
-            dc.DrawGeometry(&geo, &bracket_brush, 2.2, &style);
+            dc.DrawGeometry(
+                &geo,
+                &bracket_brush,
+                if hugging_drag { 2.4 } else { 2.2 },
+                &style,
+            );
         }
     }
 

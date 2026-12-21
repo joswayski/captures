@@ -180,9 +180,31 @@ enum NativeEditorCanvas {
 /// Never takes pointer events; the gesture views below keep the drag session.
 final class EditorDropGuideView: NSView {
     override var isFlipped: Bool { true }
-    var guide: NativeEditorDropGuide? { didSet { if guide != oldValue { guideChanged() } } }
+    var guide: NativeEditorDropGuide? {
+        didSet {
+            if guide != oldValue {
+                guideChanged(previousGuide: oldValue, previousActive: active, previousDragFrame: dragPreviewFrame)
+            }
+        }
+    }
+    /// Live frame of the dragged image preview in this view's coordinates, when
+    /// supplied by `NSDraggingInfo`; used directly for "Place on top" so the
+    /// glowing outline hugs the dragged thumbnail itself.
+    var dragPreviewFrame: CGRect? {
+        didSet {
+            if dragPreviewFrame != oldValue {
+                guideChanged(previousGuide: guide, previousActive: active, previousDragFrame: oldValue)
+            }
+        }
+    }
     /// A file drag is over the canvas even when no guide could be computed.
-    var active = false { didSet { if active != oldValue { guideChanged() } } }
+    var active = false {
+        didSet {
+            if active != oldValue {
+                guideChanged(previousGuide: guide, previousActive: oldValue, previousDragFrame: dragPreviewFrame)
+            }
+        }
+    }
     /// Resolves the bloom breathing and edge pulse; nil holds them still.
     var motionTokens: Tokens?
     var reducedMotion: () -> Bool = { NativeMotion.reduceMotion } {
@@ -200,6 +222,12 @@ final class EditorDropGuideView: NSView {
         guard active, let guide else { return nil }
         return NativeCanvasExpand.Edge(rawValue: guide.placement)
     }
+    /// Resolved viewport rectangle for "Place on top" (the live dragged preview
+    /// when available, otherwise the projected document focus fallback).
+    var stackFocusFrame: CGRect? {
+        guard let guide, guide.placement == "stack" else { return nil }
+        return resolvedStackFocus(for: guide, dragFrame: dragPreviewFrame).rect
+    }
     var imageRect: () -> NSRect = { .zero }
     var canvasSize = NSSize.zero
     var accent = NSColor.controlAccentColor
@@ -209,10 +237,19 @@ final class EditorDropGuideView: NSView {
 
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
 
-    private var activeEffectDirtyRect: CGRect? {
+    private func resolvedStackFocus(for guide: NativeEditorDropGuide,
+                                    dragFrame: CGRect?) -> (rect: CGRect, huggingDrag: Bool) {
+        if let dragFrame, dragFrame.width > 2, dragFrame.height > 2 {
+            return (dragFrame, true)
+        }
+        return (project(guide.focus), false)
+    }
+
+    private func effectDirtyRect(for guide: NativeEditorDropGuide?, active: Bool,
+                                 dragFrame: CGRect?) -> CGRect? {
         guard active, let guide else { return nil }
         if guide.placement == "stack" {
-            let focus = project(guide.focus)
+            let focus = resolvedStackFocus(for: guide, dragFrame: dragFrame).rect
             return focus.isEmpty ? nil : NativeEdgeEffects.stackDirtyRect(focus: focus)
         }
         guard let edge = NativeCanvasExpand.Edge(rawValue: guide.placement) else { return nil }
@@ -222,9 +259,35 @@ final class EditorDropGuideView: NSView {
         return target.isEmpty ? nil : NativeEdgeEffects.horizonDirtyRect(target: target, edge: edge, depth: depth)
     }
 
-    private func guideChanged() {
+    private var activeEffectDirtyRect: CGRect? {
+        effectDirtyRect(for: guide, active: active, dragFrame: dragPreviewFrame)
+    }
+
+    private func guideChanged(previousGuide: NativeEditorDropGuide?, previousActive: Bool,
+                              previousDragFrame: CGRect?) {
         isHidden = guide == nil && !active
         effectClock.update(running: active && guide != nil)
+        // When only the live stack drag frame or pointer moved without changing
+        // active state, placement mode, or toast text, invalidate only the
+        // previous and next effect regions so dragging stays at 60 fps.
+        if active && previousActive,
+           let guide, let previousGuide,
+           guide.placement == "stack", previousGuide.placement == "stack",
+           guide.label == previousGuide.label {
+            let oldDirty = effectDirtyRect(for: previousGuide, active: true, dragFrame: previousDragFrame)
+            let newDirty = activeEffectDirtyRect
+            let combined: CGRect? = switch (oldDirty, newDirty) {
+            case let (a?, b?): a.union(b)
+            case let (a?, nil): a
+            case let (nil, b?): b
+            case (nil, nil): nil
+            }
+            if let combined {
+                let clipped = bounds.intersection(combined)
+                if !clipped.isEmpty { setNeedsDisplay(clipped) }
+                return
+            }
+        }
         needsDisplay = true
     }
 
@@ -249,11 +312,13 @@ final class EditorDropGuideView: NSView {
         if let guide {
             let target = project(guide.target)
             if guide.placement == "stack" {
+                let resolved = resolvedStackFocus(for: guide, dragFrame: dragPreviewFrame)
                 if let context = NSGraphicsContext.current?.cgContext {
-                    NativeEdgeEffects.drawStackLanding(context, focus: project(guide.focus),
+                    NativeEdgeEffects.drawStackLanding(context, focus: resolved.rect,
                                                        accent: accent, tokens: motionTokens,
                                                        elapsed: effectClock.elapsed,
-                                                       reduced: reducedMotion())
+                                                       reduced: reducedMotion(),
+                                                       huggingDrag: resolved.huggingDrag)
                 }
             } else {
                 let paint = NativeEditorPreviewPaint.self

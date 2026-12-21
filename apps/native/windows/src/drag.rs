@@ -239,6 +239,14 @@ pub fn run(payload: &Payload) -> Result<Outcome> {
     let data = data_object(&payload.path)?;
     if let Some(icon) = &payload.icon {
         set_image(&data, icon);
+        ACTIVE_DRAG_IMAGE.set(Some(DragImageMetrics {
+            width: icon.width as i32,
+            height: icon.height as i32,
+            offset_x: 0,
+            offset_y: 0,
+        }));
+    } else {
+        ACTIVE_DRAG_IMAGE.set(None);
     }
     let source: IDropSource = DropSource.into();
     let mut effect = DROPEFFECT_NONE;
@@ -248,6 +256,7 @@ pub fn run(payload: &Payload) -> Result<Outcome> {
     let timer = unsafe { SetTimer(None, 0, SERVICE_DURING_DRAG_MS, Some(service_during_drag)) };
     OWN_DROP.set(None);
     let hr = unsafe { DoDragDrop(&data, &source, DROPEFFECT_COPY, &mut effect) };
+    ACTIVE_DRAG_IMAGE.set(None);
     let own_drop = OWN_DROP.take();
     unsafe {
         let _ = KillTimer(None, timer);
@@ -264,6 +273,22 @@ pub fn run(payload: &Payload) -> Result<Outcome> {
     })
 }
 
+/// Physical pixel size and cursor hotspot of the active drag preview image
+/// (matching `SHDRAGIMAGE`), so the editor's "Place on top" glow can hug the
+/// dragged preview itself.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DragImageMetrics {
+    pub width: i32,
+    pub height: i32,
+    pub offset_x: i32,
+    pub offset_y: i32,
+}
+
+/// The active drag preview metrics while [`run`] is inside `DoDragDrop`.
+pub fn active_image_metrics() -> Option<DragImageMetrics> {
+    ACTIVE_DRAG_IMAGE.get()
+}
+
 const SERVICE_DURING_DRAG_MS: u32 = 20;
 
 thread_local! {
@@ -271,6 +296,9 @@ thread_local! {
     static SERVICING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Where [`OwnDrops`] took the drop of the drag [`run`] is running.
     static OWN_DROP: std::cell::Cell<Option<POINT>> = const { std::cell::Cell::new(None) };
+    /// Physical size and cursor offset of the drag image [`run`] attached.
+    static ACTIVE_DRAG_IMAGE: std::cell::Cell<Option<DragImageMetrics>> =
+        const { std::cell::Cell::new(None) };
 }
 
 /// Shortcuts, tray items, open editor frames and the capture flow they start,

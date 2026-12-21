@@ -1585,7 +1585,14 @@ impl CardView {
             still.snapshot(&snapshot, width * scale, height * scale);
             let icon = snapshot.to_paintable(None);
             let (x, y) = grab.get();
-            source.set_icon(icon.as_ref(), (x * scale) as i32, (y * scale) as i32);
+            let (hot_x, hot_y) = ((x * scale) as i32, (y * scale) as i32);
+            source.set_icon(icon.as_ref(), hot_x, hot_y);
+            crate::live::set_file_drag_preview(Some(crate::live::DragPreviewGeometry {
+                width: width * scale,
+                height: height * scale,
+                hot_x: f64::from(hot_x),
+                hot_y: f64::from(hot_y),
+            }));
         });
         drag.connect_drag_end(|_, _, _| crate::live::file_drag(false));
         self.open.add_controller(drag);
