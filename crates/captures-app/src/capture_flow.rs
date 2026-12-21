@@ -227,7 +227,9 @@ fn watch_session(_generation: u64) {
                         if child != 0 {
                             GATE.cancel(child);
                         }
-                        continue;
+                        // A committed capture is not cancelled and stays
+                        // active until it finishes: wait as below instead of
+                        // asking for the session again at once in a busy loop.
                     }
                     let guard = thread_watcher
                         .state
