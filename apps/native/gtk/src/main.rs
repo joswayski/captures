@@ -789,16 +789,15 @@ impl Host {
             previews.apply_settings(settings);
             return;
         }
-        if let Some((entries, collapsed)) = self.hidden_previews.borrow_mut().take()
-            && !entries.is_empty()
+        // `ensure_previews` restores the hidden cards and collapsed state;
+        // the borrow must end before it takes them.
+        if self
+            .hidden_previews
+            .borrow()
+            .as_ref()
+            .is_some_and(|(entries, _)| !entries.is_empty())
         {
-            let previews = self.ensure_previews();
-            for entry in entries.into_iter().rev() {
-                previews.add(entry);
-            }
-            if collapsed {
-                previews.toggle_collapsed();
-            }
+            self.ensure_previews();
         }
     }
 
@@ -848,8 +847,10 @@ impl Host {
                 },
             ));
             *self.previews.borrow_mut() = Some(previews.clone());
-            if let Some((entries, collapsed)) = self.hidden_previews.borrow_mut().take() {
-                for entry in entries.into_iter().rev() {
+            let hidden = self.hidden_previews.borrow_mut().take();
+            if let Some((entries, collapsed)) = hidden {
+                // Oldest first, as `snapshot_entries` took them.
+                for entry in entries {
                     previews.add(entry);
                 }
                 if collapsed {

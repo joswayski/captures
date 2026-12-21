@@ -1244,11 +1244,19 @@ fn install() -> bool {
                             .contains(gtk::gdk::ToplevelState::MINIMIZED)
                     })
         }),
+        // With Show mini previews off the cards live only in
+        // `hidden_previews`.
         preview_artifact_ids: host
             .previews
             .borrow()
             .as_ref()
             .map(|previews| previews.ids())
+            .or_else(|| {
+                host.hidden_previews
+                    .borrow()
+                    .as_ref()
+                    .map(|(entries, _)| entries.iter().map(|entry| entry.id.clone()).collect())
+            })
             .unwrap_or_default(),
         capture_windows: host
             .editors
@@ -1362,10 +1370,21 @@ pub fn restore(host: &Rc<Host>, restart: &RestartIntent) {
     let entries =
         captures_history::load(&host.history_root, chrono::Utc::now()).unwrap_or_default();
     let entry = |id: &str| entries.iter().find(|entry| entry.id == id);
-    for id in &restart.preview_artifact_ids {
-        if let Some(entry) = entry(id) {
-            host.show_preview(entry.clone());
+    let previews: Vec<_> = restart
+        .preview_artifact_ids
+        .iter()
+        .filter_map(|id| entry(id).cloned())
+        .collect();
+    let shown = captures_settings::load(&host.settings_file)
+        .unwrap_or_default()
+        .show_mini_previews;
+    if shown {
+        for entry in previews {
+            host.show_preview(entry);
         }
+    } else if !previews.is_empty() {
+        // Kept for when Show mini previews comes back on, as before.
+        *host.hidden_previews.borrow_mut() = Some((previews, false));
     }
     let size = |key: &str| {
         REOPEN_SIZE.set(

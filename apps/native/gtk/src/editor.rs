@@ -1378,6 +1378,10 @@ pub fn build(
                         }
                         state.refresh_compare();
                         state.canvas.queue_draw();
+                        // Copy image follows the texture; an export update
+                        // while minimized (a save, the notice timer) left
+                        // it off.
+                        state.update_export();
                     }
                 }
             });
