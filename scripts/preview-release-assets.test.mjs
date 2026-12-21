@@ -99,15 +99,15 @@ test("starts a dated release page with a table of its own installers only", () =
     "latest.json",
     "SHA256SUMS",
   ];
+  // A draft reports an untagged-* tag; downloads must use the real tag.
   const release = {
-    tag_name: "v2026.12.20.9",
-    // Drafts link an untagged page; downloads must still use the tag.
+    tag_name: "untagged-7d6ab194",
     html_url: "https://github.com/joswayski/captures/releases/tag/untagged-7d6ab194",
     assets: names.map((name) => ({ name })),
     body: notes,
   };
   const base = "https://github.com/joswayski/captures/releases/download/v2026.12.20.9";
-  const body = releaseBodyWithDownloads(release);
+  const body = releaseBodyWithDownloads(release, "v2026.12.20.9");
   assert.equal(
     body,
     [
@@ -126,6 +126,6 @@ test("starts a dated release page with a table of its own installers only", () =
     ].join("\n"),
   );
   // Publishing again replaces the table instead of stacking a second one.
-  assert.equal(releaseBodyWithDownloads({ ...release, body }), body);
+  assert.equal(releaseBodyWithDownloads({ ...release, body }, "v2026.12.20.9"), body);
   assert.equal(withoutDownloadSection(body), notes);
 });

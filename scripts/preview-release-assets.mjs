@@ -85,8 +85,11 @@ export function withoutDownloadSection(body) {
   return [...lines.slice(0, start), ...lines.slice(end + 1)].join("\n").trim();
 }
 
-/** A dated release's body with a download table for its own installers on top. */
-export function releaseBodyWithDownloads(release) {
+/**
+ * A dated release's body with a download table for its own installers on top.
+ * `tag` is passed in because a draft reports an untagged-* tag_name.
+ */
+export function releaseBodyWithDownloads(release, tag) {
   const names = (release.assets ?? []).map((asset) => asset.name);
   const installers = {};
   for (const [platform] of DOWNLOAD_ROWS) {
@@ -98,9 +101,8 @@ export function releaseBodyWithDownloads(release) {
     }
     installers[platform] = candidates[0];
   }
-  // A draft's html_url names an untagged-* page; downloads use the tag.
   const repoUrl = release.html_url.slice(0, release.html_url.indexOf("/releases/"));
-  const baseUrl = `${repoUrl}/releases/download/${encodeURIComponent(release.tag_name)}`;
+  const baseUrl = `${repoUrl}/releases/download/${encodeURIComponent(tag)}`;
   const notes = withoutDownloadSection(release.body ?? "");
   return `${downloadSection(baseUrl, installers)}\n\n${notes}`.trim();
 }
@@ -156,7 +158,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     process.stdout.write(`${JSON.stringify(result)}\n`);
   } else {
     throw new Error(
-      "usage: node scripts/preview-release-assets.mjs <select|prepare> <directory> | download-section <base-url> <assets-json> | release-body <release.json>",
+      "usage: node scripts/preview-release-assets.mjs <select|prepare> <directory> | download-section <base-url> <assets-json> | release-body <release.json> <tag>",
     );
   }
 }
