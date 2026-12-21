@@ -254,16 +254,6 @@ jobs:
         id: draft
         env:
           GH_TOKEN: ${{ github.token }}
-          # Claude writes the notes when its key is set; Gemini, then OpenRouter, step in when it cannot.
-          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
-          CLAUDE_MODEL: ${{ vars.CAPTURES_RELEASE_NOTES_CLAUDE_MODEL }}
-          CLAUDE_EFFORT: ${{ vars.CAPTURES_RELEASE_NOTES_CLAUDE_EFFORT }}
-          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
-          GEMINI_MODEL: ${{ vars.CAPTURES_RELEASE_NOTES_MODEL }}
-          GEMINI_THINKING_LEVEL: ${{ vars.CAPTURES_RELEASE_NOTES_THINKING_LEVEL }}
-          # Writes the notes when Gemini fails or answers invalidly, such as when credits run out.
-          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
-          OPENROUTER_MODEL: ${{ vars.CAPTURES_RELEASE_NOTES_FALLBACK_MODEL }}
           DISPLAY_VERSION: ${{ needs.version.outputs.display_version }}
           RELEASE_SHA: ${{ needs.queue.outputs.release_sha }}
           TAG: ${{ needs.version.outputs.tag }}
@@ -359,10 +349,9 @@ jobs:
             "$RELEASE_SHA" \
             "$generated_notes" \
             "$PREVIOUS_TAG"
-          # Editorial failures preserve the deterministic notes above. The
-          # selected body is reused by packaging and the updater manifest.
-          node "$GITHUB_WORKSPACE/release-tools/scripts/ai-release-notes.mjs" \
-            "$PREVIOUS_TAG" "$RELEASE_SHA" "$generated_notes"
+          # The commit-based notes. Validate staged release swaps in the AI
+          # highlights once every package is built, so a failed or cancelled
+          # run never pays for them.
           {
             if [[ -s "$generated_notes" ]]; then
               cat "$generated_notes"
@@ -728,23 +717,64 @@ jobs:
 
   validate_draft:
     name: Validate staged release
-    needs: [prepare, package]
+    needs: [queue, prepare, package]
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
       contents: write
     steps:
       - uses: actions/checkout@v4
+        with:
+          # The AI notes read the release range's history.
+          fetch-depth: 0
       - uses: actions/setup-node@v4
         with:
           node-version: '26.15.1'
+      # Written only now that every package is built, so a run that fails or
+      # is cancelled earlier never pays for notes. Editorial failures keep the
+      # commit-based notes the draft started with.
+      - name: Write the AI release notes
+        id: notes
+        env:
+          GH_TOKEN: ${{ github.token }}
+          # Claude writes the notes when its key is set; Gemini, then OpenRouter, step in when it cannot.
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          CLAUDE_MODEL: ${{ vars.CAPTURES_RELEASE_NOTES_CLAUDE_MODEL }}
+          CLAUDE_EFFORT: ${{ vars.CAPTURES_RELEASE_NOTES_CLAUDE_EFFORT }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          GEMINI_MODEL: ${{ vars.CAPTURES_RELEASE_NOTES_MODEL }}
+          GEMINI_THINKING_LEVEL: ${{ vars.CAPTURES_RELEASE_NOTES_THINKING_LEVEL }}
+          # Writes the notes when Gemini fails or answers invalidly, such as when credits run out.
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+          OPENROUTER_MODEL: ${{ vars.CAPTURES_RELEASE_NOTES_FALLBACK_MODEL }}
+          PREVIOUS_TAG: ${{ needs.queue.outputs.previous_tag }}
+          RELEASE_SHA: ${{ needs.prepare.outputs.release_sha }}
+          RELEASE_ID: ${{ needs.prepare.outputs.release_id }}
+          RELEASE_NOTES: ${{ needs.prepare.outputs.release_notes }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          notes_file="$RUNNER_TEMP/release-notes.md"
+          printf '%s\n' "$RELEASE_NOTES" > "$notes_file"
+          node scripts/ai-release-notes.mjs "$PREVIOUS_TAG" "$RELEASE_SHA" "$notes_file"
+          gh api \
+            --method PATCH \
+            "repos/${GITHUB_REPOSITORY}/releases/${RELEASE_ID}" \
+            -f body="$(cat "$notes_file")" \
+            --silent
+          delimiter="captures-release-notes-$(openssl rand -hex 8)"
+          {
+            echo "release_notes<<$delimiter"
+            cat "$notes_file"
+            echo "$delimiter"
+          } >> "$GITHUB_OUTPUT"
       - name: Download and validate the complete staged release
         env:
           APP_VERSION: ${{ needs.prepare.outputs.app_version }}
           GH_TOKEN: ${{ github.token }}
           RELEASE_ID: ${{ needs.prepare.outputs.release_id }}
           TAG: ${{ needs.prepare.outputs.tag }}
-          RELEASE_NOTES: ${{ needs.prepare.outputs.release_notes }}
+          RELEASE_NOTES: ${{ steps.notes.outputs.release_notes }}
         shell: bash
         run: |
           set -euo pipefail

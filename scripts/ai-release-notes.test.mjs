@@ -127,7 +127,7 @@ test("oversized diffs retain every commit and mark truncation within the request
     cwd: f.cwd,
     env: { ...env, GEMINI_MODEL: "custom-model", GEMINI_THINKING_LEVEL: "high" },
     fetch: async (url, options) => {
-      assert.ok(options.body.length <= 400_000);
+      assert.ok(options.body.length <= 100_000);
       const request = JSON.parse(options.body);
       assert.match(url, /\/models\/custom-model:generateContent$/u);
       assert.equal(request.generationConfig.thinkingConfig.thinkingLevel, "HIGH");

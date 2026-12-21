@@ -372,10 +372,12 @@ Release notes are generated from only the commits in the release range that
 match the same installed-app scope check. This keeps skipped website and API
 changes from appearing later in the next real desktop update message.
 
-During draft preparation, `scripts/ai-release-notes.mjs` asks Claude (Gemini when no
-Anthropic key is set) for up to five short, user-facing highlights. It follows Caper's casual, lightly witty editorial
-prompt and Gemini request configuration, but writes the existing release body,
-not a separate highlights feed. Packaging and the updater reuse that body.
+The draft starts with those commit-based notes. Once every package is built,
+**Validate staged release** has `scripts/ai-release-notes.mjs` ask Claude (Gemini when no
+Anthropic key is set) for up to five short, user-facing highlights, so a run
+that fails or is cancelled before then never pays for notes. It follows Caper's casual, lightly witty editorial
+prompt and Gemini request configuration, but rewrites the draft's release body,
+not a separate highlights feed. The updater manifest reuses that body.
 Each highlight lists the platforms it applies to, limited to the native hosts its
 commits touch (shared crates reach all three). Platform-specific highlights get
 a bold `**Windows:**` or `**macOS, Linux:**` label, and the app's update notice
@@ -418,7 +420,7 @@ the wgpu workbench, website, tests, dependency bots and secret-looking paths are
 excluded. The prompt requires behavior reachable in the AppKit, Win32 and GTK
 hosts; shared-code changes alone do not establish that a feature is exposed.
 Path filtering is not
-a secret-content scanner. Requests are capped at 400,000 serialized characters
+a secret-content scanner. Requests are capped at 100,000 serialized characters
 by shortening diffs and marking truncation, without dropping commit metadata.
 Citations, output shape, plain text and length limits are checked locally;
 these checks cannot prove every sentence is accurate. Review generated prose
