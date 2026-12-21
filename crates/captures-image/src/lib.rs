@@ -1677,6 +1677,40 @@ fn stroke_path(
     );
 }
 
+/// Whether [`stroke_path`] paints exactly `fill_path` of
+/// `path.stroke(stroke, 1.0)`. tiny-skia 0.11's `PixmapMut::stroke_path`
+/// strokes at `PathStroker::compute_resolution_scale(&transform)` and then
+/// fills with the same paint, `FillRule::Winding`, transform and no mask, except
+/// for dashed strokes and for anti-aliased strokes at most 1 px wide on screen,
+/// which `treat_as_hairline` draws as width-scaled hairlines instead. The
+/// hairline test below repeats that private function for the editor's
+/// anti-aliased paint.
+fn stroke_path_fills_unit_outline(stroke: &Stroke, transform: Transform) -> bool {
+    fn fast_len(point: tiny_skia::Point) -> f32 {
+        let mut x = point.x.abs();
+        let mut y = point.y.abs();
+        if x < y {
+            std::mem::swap(&mut x, &mut y);
+        }
+        x + y * 0.5
+    }
+    if stroke.dash.is_some()
+        || stroke.width <= 0.0
+        || tiny_skia::PathStroker::compute_resolution_scale(&transform) != 1.0
+    {
+        return false;
+    }
+    let mut linear = transform;
+    linear.tx = 0.0;
+    linear.ty = 0.0;
+    let mut points = [
+        tiny_skia::Point::from_xy(stroke.width, 0.0),
+        tiny_skia::Point::from_xy(0.0, stroke.width),
+    ];
+    linear.map_points(&mut points);
+    !(fast_len(points[0]) <= 1.0 && fast_len(points[1]) <= 1.0)
+}
+
 /// Whether every premultiplied RGBA pixel in `row` is fully transparent
 /// (`[0, 0, 0, 0]`).
 fn transparent_row(row: &[u8]) -> bool {
@@ -1804,11 +1838,22 @@ fn draw_layer(
         )
         .post_translate(origin.x, origin.y)
         .post_concat(transform);
+        let integer_translation = transform.sx == 1.0
+            && transform.sy == 1.0
+            && transform.kx == 0.0
+            && transform.ky == 0.0
+            && transform.tx.is_finite()
+            && transform.ty.is_finite()
+            && transform.tx.fract() == 0.0
+            && transform.ty.fract() == 0.0;
         if let (Some(shadow), Some(source_bounds)) = (shadow.copied(), shadow_bounds) {
             // An opaque image has uniform alpha = 255 across its rectangle, so
             // rasterizing its rectangle directly into an 8-bit Mask avoids
             // allocating a full 4-channel Pixmap and resampling RGB only to discard it.
-            let opaque_rect_path = opaque
+            // Only at a pure integer translation: the bitmap mask has hard
+            // (non-anti-aliased) edges, which an anti-aliased rect fill matches
+            // only when those edges fall on pixel boundaries.
+            let opaque_rect_path = (opaque && integer_translation)
                 .then(|| {
                     tiny_skia::Rect::from_xywh(
                         0.0,
@@ -1836,14 +1881,7 @@ fn draw_layer(
         if opaque
             && layer.color[3] == 255
             && layer.blend_mode == BlendMode::Normal
-            && transform.sx == 1.0
-            && transform.sy == 1.0
-            && transform.kx == 0.0
-            && transform.ky == 0.0
-            && transform.tx.is_finite()
-            && transform.ty.is_finite()
-            && transform.tx.fract() == 0.0
-            && transform.ty.fract() == 0.0
+            && integer_translation
         {
             // Pure integer translation of an opaque 1:1 image with Normal blend:
             // bypass tiny-skia's float bilinear pipeline (which has no sprite blitter)
@@ -2085,8 +2123,9 @@ fn draw_layer(
     });
     // When a stroked layer has a drop shadow, expand the stroke outline once
     // instead of running `path.stroke` three times (shadow + shadow-pass + top).
-    // `transform` in `draw_layer` is a pure rotation (scale == 1.0), matching
-    // `Pixmap::stroke_path`'s resolution scale of 1.0.
+    // The shadow mask always uses this outline; the visible passes reuse it only
+    // when `Pixmap::stroke_path` would fill the same outline (see
+    // `stroke_path_fills_unit_outline`), and otherwise call `stroke_path`.
     let mut precomputed_stroke_outline: Option<Path> = None;
     if let Some(shadow) = shadow.copied() {
         if closed && let Some(color) = layer.fill {
@@ -2117,8 +2156,12 @@ fn draw_layer(
                     layer.color[3],
                     shadow,
                 )?;
-                fill_path(canvas, layer, &outline, transform, layer.color);
-                precomputed_stroke_outline = Some(outline);
+                if stroke_path_fills_unit_outline(stroke, transform) {
+                    fill_path(canvas, layer, &outline, transform, layer.color);
+                    precomputed_stroke_outline = Some(outline);
+                } else {
+                    stroke_path(canvas, layer, &path, transform, stroke);
+                }
             } else {
                 stroke_path(canvas, layer, &path, transform, stroke);
             }
@@ -3044,6 +3087,156 @@ mod tests {
                 height: 403,
             });
             assert_eq!(render(&document).unwrap(), legacy_render(&document));
+        }
+    }
+
+    #[test]
+    fn shadowed_thin_strokes_match_stroke_path() {
+        let shadow = DropShadow {
+            color: [0, 0, 0, 160],
+            blur: 4.0,
+            offset_x: 6.0,
+            offset_y: 9.0,
+        };
+        let line = Shape::Line {
+            start: Point { x: 10.0, y: 10.0 },
+            end: Point { x: 140.0, y: 95.0 },
+        };
+        let rectangle = Shape::Rectangle {
+            origin: Point { x: 20.5, y: 30.25 },
+            width: 100.0,
+            height: 60.0,
+        };
+        // Widths at most 1 px are tiny-skia hairlines; wider ones are filled
+        // outlines. The rotation exercises a non-unit resolution scale.
+        for width in [0.5_f32, 1.0, 1.5, 3.0] {
+            for rotation in [0.0_f32, 17.25] {
+                for shape in [&line, &rectangle] {
+                    let layer = Layer {
+                        id: 1,
+                        shape: shape.clone(),
+                        color: [250, 250, 0, 200],
+                        stroke_width: width,
+                        fill: None,
+                        rotation_degrees: rotation,
+                        rotation_origin: None,
+                        blend_mode: BlendMode::Normal,
+                    };
+                    let mut actual = Pixmap::new(170, 130).unwrap();
+                    draw_layer(&mut actual, &layer, Some(&shadow)).unwrap();
+
+                    // The shadow from the stroke outline, then `stroke_path`
+                    // for the shadow pass and the top pass.
+                    let mut path = PathBuilder::new();
+                    match shape {
+                        Shape::Line { start, end } => {
+                            path.move_to(start.x, start.y);
+                            path.line_to(end.x, end.y);
+                        }
+                        Shape::Rectangle {
+                            origin,
+                            width,
+                            height,
+                        } => path.push_rect(
+                            tiny_skia::Rect::from_xywh(origin.x, origin.y, *width, *height)
+                                .unwrap(),
+                        ),
+                        _ => unreachable!(),
+                    }
+                    let path = path.finish().unwrap();
+                    let stroke = Stroke {
+                        width,
+                        line_cap: LineCap::Round,
+                        line_join: LineJoin::Round,
+                        ..Stroke::default()
+                    };
+                    let center = layer.geometry_bounds().unwrap().unwrap().center();
+                    let transform = Transform::from_rotate_at(rotation, center.x, center.y);
+                    let mut expected = Pixmap::new(170, 130).unwrap();
+                    draw_shadow(
+                        &mut expected,
+                        &layer,
+                        layer.bounds().unwrap(),
+                        transform,
+                        ShadowPaint::Fill(&path.stroke(&stroke, 1.0).unwrap()),
+                        layer.color[3],
+                        shadow,
+                    )
+                    .unwrap();
+                    stroke_path(&mut expected, &layer, &path, transform, &stroke);
+                    stroke_path(&mut expected, &layer, &path, transform, &stroke);
+
+                    assert!(
+                        actual.data() == expected.data(),
+                        "width {width}, rotation {rotation}, {shape:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn opaque_image_shadow_matches_bitmap_mask_off_the_pixel_grid() {
+        let shadow = DropShadow {
+            color: [0, 0, 0, 160],
+            blur: 3.0,
+            offset_x: 4.0,
+            offset_y: 5.0,
+        };
+        let pixels = Arc::new(RgbaImage::from_fn(31, 19, |x, y| {
+            Rgba([(x * 8) as u8, (y * 13) as u8, (x ^ y) as u8 * 7, 255])
+        }));
+        // Fractional, scaled and rotated placements, plus the integer one that
+        // keeps the rect-mask shortcut.
+        for (origin, width, rotation) in [
+            (Point { x: 10.5, y: 8.25 }, 31.0, 0.0),
+            (Point { x: 12.0, y: 7.0 }, 40.0, 0.0),
+            (Point { x: 12.0, y: 7.0 }, 31.0, 17.25),
+            (Point { x: 12.0, y: 7.0 }, 31.0, 0.0),
+        ] {
+            let layer = Layer {
+                id: 1,
+                shape: Shape::Image {
+                    origin,
+                    width,
+                    height: 19.0,
+                    pixels: pixels.clone(),
+                },
+                color: [255, 255, 255, 255],
+                stroke_width: 0.0,
+                fill: None,
+                rotation_degrees: rotation,
+                rotation_origin: None,
+                blend_mode: BlendMode::Normal,
+            };
+            let mut actual = Pixmap::new(80, 60).unwrap();
+            draw_layer(&mut actual, &layer, Some(&shadow)).unwrap();
+
+            // The shadow from the image's own (hard-edged) bitmap, then the image.
+            let center = layer.geometry_bounds().unwrap().unwrap().center();
+            let transform = Transform::from_scale(width / 31.0, 1.0)
+                .post_translate(origin.x, origin.y)
+                .post_concat(Transform::from_rotate_at(rotation, center.x, center.y));
+            let bitmap =
+                tiny_skia::PixmapRef::from_bytes(pixels.as_raw(), pixels.width(), pixels.height())
+                    .unwrap();
+            let mut expected = Pixmap::new(80, 60).unwrap();
+            draw_shadow(
+                &mut expected,
+                &layer,
+                layer.bounds().unwrap(),
+                transform,
+                ShadowPaint::Bitmap(bitmap),
+                layer.color[3],
+                shadow,
+            )
+            .unwrap();
+            draw_layer(&mut expected, &layer, None).unwrap();
+
+            assert!(
+                actual.data() == expected.data(),
+                "origin {origin:?}, width {width}, rotation {rotation}"
+            );
         }
     }
 

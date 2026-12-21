@@ -112,20 +112,7 @@ impl CursorImage {
                     let mut background = image.get_pixel(target_x, target_y).to_rgba();
                     let alpha = background[3];
                     if alpha == 255 {
-                        // Fast integer source-over onto opaque destinations
-                        // (screenshots and recordings), matching `image::Rgba::blend`
-                        // truncation without float conversions.
-                        let a = u16::from(fg_a);
-                        let inv = 255 - a;
-                        background[0] = ((u16::from(foreground[0]) * a
-                            + u16::from(background[0]) * inv)
-                            / 255) as u8;
-                        background[1] = ((u16::from(foreground[1]) * a
-                            + u16::from(background[1]) * inv)
-                            / 255) as u8;
-                        background[2] = ((u16::from(foreground[2]) * a
-                            + u16::from(background[2]) * inv)
-                            / 255) as u8;
+                        blend_onto_opaque(&mut background, *foreground);
                     } else {
                         background.blend(foreground);
                         // Source-over cannot reduce destination opacity. Float blending
@@ -140,6 +127,34 @@ impl CursorImage {
                 }
             }
         }
+    }
+}
+
+/// `value / 255.0` for every channel byte, as `image::Rgba::blend` converts it.
+const UNIT: [f32; 256] = {
+    let mut unit = [0.0; 256];
+    let mut value = 0;
+    while value < 256 {
+        unit[value] = value as f32 / 255.0;
+        value += 1;
+    }
+    unit
+};
+
+/// Source-over of a partly transparent `foreground` (alpha 1..=254) onto an
+/// opaque `background` (screenshots and recordings), byte-identical to
+/// `image::Rgba::blend` followed by keeping alpha 255. It evaluates `blend`'s
+/// own f32 expressions with `bg_a == 1.0` (so `bg * bg_a == bg`), with the
+/// byte-to-float divisions looked up and the alpha terms computed once per pixel.
+#[inline]
+fn blend_onto_opaque(background: &mut image::Rgba<u8>, foreground: image::Rgba<u8>) {
+    let fg_a = UNIT[usize::from(foreground[3])];
+    let bg_weight = 1.0 - fg_a;
+    let alpha_final = 1.0 + fg_a - fg_a;
+    for channel in 0..3 {
+        let mixed = UNIT[usize::from(foreground[channel])] * fg_a
+            + UNIT[usize::from(background[channel])] * bg_weight;
+        background[channel] = (255.0 * (mixed / alpha_final)) as u8;
     }
 }
 
@@ -896,6 +911,44 @@ mod tests {
 
         assert_eq!(image.get_pixel(0, 0).0, [112, 39, 89, 255]);
         assert_eq!(image.get_pixel(1, 0).0, [201, 19, 73, 128]);
+    }
+
+    #[test]
+    fn opaque_background_blending_matches_image_blend_for_every_alpha_and_byte() {
+        use image::Pixel;
+
+        // Column = source byte, row = alpha 1..=254. Channel c of pass p holds
+        // destination byte 3p + c, so the 86 passes cover every
+        // (alpha, destination, source) combination of the per-channel blend.
+        let cursor = CursorImage {
+            pixels: image::RgbaImage::from_fn(256, 254, |x, y| {
+                image::Rgba([x as u8, x as u8, x as u8, (y + 1) as u8])
+            }),
+            and_mask: None,
+            logical_width: 256.,
+            logical_height: 254.,
+            hot_spot_x: 0.,
+            hot_spot_y: 0.,
+        };
+        for pass in 0..86_u32 {
+            let destination = |channel: u32| ((pass * 3 + channel) % 256) as u8;
+            let background = image::Rgba([destination(0), destination(1), destination(2), 255]);
+            let mut image = image::RgbaImage::from_pixel(256, 254, background);
+
+            cursor.overlay(&mut image, (0, 0), 1., 1.);
+
+            for (x, y, pixel) in image.enumerate_pixels() {
+                let mut expected = background;
+                expected.blend(cursor.pixels.get_pixel(x, y));
+                expected[3] = 255;
+                assert_eq!(
+                    *pixel,
+                    expected,
+                    "background {background:?}, cursor {:?}",
+                    cursor.pixels.get_pixel(x, y)
+                );
+            }
+        }
     }
 
     #[test]
