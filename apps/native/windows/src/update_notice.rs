@@ -58,6 +58,7 @@ pub const TITLE: &str = "Captures Update";
 /// Shipping's View release for a copy that cannot update itself.
 const RELEASES_URL: &str = "https://github.com/joswayski/captures/releases";
 const CLASS: PCWSTR = w!("CapturesUpdateNotice");
+const DUST_CLASS: PCWSTR = w!("CapturesUpdateNoticeDust");
 const ANIMATION_TIMER: usize = 1;
 /// Polls the tray icon rect before the first show, like the launch notice,
 /// and after a caretless fallback show until the icon has a usable rect.
@@ -558,6 +559,98 @@ struct Dust {
     started: Instant,
     /// Gone: the window is hidden until Captures quits.
     finished: bool,
+    /// Opened on the first frame that draws it.
+    window: Option<DustWindow>,
+}
+
+/// The dust's own window: the card with `DUST_LAYER_PAD` around it, opened
+/// where it will stay. Growing the notice's window instead moved it apart
+/// from its content: DWM can show the moved window before the commit that
+/// redraws it, so for a frame the old card sat at the grown window's corner,
+/// up and left of where it was, before it crumbled.
+struct DustWindow {
+    hwnd: HWND,
+    px: (u32, u32),
+    surface: IDCompositionSurface,
+    _composition: (IDCompositionTarget, IDCompositionVisual2),
+}
+
+impl DustWindow {
+    /// A hidden window at `origin`, `px` large, with its own surface.
+    fn open(
+        g: &Gfx,
+        dcomp: &IDCompositionDesktopDevice,
+        origin: (i32, i32),
+        px: (u32, u32),
+    ) -> Result<Self> {
+        unsafe {
+            let instance = windows::Win32::System::LibraryLoader::GetModuleHandleW(None)?;
+            RegisterClassW(&WNDCLASSW {
+                lpfnWndProc: Some(dust_wndproc),
+                hInstance: instance.into(),
+                hCursor: LoadCursorW(None, IDC_ARROW)?,
+                lpszClassName: DUST_CLASS,
+                ..Default::default()
+            });
+            let hwnd = CreateWindowExW(
+                WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_NOREDIRECTIONBITMAP,
+                DUST_CLASS,
+                w!(""),
+                WS_POPUP,
+                origin.0,
+                origin.1,
+                px.0 as i32,
+                px.1 as i32,
+                None,
+                None,
+                Some(instance.into()),
+                None,
+            )?;
+            let content = || -> Result<_> {
+                let target = dcomp.CreateTargetForHwnd(hwnd, true)?;
+                let visual = dcomp.CreateVisual()?;
+                target.SetRoot(&visual)?;
+                let surface = g.surface(px.0, px.1)?;
+                visual.SetContent(&surface)?;
+                Ok((surface, (target, visual)))
+            };
+            match content() {
+                Ok((surface, composition)) => Ok(Self {
+                    hwnd,
+                    px,
+                    surface,
+                    _composition: composition,
+                }),
+                Err(error) => {
+                    let _ = DestroyWindow(hwnd);
+                    Err(error)
+                }
+            }
+        }
+    }
+}
+
+impl Drop for DustWindow {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = DestroyWindow(self.hwnd);
+        }
+    }
+}
+
+/// The dust window only shows; it never activates.
+extern "system" fn dust_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    unsafe {
+        match msg {
+            WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
+            WM_ERASEBKGND => LRESULT(1),
+            WM_PAINT => {
+                let _ = ValidateRect(Some(hwnd), None);
+                LRESULT(0)
+            }
+            _ => DefWindowProcW(hwnd, msg, wp, lp),
+        }
+    }
 }
 
 struct Notice {
@@ -957,10 +1050,8 @@ impl Notice {
     }
 
     /// Draw the card at its placement, then move the window just before the
-    /// frame is committed. Moving first showed the previous frame for a
-    /// moment in the moved window: as the restart dust began (the window
-    /// grows by `DUST_LAYER_PAD` and the dust is cut first) the card
-    /// jumped up and left before it crumbled.
+    /// frame is committed, so the moved window shows the previous frame for
+    /// as short a time as possible.
     fn place(&mut self) {
         self.moving = true;
         self.render_logged();
@@ -986,25 +1077,27 @@ impl Notice {
         }
     }
 
-    /// The window in screen DIPs: the placement, or while the restart dust
-    /// plays, the card where it was with `DUST_LAYER_PAD` around it.
+    /// The window in screen DIPs.
     fn frame(&self) -> (f64, f64, f64, f64) {
         let p = self.placement;
-        if self.dust.as_ref().is_some_and(|dust| !dust.finished) {
-            let card = p.card_rect();
-            let pad = preview_motion::DUST_LAYER_PAD;
-            (
-                p.x + card.x - pad,
-                p.y + card.y - pad,
-                card.width + 2. * pad,
-                card.height + 2. * pad,
-            )
-        } else {
-            (p.x, p.y, p.width, p.height)
-        }
+        (p.x, p.y, p.width, p.height)
     }
 
-    /// As the countdown ends the card crumbles into dust in a window grown
+    /// The dust window in screen DIPs: the card where it is with
+    /// `DUST_LAYER_PAD` around it.
+    fn dust_frame(&self) -> (f64, f64, f64, f64) {
+        let p = self.placement;
+        let card = p.card_rect();
+        let pad = preview_motion::DUST_LAYER_PAD;
+        (
+            p.x + card.x - pad,
+            p.y + card.y - pad,
+            card.width + 2. * pad,
+            card.height + 2. * pad,
+        )
+    }
+
+    /// As the countdown ends the card crumbles into dust in its own window
     /// around it (under reduced motion it leaves at once); nothing answers
     /// the pointer any more.
     fn begin_dust(&mut self) {
@@ -1013,6 +1106,7 @@ impl Notice {
             built: None,
             started: Instant::now(),
             finished: reduced,
+            window: None,
         });
         self.parts.clear();
         self.copy.clear();
@@ -1020,16 +1114,17 @@ impl Notice {
         if reduced {
             self.finish_dust();
         } else {
-            self.place();
+            self.render_logged();
         }
     }
 
-    /// The dust has gone: hide the window until Captures quits (a fixture
-    /// quits now).
+    /// The dust has gone: close its window and hide the card's until
+    /// Captures quits (a fixture quits now).
     fn finish_dust(&mut self) {
         if let Some(dust) = &mut self.dust {
             dust.finished = true;
             dust.built = None;
+            dust.window = None;
         }
         unsafe {
             let _ = ShowWindow(self.hwnd, SW_HIDE);
@@ -1156,7 +1251,21 @@ impl Notice {
             link,
             selection: self.selection.map(Span::ordered),
         };
-        if let Some(dust) = self.dust.as_mut().filter(|dust| !dust.finished) {
+        if self.dust.as_ref().is_some_and(|dust| !dust.finished) {
+            let (x, y, w, h) = self.dust_frame();
+            let s = self.scale as f64;
+            let dust = self.dust.as_mut().ok_or_else(Error::empty)?;
+            let first = dust.window.is_none();
+            if first {
+                let px = (
+                    (w * s).round().max(1.) as u32,
+                    (h * s).round().max(1.) as u32,
+                );
+                let origin = ((x * s).round() as i32, (y * s).round() as i32);
+                dust.window = Some(DustWindow::open(&self.g, &dcomp, origin, px)?);
+            }
+            let window = dust.window.as_ref().ok_or_else(Error::empty)?;
+            let (dust_hwnd, px, surface) = (window.hwnd, window.px, window.surface.clone());
             // The card, then its chips, `DUST_LAYER_PAD` inside the window.
             let elapsed = dust.started.elapsed().as_secs_f64() * 1_000.;
             let card = p.card_rect();
@@ -1187,7 +1296,26 @@ impl Notice {
                 };
             }
             self.position();
-            return unsafe { dcomp.Commit() };
+            unsafe {
+                dcomp.Commit()?;
+                if first {
+                    // The dust's first frame is the intact card where it
+                    // stands. Show it over the card, let DWM compose it,
+                    // then hide the card, so no frame shows neither.
+                    let _ = SetWindowPos(
+                        dust_hwnd,
+                        Some(HWND_TOPMOST),
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                    );
+                    let _ = windows::Win32::Graphics::Dwm::DwmFlush();
+                    let _ = ShowWindow(self.hwnd, SW_HIDE);
+                }
+            }
+            return Ok(());
         }
         let mut painted = None;
         gfx::draw_surface(&surface, px, (self.scale, self.scale), 0., |dc| {
