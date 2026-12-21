@@ -146,9 +146,9 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   const [command, ...args] = process.argv.slice(2);
   if (command === "download-section" && args.length === 2) {
     process.stdout.write(`${downloadSection(args[0], JSON.parse(args[1]))}\n`);
-  } else if (command === "release-body" && args.length === 1) {
+  } else if (command === "release-body" && args.length === 2) {
     process.stdout.write(
-      `${releaseBodyWithDownloads(JSON.parse(readFileSync(args[0], "utf8")))}\n`,
+      `${releaseBodyWithDownloads(JSON.parse(readFileSync(args[0], "utf8")), args[1])}\n`,
     );
   } else if ((command === "select" || command === "prepare") && args.length === 1) {
     const result =
