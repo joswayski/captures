@@ -561,7 +561,15 @@ struct Dust {
     finished: bool,
     /// Opened on the first frame that draws it.
     window: Option<DustWindow>,
+    /// The card's window has been hidden beneath the dust's.
+    card_hidden: bool,
 }
+
+/// How far into the dust the card stays up beneath the dust window (which
+/// shows on the dust's first frame), about three frames even at 60 Hz, so
+/// DWM has drawn the dust window before the card goes. The chips by the bar, which move first,
+/// have barely lifted by then.
+const DUST_HANDOFF_MS: f64 = 50.;
 
 /// The dust's own window: the card with `DUST_LAYER_PAD` around it, opened
 /// where it will stay. Growing the notice's window instead moved it apart
@@ -1107,6 +1115,7 @@ impl Notice {
             started: Instant::now(),
             finished: reduced,
             window: None,
+            card_hidden: false,
         });
         self.parts.clear();
         self.copy.clear();
@@ -1288,6 +1297,8 @@ impl Notice {
                     None => Ok(()),
                 }
             })?;
+            let hide_card = !first && !dust.card_hidden && elapsed >= DUST_HANDOFF_MS;
+            dust.card_hidden |= hide_card;
             if !self.animating {
                 self.animating = true;
                 unsafe {
@@ -1304,8 +1315,11 @@ impl Notice {
                 dcomp.Commit()?;
                 if first {
                     // The dust's first frame is the intact card where it
-                    // stands. Show it over the card, let DWM compose it,
-                    // then hide the card, so no frame shows neither.
+                    // stands: show it over the card once it is committed.
+                    // The card stays up beneath until `DUST_HANDOFF_MS`:
+                    // hiding it as the dust window first showed left, now
+                    // and then, a refresh with neither on screen.
+                    dcomp.WaitForCommitCompletion()?;
                     let _ = SetWindowPos(
                         dust_hwnd,
                         Some(HWND_TOPMOST),
@@ -1315,6 +1329,8 @@ impl Notice {
                         0,
                         SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
                     );
+                }
+                if hide_card {
                     let _ = windows::Win32::Graphics::Dwm::DwmFlush();
                     let _ = ShowWindow(self.hwnd, SW_HIDE);
                 }
