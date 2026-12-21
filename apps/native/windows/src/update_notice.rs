@@ -56,7 +56,7 @@ use crate::updates::Step;
 /// Shipping's window title (`.title("Captures Update")`).
 pub const TITLE: &str = "Captures Update";
 /// Shipping's View release for a copy that cannot update itself.
-const RELEASES_URL: &str = "https://github.com/joswayski/captures/releases";
+const RELEASES_URL: &str = "https://github.com/joswayski/captures/releases/latest";
 const CLASS: PCWSTR = w!("CapturesUpdateNotice");
 const DUST_CLASS: PCWSTR = w!("CapturesUpdateNoticeDust");
 const ANIMATION_TIMER: usize = 1;

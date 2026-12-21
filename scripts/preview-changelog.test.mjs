@@ -117,7 +117,10 @@ test("writes changelog onto latest.json for the Preview channel", () => {
     releasesPath,
     JSON.stringify([
       release({ tag: "v2026.08.27.4", body: "Four" }),
-      release({ tag: "v2026.08.27.5", body: "Five" }),
+      release({
+        tag: "v2026.08.27.5",
+        body: "## Download\n\n| Platform | Download |\n| --- | --- |\n| macOS | [a.dmg](u) |\n\nThe other files on this page are for automatic updates.\n\nFive",
+      }),
     ]),
   );
 

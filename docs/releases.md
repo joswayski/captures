@@ -455,7 +455,10 @@ commit: `GITHUB_TOKEN` cannot hold the workflows permission, and GitHub refuses
 a release update naming a commit whose workflow files differ from `main`'s, so a
 workflow change pushed during a release used to fail **Publish release** with a
 403 and discard the build. The existence of a draft page by itself does
-not mean the release is complete.
+not mean the release is complete. Publishing puts a `## Download` table of the
+release's own installers at the top of its page (`scripts/preview-release-assets.mjs
+release-body`); `scripts/preview-changelog.mjs` strips it again, so update notices
+show only the notes.
 
 The fixed `preview` release is the permanent **Captures — Latest** download page,
 marked as GitHub's Latest release, not a historical build. Its tag stays `preview`

@@ -1,4 +1,4 @@
-import { readdirSync, renameSync } from "node:fs";
+import { readFileSync, readdirSync, renameSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 
@@ -44,6 +44,67 @@ export function previewReleaseAssets(names) {
   return selected;
 }
 
+/** Rows of the download table each release page starts with, labelled as in the README. */
+const DOWNLOAD_ROWS = [
+  ["macos", "macOS 13+ (Apple silicon)"],
+  ["windows", "Windows 11 (x64)"],
+  ["linuxDeb", "Ubuntu / Debian (x64)"],
+  ["linuxAppImage", "Other Linux (x64 AppImage)"],
+];
+
+const DOWNLOAD_HEADING = "## Download";
+const DOWNLOAD_FOOTER = "The other files on this page are for automatic updates.";
+
+/** The `## Download` table linking each installer in `assets` under `baseUrl`. */
+export function downloadSection(baseUrl, assets) {
+  const rows = DOWNLOAD_ROWS.map(([platform, label]) => {
+    const name = assets[platform];
+    if (!name) throw new Error(`Download table requires a ${platform} installer`);
+    return `| ${label} | [${name}](${baseUrl}/${encodeURIComponent(name)}) |`;
+  });
+  return [
+    DOWNLOAD_HEADING,
+    "",
+    "| Platform | Download |",
+    "| --- | --- |",
+    ...rows,
+    "",
+    DOWNLOAD_FOOTER,
+  ].join("\n");
+}
+
+/**
+ * `body` without its download table, so the updater changelog built from
+ * release bodies holds only the notes.
+ */
+export function withoutDownloadSection(body) {
+  const lines = body.split("\n");
+  const start = lines.findIndex((line) => line.trim() === DOWNLOAD_HEADING);
+  const end = lines.findIndex((line, index) => index > start && line.trim() === DOWNLOAD_FOOTER);
+  if (start === -1 || end === -1) return body;
+  return [...lines.slice(0, start), ...lines.slice(end + 1)].join("\n").trim();
+}
+
+/** A dated release's body with a download table for its own installers on top. */
+export function releaseBodyWithDownloads(release) {
+  const names = (release.assets ?? []).map((asset) => asset.name);
+  const installers = {};
+  for (const [platform] of DOWNLOAD_ROWS) {
+    const candidates = names.filter(REQUIRED_ASSETS[platform]);
+    if (candidates.length !== 1) {
+      throw new Error(
+        `Release requires exactly one ${platform} installer; found ${candidates.length}`,
+      );
+    }
+    installers[platform] = candidates[0];
+  }
+  // A draft's html_url names an untagged-* page; downloads use the tag.
+  const repoUrl = release.html_url.slice(0, release.html_url.indexOf("/releases/"));
+  const baseUrl = `${repoUrl}/releases/download/${encodeURIComponent(release.tag_name)}`;
+  const notes = withoutDownloadSection(release.body ?? "");
+  return `${downloadSection(baseUrl, installers)}\n\n${notes}`.trim();
+}
+
 export function previewReleaseAssetsIn(directory) {
   const root = resolve(directory);
   const entries = readdirSync(root, { withFileTypes: true });
@@ -80,13 +141,22 @@ export function preparePreviewChannelAssets(directory) {
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
-  const [command, directory] = process.argv.slice(2);
-  if (!directory || (command !== "select" && command !== "prepare")) {
-    throw new Error("usage: node scripts/preview-release-assets.mjs <select|prepare> <directory>");
+  const [command, ...args] = process.argv.slice(2);
+  if (command === "download-section" && args.length === 2) {
+    process.stdout.write(`${downloadSection(args[0], JSON.parse(args[1]))}\n`);
+  } else if (command === "release-body" && args.length === 1) {
+    process.stdout.write(
+      `${releaseBodyWithDownloads(JSON.parse(readFileSync(args[0], "utf8")))}\n`,
+    );
+  } else if ((command === "select" || command === "prepare") && args.length === 1) {
+    const result =
+      command === "prepare"
+        ? preparePreviewChannelAssets(args[0])
+        : previewReleaseAssetsIn(args[0]);
+    process.stdout.write(`${JSON.stringify(result)}\n`);
+  } else {
+    throw new Error(
+      "usage: node scripts/preview-release-assets.mjs <select|prepare> <directory> | download-section <base-url> <assets-json> | release-body <release.json>",
+    );
   }
-  const result =
-    command === "prepare"
-      ? preparePreviewChannelAssets(directory)
-      : previewReleaseAssetsIn(directory);
-  process.stdout.write(`${JSON.stringify(result)}\n`);
 }

@@ -3,6 +3,7 @@ import { pathToFileURL } from "node:url";
 import { isPublicPreview } from "../shared/preview-runtime.ts";
 
 import { comparePreviewVersions, encodedPreviewVersion } from "./preview-release.mjs";
+import { withoutDownloadSection } from "./preview-release-assets.mjs";
 
 export function previewChangelog(releases, throughTag) {
   const through = throughTag === undefined ? null : encodedPreviewVersion(throughTag);
@@ -13,7 +14,8 @@ export function previewChangelog(releases, throughTag) {
       const encoded = encodedPreviewVersion(release.tag_name);
       if (!encoded) return [];
       if (through && comparePreviewVersions(encoded.order, through.order) > 0) return [];
-      const notes = typeof release.body === "string" ? release.body : "";
+      // The page's download table is for people on GitHub, not update notices.
+      const notes = typeof release.body === "string" ? withoutDownloadSection(release.body) : "";
       return [
         {
           version: encoded.version,

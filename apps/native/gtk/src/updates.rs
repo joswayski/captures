@@ -33,7 +33,7 @@ use crate::{Host, emit};
 /// Shipping's automatic check interval.
 const INTERVAL: Duration = Duration::from_secs(5 * 60);
 /// Shipping's View release for a copy that cannot update itself.
-pub const RELEASES_URL: &str = "https://github.com/joswayski/captures/releases";
+pub const RELEASES_URL: &str = "https://github.com/joswayski/captures/releases/latest";
 /// The download page behind "download from captur.es".
 pub use captures_app::update_notice::DOWNLOAD_PAGE_URL;
 pub const CHANNEL: &str = "Release channel";

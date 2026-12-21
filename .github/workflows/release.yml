@@ -783,6 +783,12 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '26.15.1'
       - name: Publish the fully validated release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -791,6 +797,15 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+
+          # Start the page with a table of this release's own installers, so
+          # visitors don't have to pick them out of the updater files.
+          release_file="$RUNNER_TEMP/release.json"
+          gh api "repos/${GITHUB_REPOSITORY}/releases/${RELEASE_ID}" > "$release_file"
+          if ! body="$(node scripts/preview-release-assets.mjs release-body "$release_file")"; then
+            echo "::warning::Could not add the download table; publishing the notes alone."
+            body="$(jq -r '.body // ""' "$release_file")"
+          fi
 
           # Do not resend target_commitish: the draft already records it and
           # the tag exists. GitHub refuses a release update that names a commit
@@ -801,6 +816,7 @@ jobs:
             --method PATCH \
             "repos/${GITHUB_REPOSITORY}/releases/${RELEASE_ID}" \
             -f tag_name="$TAG" \
+            -f body="$body" \
             -F draft=false \
             -F prerelease=false \
             -f make_latest=false \
@@ -882,26 +898,14 @@ jobs:
           linux_appimage_asset="$(jq -er .linuxAppImage <<< "$preview_assets")"
           updater_asset="$(jq -er .updater <<< "$preview_assets")"
 
-          asset_url() {
-            encoded_asset="$(jq -rn --arg asset "$1" '$asset | @uri')"
-            printf 'https://github.com/%s/releases/download/preview/%s' \
-              "$GITHUB_REPOSITORY" \
-              "$encoded_asset"
-          }
-
           channel_notes="$RUNNER_TEMP/preview-channel-notes.md"
           {
-            echo "These downloads track the newest validated release automatically."
+            node scripts/preview-release-assets.mjs download-section \
+              "https://github.com/${GITHUB_REPOSITORY}/releases/download/preview" \
+              "$preview_assets"
             echo
-            echo "- [macOS 13+ — Apple silicon (.dmg)]($(asset_url "$macos_asset"))"
-            echo "- [Windows 11 — x64 installer (.exe)]($(asset_url "$windows_asset"))"
-            echo "- [Ubuntu or Debian — x64 package (.deb)]($(asset_url "$linux_deb_asset"))"
-            echo "- [Other Linux distributions — x64 AppImage]($(asset_url "$linux_appimage_asset"))"
-            echo
-            echo 'The `latest.json` asset is updater metadata, not a manual download.'
-            echo
-            echo "Current version: [${newest_name}](${newest_url})."
-            echo "[Browse the dated build archive](https://github.com/${GITHUB_REPOSITORY}/releases)."
+            echo "These links always download the newest version, currently [${newest_name}](${newest_url})."
+            echo "Older versions are in the [release archive](https://github.com/${GITHUB_REPOSITORY}/releases)."
           } > "$channel_notes"
 
           channel_release=""

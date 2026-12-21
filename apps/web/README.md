@@ -7,10 +7,10 @@ shot shows in full: one large still with the rest in pairs below it, wider
 than the text column on desktop; tap one for a larger, zoomable view), a
 View source link to [the repo](https://github.com/joswayski/captures), and
 recent changes from `main`.
-Phones, tablets, Chrome OS, and other systems without a matching installer see a
-desktop-app note and View on GitHub — not download copy or a GitHub Releases
-link. Other desktop platforms are mentioned with a link to GitHub Releases rather
-than listed as installers.
+Desktops get one download button for the detected OS (Linux picks between the
+.deb and AppImage), with no list of other platforms. Phones, tablets, Chrome OS,
+and other systems without a matching installer see a desktop-app note, View on
+GitHub, and an All downloads link to the **Captures — Latest** release page.
 
 Public installers and the updater feed automatically track the newest validated
 release selected by `scripts/preview-release.mjs`. Main-branch activity is labelled **Development
