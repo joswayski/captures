@@ -157,6 +157,84 @@ pub fn horizon_particle_pose(
     })
 }
 
+/// Number of perimeter accretion embers orbiting a "Place on top" stack landing frame.
+pub const HORIZON_STACK_PARTICLE_COUNT: usize = 18;
+
+/// One accretion ember drifting outward around a "Place on top" focus rect.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct StackParticlePose {
+    pub x: f64,
+    pub y: f64,
+    pub radius: f64,
+    pub alpha: f64,
+}
+
+/// Evaluate perimeter particle `index` (`0..HORIZON_STACK_PARTICLE_COUNT`) at
+/// `elapsed_s` seconds around `focus` in screen pixels.
+#[must_use]
+pub fn horizon_stack_particle_pose(
+    index: usize,
+    elapsed_s: f64,
+    focus: Rect,
+    dark: bool,
+) -> Option<StackParticlePose> {
+    if !elapsed_s.is_finite() || focus.width <= 1. || focus.height <= 1. {
+        return None;
+    }
+    let i = index as u32;
+    let perim = 2. * (focus.width + focus.height);
+    let pos = horizon_hash(i.wrapping_mul(19).wrapping_add(5)) * perim;
+    let dur = 1.7 + horizon_hash(i.wrapping_mul(43).wrapping_add(11)) * 1.6;
+    let phase = (elapsed_s.max(0.) + horizon_hash(i.wrapping_mul(59).wrapping_add(19)) * dur)
+        .rem_euclid(dur)
+        / dur;
+    let moved = 1. - (1. - phase).powf(2.1);
+    let dist = 4. + (22. + horizon_hash(i.wrapping_mul(71).wrapping_add(23)) * 20.) * moved;
+    let sway = (phase * std::f64::consts::PI * 1.5
+        + horizon_hash(i.wrapping_mul(89).wrapping_add(7)) * std::f64::consts::TAU)
+        .sin()
+        * 4.
+        * moved;
+    let (x, y) = if pos < focus.width {
+        (focus.x + pos + sway, focus.y - dist)
+    } else if pos < focus.width + focus.height {
+        (
+            focus.x + focus.width + dist,
+            focus.y + (pos - focus.width) + sway,
+        )
+    } else if pos < 2. * focus.width + focus.height {
+        (
+            focus.x + focus.width - (pos - focus.width - focus.height) + sway,
+            focus.y + focus.height + dist,
+        )
+    } else {
+        (
+            focus.x - dist,
+            focus.y + focus.height - (pos - 2. * focus.width - focus.height) + sway,
+        )
+    };
+    let fade_in = (phase / 0.16).min(1.);
+    let fade_out = (1. - ((phase - 0.18) / 0.82).max(0.)).max(0.).powf(1.65);
+    let twinkle = 0.72
+        + 0.28
+            * (elapsed_s * (4. + horizon_hash(i.wrapping_mul(97).wrapping_add(13)) * 4.5)
+                + f64::from(i) * 2.1)
+                .sin();
+    let alpha = fade_in * fade_out * twinkle * if dark { 0.92 } else { 0.85 };
+    if alpha < 0.02 {
+        return None;
+    }
+    let radius = ((1.1 + horizon_hash(i.wrapping_mul(107).wrapping_add(29)) * 1.4)
+        * (2.4 - 0.7 * moved))
+        .max(1.4);
+    Some(StackParticlePose {
+        x,
+        y,
+        radius,
+        alpha,
+    })
+}
+
 /// Depth of the image-drop horizon aura on a target `across` points deep
 /// perpendicular to the snapped edge.
 #[must_use]

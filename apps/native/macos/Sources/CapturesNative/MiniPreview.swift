@@ -800,6 +800,7 @@ final class MiniPreviewCardView: NSView, NSDraggingSource {
     var iconButtons: [MiniPreviewButton] { actionButtons.filter { $0.tooltipText != nil || $0.kind == .edit } }
     var editControl: MiniPreviewButton? { editButton }
     private var press: NSPoint?
+    private var pressEvent: NSEvent?
     private(set) var fileDragStarted = false
     var preparedDragPath: String?
     var dragEnded: ((NSPoint, NSDragOperation) -> Void)?
@@ -1357,6 +1358,7 @@ final class MiniPreviewCardView: NSView, NSDraggingSource {
     fileprivate func resetForReuse() {
         layer?.removeAnimation(forKey: "preview-settle-position")
         pointerInside = false
+        press = nil; pressEvent = nil
         carrying = false; setReorderLift(0); gesture = .none
         refreshChrome()
     }
@@ -1634,10 +1636,13 @@ final class MiniPreviewCardView: NSView, NSDraggingSource {
         return actionButtons.contains(where: { hit === $0 && !$0.isHidden }) ? hit : self
     }
 
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
     override func mouseDown(with event: NSEvent) {
         press = event.locationInWindow
+        pressEvent = event
         gesture = .pressed
-        setFileDragging(false)
+        if fileDragStarted { setFileDragging(false) }
         // Shipping `grabbing` while the card is held; the drag session's own
         // cursor takes over once the file leaves the card.
         if isOutboundFileDragEnabled { NSCursor.closedHand.set() }
@@ -1652,9 +1657,8 @@ final class MiniPreviewCardView: NSView, NSDraggingSource {
         switch gesture {
         case .reorder:
             guard reorderMoved(dy, event.locationInWindow) else { return }
-            gesture = .done
             reorderEnded(true)
-            _ = beginFileDrag(event)
+            if beginFileDrag(event) { gesture = .done }
         case .pressed:
             switch captures_preview_press_intent_v1(Double(dx), Double(dy), stackCount()) {
             case 0: return
@@ -1675,7 +1679,7 @@ final class MiniPreviewCardView: NSView, NSDraggingSource {
         setFileDragging(true)
         let item = NSDraggingItem(pasteboardWriter: NSURL(fileURLWithPath: path))
         item.setDraggingFrame(mediaClip.frame, contents: imageView.image)
-        HotKeysDuringDrags.began(beginDraggingSession(with: [item], event: event, source: self))
+        HotKeysDuringDrags.began(beginDraggingSession(with: [item], event: pressEvent ?? event, source: self))
         dragBegan?()
         return true
     }
@@ -1684,6 +1688,7 @@ final class MiniPreviewCardView: NSView, NSDraggingSource {
         if gesture == .reorder { reorderEnded(false) }
         gesture = .none
         press = nil
+        pressEvent = nil
         if isOutboundFileDragEnabled, bounds.contains(convert(event.locationInWindow, from: nil)) {
             NSCursor.openHand.set()
         }
@@ -1791,6 +1796,7 @@ final class MiniPreviewCardView: NSView, NSDraggingSource {
 
     func finishDrag(at screenPoint: NSPoint, operation: NSDragOperation) {
         press = nil
+        pressEvent = nil
         setFileDragging(false)
         if let window {
             pointerInside = bounds.contains(convert(window.convertPoint(fromScreen: screenPoint), from: nil))
@@ -1861,6 +1867,7 @@ private final class MiniPreviewExpandButton: NSButton {
     }
     override func mouseEntered(with event: NSEvent) { fan(true) }
     override func mouseExited(with event: NSEvent) { if press == nil { fan(false) } }
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
     override func mouseDown(with event: NSEvent) {
         guard let window else { return }
         press = window.convertPoint(toScreen: event.locationInWindow); fan(true)

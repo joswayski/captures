@@ -1059,7 +1059,9 @@ pub fn build(
     bar.append(&export.disclosure);
     let file = gtk::Box::new(gtk::Orientation::Vertical, 4);
     let file_heading = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-    file_heading.append(&label("Filename", "editor-field-label"));
+    let filename_label = label("Filename", "editor-field-label");
+    filename_label.set_valign(gtk::Align::Baseline);
+    file_heading.append(&filename_label);
     let folder = label("", "editor-folder");
     folder.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
     // `.recording-destination`: flex 1, packed to the end.
@@ -1067,6 +1069,7 @@ pub fn build(
     // go); a long one keeps both ends.
     folder.set_hexpand(true);
     folder.set_xalign(1.);
+    folder.set_valign(gtk::Align::Baseline);
     file_heading.append(&folder);
     // Shipping `aria-label="Change save location"` over "Change…". GTK 4.14
     // names a button after its label child, so the text is presentational.
@@ -1074,6 +1077,7 @@ pub fn build(
     let change_text = gtk::Label::new(Some("Change…"));
     change_text.set_accessible_role(gtk::AccessibleRole::Presentation);
     change_folder.set_child(Some(&change_text));
+    change_folder.set_valign(gtk::Align::Baseline);
     change_folder.add_css_class("editor-folder-change");
     change_folder.update_property(&[gtk::accessible::Property::Label("Change save location")]);
     file_heading.append(&change_folder);
@@ -5098,8 +5102,14 @@ impl State {
             .cloned()
     }
 
-    /// Breathe the hovered action's glow and shed its particles: redraw the
-    /// canvas every frame until the pointer leaves the action.
+    fn has_active_edge_effect(&self) -> bool {
+        (self.expand_armed.get() && self.expand_action.is_visible())
+            || self.live_expand(self.gesture.borrow().as_ref()).is_some()
+            || self.drop_guide.borrow().is_some()
+            || self.trim_hover.get()
+    }
+
+    /// Drive smooth frame-clock animation while any edge/stack effect is active.
     fn animate_expand(self: &Rc<Self>) {
         if self.expand_since.get().is_some() || !self.canvas.settings().is_gtk_enable_animations() {
             return;
@@ -5110,7 +5120,7 @@ impl State {
             let Some(state) = weak.upgrade() else {
                 return glib::ControlFlow::Break;
             };
-            if !state.expand_armed.get() || !state.expand_action.is_visible() {
+            if !state.has_active_edge_effect() {
                 state.expand_since.set(None);
                 canvas.queue_draw();
                 return glib::ControlFlow::Break;
@@ -5296,12 +5306,17 @@ impl State {
         // the ghost of the grown canvas.
         let live = self.live_expand(gesture.as_ref());
         let armed = live.is_some() || self.expand_armed.get();
+        let elapsed_s = self
+            .expand_since
+            .get()
+            .map_or(1.35, |since| since.elapsed().as_secs_f64());
         let hovered_ms = (live.is_none() && self.expand_armed.get())
             .then(|| self.expand_since.get())
             .flatten()
             .map(|since| since.elapsed().as_secs_f64() * 1_000.);
         let idle_expand = self.expand_target();
         let expand = live.or_else(|| idle_expand.clone());
+        let mut effect_active = armed && expand.is_some();
         snapshot.push_clip(&graphene::Rect::new(0., 0., width, height));
         if let Some(preview) = &expand {
             let canvas = self.document_size().map(|(width, height)| Rect {
@@ -5317,6 +5332,7 @@ impl State {
                 &|point| self.to_screen(point),
                 armed,
                 hovered_ms,
+                elapsed_s,
                 accent,
                 dark,
                 reduced_motion,
@@ -5324,12 +5340,13 @@ impl State {
         }
         // A file drag: where the image will land.
         if let Some(guide) = self.drop_guide.borrow().as_ref() {
+            effect_active = true;
             canvas_chrome::drop_guide(
                 snapshot,
                 guide,
                 &|point| self.to_screen(point),
                 accent,
-                t.number("r-md"),
+                elapsed_s,
                 dark,
                 reduced_motion,
             );
@@ -5343,16 +5360,26 @@ impl State {
                 .filter(|presented| presented.can_trim)
                 .and_then(|presented| presented.trim_preview.clone());
             if let Some(preview) = preview {
+                effect_active = true;
                 canvas_chrome::trim(
                     snapshot,
                     &preview,
                     &|point| self.to_screen(point),
+                    elapsed_s,
                     dark,
                     reduced_motion,
                 );
             }
         }
         snapshot.pop();
+        if effect_active && self.expand_since.get().is_none() && !reduced_motion {
+            let me = self.me.clone();
+            glib::idle_add_local_once(move || {
+                if let Some(state) = me.upgrade() {
+                    state.animate_expand();
+                }
+            });
+        }
         // Gestures, tool and selection changes all redraw: follow them with
         // the quick bar once the snapshot is done.
         if self.quick_bar_id() != *self.quick_for.borrow()

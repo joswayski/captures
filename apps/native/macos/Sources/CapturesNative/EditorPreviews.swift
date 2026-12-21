@@ -261,6 +261,11 @@ final class NativeEdgeEffectClock {
     private var timer: Timer?
     private(set) var started: CFTimeInterval?
     var reducedMotion: () -> Bool = { NativeMotion.reduceMotion }
+    /// Optional dirty region in `view` coordinates; when set, ticks only
+    /// repaint the union of the current and previous effect regions instead of
+    /// rasterizing the full viewport on CPU.
+    var dirtyRect: (() -> CGRect?)?
+    private var lastDirtyRect: CGRect?
 
     private let park = OcclusionPark()
 
@@ -275,7 +280,7 @@ final class NativeEdgeEffectClock {
 
     /// Start (keeping an existing start time) or stop the loop.
     func update(running: Bool) {
-        guard running else { started = nil; stop(); return }
+        guard running else { started = nil; lastDirtyRect = nil; stop(); return }
         if started == nil { started = CACurrentMediaTime() }
         guard timer == nil, view?.window != nil, !reducedMotion() else { return }
         park.cancel()
@@ -297,7 +302,14 @@ final class NativeEdgeEffectClock {
                 timer.invalidate(); self.timer = nil
                 return
             }
-            view.needsDisplay = true
+            if let current = self.dirtyRect?(), !current.isNull, !current.isEmpty {
+                let region = self.lastDirtyRect.map { $0.union(current) } ?? current
+                self.lastDirtyRect = current
+                view.setNeedsDisplay(region.intersection(view.bounds))
+            } else {
+                self.lastDirtyRect = nil
+                view.needsDisplay = true
+            }
         }
         timer.tolerance = 0.004
         RunLoop.main.add(timer, forMode: .common)
@@ -452,20 +464,295 @@ enum NativeEdgeEffects {
         return min(maxDepth, max(minDepth, across * fraction))
     }
 
+    private struct CoronaKey: Hashable {
+        let lenBucket: Int
+        let depthBucket: Int
+        let rgba: UInt32
+        let dark: Bool
+        let scaleTenths: Int
+    }
+
+    private struct EmberKey: Hashable {
+        let rgba: UInt32
+        let dark: Bool
+    }
+
+    private static var coronaCache: [CoronaKey: CGImage] = [:]
+    private static var emberCache: [EmberKey: CGImage] = [:]
+
+    private static func quantizeRGBA(_ accent: NSColor) -> UInt32 {
+        let rgb = accent.usingColorSpace(.sRGB) ?? accent
+        let r = UInt32(max(0, min(255, (rgb.redComponent * 255).rounded())))
+        let g = UInt32(max(0, min(255, (rgb.greenComponent * 255).rounded())))
+        let b = UInt32(max(0, min(255, (rgb.blueComponent * 255).rounded())))
+        let a = UInt32(max(0, min(255, (rgb.alphaComponent * 255).rounded())))
+        return (r << 24) | (g << 16) | (b << 8) | a
+    }
+
+    /// Pre-baked 32×32 radial-gradient ember sprite, blitted per particle at
+    /// 60 Hz with zero per-frame CGGradient allocations.
+    private static func emberSprite(accent: NSColor, dark: Bool) -> CGImage? {
+        let key = EmberKey(rgba: quantizeRGBA(accent), dark: dark)
+        if let cached = emberCache[key] { return cached }
+        guard let space = srgbSpace else { return nil }
+        let side = 32
+        guard let ctx = CGContext(data: nil, width: side, height: side, bitsPerComponent: 8,
+                                  bytesPerRow: side * 4, space: space,
+                                  bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
+        else { return nil }
+        let pal = horizonPalette(accent, dark: dark)
+        let colors: [CGColor] = dark
+            ? [srgb((1, 0.995, 0.97), 1), srgb(pal.hot, 0.75), srgb(pal.mid, 0.26), srgb(pal.mid, 0)]
+            : [srgb(pal.hot, 1), srgb(pal.mid, 0.82), srgb(pal.deep, 0.26), srgb(pal.mid, 0)]
+        let locations: [CGFloat] = dark ? [0.0, 0.24, 0.52, 1.0] : [0.0, 0.28, 0.58, 1.0]
+        guard let grad = CGGradient(colorsSpace: space, colors: colors as CFArray, locations: locations)
+        else { return nil }
+        let center = CGPoint(x: CGFloat(side) / 2, y: CGFloat(side) / 2)
+        ctx.drawRadialGradient(grad, startCenter: center, startRadius: 0,
+                               endCenter: center, endRadius: CGFloat(side) / 2, options: [])
+        guard let image = ctx.makeImage() else { return nil }
+        if emberCache.count >= 12 { emberCache.removeAll(keepingCapacity: true) }
+        emberCache[key] = image
+        return image
+    }
+
+    /// Pre-baked static photon-horizon corona + tapered sheath + incandescent
+    /// core filament. Cached in edge-local space with edge at `y = inPad` and
+    /// outward glow extending toward `+y` up to `inPad + outPad`.
+    private static func coronaSprite(length: CGFloat, depth: CGFloat, accent: NSColor,
+                                     dark: Bool, scale: CGFloat) -> CGImage? {
+        let lenBucket = max(8, Int((length / 8).rounded(.up)) * 8)
+        let depthBucket = max(8, Int((depth / 4).rounded(.up)) * 4)
+        let clampedScale = max(1, min(2, scale))
+        let key = CoronaKey(lenBucket: lenBucket, depthBucket: depthBucket,
+                            rgba: quantizeRGBA(accent), dark: dark,
+                            scaleTenths: Int((clampedScale * 10).rounded()))
+        if let cached = coronaCache[key] { return cached }
+        guard let space = srgbSpace else { return nil }
+
+        let len = CGFloat(lenBucket)
+        let d = CGFloat(depthBucket)
+        let half = len * 0.5
+        let halfW = half * 1.22
+        let inPad: CGFloat = 8
+        let outPad = d * 1.25
+        let totalW = halfW * 2
+        let totalH = inPad + outPad
+        let pxW = max(2, min(4096, Int((totalW * clampedScale).rounded(.up))))
+        let pxH = max(2, min(1024, Int((totalH * clampedScale).rounded(.up))))
+        guard let ctx = CGContext(data: nil, width: pxW, height: pxH, bitsPerComponent: 8,
+                                  bytesPerRow: pxW * 4, space: space,
+                                  bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
+        else { return nil }
+
+        ctx.scaleBy(x: CGFloat(pxW) / totalW, y: CGFloat(pxH) / totalH)
+        ctx.translateBy(x: halfW, y: inPad)
+
+        let pal = horizonPalette(accent, dark: dark)
+        let blendMode: CGBlendMode = dark ? .plusLighter : .normal
+        let alphaScale: CGFloat = dark ? 1.0 : 0.88
+
+        // 1-3. Layered elliptical optical coronas clipped to the outward half-plane.
+        ctx.saveGState()
+        ctx.clip(to: CGRect(x: -halfW, y: -3, width: totalW, height: outPad + 3))
+        ctx.setBlendMode(blendMode)
+
+        func drawEllipseAura(rx: CGFloat, ry: CGFloat, offsetY: CGFloat = 0,
+                             colors: [CGColor], locations: [CGFloat]) {
+            guard rx > 0.5, ry > 0.5,
+                  let grad = CGGradient(colorsSpace: space, colors: colors as CFArray, locations: locations)
+            else { return }
+            ctx.saveGState()
+            if offsetY != 0 { ctx.translateBy(x: 0, y: offsetY) }
+            ctx.scaleBy(x: rx, y: ry)
+            ctx.drawRadialGradient(grad, startCenter: .zero, startRadius: 0,
+                                   endCenter: .zero, endRadius: 1, options: [])
+            ctx.restoreGState()
+        }
+
+        drawEllipseAura(
+            rx: half * 1.15, ry: d * 1.15,
+            colors: [
+                srgb(pal.bright, 0.36 * alphaScale),
+                srgb(pal.mid, 0.22 * alphaScale),
+                srgb(pal.mid, 0.095 * alphaScale),
+                srgb(pal.deep, 0.03 * alphaScale),
+                srgb(pal.deep, 0),
+            ],
+            locations: [0.0, 0.22, 0.48, 0.74, 1.0]
+        )
+        drawEllipseAura(
+            rx: half * 1.02, ry: d * 0.44,
+            colors: [
+                srgb(pal.hot, 0.46 * alphaScale),
+                srgb(pal.bright, 0.28 * alphaScale),
+                srgb(pal.mid, 0.08 * alphaScale),
+                srgb(pal.mid, 0),
+            ],
+            locations: [0.0, 0.25, 0.58, 1.0]
+        )
+        drawEllipseAura(
+            rx: half * 0.88, ry: d * 0.16, offsetY: 2,
+            colors: [
+                srgb(pal.hot, 0.55 * alphaScale),
+                srgb(pal.bright, 0.22 * alphaScale),
+                srgb(pal.mid, 0.05 * alphaScale),
+                srgb(pal.mid, 0),
+            ],
+            locations: [0.0, 0.35, 0.72, 1.0]
+        )
+        ctx.restoreGState()
+
+        // 4. Tapered silky optical sheath + razor-hot incandescent core filament.
+        if let sheath = CGGradient(
+            colorsSpace: space,
+            colors: [
+                srgb(pal.mid, 0),
+                srgb(pal.bright, 0.42),
+                srgb(pal.hot, 0.72),
+                srgb(pal.bright, 0.32),
+                srgb(pal.mid, 0),
+            ] as CFArray,
+            locations: [0.0, 0.34, 0.44, 0.58, 1.0]
+        ), let mask = sheathMask {
+            ctx.saveGState()
+            ctx.setBlendMode(blendMode)
+            ctx.clip(to: CGRect(x: -half, y: -5, width: len, height: 13))
+            ctx.beginTransparencyLayer(auxiliaryInfo: nil)
+            ctx.drawLinearGradient(sheath, start: CGPoint(x: 0, y: -5), end: CGPoint(x: 0, y: 8), options: [])
+            ctx.setBlendMode(.destinationIn)
+            ctx.drawLinearGradient(mask, start: CGPoint(x: -half, y: 0), end: CGPoint(x: half, y: 0), options: [])
+            ctx.endTransparencyLayer()
+            ctx.restoreGState()
+        }
+
+        if !dark, let rim = CGGradient(
+            colorsSpace: space,
+            colors: [
+                srgb(pal.deep, 0),
+                srgb(pal.deep, 0.45),
+                srgb(pal.deep, 0.45),
+                srgb(pal.deep, 0),
+            ] as CFArray,
+            locations: [0.0, 0.10, 0.90, 1.0]
+        ) {
+            ctx.saveGState()
+            ctx.setLineWidth(3.0)
+            ctx.setLineCap(.round)
+            ctx.move(to: CGPoint(x: -half, y: 0))
+            ctx.addLine(to: CGPoint(x: half, y: 0))
+            ctx.replacePathWithStrokedPath()
+            ctx.clip()
+            ctx.drawLinearGradient(rim, start: CGPoint(x: -half, y: 0), end: CGPoint(x: half, y: 0), options: [])
+            ctx.restoreGState()
+        }
+
+        if let core = CGGradient(
+            colorsSpace: space,
+            colors: [
+                srgb(pal.mid, 0),
+                srgb(pal.bright, 0.85),
+                srgb(pal.hot, 0.98),
+                srgb((1, 0.995, 0.98), 1),
+                srgb(pal.hot, 0.98),
+                srgb(pal.bright, 0.85),
+                srgb(pal.mid, 0),
+            ] as CFArray,
+            locations: [0.0, 0.07, 0.28, 0.50, 0.72, 0.93, 1.0]
+        ) {
+            ctx.saveGState()
+            ctx.setBlendMode(blendMode)
+            ctx.setLineWidth(1.8)
+            ctx.setLineCap(.round)
+            ctx.move(to: CGPoint(x: -half, y: 0))
+            ctx.addLine(to: CGPoint(x: half, y: 0))
+            ctx.replacePathWithStrokedPath()
+            ctx.clip()
+            ctx.drawLinearGradient(core, start: CGPoint(x: -half, y: 0), end: CGPoint(x: half, y: 0), options: [])
+            ctx.restoreGState()
+        }
+
+        guard let image = ctx.makeImage() else { return nil }
+        if coronaCache.count >= 12 { coronaCache.removeAll(keepingCapacity: true) }
+        coronaCache[key] = image
+        return image
+    }
+
+    /// Screen-space bounding box of one photon-horizon edge effect, for targeted
+    /// 60 Hz dirty-rect invalidation.
+    static func horizonDirtyRect(target: CGRect, edge: NativeCanvasExpand.Edge, depth: CGFloat) -> CGRect {
+        let len = (edge == .top || edge == .bottom) ? target.width : target.height
+        let overhang = len * 0.13 + 16
+        let outPad = depth * 1.28 + 16
+        let inPad: CGFloat = 14
+        switch edge {
+        case .top:
+            return CGRect(x: target.minX - overhang, y: target.minY - outPad,
+                          width: target.width + 2 * overhang, height: outPad + inPad)
+        case .bottom:
+            return CGRect(x: target.minX - overhang, y: target.maxY - inPad,
+                          width: target.width + 2 * overhang, height: outPad + inPad)
+        case .left:
+            return CGRect(x: target.minX - outPad, y: target.minY - overhang,
+                          width: outPad + inPad, height: target.height + 2 * overhang)
+        case .right:
+            return CGRect(x: target.maxX - inPad, y: target.minY - overhang,
+                          width: outPad + inPad, height: target.height + 2 * overhang)
+        }
+    }
+
+    /// Screen-space bounding box of the "Place on top" stack landing frame.
+    static func stackDirtyRect(focus: CGRect) -> CGRect {
+        focus.insetBy(dx: -64, dy: -64)
+    }
+
+    /// Deterministic perimeter accretion ember pose around `focus`, matching
+    /// `editor_canvas::horizon_stack_particle_pose`.
+    static func stackParticlePose(index: Int, elapsed: Double, focus: CGRect,
+                                  dark: Bool) -> (x: CGFloat, y: CGFloat, radius: CGFloat, alpha: CGFloat)? {
+        guard elapsed.isFinite, focus.width > 1, focus.height > 1 else { return nil }
+        let i = UInt32(truncatingIfNeeded: index)
+        let fw = Double(focus.width), fh = Double(focus.height)
+        let perim = 2 * (fw + fh)
+        let pos = hash01(i &* 19 &+ 5) * perim
+        let dur = 1.7 + hash01(i &* 43 &+ 11) * 1.6
+        let t = max(0, elapsed) + hash01(i &* 59 &+ 19) * dur
+        let phase = t.truncatingRemainder(dividingBy: dur) / dur
+        let moved = 1.0 - pow(1.0 - phase, 2.1)
+        let dist = 4.0 + (22.0 + hash01(i &* 71 &+ 23) * 20.0) * moved
+        let sway = sin(phase * .pi * 1.5 + hash01(i &* 89 &+ 7) * .pi * 2.0) * 4.0 * moved
+        let px: Double, py: Double
+        if pos < fw {
+            px = Double(focus.minX) + pos + sway; py = Double(focus.minY) - dist
+        } else if pos < fw + fh {
+            px = Double(focus.maxX) + dist; py = Double(focus.minY) + (pos - fw) + sway
+        } else if pos < 2 * fw + fh {
+            px = Double(focus.maxX) - (pos - fw - fh) + sway; py = Double(focus.maxY) + dist
+        } else {
+            px = Double(focus.minX) - dist; py = Double(focus.maxY) - (pos - 2 * fw - fh) + sway
+        }
+        let fadeIn = min(1.0, phase / 0.16)
+        let fadeOut = pow(max(0.0, 1.0 - max(0.0, (phase - 0.18) / 0.82)), 1.65)
+        let twinkle = 0.72 + 0.28 * sin(elapsed * (4.0 + hash01(i &* 97 &+ 13) * 4.5) + Double(i) * 2.1)
+        let alpha = fadeIn * fadeOut * twinkle * (dark ? 0.92 : 0.85)
+        guard alpha >= 0.02 else { return nil }
+        let radius = max(1.4, (1.1 + hash01(i &* 107 &+ 29) * 1.4) * (2.4 - 0.7 * moved))
+        return (CGFloat(px), CGFloat(py), CGFloat(radius), CGFloat(alpha))
+    }
+
     /// Draw the Interstellar photon-horizon light field and drifting accretion
     /// embers outward from one `edge` of `target`.
     static func drawHorizonEdge(_ context: CGContext, target: CGRect, edge: NativeCanvasExpand.Edge,
                                 accent: NSColor, depth: CGFloat, intensity: CGFloat,
                                 elapsed: Double, dark: Bool, reduced: Bool, particles: Bool) {
         let len = (edge == .top || edge == .bottom) ? target.width : target.height
-        guard len > 1, depth > 1, intensity > 0.001, let space = srgbSpace else { return }
+        guard len > 1, depth > 1, intensity > 0.001 else { return }
 
-        let pal = horizonPalette(accent, dark: dark)
         let breathe: CGFloat = reduced ? 1 : CGFloat(0.92 + 0.08 * sin(elapsed * 2.0 * .pi / 2.2))
         let strength = max(0, min(1, intensity * breathe))
         let half = len * 0.5
         let blendMode: CGBlendMode = dark ? .plusLighter : .normal
-        let alphaScale: CGFloat = dark ? 1.0 : 0.88
+        let scale = max(1, min(2, hypot(context.ctm.a, context.ctm.b)))
 
         context.saveGState()
         switch edge {
@@ -482,133 +769,20 @@ enum NativeEdgeEffects {
             context.rotate(by: .pi / 2)
         }
 
-        // 1-3. Layered elliptical optical coronas clipped to the outward half-plane.
-        context.saveGState()
-        context.clip(to: CGRect(x: -half * 1.22, y: -3, width: len * 1.22, height: depth * 1.25 + 3))
-        context.setBlendMode(blendMode)
-
-        func drawEllipseAura(rx: CGFloat, ry: CGFloat, offsetY: CGFloat = 0,
-                             colors: [CGColor], locations: [CGFloat]) {
-            guard rx > 0.5, ry > 0.5,
-                  let grad = CGGradient(colorsSpace: space, colors: colors as CFArray, locations: locations)
-            else { return }
-            context.saveGState()
-            if offsetY != 0 { context.translateBy(x: 0, y: offsetY) }
-            context.scaleBy(x: rx, y: ry)
-            context.drawRadialGradient(grad, startCenter: .zero, startRadius: 0,
-                                       endCenter: .zero, endRadius: 1, options: [])
-            context.restoreGState()
-        }
-
-        // Deep atmospheric corona
-        drawEllipseAura(
-            rx: half * 1.15, ry: depth * 1.15,
-            colors: [
-                srgb(pal.bright, 0.36 * strength * alphaScale),
-                srgb(pal.mid, 0.22 * strength * alphaScale),
-                srgb(pal.mid, 0.095 * strength * alphaScale),
-                srgb(pal.deep, 0.03 * strength * alphaScale),
-                srgb(pal.deep, 0),
-            ],
-            locations: [0.0, 0.22, 0.48, 0.74, 1.0]
-        )
-
-        // Inner accretion disk glow
-        drawEllipseAura(
-            rx: half * 1.02, ry: depth * 0.44,
-            colors: [
-                srgb(pal.hot, 0.46 * strength * alphaScale),
-                srgb(pal.bright, 0.28 * strength * alphaScale),
-                srgb(pal.mid, 0.08 * strength * alphaScale),
-                srgb(pal.mid, 0),
-            ],
-            locations: [0.0, 0.25, 0.58, 1.0]
-        )
-
-        // Tight gravitational-lensing arch
-        drawEllipseAura(
-            rx: half * 0.88, ry: depth * 0.16, offsetY: 2,
-            colors: [
-                srgb(pal.hot, 0.55 * strength * alphaScale),
-                srgb(pal.bright, 0.22 * strength * alphaScale),
-                srgb(pal.mid, 0.05 * strength * alphaScale),
-                srgb(pal.mid, 0),
-            ],
-            locations: [0.0, 0.35, 0.72, 1.0]
-        )
-        context.restoreGState()
-
-        // 4. Tapered silky optical sheath + razor-hot incandescent core filament.
-        if let sheath = CGGradient(
-            colorsSpace: space,
-            colors: [
-                srgb(pal.mid, 0),
-                srgb(pal.bright, 0.42 * strength),
-                srgb(pal.hot, 0.72 * strength),
-                srgb(pal.bright, 0.32 * strength),
-                srgb(pal.mid, 0),
-            ] as CFArray,
-            locations: [0.0, 0.34, 0.44, 0.58, 1.0]
-        ), let mask = sheathMask {
+        // 1-4. Blit the cached static corona + optical sheath + core filament.
+        if let corona = coronaSprite(length: len, depth: depth, accent: accent, dark: dark, scale: scale) {
+            let halfW = half * 1.22
+            let inPad: CGFloat = 8
+            let outPad = depth * 1.25
             context.saveGState()
             context.setBlendMode(blendMode)
-            context.clip(to: CGRect(x: -half, y: -5, width: len, height: 13))
-            context.beginTransparencyLayer(auxiliaryInfo: nil)
-            context.drawLinearGradient(sheath, start: CGPoint(x: 0, y: -5), end: CGPoint(x: 0, y: 8), options: [])
-            context.setBlendMode(.destinationIn)
-            context.drawLinearGradient(mask, start: CGPoint(x: -half, y: 0), end: CGPoint(x: half, y: 0), options: [])
-            context.endTransparencyLayer()
+            context.setAlpha(strength)
+            context.draw(corona, in: CGRect(x: -halfW, y: -inPad, width: halfW * 2, height: inPad + outPad))
             context.restoreGState()
         }
 
-        if !dark, let rim = CGGradient(
-            colorsSpace: space,
-            colors: [
-                srgb(pal.deep, 0),
-                srgb(pal.deep, 0.45 * strength),
-                srgb(pal.deep, 0.45 * strength),
-                srgb(pal.deep, 0),
-            ] as CFArray,
-            locations: [0.0, 0.10, 0.90, 1.0]
-        ) {
-            context.saveGState()
-            context.setLineWidth(3.0)
-            context.setLineCap(.round)
-            context.move(to: CGPoint(x: -half, y: 0))
-            context.addLine(to: CGPoint(x: half, y: 0))
-            context.replacePathWithStrokedPath()
-            context.clip()
-            context.drawLinearGradient(rim, start: CGPoint(x: -half, y: 0), end: CGPoint(x: half, y: 0), options: [])
-            context.restoreGState()
-        }
-
-        if let core = CGGradient(
-            colorsSpace: space,
-            colors: [
-                srgb(pal.mid, 0),
-                srgb(pal.bright, 0.85 * strength),
-                srgb(pal.hot, 0.98 * strength),
-                srgb((1, 0.995, 0.98), strength),
-                srgb(pal.hot, 0.98 * strength),
-                srgb(pal.bright, 0.85 * strength),
-                srgb(pal.mid, 0),
-            ] as CFArray,
-            locations: [0.0, 0.07, 0.28, 0.50, 0.72, 0.93, 1.0]
-        ) {
-            context.saveGState()
-            context.setBlendMode(blendMode)
-            context.setLineWidth(1.8)
-            context.setLineCap(.round)
-            context.move(to: CGPoint(x: -half, y: 0))
-            context.addLine(to: CGPoint(x: half, y: 0))
-            context.replacePathWithStrokedPath()
-            context.clip()
-            context.drawLinearGradient(core, start: CGPoint(x: -half, y: 0), end: CGPoint(x: half, y: 0), options: [])
-            context.restoreGState()
-        }
-
-        // 5. Fine glowing accretion embers & micro-motes drifting outward along curved orbital paths.
-        if particles && !reduced {
+        // 5. Fine glowing accretion embers blitted from a single cached sprite.
+        if particles && !reduced, let sprite = emberSprite(accent: accent, dark: dark) {
             let count = max(1, Int(NativeEditorPreviewPaint.snap("particle_count", 34)))
             context.saveGState()
             context.setBlendMode(blendMode)
@@ -616,27 +790,170 @@ enum NativeEdgeEffects {
                 guard let pose = particlePose(index: index, elapsed: elapsed, edgeLength: len,
                                               depth: depth, intensity: intensity, dark: dark)
                 else { continue }
-                let moteColors: [CGColor] = dark
-                    ? [srgb((1, 0.995, 0.97), pose.alpha),
-                       srgb(pal.hot, pose.alpha * 0.75),
-                       srgb(pal.mid, pose.alpha * 0.26),
-                       srgb(pal.mid, 0)]
-                    : [srgb(pal.hot, pose.alpha),
-                       srgb(pal.mid, pose.alpha * 0.82),
-                       srgb(pal.deep, pose.alpha * 0.26),
-                       srgb(pal.mid, 0)]
-                let locations: [CGFloat] = dark ? [0.0, 0.24, 0.52, 1.0] : [0.0, 0.28, 0.58, 1.0]
-                guard let mote = CGGradient(colorsSpace: space, colors: moteColors as CFArray,
-                                            locations: locations)
-                else { continue }
-                let center = CGPoint(x: pose.along, y: pose.outward)
-                context.drawRadialGradient(mote, startCenter: center, startRadius: 0,
-                                           endCenter: center, endRadius: pose.radius, options: [])
+                let r = pose.radius
+                context.setAlpha(pose.alpha)
+                context.draw(sprite, in: CGRect(x: pose.along - r, y: pose.outward - r, width: r * 2, height: r * 2))
             }
             context.restoreGState()
         }
 
         context.restoreGState()
+    }
+
+    /// Redesigned "Place on top" landing frame: crystal-clear interior with an
+    /// even-odd outside-only feathered shadow and photon corona, luminous
+    /// contrast-backed perimeter border, four incandescent corner brackets,
+    /// and fine drifting perimeter accretion embers.
+    static func drawStackLanding(_ context: CGContext, focus: CGRect, accent: NSColor,
+                                 tokens: Tokens?, elapsed: Double, reduced: Bool) {
+        guard focus.width > 2, focus.height > 2, let space = srgbSpace else { return }
+        let dark = isDark(tokens)
+        let pal = horizonPalette(accent, dark: dark)
+        let breathe: CGFloat = reduced ? 1 : CGFloat(0.94 + 0.06 * sin(elapsed * 2.0 * .pi / 2.2))
+        let r = min(10, min(focus.width, focus.height) * 0.25)
+        let cx = focus.midX, cy = focus.midY
+        let pad: CGFloat = 56
+        let blendMode: CGBlendMode = dark ? .plusLighter : .normal
+        let platePath = CGPath(roundedRect: focus, cornerWidth: r, cornerHeight: r, transform: nil)
+
+        // 1-2. Outside-only feathered shadow + layered photon corona (interior stays crystal clear).
+        context.saveGState()
+        let cutout = CGMutablePath()
+        cutout.addRect(focus.insetBy(dx: -pad, dy: -pad))
+        cutout.addPath(platePath)
+        context.addPath(cutout)
+        context.clip(using: .evenOdd)
+
+        if let shadowGrad = CGGradient(
+            colorsSpace: space,
+            colors: [
+                srgb((0, 0, 0), dark ? 0.22 : 0.16),
+                srgb((0, 0, 0), dark ? 0.10 : 0.07),
+                srgb((0, 0, 0), 0),
+            ] as CFArray,
+            locations: [0.35, 0.65, 1.0]
+        ) {
+            context.saveGState()
+            context.translateBy(x: cx, y: cy + 5)
+            context.scaleBy(x: focus.width * 0.62 + 24, y: focus.height * 0.62 + 24)
+            context.drawRadialGradient(shadowGrad, startCenter: .zero, startRadius: 0,
+                                       endCenter: .zero, endRadius: 1, options: [])
+            context.restoreGState()
+        }
+
+        context.setBlendMode(blendMode)
+        let auras: [(CGFloat, CGFloat, [CGColor], [CGFloat])] = [
+            (focus.width * 0.62 + 34, focus.height * 0.62 + 34, [
+                srgb(pal.bright, 0.34 * breathe),
+                srgb(pal.mid, 0.18 * breathe),
+                srgb(pal.mid, 0.05 * breathe),
+                srgb(pal.mid, 0),
+            ], [0.45, 0.65, 0.85, 1.0]),
+            (focus.width * 0.55 + 14, focus.height * 0.55 + 14, [
+                srgb(pal.hot, 0.38 * breathe),
+                srgb(pal.bright, 0.24 * breathe),
+                srgb(pal.mid, 0.06 * breathe),
+                srgb(pal.mid, 0),
+            ], [0.45, 0.72, 0.90, 1.0]),
+        ]
+        for (sx, sy, colors, locations) in auras {
+            guard let grad = CGGradient(colorsSpace: space, colors: colors as CFArray, locations: locations)
+            else { continue }
+            context.saveGState()
+            context.translateBy(x: cx, y: cy)
+            context.scaleBy(x: sx, y: sy)
+            context.drawRadialGradient(grad, startCenter: .zero, startRadius: 0,
+                                       endCenter: .zero, endRadius: 1, options: [])
+            context.restoreGState()
+        }
+        context.restoreGState()
+
+        // 3. Whisper-clean translucent landing surface inside focus.
+        if let veil = CGGradient(
+            colorsSpace: space,
+            colors: [
+                srgb(pal.hot, dark ? 0.09 : 0.07),
+                srgb(pal.mid, dark ? 0.03 : 0.04),
+                srgb(pal.mid, 0.06),
+            ] as CFArray,
+            locations: [0.0, 0.40, 1.0]
+        ) {
+            context.saveGState()
+            context.addPath(platePath)
+            context.clip()
+            context.drawLinearGradient(veil, start: CGPoint(x: focus.minX, y: focus.minY),
+                                       end: CGPoint(x: focus.minX, y: focus.maxY), options: [])
+            context.restoreGState()
+        }
+
+        // 4. Sleek contrast-backed luminous perimeter frame.
+        let insetRect = focus.insetBy(dx: 0.5, dy: 0.5)
+        let insetR = max(0, r - 0.5)
+        let insetPath = CGPath(roundedRect: insetRect, cornerWidth: insetR, cornerHeight: insetR, transform: nil)
+        context.saveGState()
+        context.addPath(insetPath)
+        context.setStrokeColor(srgb((0, 0, 0), 0.14))
+        context.setLineWidth(2.4)
+        context.strokePath()
+
+        if let borderGrad = CGGradient(
+            colorsSpace: space,
+            colors: (dark
+                ? [srgb(pal.hot, 0.95 * breathe), srgb(pal.bright, 0.82 * breathe), srgb(pal.mid, 0.72 * breathe)]
+                : [srgb(pal.mid, 0.92 * breathe), srgb((pal.mid.0 * 0.82, pal.mid.1 * 0.82, pal.mid.2 * 0.82), 0.85 * breathe)]
+            ) as CFArray,
+            locations: dark ? [0.0, 0.45, 1.0] : [0.0, 1.0]
+        ) {
+            context.addPath(insetPath)
+            context.setLineWidth(1.5)
+            context.replacePathWithStrokedPath()
+            context.clip()
+            context.drawLinearGradient(borderGrad, start: CGPoint(x: focus.minX, y: focus.minY),
+                                       end: CGPoint(x: focus.minX, y: focus.maxY), options: [])
+        }
+        context.restoreGState()
+
+        // 5. Four crisp illuminated corner brackets.
+        let arm = min(14, min(focus.width, focus.height) * 0.25)
+        let bracketColor = dark ? pal.hot : (pal.mid.0 * 0.78, pal.mid.1 * 0.78, pal.mid.2 * 0.78)
+        let minX = insetRect.minX, maxX = insetRect.maxX, minY = insetRect.minY, maxY = insetRect.maxY
+        context.saveGState()
+        context.setStrokeColor(srgb(bracketColor, 0.98 * breathe))
+        context.setLineWidth(2.2)
+        context.setLineCap(.round)
+        context.setLineJoin(.round)
+        // Top-left
+        context.move(to: CGPoint(x: minX, y: minY + arm))
+        context.addArc(tangent1End: CGPoint(x: minX, y: minY), tangent2End: CGPoint(x: minX + arm, y: minY), radius: insetR)
+        context.addLine(to: CGPoint(x: minX + arm, y: minY))
+        // Top-right
+        context.move(to: CGPoint(x: maxX - arm, y: minY))
+        context.addArc(tangent1End: CGPoint(x: maxX, y: minY), tangent2End: CGPoint(x: maxX, y: minY + arm), radius: insetR)
+        context.addLine(to: CGPoint(x: maxX, y: minY + arm))
+        // Bottom-right
+        context.move(to: CGPoint(x: maxX, y: maxY - arm))
+        context.addArc(tangent1End: CGPoint(x: maxX, y: maxY), tangent2End: CGPoint(x: maxX - arm, y: maxY), radius: insetR)
+        context.addLine(to: CGPoint(x: maxX - arm, y: maxY))
+        // Bottom-left
+        context.move(to: CGPoint(x: minX + arm, y: maxY))
+        context.addArc(tangent1End: CGPoint(x: minX, y: maxY), tangent2End: CGPoint(x: minX, y: maxY - arm), radius: insetR)
+        context.addLine(to: CGPoint(x: minX, y: maxY - arm))
+        context.strokePath()
+        context.restoreGState()
+
+        // 6. Drifting perimeter accretion embers.
+        if !reduced, let sprite = emberSprite(accent: accent, dark: dark) {
+            context.saveGState()
+            context.setBlendMode(blendMode)
+            for index in 0..<18 {
+                guard let pose = stackParticlePose(index: index, elapsed: elapsed, focus: focus, dark: dark)
+                else { continue }
+                let er = pose.radius
+                context.setAlpha(pose.alpha)
+                context.draw(sprite, in: CGRect(x: pose.x - er, y: pose.y - er, width: er * 2, height: er * 2))
+            }
+            context.restoreGState()
+        }
     }
 
     /// Image-drop photon-horizon edge cue.

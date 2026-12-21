@@ -381,6 +381,359 @@ pub(super) fn horizon_edge(
     result
 }
 
+/// Redesigned "Place on top" landing frame: crystal-clear interior with an
+/// outside-only feathered shadow and photon corona, luminous contrast-backed
+/// perimeter border, four incandescent corner brackets, and drifting
+/// perimeter accretion embers.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn stack_landing(
+    dc: &ID2D1DeviceContext,
+    factory: &ID2D1Factory1,
+    focus: D2D_RECT_F,
+    accent: D2D1_COLOR_F,
+    elapsed_s: f64,
+    dark: bool,
+    reduced_motion: bool,
+) -> Result<()> {
+    let (fw, fh) = (focus.right - focus.left, focus.bottom - focus.top);
+    if fw <= 2. || fh <= 2. {
+        return Ok(());
+    }
+    let pal = editor_canvas::horizon_palette(
+        [
+            f64::from(accent.r),
+            f64::from(accent.g),
+            f64::from(accent.b),
+        ],
+        dark,
+    );
+    let breathe = if reduced_motion {
+        1.
+    } else {
+        (0.94 + 0.06 * (elapsed_s * std::f64::consts::TAU / 2.2).sin()) as f32
+    };
+    let r = (fw.min(fh) * 0.25).min(10.);
+    let (cx, cy) = (focus.left + fw * 0.5, focus.top + fh * 0.5);
+    let pad = 56._f32;
+    let outer = rect(
+        focus.left - pad,
+        focus.top - pad,
+        focus.right + pad,
+        focus.bottom + pad,
+    );
+    let target: &ID2D1RenderTarget = dc;
+    let draw_ellipse =
+        |ex: f32, ey: f32, rx: f32, ry: f32, stops: &[D2D1_GRADIENT_STOP]| -> Result<()> {
+            if rx <= 0.5 || ry <= 0.5 {
+                return Ok(());
+            }
+            unsafe {
+                let collection = target.CreateGradientStopCollection(
+                    stops,
+                    D2D1_GAMMA_2_2,
+                    D2D1_EXTEND_MODE_CLAMP,
+                )?;
+                let center = Vector2 { X: ex, Y: ey };
+                let brush = target.CreateRadialGradientBrush(
+                    &D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES {
+                        center,
+                        gradientOriginOffset: Vector2::default(),
+                        radiusX: rx,
+                        radiusY: ry,
+                    },
+                    None,
+                    &collection,
+                )?;
+                dc.FillEllipse(
+                    &D2D1_ELLIPSE {
+                        point: center,
+                        radiusX: rx,
+                        radiusY: ry,
+                    },
+                    &brush,
+                );
+            }
+            Ok(())
+        };
+
+    // 1-2. Outside-only feathered shadow + layered photon corona (even-odd cutout).
+    unsafe {
+        let frame_geo: ID2D1Geometry = factory.CreateRectangleGeometry(&outer)?.cast()?;
+        let card_geo: ID2D1Geometry = factory
+            .CreateRoundedRectangleGeometry(&D2D1_ROUNDED_RECT {
+                rect: focus,
+                radiusX: r,
+                radiusY: r,
+            })?
+            .cast()?;
+        let hole = factory
+            .CreateGeometryGroup(D2D1_FILL_MODE_ALTERNATE, &[Some(frame_geo), Some(card_geo)])?;
+        let mut layer = D2D1_LAYER_PARAMETERS1 {
+            contentBounds: outer,
+            geometricMask: std::mem::ManuallyDrop::new(Some(hole.cast()?)),
+            maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+            maskTransform: Matrix3x2::identity(),
+            opacity: 1.,
+            ..Default::default()
+        };
+        dc.PushLayer(&layer, None::<&ID2D1Layer>);
+        let outer_paint = (|| -> Result<()> {
+            draw_ellipse(
+                cx,
+                cy + 5.,
+                fw * 0.62 + 24.,
+                fh * 0.62 + 24.,
+                &[
+                    stop(0.35, [0., 0., 0.], if dark { 0.22 } else { 0.16 }),
+                    stop(0.65, [0., 0., 0.], if dark { 0.10 } else { 0.07 }),
+                    stop(1.00, [0., 0., 0.], 0.),
+                ],
+            )?;
+            draw_ellipse(
+                cx,
+                cy,
+                fw * 0.62 + 34.,
+                fh * 0.62 + 34.,
+                &[
+                    stop(0.45, pal.bright, 0.34 * breathe),
+                    stop(0.65, pal.mid, 0.18 * breathe),
+                    stop(0.85, pal.mid, 0.05 * breathe),
+                    stop(1.00, pal.mid, 0.),
+                ],
+            )?;
+            draw_ellipse(
+                cx,
+                cy,
+                fw * 0.55 + 14.,
+                fh * 0.55 + 14.,
+                &[
+                    stop(0.45, pal.hot, 0.38 * breathe),
+                    stop(0.72, pal.bright, 0.24 * breathe),
+                    stop(0.90, pal.mid, 0.06 * breathe),
+                    stop(1.00, pal.mid, 0.),
+                ],
+            )
+        })();
+        dc.PopLayer();
+        std::mem::ManuallyDrop::drop(&mut layer.geometricMask);
+        outer_paint?;
+    }
+
+    // 3. Whisper-clean translucent landing surface inside focus.
+    unsafe {
+        let veil_stops = [
+            stop(0.00, pal.hot, if dark { 0.09 } else { 0.07 }),
+            stop(0.40, pal.mid, if dark { 0.03 } else { 0.04 }),
+            stop(1.00, pal.mid, 0.06),
+        ];
+        let collection = target.CreateGradientStopCollection(
+            &veil_stops,
+            D2D1_GAMMA_2_2,
+            D2D1_EXTEND_MODE_CLAMP,
+        )?;
+        let veil = target.CreateLinearGradientBrush(
+            &D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+                startPoint: Vector2 {
+                    X: focus.left,
+                    Y: focus.top,
+                },
+                endPoint: Vector2 {
+                    X: focus.left,
+                    Y: focus.bottom,
+                },
+            },
+            None,
+            &collection,
+        )?;
+        dc.FillRoundedRectangle(
+            &D2D1_ROUNDED_RECT {
+                rect: focus,
+                radiusX: r,
+                radiusY: r,
+            },
+            &veil,
+        );
+    }
+
+    // 4. Sleek contrast-backed luminous perimeter frame.
+    let inset = rect(
+        focus.left + 0.5,
+        focus.top + 0.5,
+        focus.right - 0.5,
+        focus.bottom - 0.5,
+    );
+    let inset_r = (r - 0.5).max(0.);
+    let rr = D2D1_ROUNDED_RECT {
+        rect: inset,
+        radiusX: inset_r,
+        radiusY: inset_r,
+    };
+    unsafe {
+        let shadow_brush = gfx::brush(dc, rgba([0., 0., 0.], 0.14))?;
+        dc.DrawRoundedRectangle(&rr, &shadow_brush, 2.4, None);
+        let dark_mid = [pal.mid[0] * 0.82, pal.mid[1] * 0.82, pal.mid[2] * 0.82];
+        let border_stops = if dark {
+            vec![
+                stop(0.00, pal.hot, 0.95 * breathe),
+                stop(0.45, pal.bright, 0.82 * breathe),
+                stop(1.00, pal.mid, 0.72 * breathe),
+            ]
+        } else {
+            vec![
+                stop(0.00, pal.mid, 0.92 * breathe),
+                stop(1.00, dark_mid, 0.85 * breathe),
+            ]
+        };
+        let collection = target.CreateGradientStopCollection(
+            &border_stops,
+            D2D1_GAMMA_2_2,
+            D2D1_EXTEND_MODE_CLAMP,
+        )?;
+        let border_brush = target.CreateLinearGradientBrush(
+            &D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+                startPoint: Vector2 {
+                    X: focus.left,
+                    Y: focus.top,
+                },
+                endPoint: Vector2 {
+                    X: focus.left,
+                    Y: focus.bottom,
+                },
+            },
+            None,
+            &collection,
+        )?;
+        dc.DrawRoundedRectangle(&rr, &border_brush, 1.5, None);
+    }
+
+    // 5. Four crisp illuminated corner brackets.
+    let arm = (fw.min(fh) * 0.25).min(14.);
+    let bracket_rgb = if dark {
+        pal.hot
+    } else {
+        [pal.mid[0] * 0.78, pal.mid[1] * 0.78, pal.mid[2] * 0.78]
+    };
+    let round = D2D1_STROKE_STYLE_PROPERTIES1 {
+        startCap: D2D1_CAP_STYLE_ROUND,
+        endCap: D2D1_CAP_STYLE_ROUND,
+        lineJoin: D2D1_LINE_JOIN_ROUND,
+        ..Default::default()
+    };
+    let style = unsafe { factory.CreateStrokeStyle(&round, None)? };
+    let bracket_brush = gfx::brush(dc, rgba(bracket_rgb, 0.98 * breathe))?;
+    let (l, t, ri, b) = (inset.left, inset.top, inset.right, inset.bottom);
+    let arc_size = D2D_SIZE_F {
+        width: inset_r,
+        height: inset_r,
+    };
+    for (p0, p1, p2, p3) in [
+        (
+            Vector2 { X: l, Y: t + arm },
+            Vector2 {
+                X: l,
+                Y: t + inset_r,
+            },
+            Vector2 {
+                X: l + inset_r,
+                Y: t,
+            },
+            Vector2 { X: l + arm, Y: t },
+        ),
+        (
+            Vector2 { X: ri - arm, Y: t },
+            Vector2 {
+                X: ri - inset_r,
+                Y: t,
+            },
+            Vector2 {
+                X: ri,
+                Y: t + inset_r,
+            },
+            Vector2 { X: ri, Y: t + arm },
+        ),
+        (
+            Vector2 { X: ri, Y: b - arm },
+            Vector2 {
+                X: ri,
+                Y: b - inset_r,
+            },
+            Vector2 {
+                X: ri - inset_r,
+                Y: b,
+            },
+            Vector2 { X: ri - arm, Y: b },
+        ),
+        (
+            Vector2 { X: l + arm, Y: b },
+            Vector2 {
+                X: l + inset_r,
+                Y: b,
+            },
+            Vector2 {
+                X: l,
+                Y: b - inset_r,
+            },
+            Vector2 { X: l, Y: b - arm },
+        ),
+    ] {
+        unsafe {
+            let geo = factory.CreatePathGeometry()?;
+            let sink = geo.Open()?;
+            sink.BeginFigure(p0, D2D1_FIGURE_BEGIN_HOLLOW);
+            sink.AddLine(p1);
+            if inset_r > 0.5 {
+                sink.AddArc(&D2D1_ARC_SEGMENT {
+                    point: p2,
+                    size: arc_size,
+                    rotationAngle: 0.,
+                    sweepDirection: D2D1_SWEEP_DIRECTION_CLOCKWISE,
+                    arcSize: D2D1_ARC_SIZE_SMALL,
+                });
+            }
+            sink.AddLine(p3);
+            sink.EndFigure(D2D1_FIGURE_END_OPEN);
+            sink.Close()?;
+            dc.DrawGeometry(&geo, &bracket_brush, 2.2, &style);
+        }
+    }
+
+    // 6. Drifting perimeter accretion embers.
+    if !reduced_motion {
+        let doc_focus = DocRect {
+            x: f64::from(focus.left),
+            y: f64::from(focus.top),
+            width: f64::from(fw),
+            height: f64::from(fh),
+        };
+        for index in 0..editor_canvas::HORIZON_STACK_PARTICLE_COUNT {
+            let Some(pose) =
+                editor_canvas::horizon_stack_particle_pose(index, elapsed_s, doc_focus, dark)
+            else {
+                continue;
+            };
+            let a = pose.alpha as f32;
+            let pr = pose.radius as f32;
+            let stops = if dark {
+                [
+                    stop(0.00, [1., 0.995, 0.97], a),
+                    stop(0.28, pal.hot, a * 0.75),
+                    stop(0.60, pal.mid, a * 0.25),
+                    stop(1.00, pal.mid, 0.),
+                ]
+            } else {
+                [
+                    stop(0.00, pal.hot, a),
+                    stop(0.32, pal.mid, a * 0.82),
+                    stop(0.65, pal.deep, a * 0.24),
+                    stop(1.00, pal.mid, 0.),
+                ]
+            };
+            draw_ellipse(pose.x as f32, pose.y as f32, pr, pr, &stops)?;
+        }
+    }
+    Ok(())
+}
+
 impl Editor {
     /// True when the editor is currently using a dark appearance.
     pub(super) fn is_dark_theme(&self) -> bool {

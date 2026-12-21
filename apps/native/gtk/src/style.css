@@ -1435,7 +1435,7 @@ popover.captures-menu button.editor-shape-button.active {
   min-height: 0;
   border: 0;
   border-left: 1px solid var(--control-border);
-  border-radius: 0 var(--r-md) var(--r-md) 0;
+  border-radius: 0 calc(var(--r-md) - 1px) calc(var(--r-md) - 1px) 0;
   color: var(--text-subtle);
   background: transparent;
 }

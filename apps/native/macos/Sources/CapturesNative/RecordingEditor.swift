@@ -2357,6 +2357,7 @@ final class RecordingEditorController: NSObject, NSWindowDelegate, NSTextFieldDe
         filenameField.drawsBackground = false; filenameField.focusRingType = .none
         // Shipping `.recording-destination button`: a borderless 10 px text button.
         changeButton.quiet = true; changeButton.textSize = tokens.number("text-2xs")
+        changeButton.cornerRadius = tokens.number("r-sm")
         filenameField.delegate = self
         filenameField.setAccessibilityLabel("Saved filename")
         filenameField.font = .capturesUI(ofSize: tokens.number("text-sm"))
@@ -2811,21 +2812,28 @@ final class RecordingEditorController: NSObject, NSWindowDelegate, NSTextFieldDe
         let filenameWidth = wide ? min(420, beside) : available
         // Filename heading: label, then "Saving to <folder> Change…" on the right.
         var y = marginY
-        filenameLabel.frame = NSRect(x: marginX, y: y, width: 64, height: 16)
-        changeButton.frame = NSRect(x: marginX + filenameWidth - 72, y: y - 2, width: 72, height: 20)
+        let changeTop = y - 2
+        changeButton.frame = NSRect(x: marginX + filenameWidth - 72, y: changeTop, width: 72, height: 20)
+        let buttonFont = NSFont.capturesUI(ofSize: tokens.number("text-2xs"), weight: .medium)
+        let buttonLineH = ceil(("Change…" as NSString).size(withAttributes: [.font: buttonFont]).height)
+        let baselineY = changeTop + (20 - buttonLineH) / 2 + buttonFont.ascender
+        let alignToBaseline: (NSTextField, CGFloat, CGFloat) -> NSRect = { label, x, w in
+            let font = label.font ?? buttonFont
+            let h = ceil(("Ag" as NSString).size(withAttributes: [.font: font]).height)
+            return NSRect(x: x, y: (baselineY - font.ascender).rounded(), width: w, height: h)
+        }
+        filenameLabel.frame = alignToBaseline(filenameLabel, marginX, 64)
         let folderLeft = filenameLabel.frame.maxX + gap + 56
-        destination.frame = NSRect(x: folderLeft, y: y + 1,
-                                   width: max(0, changeButton.frame.minX - gap - folderLeft),
-                                   height: 14)
+        let folderRoom = max(0, changeButton.frame.minX - gap - folderLeft)
         // Shipping `.recording-destination output`: the whole path up to 190px,
         // middle-truncated past that. Measured from the string, because a
         // truncating label's intrinsic width follows its last (squeezed) frame.
         let pathWidth = ceil((destination.stringValue as NSString).size(withAttributes: [
             .font: destination.font as Any]).width) + 4
-        let folderWidth = min(destination.frame.width, 190, pathWidth)
-        destination.frame = NSRect(x: destination.frame.maxX - folderWidth, y: y + 1,
-                                   width: folderWidth, height: 14)
-        savingToLabel.frame = NSRect(x: destination.frame.minX - 52, y: y + 1, width: 48, height: 14)
+        let folderWidth = min(folderRoom, 190, pathWidth)
+        let folderRight = changeButton.frame.minX - gap
+        destination.frame = alignToBaseline(destination, folderRight - folderWidth, folderWidth)
+        savingToLabel.frame = alignToBaseline(savingToLabel, destination.frame.minX - 52, 48)
         savingToLabel.alignment = .right
         y += 16 + tokens.number("s-2")
         // `.recording-filename-input`: the stem with its format attached.

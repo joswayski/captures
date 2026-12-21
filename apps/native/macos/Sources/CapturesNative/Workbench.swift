@@ -355,8 +355,10 @@ final class CaptureButton: NSButton, TokenRestyling {
             if selected || (isEnabled && (hovered || activePress)) {
                 tokens.color(selected ? "surface-selected" : "surface-hover").setFill()
                 path.fill()
-                tokens.color(selected ? "theme-accent" : "border-subtle")
-                    .withAlphaComponent(selected ? 0.32 : 1).setStroke()
+                let border = selected
+                    ? tokens.color("theme-accent").withAlphaComponent(0.32)
+                    : tokens.color("border-subtle")
+                border.setStroke()
                 path.lineWidth = 1; path.stroke()
             }
         } else if editorTool {

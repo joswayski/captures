@@ -995,16 +995,46 @@ final class EditorSelectionOverlay: EditorViewportGestureView {
             layoutExpandButton()
         }
     }
-    private(set) var expandArmed = false { didSet { expandClock.update(running: expandArmed) } }
+    private(set) var expandArmed = false { didSet { updateExpandClock() } }
     /// Resolves the armed ghost's breathing and edge loops; nil holds them still.
     var motionTokens: Tokens?
     var reducedMotion: () -> Bool = { NativeMotion.reduceMotion } {
         didSet { expandClock.reducedMotion = reducedMotion }
     }
-    private lazy var expandClock = NativeEdgeEffectClock(view: self)
-    /// True while the armed Expand canvas ghost schedules redraws.
+    private lazy var expandClock: NativeEdgeEffectClock = {
+        let clock = NativeEdgeEffectClock(view: self)
+        clock.dirtyRect = { [weak self] in self?.activeExpandDirtyRect }
+        return clock
+    }()
+    /// True while an armed or live Expand canvas edge effect schedules redraws.
     var isExpandAnimating: Bool { expandClock.isAnimating }
     var expandElapsed: Double { expandClock.elapsed }
+    private var isLiveExpanding: Bool { startPoint != nil && curveLayerID == nil && liveExpand() != nil }
+    private func updateExpandClock() { expandClock.update(running: expandArmed || isLiveExpanding) }
+    private var activeExpandDirtyRect: CGRect? {
+        guard canvasSize.width > 0, canvasSize.height > 0 else { return nil }
+        let image = presentedImageRect, scale = image.width / canvasSize.width
+        guard scale > 0 else { return nil }
+        let mapRect: (CGRect) -> CGRect = {
+            CGRect(x: image.minX + $0.minX * scale, y: image.minY + $0.minY * scale,
+                   width: $0.width * scale, height: $0.height * scale)
+        }
+        let edges: [NativeCanvasExpand.Edge]
+        let ghost: CGRect
+        if startPoint != nil, curveLayerID == nil, let live = liveExpand() {
+            edges = live.edges; ghost = mapRect(live.ghost)
+        } else if expandArmed, let expandPreview, expandButton?.isHidden == false {
+            edges = expandPreview.edges; ghost = mapRect(expandPreview.rect)
+        } else {
+            return nil
+        }
+        let depth = NativeEditorPreviewPaint.expand("horizon_depth", 68)
+        var dirty = CGRect.null
+        for edge in edges {
+            dirty = dirty.union(NativeEdgeEffects.horizonDirtyRect(target: ghost, edge: edge, depth: depth))
+        }
+        return dirty.isNull ? nil : dirty
+    }
     private(set) var hoverHint: String?
     private var hoverPoint: CGPoint?
     private var curveLayerID: String?
@@ -1376,6 +1406,7 @@ final class EditorSelectionOverlay: EditorViewportGestureView {
                 return
             }
         }
+        updateExpandClock()
         needsDisplay = true
         guard previewPixels else { return } // Release commits; do not render another uncommitted frame.
         let current = canvasPoint(for: point)
@@ -1451,6 +1482,7 @@ final class EditorSelectionOverlay: EditorViewportGestureView {
         moveDrag = nil; movePreview = nil
         workerPreview = nil
         curveLayerID = nil; curveHandle = nil; curvePreview = nil
+        updateExpandClock()
         if active { onPreviewCancel?() }
         layoutExpandButton()
     }
@@ -1636,7 +1668,7 @@ extension EditorSelectionOverlay {
         }
         guard let ghost else { return }
         let reduced = reducedMotion()
-        let elapsed = armed ? expandElapsed : CACurrentMediaTime()
+        let elapsed = expandElapsed
         let breathe = armed ? NativeEdgeEffects.loopOpacity("expand_ghost_breathe", at: expandElapsed,
                                                             tokens: motionTokens, reduced: reduced) : 0.92
         let stripAlpha = (armed ? paint.expand("extension_armed_alpha", 0.075)
@@ -3284,12 +3316,22 @@ final class ScreenshotEditorController: NSObject, NSWindowDelegate, NSTableViewD
                                       height: controlHeight - 2)
         let headingY = controlY - tokens.number("s-2") - 20
         let captionWidth = exportTextWidth("Filename", size: "text-xs", weight: .medium) + 4
-        exportFilenameCaption.frame = NSRect(x: fieldX, y: headingY + 2, width: captionWidth, height: 16)
         let small = tokens.number("s-2")
         let changeWidth = 4 + 2 * small + exportTextWidth("Change…", size: "text-2xs", weight: .medium)
         let fieldRight = fieldX + row.filename
         changeOutputDirectoryButton.frame = NSRect(x: fieldRight - changeWidth, y: headingY,
                                                    width: changeWidth, height: 20)
+        // Align Filename, Saving to, folder path, and Change… to the exact
+        // baseline of the 20pt Change… button so mixed UI/mono fonts line up.
+        let buttonFont = NSFont.capturesUI(ofSize: tokens.number("text-2xs"), weight: .medium)
+        let buttonLineH = ceil(("Change…" as NSString).size(withAttributes: [.font: buttonFont]).height)
+        let baselineY = headingY + (20 - buttonLineH) / 2 + buttonFont.ascender
+        let alignToBaseline: (NSTextField, CGFloat, CGFloat) -> NSRect = { label, x, w in
+            let font = label.font ?? buttonFont
+            let h = ceil(("Ag" as NSString).size(withAttributes: [.font: font]).height)
+            return NSRect(x: x, y: (baselineY - font.ascender).rounded(), width: w, height: h)
+        }
+        exportFilenameCaption.frame = alignToBaseline(exportFilenameCaption, fieldX, captionWidth)
         let savingWidth = exportTextWidth("Saving to", size: "text-2xs", weight: .medium) + 4
         let groupLeft = exportFilenameCaption.frame.maxX + tokens.number("s-4")
         let pathRoom = changeOutputDirectoryButton.frame.minX - small - (groupLeft + savingWidth + small)
@@ -3298,10 +3340,16 @@ final class ScreenshotEditorController: NSObject, NSWindowDelegate, NSTableViewD
         // The whole folder when it fits (shipping capped it at 170 pt, which
         // hid where files go); a long path keeps both ends.
         let pathWidth = max(24, min(pathText, pathRoom))
-        outputLocation.frame = NSRect(x: changeOutputDirectoryButton.frame.minX - small - pathWidth,
-                                      y: headingY + 2, width: pathWidth, height: 16)
-        exportSavingToCaption.frame = NSRect(x: outputLocation.frame.minX - small - savingWidth,
-                                             y: headingY + 3, width: savingWidth, height: 14)
+        outputLocation.frame = alignToBaseline(
+            outputLocation,
+            changeOutputDirectoryButton.frame.minX - small - pathWidth,
+            pathWidth
+        )
+        exportSavingToCaption.frame = alignToBaseline(
+            exportSavingToCaption,
+            outputLocation.frame.minX - small - savingWidth,
+            savingWidth
+        )
 
         // `.screenshot-export-secondary`: [Show in Folder] Copy image.
         let copyX = exportFilenameBox.frame.maxX + gap + auto.secondary - auto.copy
@@ -4498,6 +4546,7 @@ final class ScreenshotEditorController: NSObject, NSWindowDelegate, NSTableViewD
         // Shipping's "Change…" is a borderless text action beside the path.
         changeOutputDirectoryButton.quiet = true
         changeOutputDirectoryButton.textSize = tokens.number("text-2xs")
+        changeOutputDirectoryButton.cornerRadius = tokens.number("r-sm")
         // One box: the borderless stem and the inline format select.
         exportFilenameBox.tokens = tokens
         exportFilenameBox.field = outputFilename

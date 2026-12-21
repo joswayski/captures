@@ -406,8 +406,8 @@ impl Editor {
             match guide.placement {
                 ImportPlacement::Stack => {
                     if let Some(f) = self.doc_rect(guide.focus) {
-                        // Covers 40 px contact shadow + 28 px warm glow + 1 px rim.
-                        let pad = 44.;
+                        // Covers outer photon corona, ambient halo, and perimeter embers.
+                        let pad = 64.;
                         bounds = super::cover(
                             bounds,
                             Rect::new(f.x - pad, f.y - pad, f.w + 2. * pad, f.h + 2. * pad),
@@ -459,7 +459,7 @@ impl Editor {
     }
 
     /// Drop placement guide (subtle target frame, photon-horizon edge light,
-    /// or the stack light) and the "Drop image" toast.
+    /// or the stack landing frame) and the "Drop image" toast.
     pub(super) fn draw_drop(&self, dc: &ID2D1DeviceContext) -> Result<()> {
         if !self.drop_active {
             return Ok(());
@@ -473,31 +473,15 @@ impl Editor {
                 ImportPlacement::Stack => {
                     if let Some(f) = self.doc_rect(guide.focus) {
                         let focus = rect(f.x, f.y, f.x + f.w, f.y + f.h);
-                        let radius = t.n("r-md");
-                        let warm = D2D1_COLOR_F {
-                            r: 1.,
-                            g: 250. / 255.,
-                            b: 240. / 255.,
-                            a: 0.12,
-                        };
-                        gfx::glow(dc, focus, radius, 28., warm)?;
-                        // The contact shadow, outside the footprint only.
-                        for (blur, alpha) in [(4., 0.2), (18., 0.3), (40., 0.24)] {
-                            let black = D2D1_COLOR_F {
-                                r: 0.,
-                                g: 0.,
-                                b: 0.,
-                                a: alpha,
-                            };
-                            gfx::glow(dc, focus, radius, blur, black)?;
-                        }
-                        let rim = D2D1_COLOR_F {
-                            r: 1.,
-                            g: 1.,
-                            b: 1.,
-                            a: 0.36,
-                        };
-                        gfx::border(dc, focus, radius, 1., rim)?;
+                        super::canvas_hint::stack_landing(
+                            dc,
+                            &self.g.factory,
+                            focus,
+                            t.color("theme-accent"),
+                            1.35,
+                            self.is_dark_theme(),
+                            self.reduced_motion,
+                        )?;
                     }
                 }
                 edge => {

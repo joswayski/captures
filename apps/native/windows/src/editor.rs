@@ -5157,8 +5157,16 @@ impl Editor {
 
         // Filename and its folder line.
         let folder = local(l.folder);
+        let row_h = folder.bottom - folder.top;
+        let center_y = |th: f32| folder.top + ((row_h - th) / 2.).round();
         let label = g.text(t, Style::Status, "Filename", 1e4)?;
-        gfx::text(dc, &label, folder.left, folder.top + 2., c("text-muted"))?;
+        gfx::text(
+            dc,
+            &label,
+            folder.left,
+            center_y(label.height),
+            c("text-muted"),
+        )?;
         let change = local(l.change);
         let directory = self.save_location();
         let path = g.text(t, Style::MonoTiny, &directory, 1e4)?;
@@ -5170,12 +5178,12 @@ impl Editor {
         }
         let path_w = path.width.min(room);
         let px = change.left - s3 - path_w;
-        gfx::text(dc, &path, px, folder.top + 3., c("text-subtle"))?;
+        gfx::text(dc, &path, px, center_y(path.height), c("text-subtle"))?;
         gfx::text(
             dc,
             &saving,
             px - 4. - saving.width,
-            folder.top + 3.,
+            center_y(saving.height),
             c("text-subtle"),
         )?;
 

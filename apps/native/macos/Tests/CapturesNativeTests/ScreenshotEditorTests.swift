@@ -11023,7 +11023,10 @@ extension ScreenshotEditorTests {
         ]))
         view.guide = stack
         XCTAssertNil(view.glowingEdge)
-        XCTAssertFalse(view.isAnimating, "the stack light has no edge loop")
+        XCTAssertTrue(view.isAnimating, "the stack landing frame animates its perimeter embers")
+        view.display()
+        view.guide = nil
+        XCTAssertFalse(view.isAnimating, "clearing the guide stops the animation loop")
         view.active = false
         view.reducedMotion = { true }
         view.guide = top

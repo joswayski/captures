@@ -832,7 +832,15 @@ impl Editor {
         }
         let radius = (t.n("r-md") - 1.).max(0.);
         let ink = if lit || active {
-            gfx::fill_round(dc, all, radius, c("control-hover"))?;
+            unsafe { dc.PushAxisAlignedClip(&all, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE) };
+            let drawn = gfx::fill_round(
+                dc,
+                rect(-radius, all.top, all.right, all.bottom),
+                radius,
+                c("control-hover"),
+            );
+            unsafe { dc.PopAxisAlignedClip() };
+            drawn?;
             c("text")
         } else if enabled {
             c("text-subtle")

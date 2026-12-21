@@ -518,23 +518,32 @@ final class ClosurePopUpButton: NSPopUpButton {
             border = tokens.color(focused ? "theme-accent" : hovered ? "glass-border-strong" : "glass-border")
             ink = tokens.color("glass-text"); glyph = tokens.color("glass-text-subtle")
         case .inline:
-            fill = hovered ? tokens.color("surface-hover") : .clear
+            fill = (hovered || isListboxOpen) ? tokens.color("surface-hover") : .clear
             border = .clear
             ink = tokens.color(hovered || focused ? "text" : "text-subtle"); glyph = ink
         }
-        // An inline select only rounds the corners it shares with its field.
-        let shape = selectStyle == .inline
-            ? NSRect(x: -radius, y: 0, width: bounds.width + radius, height: bounds.height).insetBy(dx: 0.5, dy: 0.5)
-            : bounds.insetBy(dx: 0.5, dy: 0.5)
-        let outline = NSBezierPath(roundedRect: shape, xRadius: radius, yRadius: radius)
-        fill.withAlphaComponent(fill.alphaComponent * alpha).setFill(); outline.fill()
-        border.withAlphaComponent(border.alphaComponent * alpha).setStroke()
-        outline.lineWidth = 1; outline.stroke()
+        // An inline select sits inside the filename box's 1pt border and meets
+        // the text field at a square 1pt divider on x = 0, so only its right
+        // corners round and its fill stays strictly inside bounds.
         if selectStyle == .inline {
+            let innerRadius = max(0, min(radius - 1, bounds.height / 2))
+            NSGraphicsContext.saveGraphicsState()
+            NSBezierPath(rect: NSRect(x: 1, y: 0, width: max(0, bounds.width - 1), height: bounds.height)).addClip()
+            let shape = NSRect(x: 1 - innerRadius, y: 0, width: bounds.width - 1 + innerRadius, height: bounds.height)
+            let inlinePath = NSBezierPath(roundedRect: shape, xRadius: innerRadius, yRadius: innerRadius)
+            fill.withAlphaComponent(fill.alphaComponent * alpha).setFill()
+            inlinePath.fill()
+            NSGraphicsContext.restoreGraphicsState()
             // Shipping `.filename-format-select`'s left border divides it from the field.
             let rule = tokens.color("control-border")
             rule.withAlphaComponent(rule.alphaComponent * alpha).setFill()
             NSRect(x: 0, y: 0, width: 1, height: bounds.height).fill(using: .sourceOver)
+        } else {
+            let shape = bounds.insetBy(dx: 0.5, dy: 0.5)
+            let outline = NSBezierPath(roundedRect: shape, xRadius: radius, yRadius: radius)
+            fill.withAlphaComponent(fill.alphaComponent * alpha).setFill(); outline.fill()
+            border.withAlphaComponent(border.alphaComponent * alpha).setStroke()
+            outline.lineWidth = 1; outline.stroke()
         }
         if focused && selectStyle != .inline { drawFocusRing(tokens, in: bounds, radius: radius) }
         let attributes: [NSAttributedString.Key: Any] = [

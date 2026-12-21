@@ -180,15 +180,19 @@ enum NativeEditorCanvas {
 /// Never takes pointer events; the gesture views below keep the drag session.
 final class EditorDropGuideView: NSView {
     override var isFlipped: Bool { true }
-    var guide: NativeEditorDropGuide? { didSet { guideChanged() } }
+    var guide: NativeEditorDropGuide? { didSet { if guide != oldValue { guideChanged() } } }
     /// A file drag is over the canvas even when no guide could be computed.
-    var active = false { didSet { guideChanged() } }
+    var active = false { didSet { if active != oldValue { guideChanged() } } }
     /// Resolves the bloom breathing and edge pulse; nil holds them still.
     var motionTokens: Tokens?
     var reducedMotion: () -> Bool = { NativeMotion.reduceMotion } {
         didSet { effectClock.reducedMotion = reducedMotion }
     }
-    private lazy var effectClock = NativeEdgeEffectClock(view: self)
+    private lazy var effectClock: NativeEdgeEffectClock = {
+        let clock = NativeEdgeEffectClock(view: self)
+        clock.dirtyRect = { [weak self] in self?.activeEffectDirtyRect }
+        return clock
+    }()
     /// True while the edge bloom, pulse and particles schedule redraws.
     var isAnimating: Bool { effectClock.isAnimating }
     /// The side the image joins while an edge snap (not a stack) shows.
@@ -205,9 +209,22 @@ final class EditorDropGuideView: NSView {
 
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
 
+    private var activeEffectDirtyRect: CGRect? {
+        guard active, let guide else { return nil }
+        if guide.placement == "stack" {
+            let focus = project(guide.focus)
+            return focus.isEmpty ? nil : NativeEdgeEffects.stackDirtyRect(focus: focus)
+        }
+        guard let edge = NativeCanvasExpand.Edge(rawValue: guide.placement) else { return nil }
+        let target = project(guide.target)
+        let across = (edge == .top || edge == .bottom) ? target.height : target.width
+        let depth = NativeEdgeEffects.dropHorizonDepth(across: across)
+        return target.isEmpty ? nil : NativeEdgeEffects.horizonDirtyRect(target: target, edge: edge, depth: depth)
+    }
+
     private func guideChanged() {
         isHidden = guide == nil && !active
-        effectClock.update(running: glowingEdge != nil)
+        effectClock.update(running: active && guide != nil)
         needsDisplay = true
     }
 
@@ -232,7 +249,12 @@ final class EditorDropGuideView: NSView {
         if let guide {
             let target = project(guide.target)
             if guide.placement == "stack" {
-                drawStackLight(project(guide.focus))
+                if let context = NSGraphicsContext.current?.cgContext {
+                    NativeEdgeEffects.drawStackLanding(context, focus: project(guide.focus),
+                                                       accent: accent, tokens: motionTokens,
+                                                       elapsed: effectClock.elapsed,
+                                                       reduced: reducedMotion())
+                }
             } else {
                 let paint = NativeEditorPreviewPaint.self
                 let radius = paint.snap("target_radius", 3)
@@ -264,21 +286,6 @@ final class EditorDropGuideView: NSView {
         let size = text.size(withAttributes: [.font: font])
         text.draw(at: CGPoint(x: toast.minX + 44, y: toast.midY - size.height / 2),
                   withAttributes: [.font: font, .foregroundColor: glassText])
-    }
-
-    private func drawStackLight(_ focus: CGRect) {
-        for (grow, alpha) in [(CGFloat(0.62), 0.05), (0.42, 0.09), (0.22, 0.14)] {
-            NSColor(srgbRed: 1, green: 0.965, blue: 0.91, alpha: alpha).setFill()
-            NSBezierPath(roundedRect: focus.insetBy(dx: -focus.width * grow, dy: -focus.height * grow),
-                         xRadius: focus.height, yRadius: focus.height).fill()
-        }
-        for (offset, alpha) in [(CGFloat(18), 0.12), (8, 0.22), (2, 0.28)] {
-            NSColor(white: 0, alpha: alpha).setFill()
-            NSBezierPath(roundedRect: focus.offsetBy(dx: 0, dy: offset).insetBy(dx: -offset / 2, dy: -offset / 2),
-                         xRadius: 8, yRadius: 8).fill()
-        }
-        let rim = NSBezierPath(roundedRect: focus, xRadius: 8, yRadius: 8)
-        NSColor(white: 1, alpha: 0.36).setStroke(); rim.lineWidth = 1; rim.stroke()
     }
 }
 

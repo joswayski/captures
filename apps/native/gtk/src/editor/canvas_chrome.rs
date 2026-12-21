@@ -375,6 +375,7 @@ pub(super) fn expand(
     to_screen: &dyn Fn(Point) -> Option<(f64, f64)>,
     armed: bool,
     hovered_ms: Option<f64>,
+    elapsed_s: f64,
     accent: gdk::RGBA,
     dark: bool,
     reduced_motion: bool,
@@ -402,7 +403,6 @@ pub(super) fn expand(
     // `expand_ghost_breathe`: calm 0.88 ↔ 1.0 over 1.7 s while hovering Expand.
     let breathe = hovered_ms.map_or(1., |t| 0.88 + 0.12 * (0.5 - 0.5 * (TAU * t / 1_700.).cos()));
     let action_armed = hovered_ms.is_some();
-    let elapsed_s = hovered_ms.map_or(1.35, |ms| ms / 1_000.);
     snapshot.push_opacity(breathe);
     if let Some(canvas) = canvas {
         let mut strip_fill = accent;
@@ -776,6 +776,7 @@ pub(super) fn trim(
     snapshot: &gtk::Snapshot,
     preview: &CanvasTrimPreview,
     to_screen: &dyn Fn(Point) -> Option<(f64, f64)>,
+    elapsed_s: f64,
     dark: bool,
     reduced_motion: bool,
 ) {
@@ -824,7 +825,7 @@ pub(super) fn trim(
             crimson,
             HORIZON_TRIM_DEPTH,
             0.95,
-            1.35,
+            elapsed_s,
             dark,
             reduced_motion,
             true,
@@ -835,13 +836,14 @@ pub(super) fn trim(
 /// Image drop guide, in screen pixels: a subtle frame around the anchor target
 /// (keeping screenshot pixels untinted) and an Interstellar photon-horizon edge
 /// corona with glowing accretion embers radiating outward into the drop zone —
-/// or the stack light where a stacked image lands.
+/// or the redesigned photon landing frame where a stacked image lands on top.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn drop_guide(
     snapshot: &gtk::Snapshot,
     guide: &ImageDropGuide,
     to_screen: &dyn Fn(Point) -> Option<(f64, f64)>,
     accent: gdk::RGBA,
-    radius: f32,
+    elapsed_s: f64,
     dark: bool,
     reduced_motion: bool,
 ) {
@@ -870,7 +872,7 @@ pub(super) fn drop_guide(
         ImportPlacement::Left => CanvasEdge::Left,
         ImportPlacement::Stack => {
             if let Some(focus) = rect(guide.focus) {
-                stack_light(snapshot, focus, radius);
+                stack_landing(snapshot, focus, accent, elapsed_s, dark, reduced_motion);
             }
             return;
         }
@@ -903,54 +905,281 @@ pub(super) fn drop_guide(
         accent,
         depth,
         1.,
-        1.35,
+        elapsed_s,
         dark,
         reduced_motion,
         true,
     );
 }
 
-/// `StackDropLight`: a warm pool, a contact shadow and a thin white rim on
-/// the footprint a stacked image will cover.
-fn stack_light(snapshot: &gtk::Snapshot, focus: graphene::Rect, radius: f32) {
-    let (w, h) = (focus.width(), focus.height());
-    // `.screenshot-drop-snap-stack-pool`: inset -48% -62% -72% -62%, an
-    // ellipse at 50% 40% at .86 opacity.
-    let pool = graphene::Rect::new(
-        focus.x() - 0.62 * w,
-        focus.y() - 0.48 * h,
-        2.24 * w,
-        2.2 * h,
+/// Redesigned "Place on top" landing frame: crystal-clear interior with an
+/// even-odd outside-only feathered shadow and photon corona, luminous
+/// contrast-backed perimeter border, four incandescent corner brackets, and
+/// fine drifting perimeter accretion embers.
+fn stack_landing(
+    snapshot: &gtk::Snapshot,
+    focus: graphene::Rect,
+    accent: gdk::RGBA,
+    elapsed_s: f64,
+    dark: bool,
+    reduced_motion: bool,
+) {
+    let (fx, fy, fw, fh) = (
+        f64::from(focus.x()),
+        f64::from(focus.y()),
+        f64::from(focus.width()),
+        f64::from(focus.height()),
     );
-    let warm = |alpha: f32| gdk::RGBA::new(1., 0.957, 0.894, alpha * 0.86);
-    snapshot.append_radial_gradient(
-        &pool,
-        &graphene::Point::new(pool.x() + pool.width() / 2., pool.y() + pool.height() * 0.4),
-        pool.width() / 2. * std::f32::consts::SQRT_2,
-        pool.height() / 2. * std::f32::consts::SQRT_2,
-        0.,
-        1.,
+    if fw <= 2. || fh <= 2. {
+        return;
+    }
+    let pad = 64.;
+    let bounds = graphene::Rect::new(
+        (fx - pad) as f32,
+        (fy - pad) as f32,
+        (fw + 2. * pad) as f32,
+        (fh + 2. * pad) as f32,
+    );
+    let cr = snapshot.append_cairo(&bounds);
+    let pal = editor_canvas::horizon_palette(
+        [
+            f64::from(accent.red()),
+            f64::from(accent.green()),
+            f64::from(accent.blue()),
+        ],
+        dark,
+    );
+    let breathe = if reduced_motion {
+        1.
+    } else {
+        0.94 + 0.06 * (elapsed_s * TAU / 2.2).sin()
+    };
+    let r = (fw.min(fh) * 0.25).min(10.);
+    let (cx, cy) = (fx + fw / 2., fy + fh / 2.);
+
+    // 1-2. Outside-only feathered shadow + dual photon coronas (even-odd cutout).
+    let _ = cr.save();
+    cr.set_fill_rule(cairo::FillRule::EvenOdd);
+    cr.rectangle(fx - pad, fy - pad, fw + 2. * pad, fh + 2. * pad);
+    rounded_rect(&cr, (fx, fy, fw, fh), r);
+    cr.clip();
+    cr.set_fill_rule(cairo::FillRule::Winding);
+
+    let draw_ellipse = |ex: f64, ey: f64, rx: f64, ry: f64, stops: &[(f64, [f64; 3], f64)]| {
+        if rx <= 0.5 || ry <= 0.5 {
+            return;
+        }
+        let _ = cr.save();
+        cr.translate(ex, ey);
+        cr.scale(rx, ry);
+        let grad = cairo::RadialGradient::new(0., 0., 0., 0., 0., 1.);
+        for &(pos, rgb, a) in stops {
+            grad.add_color_stop_rgba(pos, rgb[0], rgb[1], rgb[2], a.clamp(0., 1.));
+        }
+        let _ = cr.set_source(&grad);
+        cr.arc(0., 0., 1., 0., TAU);
+        let _ = cr.fill();
+        let _ = cr.restore();
+    };
+
+    draw_ellipse(
+        cx,
+        cy + 5.,
+        fw * 0.62 + 24.,
+        fh * 0.62 + 24.,
         &[
-            gsk::ColorStop::new(0., gdk::RGBA::new(1., 0.98, 0.941, 0.3 * 0.86)),
-            gsk::ColorStop::new(0.34, warm(0.14)),
-            gsk::ColorStop::new(0.56, warm(0.05)),
-            gsk::ColorStop::new(0.74, warm(0.)),
+            (0.35, [0., 0., 0.], if dark { 0.22 } else { 0.16 }),
+            (0.65, [0., 0., 0.], if dark { 0.10 } else { 0.07 }),
+            (1.00, [0., 0., 0.], 0.),
         ],
     );
-    let plate = gsk::RoundedRect::from_rect(focus, radius);
-    // `.screenshot-drop-snap-stack-shadow` at .94 opacity.
-    for (y, blur, alpha) in [
-        (2., 4., 0.2),
-        (8., 18., 0.3),
-        (18., 40., 0.24),
-        (28., 56., 0.12),
-    ] {
-        let shadow = gdk::RGBA::new(0., 0., 0., alpha * 0.94);
-        snapshot.append_outset_shadow(&plate, &shadow, 0., y, 0., blur);
+
+    cr.set_operator(if dark {
+        cairo::Operator::Add
+    } else {
+        cairo::Operator::Over
+    });
+    draw_ellipse(
+        cx,
+        cy,
+        fw * 0.62 + 34.,
+        fh * 0.62 + 34.,
+        &[
+            (0.45, pal.bright, 0.34 * breathe),
+            (0.65, pal.mid, 0.18 * breathe),
+            (0.85, pal.mid, 0.05 * breathe),
+            (1.00, pal.mid, 0.),
+        ],
+    );
+    draw_ellipse(
+        cx,
+        cy,
+        fw * 0.55 + 14.,
+        fh * 0.55 + 14.,
+        &[
+            (0.45, pal.hot, 0.38 * breathe),
+            (0.72, pal.bright, 0.24 * breathe),
+            (0.90, pal.mid, 0.06 * breathe),
+            (1.00, pal.mid, 0.),
+        ],
+    );
+    let _ = cr.restore();
+
+    // 3. Whisper-clean translucent landing surface inside focus.
+    let _ = cr.save();
+    rounded_rect(&cr, (fx, fy, fw, fh), r);
+    let veil = cairo::LinearGradient::new(fx, fy, fx, fy + fh);
+    veil.add_color_stop_rgba(
+        0.00,
+        pal.hot[0],
+        pal.hot[1],
+        pal.hot[2],
+        if dark { 0.09 } else { 0.07 },
+    );
+    veil.add_color_stop_rgba(
+        0.40,
+        pal.mid[0],
+        pal.mid[1],
+        pal.mid[2],
+        if dark { 0.03 } else { 0.04 },
+    );
+    veil.add_color_stop_rgba(1.00, pal.mid[0], pal.mid[1], pal.mid[2], 0.06);
+    let _ = cr.set_source(&veil);
+    let _ = cr.fill();
+    let _ = cr.restore();
+
+    // 4. Sleek contrast-backed luminous perimeter frame.
+    let inset_r = (r - 0.5).max(0.);
+    let _ = cr.save();
+    rounded_rect(&cr, (fx + 0.5, fy + 0.5, fw - 1., fh - 1.), inset_r);
+    cr.set_source_rgba(0., 0., 0., 0.14);
+    cr.set_line_width(2.4);
+    let _ = cr.stroke();
+    rounded_rect(&cr, (fx + 0.5, fy + 0.5, fw - 1., fh - 1.), inset_r);
+    let border = cairo::LinearGradient::new(fx, fy, fx, fy + fh);
+    if dark {
+        border.add_color_stop_rgba(0.00, pal.hot[0], pal.hot[1], pal.hot[2], 0.95 * breathe);
+        border.add_color_stop_rgba(
+            0.45,
+            pal.bright[0],
+            pal.bright[1],
+            pal.bright[2],
+            0.82 * breathe,
+        );
+        border.add_color_stop_rgba(1.00, pal.mid[0], pal.mid[1], pal.mid[2], 0.72 * breathe);
+    } else {
+        border.add_color_stop_rgba(0.00, pal.mid[0], pal.mid[1], pal.mid[2], 0.92 * breathe);
+        border.add_color_stop_rgba(
+            1.00,
+            pal.mid[0] * 0.82,
+            pal.mid[1] * 0.82,
+            pal.mid[2] * 0.82,
+            0.85 * breathe,
+        );
     }
-    // `.screenshot-drop-snap-stack-rim` at .9 opacity.
-    let white = |alpha: f32| gdk::RGBA::new(1., 1., 1., alpha * 0.9);
-    snapshot.append_outset_shadow(&plate, &white(0.1), 0., 0., 0., 10.);
-    snapshot.append_outset_shadow(&plate, &white(0.36), 0., 0., 1., 0.);
-    snapshot.append_inset_shadow(&plate, &white(0.08), 0., 0., 1., 0.);
+    let _ = cr.set_source(&border);
+    cr.set_line_width(1.5);
+    let _ = cr.stroke();
+    let _ = cr.restore();
+
+    // 5. Four crisp illuminated corner brackets.
+    let arm = (fw.min(fh) * 0.25).min(14.);
+    let br = if dark {
+        pal.hot
+    } else {
+        [pal.mid[0] * 0.78, pal.mid[1] * 0.78, pal.mid[2] * 0.78]
+    };
+    let _ = cr.save();
+    cr.set_source_rgba(br[0], br[1], br[2], 0.98 * breathe);
+    cr.set_line_width(2.2);
+    cr.set_line_cap(cairo::LineCap::Round);
+    cr.set_line_join(cairo::LineJoin::Round);
+    // Top-left
+    cr.move_to(fx + 0.5, fy + arm);
+    cr.line_to(fx + 0.5, fy + r);
+    cr.arc(fx + r, fy + r, inset_r, PI, 3. * PI / 2.);
+    cr.line_to(fx + arm, fy + 0.5);
+    let _ = cr.stroke();
+    // Top-right
+    cr.move_to(fx + fw - arm, fy + 0.5);
+    cr.line_to(fx + fw - r, fy + 0.5);
+    cr.arc(fx + fw - r, fy + r, inset_r, -PI / 2., 0.);
+    cr.line_to(fx + fw - 0.5, fy + arm);
+    let _ = cr.stroke();
+    // Bottom-right
+    cr.move_to(fx + fw - 0.5, fy + fh - arm);
+    cr.line_to(fx + fw - 0.5, fy + fh - r);
+    cr.arc(fx + fw - r, fy + fh - r, inset_r, 0., PI / 2.);
+    cr.line_to(fx + fw - arm, fy + fh - 0.5);
+    let _ = cr.stroke();
+    // Bottom-left
+    cr.move_to(fx + arm, fy + fh - 0.5);
+    cr.line_to(fx + r, fy + fh - 0.5);
+    cr.arc(fx + r, fy + fh - r, inset_r, PI / 2., PI);
+    cr.line_to(fx + 0.5, fy + fh - arm);
+    let _ = cr.stroke();
+    let _ = cr.restore();
+
+    // 6. Drifting perimeter accretion embers.
+    if !reduced_motion {
+        let _ = cr.save();
+        cr.set_operator(if dark {
+            cairo::Operator::Add
+        } else {
+            cairo::Operator::Over
+        });
+        let doc_focus = DocRect {
+            x: fx,
+            y: fy,
+            width: fw,
+            height: fh,
+        };
+        for index in 0..editor_canvas::HORIZON_STACK_PARTICLE_COUNT {
+            let Some(pose) =
+                editor_canvas::horizon_stack_particle_pose(index, elapsed_s, doc_focus, dark)
+            else {
+                continue;
+            };
+            let grad = cairo::RadialGradient::new(pose.x, pose.y, 0., pose.x, pose.y, pose.radius);
+            if dark {
+                grad.add_color_stop_rgba(0.00, 1., 0.995, 0.97, pose.alpha);
+                grad.add_color_stop_rgba(
+                    0.28,
+                    pal.hot[0],
+                    pal.hot[1],
+                    pal.hot[2],
+                    pose.alpha * 0.75,
+                );
+                grad.add_color_stop_rgba(
+                    0.60,
+                    pal.mid[0],
+                    pal.mid[1],
+                    pal.mid[2],
+                    pose.alpha * 0.25,
+                );
+                grad.add_color_stop_rgba(1.00, pal.mid[0], pal.mid[1], pal.mid[2], 0.);
+            } else {
+                grad.add_color_stop_rgba(0.00, pal.hot[0], pal.hot[1], pal.hot[2], pose.alpha);
+                grad.add_color_stop_rgba(
+                    0.32,
+                    pal.mid[0],
+                    pal.mid[1],
+                    pal.mid[2],
+                    pose.alpha * 0.82,
+                );
+                grad.add_color_stop_rgba(
+                    0.65,
+                    pal.deep[0],
+                    pal.deep[1],
+                    pal.deep[2],
+                    pose.alpha * 0.24,
+                );
+                grad.add_color_stop_rgba(1.00, pal.mid[0], pal.mid[1], pal.mid[2], 0.);
+            }
+            let _ = cr.set_source(&grad);
+            cr.arc(pose.x, pose.y, pose.radius, 0., TAU);
+            let _ = cr.fill();
+        }
+        let _ = cr.restore();
+    }
 }
