@@ -388,7 +388,7 @@ every highlight with its label.
 
 Set the repository Actions secret `ANTHROPIC_API_KEY`
 (`gh secret set ANTHROPIC_API_KEY --repo joswayski/captures`), an Anthropic
-Console API key, to write the notes with `claude-opus-5-5` at `medium` effort;
+Console API key, to write the notes with `claude-opus-5-6` at `low` effort;
 optional variables `CAPTURES_RELEASE_NOTES_CLAUDE_MODEL` and
 `CAPTURES_RELEASE_NOTES_CLAUDE_EFFORT` (`low`, `medium`, `high`, `xhigh` or
 `max`) override them. When Claude fails, such as when its credits run out, or

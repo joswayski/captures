@@ -350,8 +350,8 @@ test("Claude writes the notes first and Gemini steps in when it cannot", async (
         const body = JSON.parse(request.body);
         assert.equal(url, "https://api.anthropic.com/v1/messages");
         assert.equal(request.headers["x-api-key"], "anthropic-key");
-        assert.equal(body.model, "claude-opus-5-5");
-        assert.equal(body.output_config.effort, "medium");
+        assert.equal(body.model, "claude-opus-5-6");
+        assert.equal(body.output_config.effort, "low");
         assert.equal(body.output_config.format.type, "json_schema");
         assert.match(body.messages[0].content, new RegExp(after));
         return claude();
