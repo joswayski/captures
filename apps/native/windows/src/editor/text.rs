@@ -15,8 +15,8 @@
 //! Grips resize through `LayerEdit::Resize`: the drag previews on the worker
 //! (`preview_drawing_with_geometry`, one request in flight) and commits once
 //! on release, so one drag is one undo step. Side grips set a label's wrap
-//! width, top and bottom set its size, corners do both, and Shift on a corner
-//! keeps proportions; those rules live in the shared `ResizeDrag`.
+//! width, top and bottom set its size, corners keep proportions by default
+//! and Shift unlocks freehand resize; those rules live in the shared `ResizeDrag`.
 use std::cell::RefCell;
 
 use captures_app::editor::{Element, LayerEdit, Point, ResizeHandle, TextElement};
@@ -1224,7 +1224,7 @@ impl Editor {
             Some(Gesture::Resize {
                 id, handle, end, ..
             }) => {
-                let lock = self.shift_down();
+                let lock = !self.shift_down();
                 self.resize_request(&id, handle, end, lock)
             }
             Some(Gesture::Curve {

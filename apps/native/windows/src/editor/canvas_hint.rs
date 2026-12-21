@@ -890,9 +890,19 @@ impl Editor {
         Some((id, preview))
     }
 
+    fn expand_scale(&self) -> f32 {
+        let Some((_, preview)) = self.expand_target() else {
+            return 1.;
+        };
+        let Some(zoom) = self.zoom_percent() else {
+            return 1.;
+        };
+        editor_canvas::expand_action_scale(preview, zoom / 100.) as f32
+    }
+
     /// `.screenshot-canvas-expand-action`'s label, as a semibold `text-xs`
-    /// layout.
-    fn expand_label(&self) -> Option<gfx::Text> {
+    /// layout scaled subtly when zoomed out.
+    fn expand_label(&self, ui_scale: f32) -> Option<gfx::Text> {
         let text = self
             .g
             .text(&self.t, Style::Status, EXPAND_CANVAS, 1e4)
@@ -901,7 +911,15 @@ impl Editor {
             startPosition: 0,
             length: EXPAND_CANVAS.encode_utf16().count() as u32,
         };
-        unsafe { text.layout.SetFontWeight(DWRITE_FONT_WEIGHT_SEMI_BOLD, all) }.ok()?;
+        unsafe {
+            text.layout
+                .SetFontWeight(DWRITE_FONT_WEIGHT_SEMI_BOLD, all)
+                .ok()?;
+            if ui_scale < 0.999 {
+                let size = (self.t.n("text-xs") * ui_scale * 2.).round() / 2.;
+                text.layout.SetFontSize(size, all).ok()?;
+            }
+        }
         Some(text)
     }
 
@@ -910,12 +928,14 @@ impl Editor {
     pub(super) fn expand_rect(&self) -> Option<Rect> {
         let (_, preview) = self.expand_target()?;
         let scale = self.zoom_percent()? / 100.;
-        let label = self.expand_label()?;
+        let ui_scale = editor_canvas::expand_action_scale(preview, scale) as f32;
+        let label = self.expand_label(ui_scale)?;
         let mut metrics = DWRITE_TEXT_METRICS::default();
         unsafe { label.layout.GetMetrics(&mut metrics) }.ok()?;
         let t = &self.t;
-        let w = (metrics.widthIncludingTrailingWhitespace + 2. * t.n("s-4")).ceil();
-        let h = (t.n("text-xs") * t.n("leading-tight") + 2. * t.n("s-2")).ceil();
+        let w = (metrics.widthIncludingTrailingWhitespace + 2. * t.n("s-4") * ui_scale).ceil();
+        let h = ((t.n("text-xs") * ui_scale * t.n("leading-tight")) + 2. * t.n("s-2") * ui_scale)
+            .ceil();
         // Just past the overflowing layer, so it never covers it or its grips.
         let center =
             editor_canvas::expand_action_center(preview, scale, [f64::from(w), f64::from(h)]);
@@ -1199,7 +1219,8 @@ impl Editor {
     ) -> Result<()> {
         let t = &self.t;
         let all = rect(0., 0., w, h);
-        let radius = t.n("r-sm");
+        let ui_scale = self.expand_scale();
+        let radius = t.n("r-sm") * ui_scale;
         let accent = t.color("theme-accent");
         match layer {
             Layer::Ring => gfx::ring(dc, all, radius, 2., 4., accent),
@@ -1217,7 +1238,7 @@ impl Editor {
                     accent
                 };
                 gfx::fill_round(dc, all, radius, fill)?;
-                let Some(label) = self.expand_label() else {
+                let Some(label) = self.expand_label(ui_scale) else {
                     return Ok(());
                 };
                 let mut metrics = DWRITE_TEXT_METRICS::default();

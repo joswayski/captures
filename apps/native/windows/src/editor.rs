@@ -3433,7 +3433,7 @@ impl Editor {
         self.guides.clear();
         let scale = self.zoom_percent().unwrap_or(100.) / 100.;
         let moved = |a: Point, b: Point| (b.x - a.x).hypot(b.y - a.y) * scale >= DRAG_MIN;
-        let lock = self.shift_down();
+        let lock = !self.shift_down();
         let request = match gesture {
             Gesture::Pan { .. } => None,
             Gesture::Rotate { .. } => {

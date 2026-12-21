@@ -1326,8 +1326,24 @@ final class EditorSelectionOverlay: EditorViewportGestureView {
             expandButton.isHidden = true; expandArmed = false; return
         }
         let image = presentedImageRect, scale = image.width / canvasSize.width
-        let size = expandButton.frame.size
-        let ghost = expandPreview.rect, gap = NativeEditorCanvas.expandGap
+        let ghost = expandPreview.rect
+        let uiScale = NativeEditorCanvas.expandActionScale(ghost: ghost, displayScale: scale)
+        let baseSize = NativeEditorCanvas.expandBaseSize
+        let size: NSSize
+        if uiScale >= 0.999 {
+            size = baseSize
+            if expandButton.textSize != nil { expandButton.textSize = nil }
+            if expandButton.cornerRadius != nil { expandButton.cornerRadius = nil }
+        } else {
+            size = NSSize(width: (baseSize.width * uiScale).rounded(),
+                          height: (baseSize.height * uiScale).rounded())
+            let scaledFont = (expandButton.tokens.number("text-md") * uiScale * 2).rounded() / 2
+            let scaledRadius = (expandButton.tokens.number("r-md") * uiScale).rounded()
+            if expandButton.textSize != scaledFont { expandButton.textSize = scaledFont }
+            if expandButton.cornerRadius != scaledRadius { expandButton.cornerRadius = scaledRadius }
+        }
+        if expandButton.frame.size != size { expandButton.frame.size = size }
+        let gap = NativeEditorCanvas.expandGap
         var center = CGPoint(x: image.minX + expandPreview.anchor.x * scale,
                              y: image.minY + expandPreview.anchor.y * scale)
         switch expandPreview.anchorEdge {
@@ -1400,7 +1416,7 @@ final class EditorSelectionOverlay: EditorViewportGestureView {
             if let drag = result.0, let handle = result.1 {
                 resizeDrag = drag; resizeHandle = handle
                 startPoint = point; currentPoint = point
-                lockResizeAspect = snap && handle.isMultiple(of: 2)
+                lockResizeAspect = !snap && handle.isMultiple(of: 2)
                 if !selectedIsText { resizePreview = drag.preview(current: documentPoint, lockAspect: lockResizeAspect) }
                 needsDisplay = true; return
             }
@@ -1427,7 +1443,7 @@ final class EditorSelectionOverlay: EditorViewportGestureView {
                 start: canvasPoint(for: startPoint), current: canvasPoint(for: point), snap: snapRotation,
                 snapDegrees: rotationSnapDegrees)
         } else if let resizeDrag, let handle = resizeHandle {
-            if let snap { lockResizeAspect = snap && handle.isMultiple(of: 2) }
+            if let snap { lockResizeAspect = !snap && handle.isMultiple(of: 2) }
             // A text resize reflows the candidate. Only the worker can measure it.
             if !selectedIsText { resizePreview = resizeDrag.preview(current: canvasPoint(for: point), lockAspect: lockResizeAspect) }
         } else if let moveDrag {

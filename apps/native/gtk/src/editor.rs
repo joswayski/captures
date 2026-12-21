@@ -1784,6 +1784,7 @@ impl State {
         }
         if zoom_changed {
             self.style_text_field();
+            self.sync_expand_size();
         }
     }
 
@@ -2384,7 +2385,7 @@ impl State {
                 handle: *handle,
                 current: *current,
                 display_scale: scale,
-                lock_aspect: *shift,
+                lock_aspect: !*shift,
             },
             LayerDrag::Rotate { outline, initial } => LayerEdit::Rotate {
                 radians: canvas_chrome::rotation(*outline, *initial, *start, *current, *shift)?,
@@ -5159,6 +5160,13 @@ impl State {
         });
     }
 
+    fn sync_expand_size(&self) {
+        let compact = self.expand_target().is_some_and(|preview| {
+            captures_app::editor_canvas::expand_action_scale(&preview, self.display_scale()) < 0.9
+        });
+        set_class(&self.expand_action, "is-compact", compact);
+    }
+
     /// Show, hide and place the Expand canvas action (outside a snapshot).
     fn sync_expand(&self) {
         let target = self
@@ -5166,6 +5174,7 @@ impl State {
             .and_then(|_| self.selected.borrow().clone());
         let shown = target.is_some();
         *self.expand_for.borrow_mut() = target;
+        self.sync_expand_size();
         if self.expand_action.is_visible() != shown {
             self.expand_action.set_visible(shown);
             if !shown {

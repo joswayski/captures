@@ -6099,11 +6099,19 @@ final class ScreenshotEditorTests: XCTestCase {
         overlay.hitTestLayer = { _, _ in bodyHits += 1; return "overlap" }
         overlay.onResize = { _, handle, _, _, lock in commits.append((handle, lock)) }
         for (index, grip) in overlay.resizeHandlePoints.enumerated() {
+            overlay.begin(at: grip, snap: false)
+            overlay.end(at: CGPoint(x: grip.x + 12, y: grip.y + 9), snap: false)
+            XCTAssertEqual(commits[index].0, EditorSelectionOverlay.resizeHandleNames[index])
+            XCTAssertEqual(commits[index].1, index.isMultiple(of: 2),
+                           "Corner resize handles lock aspect ratio by default")
+        }
+        commits.removeAll()
+        for (index, grip) in overlay.resizeHandlePoints.enumerated() {
             overlay.begin(at: grip, snap: true)
             overlay.end(at: CGPoint(x: grip.x + 12, y: grip.y + 9), snap: true)
             XCTAssertEqual(commits[index].0, EditorSelectionOverlay.resizeHandleNames[index])
-            XCTAssertEqual(commits[index].1, index.isMultiple(of: 2),
-                           "Shift locks only corner resize handles")
+            XCTAssertFalse(commits[index].1,
+                           "Holding Shift unlocks freehand resize on corner handles")
         }
         XCTAssertEqual(bodyHits, 0, "resize grips win over an overlapping layer body")
     }
@@ -6127,16 +6135,16 @@ final class ScreenshotEditorTests: XCTestCase {
         let current = CGPoint(x: grip.x - 23, y: grip.y - 11)
         var commits = 0; overlay.onResize = { _, _, _, _, _ in commits += 1 }
         overlay.begin(at: grip); overlay.drag(to: current, snap: false)
-        let unlocked = try XCTUnwrap(overlay.resizePreview).outline
+        let locked = try XCTUnwrap(overlay.resizePreview).outline
         func flags(_ modifiers: NSEvent.ModifierFlags) throws -> NSEvent {
             try XCTUnwrap(NSEvent.keyEvent(with: .flagsChanged, location: .zero,
                 modifierFlags: modifiers, timestamp: 0, windowNumber: 0, context: nil,
                 characters: "", charactersIgnoringModifiers: "", isARepeat: false, keyCode: 56))
         }
         overlay.flagsChanged(with: try flags(.shift))
-        XCTAssertNotEqual(overlay.resizePreview?.outline, unlocked)
+        XCTAssertNotEqual(overlay.resizePreview?.outline, locked)
         overlay.flagsChanged(with: try flags([]))
-        XCTAssertEqual(overlay.resizePreview?.outline, unlocked,
+        XCTAssertEqual(overlay.resizePreview?.outline, locked,
                        "modifier changes reuse the immutable original drag")
         overlay.cancelGesture(); overlay.end(at: current)
         overlay.begin(at: grip); overlay.end(at: grip)
@@ -10524,6 +10532,13 @@ extension ScreenshotEditorTests {
         XCTAssertEqual(request["operation"] as? String, "layer")
         XCTAssertEqual(request["id"] as? String, "hanging")
         XCTAssertEqual((request["edit"] as? [String: Any])?["action"] as? String, "expand_canvas")
+        XCTAssertEqual(action.frame.size, NativeEditorCanvas.expandBaseSize)
+        XCTAssertEqual(NativeEditorCanvas.expandActionScale(ghost: CGRect(x: 0, y: 0, width: 725, height: 360),
+                                                            displayScale: 1.0), 1.0, accuracy: 0.001)
+        let zoomedOutScale = NativeEditorCanvas.expandActionScale(ghost: CGRect(x: 0, y: 0, width: 725, height: 360),
+                                                                  displayScale: 0.08)
+        XCTAssertEqual(zoomedOutScale, 0.78, accuracy: 0.001,
+                       "Expand canvas shrinks gently when zoomed way out without becoming tiny")
         layerList.selectRowIndexes(IndexSet(integer: 1), byExtendingSelection: false)
         XCTAssertTrue(action.isHidden, "fitting layers show no action")
     }

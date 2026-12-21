@@ -4499,6 +4499,11 @@ window.captures.recording-controls-window {
 .captures button.editor-expand-action:focus-visible {
   background: var(--theme-accent-hover);
 }
+.captures button.editor-expand-action.is-compact {
+  padding: calc(var(--s-2) * 0.75) calc(var(--s-4) * 0.78);
+  border-radius: calc(var(--r-sm) * 0.85);
+  font-size: calc(var(--text-xs) * 0.84);
+}
 /* The text quick format bar (`editor_chrome::text_quick_bar`): a solid raised
  * card inside the editor window, so it follows the appearance setting. */
 .captures .editor-text-quick-bar {

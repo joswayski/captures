@@ -103,9 +103,23 @@ struct NativeCurveHit: Equatable {
 enum NativeEditorCanvas {
     /// Shipping copy; the geometry behind each lives in Rust.
     static let expandCanvas = "Expand canvas"
+    /// Base points size of the Expand canvas pill at normal zoom.
+    static let expandBaseSize = NSSize(width: 118, height: 28)
     /// Points between the overflowing layer's far side and the action.
     static let expandGap: CGFloat = 12
     static let expandTooltip = "Grow the canvas to fit this layer"
+
+    /// Subtle scale factor (`0.78...1.0`) for the Expand canvas pill when the
+    /// canvas is zoomed way out on screen (mirrors `editor_canvas::expand_action_scale`).
+    static func expandActionScale(ghost: CGRect, displayScale: CGFloat) -> CGFloat {
+        let scale = max(displayScale, 0.01)
+        let longestScreen = max(ghost.width, ghost.height) * scale
+        let fullAt: CGFloat = 280
+        let minAt: CGFloat = 80
+        let minScale: CGFloat = 0.78
+        let t = min(max((longestScreen - minAt) / (fullAt - minAt), 0), 1)
+        return minScale + (1 - minScale) * t
+    }
     static let curveLabel = "Curve"
     static let curveMarks = ["Left", "Straight", "Right"]
     static let curveHelp = "Drag the curve dots to reshape. Double-click the path to add more points; double-click a point to remove it."

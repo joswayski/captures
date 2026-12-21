@@ -578,6 +578,22 @@ pub fn expand_action_center(
     }
 }
 
+/// Subtle scale factor (`0.78..=1.0`) for the Expand canvas pill when the
+/// canvas is zoomed way out on screen. Keeps the pill full size at normal
+/// screen sizes (`>= 280` screen px on the longest expanded side) and gently
+/// shrinks it as the canvas gets small, without ever becoming tiny or hard to
+/// click.
+#[must_use]
+pub fn expand_action_scale(preview: &CanvasExpandPreview, display_scale: f64) -> f64 {
+    let scale = display_scale.max(0.01);
+    let longest_screen = preview.rect.width.max(preview.rect.height) * scale;
+    const FULL_AT: f64 = 280.;
+    const MIN_AT: f64 = 80.;
+    const MIN_SCALE: f64 = 0.78;
+    let t = ((longest_screen - MIN_AT) / (FULL_AT - MIN_AT)).clamp(0., 1.);
+    MIN_SCALE + (1. - MIN_SCALE) * t
+}
+
 impl Document {
     /// Shipping `expandCanvasToFitElement`: grow (never shrink) the canvas so
     /// one layer's painted bounds fit, shifting every layer for negative
@@ -1319,6 +1335,11 @@ mod tests {
                 y: -30. - 26.
             }
         );
+        // Full size at normal screen extents, gently shrinking down to 0.78 when zoomed way out.
+        assert!((expand_action_scale(&preview, 2.) - 1.).abs() < 1e-9);
+        let mid = expand_action_scale(&preview, 180. / 140.);
+        assert!(mid > 0.78 && mid < 1.0);
+        assert!((expand_action_scale(&preview, 0.25) - 0.78).abs() < 1e-9);
         assert_eq!(
             canvas_expand_for_bounds(rect(10., 10., 20., 20.), 100., 80.),
             None
