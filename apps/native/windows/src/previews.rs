@@ -4450,30 +4450,14 @@ fn set_active_cards<'a>(ids: impl IntoIterator<Item = &'a str>) {
 
 thread_local! {
     static PREVIEWS: RefCell<Option<Previews>> = const { RefCell::new(None) };
-    /// Lightweight card entries kept when "Show mini previews" is toggled off,
-    /// so the HWND, D3D/D2D renderer reference, card bitmaps, and clipboard
-    /// listener are released immediately while still restoring on re-enable.
-    static STASHED: RefCell<Option<(crate::Options, Vec<HistoryEntry>)>> =
-        const { RefCell::new(None) };
 }
 
 /// The cards' History artifacts in stack order, for an update restart.
 pub fn ids() -> Vec<String> {
-    let active = PREVIEWS.with(|p| {
+    PREVIEWS.with(|p| {
         p.try_borrow()
             .ok()
             .and_then(|p| p.as_ref().map(|p| p.stack.stack.ids().to_vec()))
-    });
-    if let Some(ids) = active {
-        return ids;
-    }
-    STASHED.with(|s| {
-        s.try_borrow()
-            .ok()
-            .and_then(|s| {
-                s.as_ref()
-                    .map(|(_, entries)| entries.iter().map(|e| e.id.clone()).collect())
-            })
             .unwrap_or_default()
     })
 }
@@ -4744,51 +4728,6 @@ pub fn refresh_drag(id: &str) {
 /// cards stay for when previews come back, but the hidden stack gives up its
 /// surface and stops its pointer poll and frame clock.
 pub fn settings_changed(settings: &captures_settings::AppSettings) {
-    if !settings.show_mini_previews {
-        let stashed = PREVIEWS.with(|p| {
-            let Ok(p) = p.try_borrow() else {
-                return None;
-            };
-            let previews = p.as_ref()?;
-            let entries: Vec<HistoryEntry> = previews
-                .stack
-                .stack
-                .ids()
-                .iter()
-                .filter_map(|id| {
-                    previews
-                        .stack
-                        .cards
-                        .iter()
-                        .find(|c| c.entry.id == *id)
-                        .map(|c| c.entry.clone())
-                })
-                .collect();
-            Some((previews.options.clone(), entries))
-        });
-        if let Some((options, entries)) = stashed {
-            STASHED.with(|s| {
-                *s.borrow_mut() = (!entries.is_empty()).then_some((options, entries));
-            });
-            close();
-        }
-        return;
-    }
-    let has_window = PREVIEWS.with(|p| p.try_borrow().ok().is_some_and(|p| p.is_some()));
-    if !has_window {
-        if let Some((options, entries)) = STASHED.with(|s| s.borrow_mut().take()) {
-            let root = options
-                .history_root
-                .clone()
-                .unwrap_or_else(captures_app::default_history_root);
-            for entry in &entries {
-                if root.join(&entry.id).exists() {
-                    restore(&options, entry);
-                }
-            }
-        }
-        return;
-    }
     PREVIEWS.with(|p| {
         let Ok(mut p) = p.try_borrow_mut() else {
             return;
@@ -4797,10 +4736,15 @@ pub fn settings_changed(settings: &captures_settings::AppSettings) {
         previews.drag_style = settings.mini_preview_drag_style;
         previews.tokens =
             crate::appearance::tokens(previews.options.appearance.as_deref(), settings);
-        let toggled = previews.off;
+        let off = !settings.show_mini_previews;
+        let toggled = off != previews.off;
         if toggled {
-            previews.off = false;
-            if !previews.stack.cards.is_empty()
+            previews.off = off;
+            if off {
+                previews.set_passthrough(false);
+                previews.clock.stop();
+                previews.target = None;
+            } else if !previews.stack.cards.is_empty()
                 && let Err(error) = previews.place_window()
             {
                 eprintln!("Could not show the mini previews again: {error}");

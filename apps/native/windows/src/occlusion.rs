@@ -34,15 +34,15 @@ use windows::Win32::System::Threading::{GetCurrentProcessId, GetCurrentThreadId,
 use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CHILDID_SELF, EVENT_OBJECT_CLOAKED, EVENT_OBJECT_DESTROY, EVENT_OBJECT_REORDER,
-    EVENT_OBJECT_UNCLOAKED, EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND,
-    EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MOVESIZEEND, EVENT_SYSTEM_MOVESIZESTART, GW_HWNDPREV,
-    GW_OWNER, GWL_EXSTYLE, GetClassNameW, GetForegroundWindow, GetLayeredWindowAttributes,
-    GetMessageW, GetWindow, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, IsIconic,
-    IsWindow, IsWindowVisible, KillTimer, LAYERED_WINDOW_ATTRIBUTES_FLAGS, LWA_ALPHA, LWA_COLORKEY,
-    MSG, OBJID_WINDOW, PM_NOREMOVE, PeekMessageW, PostMessageW, PostThreadMessageW, SetTimer,
-    WINEVENT_OUTOFCONTEXT, WM_APP, WM_QUIT, WM_TIMER, WS_EX_LAYERED, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_EX_TRANSPARENT,
+    CHILDID_SELF, EVENT_OBJECT_CLOAKED, EVENT_OBJECT_DESTROY, EVENT_OBJECT_LOCATIONCHANGE,
+    EVENT_OBJECT_REORDER, EVENT_OBJECT_UNCLOAKED, EVENT_SYSTEM_FOREGROUND,
+    EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MOVESIZEEND,
+    EVENT_SYSTEM_MOVESIZESTART, GW_HWNDPREV, GW_OWNER, GWL_EXSTYLE, GetClassNameW,
+    GetForegroundWindow, GetLayeredWindowAttributes, GetMessageW, GetWindow, GetWindowLongPtrW,
+    GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, KillTimer,
+    LAYERED_WINDOW_ATTRIBUTES_FLAGS, LWA_ALPHA, LWA_COLORKEY, MSG, OBJID_WINDOW, PM_NOREMOVE,
+    PeekMessageW, PostMessageW, PostThreadMessageW, SetTimer, WINEVENT_OUTOFCONTEXT, WM_APP,
+    WM_QUIT, WM_TIMER, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
 };
 
 /// Posted to a released editor that may be visible again; it redraws.
@@ -81,7 +81,7 @@ static RELEASED: Mutex<Vec<isize>> = Mutex::new(Vec::new());
 #[derive(Default)]
 struct State {
     next_check: Option<Instant>,
-    /// True while at least one visible editor is unreleased and needs periodic
+    /// True while at least one editor is shown or covered and needs periodic
     /// occlusion checks; false lets the idle loop sleep without a 10 s timer.
     poll: bool,
     editor_count: usize,
@@ -161,7 +161,7 @@ pub fn service() -> u32 {
     wait
 }
 
-/// Returns `true` when at least one visible editor is unreleased and needs
+/// Returns `true` when at least one editor is shown or covered and needs
 /// periodic occlusion checks.
 fn check(state: &mut State, editors: &[HWND], now: Instant) -> bool {
     let released = released();
@@ -189,11 +189,9 @@ fn check(state: &mut State, editors: &[HWND], now: Instant) -> bool {
                     needs_poll = true;
                 }
             }
-            Seen::Covered => {
-                if !was_released {
-                    needs_poll = true;
-                }
-            }
+            // Released or not, a covered editor keeps the safety-net poll:
+            // a window it sits behind can restore or snap without an event.
+            Seen::Covered => needs_poll = true,
             Seen::Cloaked => {
                 state.covered.retain(|(h, _)| *h != key);
                 if !was_released {
@@ -298,6 +296,10 @@ fn watch() -> Option<u32> {
                 (EVENT_SYSTEM_MOVESIZESTART, EVENT_SYSTEM_MOVESIZEEND),
                 (EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZEEND),
                 (EVENT_OBJECT_DESTROY, EVENT_OBJECT_REORDER),
+                // Un-maximizing, snapping or a program moving the window over
+                // an editor only reports a location change; it is debounced
+                // with the other noisy events below.
+                (EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_LOCATIONCHANGE),
                 (EVENT_OBJECT_CLOAKED, EVENT_OBJECT_UNCLOAKED),
             ]
             .into_iter()
@@ -345,6 +347,7 @@ unsafe extern "system" fn on_event(
     _thread: u32,
     _time: u32,
 ) {
+    // Location changes include every cursor and caret move.
     if object != OBJID_WINDOW.0 || child != CHILDID_SELF as i32 || hwnd.is_invalid() {
         return;
     }
