@@ -9,8 +9,8 @@ View source link to [the repo](https://github.com/joswayski/captures), and
 recent changes from `main`.
 Desktops get one download button for the detected OS (Linux picks between the
 .deb and AppImage), with no list of other platforms. Phones, tablets, Chrome OS,
-and other systems without a matching installer see a desktop-app note, View on
-GitHub, and an All downloads link to the **Captures — Latest** release page.
+and other systems without a matching installer see a note to open the page on
+a computer and View source, as on anyba.se.
 
 Public installers and the updater feed automatically track the newest validated
 release selected by `scripts/preview-release.mjs`. Main-branch activity is labelled **Development
