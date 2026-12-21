@@ -353,17 +353,20 @@ private final class CapturesMediaWriter {
 
     /// Runs the 12+ MB 4K NV12 pixel copy and click-ripple rendering outside
     /// `self.lock` so the dedicated audio queue never stalls behind video work.
-    /// Always re-acquires `self.lock` before returning.
+    /// Always re-acquires `self.lock` before returning. `finish()` appends the
+    /// last frames with `finished` already set and keeps the lock throughout,
+    /// so those copies run locked and still reach the file.
     private func unlockedCopyVideoBuffer(
         _ source: CVPixelBuffer,
         ripples: [CapturesClickRipple] = [],
         uptime: TimeInterval = 0
     ) -> CVPixelBuffer? {
         let pool = videoAdaptor.pixelBufferPool
-        lock.unlock()
+        let finishing = finished
+        if !finishing { lock.unlock() }
         let result = copyVideoBufferUnlocked(source, pool: pool, ripples: ripples, uptime: uptime)
-        lock.lock()
-        guard !finished, failure == nil else { return nil }
+        if !finishing { lock.lock() }
+        guard finishing || !finished, failure == nil else { return nil }
         switch result {
         case .success(let buffer):
             return buffer
@@ -765,6 +768,11 @@ private final class CapturesMediaWriter {
                 ripples: ripples,
                 uptime: uptime
             ) else { return finished && failure == nil }
+            // The lock was released for the copy: another thread may have
+            // appended this generation, or a newer frame replaced this one.
+            // Appending it now would repeat or rewind the picture.
+            if let generation, appendedVideoGeneration >= generation { return true }
+            guard latestVideoBuffer === imageBuffer else { return true }
             guard videoInput.isReadyForMoreMediaData else {
                 if latestVideoGeneration > appendedVideoGeneration {
                     setVideoDrainFast(true)

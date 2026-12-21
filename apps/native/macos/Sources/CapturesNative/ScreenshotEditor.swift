@@ -2744,8 +2744,10 @@ final class ScreenshotEditorController: NSObject, NSWindowDelegate, NSTableViewD
     private func showMiniaturizedCanvas() {
         compareView?.afterImage = nil
         // Drop the full-resolution decoded comparison CGImage (33-59 MB at 4K/5K)
-        // while minimized or occluded; restoring re-encodes it if still visible.
-        comparisonOutput = nil
+        // while minimized; restoring re-encodes it if still visible. A merely
+        // covered window keeps it, so uncovering never re-encodes or blanks
+        // the After size.
+        if canvasMiniaturized { comparisonOutput = nil }
         guard let editedImage, preview.image === editedImage,
               let image = editedImage.cgImage(forProposedRect: nil, context: nil, hints: nil) else { return }
         let shown = presentedImageRect, scale = window.backingScaleFactor

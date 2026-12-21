@@ -201,13 +201,24 @@ final class UpdateCheckModel {
             presentation["status"] = error.localizedDescription; presentation["failed"] = true; didChange?()
         }
         if !closed && busy && timer == nil {
-            let interval: TimeInterval = automatic ? 0.25 : 0.1
-            let timer = Timer(timeInterval: interval, repeats: true) { [weak self] _ in self?.poll() }
-            timer.tolerance = 0.05
-            self.timer = timer
-            RunLoop.main.add(timer, forMode: .common)
+            pollInterval = automatic ? 0.25 : 0.1
+            schedulePolling(every: consecutiveRefreshFailures >= 3 ? Self.failingPollInterval : pollInterval)
         }
         return accepted
+    }
+
+    private var pollInterval: TimeInterval = 0.1
+    /// Polls that keep failing slow down, but never stop: a request the
+    /// backend accepted may still be downloading or verifying.
+    private static let failingPollInterval: TimeInterval = 2
+
+    private func schedulePolling(every interval: TimeInterval) {
+        guard timer?.timeInterval != interval else { return }
+        timer?.invalidate()
+        let timer = Timer(timeInterval: interval, repeats: true) { [weak self] _ in self?.poll() }
+        timer.tolerance = min(0.05, interval / 2)
+        self.timer = timer
+        RunLoop.main.add(timer, forMode: .common)
     }
 
     func poll() {
@@ -246,9 +257,8 @@ final class UpdateCheckModel {
                                          "open_captures": openCaptures, "installing": installRequested]))
         } catch {
             consecutiveRefreshFailures += 1
-            if consecutiveRefreshFailures >= 3 {
-                busy = false
-                timer?.invalidate(); timer = nil
+            if consecutiveRefreshFailures >= 3, timer != nil {
+                schedulePolling(every: Self.failingPollInterval)
             }
             let message = error.localizedDescription
             let changed = (presentation["status"] as? String) != message || (presentation["failed"] as? Bool) != true
@@ -270,6 +280,7 @@ final class UpdateCheckModel {
         busy = checking; presentation = copy
         notice = nextNotice; generation = nextGeneration
         if !busy { timer?.invalidate(); timer = nil }
+        else if timer != nil { schedulePolling(every: pollInterval) }
         if changed { didChange?() }
         if installAfterDownload, !busy {
             installAfterDownload = false
