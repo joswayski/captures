@@ -414,7 +414,7 @@ pub(super) fn stack_landing(
     };
     let r = (fw.min(fh) * 0.25).min(10.);
     let (cx, cy) = (focus.left + fw * 0.5, focus.top + fh * 0.5);
-    let pad = 56._f32;
+    let pad = 56.0_f32;
     let outer = rect(
         focus.left - pad,
         focus.top - pad,

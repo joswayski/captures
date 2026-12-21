@@ -21,7 +21,6 @@ use captures_app::editor_session::{
 };
 use image::RgbaImage;
 use windows::Win32::Foundation::*;
-use windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F;
 use windows::Win32::Graphics::Direct2D::*;
 use windows::Win32::Graphics::Gdi::ScreenToClient;
 use windows::Win32::System::Com::*;
