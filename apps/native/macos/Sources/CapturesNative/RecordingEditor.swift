@@ -423,10 +423,14 @@ final class RecordingTrimTimeline: NSView {
 
     private func updatePlayhead() {
         let bar = panBarRect
+        let panX = playheadMilliseconds.map { position in
+            bar.minX + bar.width * CGFloat(min(Double(position), viewport.durationMilliseconds)
+                                           / max(1, viewport.durationMilliseconds))
+        }
+        // The opaque pan thumb is drawn over the overview's playhead, as when
+        // the bar painted it: hide the line while the thumb covers it.
         if showsPanBar, bar.width > 0, bar.height > 0, viewport.durationMilliseconds > 0,
-           let position = playheadMilliseconds {
-            let px = bar.minX + bar.width * CGFloat(min(Double(position), viewport.durationMilliseconds)
-                                                    / viewport.durationMilliseconds)
+           let px = panX, !(panThumbRect.minX...panThumbRect.maxX).contains(px) {
             let clampedX = min(max(bar.minX + 1, px - 0.75), max(bar.minX + 1, bar.maxX - 2.5))
             let panFrame = NSRect(x: clampedX, y: bar.minY + 1, width: 1.5, height: max(1, bar.height - 2))
             if panPlayheadView.frame != panFrame { panPlayheadView.frame = panFrame }
@@ -1900,16 +1904,10 @@ final class RecordingEditorController: NSObject, NSWindowDelegate, NSTextFieldDe
                 sourceFrameCache = nil
             }
             compareView.afterImage = nil
-            // Drop the decoded comparison CGImage (~13-33 MB) while minimized
-            // or occluded; restoring re-encodes it if comparison still applies.
-            comparison = nil
-            comparisonAttempt = nil
-        } else {
-            if comparison == nil, comparisonApplies {
-                scheduleComparisonIfNeeded()
-            } else if compareView.afterImage == nil, comparison?.after != nil {
-                publishComparison()
-            }
+            // `comparison` stays: re-encoding it on every uncover would mark
+            // the editor busy and refuse Play and Save until it finished.
+        } else if compareView.afterImage == nil, comparison?.after != nil {
+            publishComparison()
         }
     }
     func controlTextDidChange(_ notification: Notification) {
