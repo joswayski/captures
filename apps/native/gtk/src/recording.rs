@@ -2072,14 +2072,25 @@ impl State {
             }
             return false;
         }
-        if alt || owner == Some(KeyOwner::Field) || self.presented.borrow().is_none() {
+        if alt
+            || owner == Some(KeyOwner::Field)
+            || self.presented.borrow().is_none()
+            || self.saving.get()
+        {
             return false;
         }
+        let keyboard_button = owner == Some(KeyOwner::Button)
+            && self
+                .w
+                .preview
+                .root()
+                .and_downcast::<gtk::Window>()
+                .is_some_and(|window| window.gets_focus_visible());
         let (start, end) = self.trim.get();
         let duration = self.duration() as f64;
         let playhead = self.playhead.get() as f64;
         match name {
-            gdk::Key::space if owner.is_none() => {
+            gdk::Key::space if !keyboard_button => {
                 if self.w.play.is_visible() && self.w.play.is_sensitive() {
                     self.w.play.emit_clicked();
                 }
@@ -3239,7 +3250,8 @@ impl State {
         if requires_copy && !w.save_as_new.is_on() {
             w.save_as_new.activate_toggle_quietly(true);
         }
-        w.save_as_new.set_sensitive(!requires_copy);
+        w.save_as_new
+            .set_sensitive(!requires_copy && !self.saving.get());
         if let Some(row) = w.save_as_new.parent() {
             row.set_tooltip_text(Some(if format_changed {
                 "Changing formats always creates a new file"

@@ -2265,13 +2265,19 @@ fn shortcut_row(prefs: &Rc<Prefs>, title: &'static str, path: String) -> gtk::Bo
             let Some(code) = dom_code(base) else {
                 return glib::Propagation::Stop;
             };
+            // GTK's modifier mask reflects state *before* this key press, so
+            // include a newly pressed modifier immediately for the live preview.
             let event = ShortcutKeyEvent {
-                code,
-                ctrl_key: state.contains(gdk::ModifierType::CONTROL_MASK),
-                shift_key: state.contains(gdk::ModifierType::SHIFT_MASK),
-                alt_key: state.contains(gdk::ModifierType::ALT_MASK),
+                ctrl_key: state.contains(gdk::ModifierType::CONTROL_MASK)
+                    || matches!(code.as_str(), "ControlLeft" | "ControlRight"),
+                shift_key: state.contains(gdk::ModifierType::SHIFT_MASK)
+                    || matches!(code.as_str(), "ShiftLeft" | "ShiftRight"),
+                alt_key: state.contains(gdk::ModifierType::ALT_MASK)
+                    || matches!(code.as_str(), "AltLeft" | "AltRight"),
                 meta_key: state
-                    .intersects(gdk::ModifierType::SUPER_MASK | gdk::ModifierType::META_MASK),
+                    .intersects(gdk::ModifierType::SUPER_MASK | gdk::ModifierType::META_MASK)
+                    || matches!(code.as_str(), "MetaLeft" | "MetaRight"),
+                code,
             };
             match record_shortcut(&event, PLATFORM) {
                 ShortcutRecording::Cancel => stop(),
@@ -2292,6 +2298,55 @@ fn shortcut_row(prefs: &Rc<Prefs>, title: &'static str, path: String) -> gtk::Bo
                 }
             }
             glib::Propagation::Stop
+        });
+    }
+    {
+        let (recording, show) = (recording.clone(), show.clone());
+        keyboard.connect_key_released(move |controller, keyval, keycode, state| {
+            if !recording.get() {
+                return;
+            }
+            let base = controller
+                .widget()
+                .map_or_else(
+                    || gdk::Display::default().expect("a display"),
+                    |w| w.display(),
+                )
+                .translate_key(keycode, gdk::ModifierType::empty(), 0)
+                .map_or(keyval, |(key, ..)| key);
+            let Some(code) = dom_code(base) else {
+                return;
+            };
+            if !matches!(
+                code.as_str(),
+                "ControlLeft"
+                    | "ControlRight"
+                    | "ShiftLeft"
+                    | "ShiftRight"
+                    | "AltLeft"
+                    | "AltRight"
+                    | "MetaLeft"
+                    | "MetaRight"
+            ) {
+                return;
+            }
+            // Clear the released modifier from GTK's pre-release mask and
+            // refresh the waiting chips.
+            let event = ShortcutKeyEvent {
+                ctrl_key: state.contains(gdk::ModifierType::CONTROL_MASK)
+                    && !matches!(code.as_str(), "ControlLeft" | "ControlRight"),
+                shift_key: state.contains(gdk::ModifierType::SHIFT_MASK)
+                    && !matches!(code.as_str(), "ShiftLeft" | "ShiftRight"),
+                alt_key: state.contains(gdk::ModifierType::ALT_MASK)
+                    && !matches!(code.as_str(), "AltLeft" | "AltRight"),
+                meta_key: state
+                    .intersects(gdk::ModifierType::SUPER_MASK | gdk::ModifierType::META_MASK)
+                    && !matches!(code.as_str(), "MetaLeft" | "MetaRight"),
+                code,
+            };
+            if let ShortcutRecording::Waiting { keys } = record_shortcut(&event, PLATFORM) {
+                show(&keys);
+            }
         });
     }
     recorder.add_controller(keyboard);

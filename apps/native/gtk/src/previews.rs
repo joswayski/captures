@@ -59,6 +59,10 @@ struct Card {
     saved_path: RefCell<Option<String>>,
     /// Save file, or Show in Folder once saved.
     primary: gtk::Button,
+    top: gtk::Box,
+    close: gtk::Button,
+    delete_btn: gtk::Button,
+    deleting: Cell<bool>,
     root: gtk::Overlay,
     dim: gtk::Box,
     image: Thumbnail,
@@ -107,6 +111,8 @@ struct State {
     stack: RefCell<PreviewStack>,
     cards: RefCell<Vec<Rc<Card>>>,
     pile: Pile,
+    controls: gtk::Box,
+    clear: gtk::Button,
     minimize: gtk::Button,
     actions: Actions,
     /// The current file drag landed on this stack, at this pile y.
@@ -197,6 +203,8 @@ pub fn build(
         stack: RefCell::default(),
         cards: RefCell::default(),
         pile: pile.clone(),
+        controls: controls.clone(),
+        clear: clear.clone(),
         minimize: minimize.clone(),
         actions,
         self_drop: Cell::new(None),
@@ -211,6 +219,7 @@ pub fn build(
         clipboard: RefCell::default(),
         handed_off: RefCell::default(),
     });
+    state.sync_anchors();
     let weak = Rc::downgrade(&state);
     crate::capture::watch_clipboard(move |copy| {
         if let Some(state) = weak.upgrade() {
@@ -277,9 +286,16 @@ pub fn build(
         }
     });
     // A card's file back over the stack shows the card in the slot under
-    // the pointer, and dropped there moves it to that slot.
+    // the pointer, and dropped there moves it to that slot. Only accept
+    // drags started from this preview stack (not History or other windows).
     let drop = gtk::DropTargetAsync::new(None, gdk::DragAction::COPY);
-    drop.connect_accept(|_, drop| drop.drag().is_some());
+    let weak = Rc::downgrade(&state);
+    drop.connect_accept(move |_, drop| {
+        drop.drag().is_some()
+            && weak
+                .upgrade()
+                .is_some_and(|state| state.pile.has_active_drag())
+    });
     let weak = Rc::downgrade(&state);
     let over = move |_: &gtk::DropTargetAsync, _: &gdk::Drop, _: f64, y: f64| {
         if let Some(state) = weak.upgrade() {
@@ -325,7 +341,7 @@ pub fn build(
             return glib::Propagation::Proceed;
         };
         if key == gdk::Key::Escape {
-            if state.pile.is_reordering() {
+            if state.pile.is_direct_reordering() {
                 state.pile.reorder_cancel();
                 return glib::Propagation::Stop;
             }
@@ -532,7 +548,7 @@ fn reorder_cards(state: &Rc<State>) {
         if !current.reordering {
             return;
         }
-        if !state.pile.is_reordering() {
+        if !state.pile.is_direct_reordering() {
             current.reordering = false;
             current.card.image.set_cursor_from_name(Some("grab"));
             return;
@@ -633,13 +649,34 @@ impl Previews {
             .ids()
             .iter()
             .filter_map(|id| {
-                cards
-                    .iter()
-                    .find(|card| card.entry.id == *id)
-                    .map(|card| card.entry.clone())
+                cards.iter().find(|card| card.entry.id == *id).map(|card| {
+                    let mut entry = card.entry.clone();
+                    entry.saved_path = card.saved_path.borrow().clone();
+                    entry
+                })
             })
             .collect();
         (entries, stack.is_collapsed())
+    }
+
+    /// Remove a card whose capture was deleted in Capture History.
+    pub fn remove_by_id(&self, id: &str) {
+        self.state.leave(id, None);
+    }
+
+    /// Clear all cards after Capture History's Delete all succeeded.
+    pub fn clear_from_history(&self) {
+        let ids = self.state.stack.borrow().ids().to_vec();
+        for id in ids {
+            self.state.leave(&id, None);
+        }
+    }
+
+    /// Sync a capture's exported path when saved from Capture History.
+    pub fn update_saved_path(&self, id: &str, path: &str) {
+        if let Some(card) = self.state.card_by_id(id) {
+            card.mark_saved(path.to_owned());
+        }
     }
 
     /// Destroy the preview window when Show mini previews is turned off so its
@@ -723,13 +760,17 @@ impl State {
             .cloned()
     }
 
-    /// The live card under `(x, y)` in the pile, if the stack is expanded.
+    /// The live card under `(x, y)` in the pile, if the stack is expanded
+    /// and the pointer is on the card surface rather than an action button.
     fn card_at(&self, x: f64, y: f64) -> Option<Rc<Card>> {
         if self.stack.borrow().is_collapsed() {
             return None;
         }
         let mut widget = self.pile.pick(x, y, gtk::PickFlags::DEFAULT);
         while let Some(current) = widget {
+            if current.is::<gtk::Button>() {
+                return None;
+            }
             if let Some(card) = self
                 .cards
                 .borrow()
@@ -768,8 +809,11 @@ impl State {
     fn file_drag_ended(&self, card: &Rc<Card>, accepted: bool) {
         crate::live::file_drag(false);
         let self_drop = self.self_drop.take();
+        let app_drop = crate::live::take_app_drop();
         let landing = if self_drop.is_some() {
             PreviewDropLanding::PreviewStack
+        } else if app_drop {
+            PreviewDropLanding::AppWindow
         } else {
             PreviewDropLanding::External
         };
@@ -878,8 +922,9 @@ impl State {
             self.cards.borrow_mut().push(card);
         }
         self.sync_editing();
-        if expand {
+        if expand && self.stack.borrow().is_collapsed() {
             self.stack.borrow_mut().set_collapsed(false);
+            self.lock_card_hover();
         }
         self.relayout();
         // Shipping's stack is `focusable(false).focused(false)`: show it
@@ -1144,8 +1189,7 @@ impl State {
             let (origin, next) =
                 preview::move_collapsed_stack(bounds, count, x - press_x, y - press_y, current);
             self.dragged.set(Some((origin, next)));
-            self.pile.set_top_anchor(next.is_top());
-            self.pile.set_right_anchor(next.is_right());
+            self.sync_anchors();
             self.pile.set_gravity(Some(preview::collapsed_stack_gravity(
                 bounds,
                 count,
@@ -1157,16 +1201,61 @@ impl State {
 
     /// Back to the configured corner: shipping's `reset_session_placement`.
     fn forget_carry(&self) {
-        let placement = self.placement.get();
         self.dragged.set(None);
-        self.pile.set_top_anchor(placement.is_top());
-        self.pile.set_right_anchor(placement.is_right());
+        self.sync_anchors();
         self.pile.set_gravity(None);
+    }
+
+    fn effective_placement(&self) -> captures_settings::MiniPreviewPlacement {
+        self.dragged
+            .get()
+            .map_or(self.placement.get(), |(_, placement)| placement)
+    }
+
+    /// Keep the pile orientation, toolbar alignment/order, and every card's
+    /// corner controls mirrored to the active corner placement.
+    fn sync_anchors(&self) {
+        let placement = self.effective_placement();
+        let top = placement.is_top();
+        let right = placement.is_right();
+        self.pile.set_top_anchor(top);
+        self.pile.set_right_anchor(right);
+        if right {
+            self.controls.set_halign(gtk::Align::End);
+            self.controls
+                .reorder_child_after(&self.clear, Some(&self.minimize));
+        } else {
+            self.controls.set_halign(gtk::Align::Start);
+            self.controls
+                .reorder_child_after(&self.minimize, Some(&self.clear));
+        }
+        for card in self.cards.borrow().iter() {
+            card.set_right_anchor(right);
+        }
+    }
+
+    /// Hold card hover off until the pointer moves (`CardHoverLock`).
+    fn lock_card_hover(&self) {
+        for card in self.cards.borrow().iter() {
+            card.hover_unlocked.set(false);
+            card.lock_origin.set(None);
+            card.hovered.set(false);
+            card.refresh();
+        }
     }
 
     fn toggle_collapsed(&self) {
         let collapsed = !self.stack.borrow().is_collapsed();
         self.stack.borrow_mut().set_collapsed(collapsed);
+        if collapsed {
+            for card in self.cards.borrow().iter() {
+                card.hovered.set(false);
+                card.focused.set(false);
+                card.refresh();
+            }
+        } else {
+            self.lock_card_hover();
+        }
         self.relayout();
     }
 
@@ -1274,6 +1363,7 @@ impl State {
         top.set_margin_start(8);
         top.set_margin_top(8);
         let close = icon_control("close", "Close", &["preview-icon-button"]);
+        close.set_visible(entry.saved_path.is_some());
         let delete = icon_control("trash", "Delete", &["preview-icon-button", "delete"]);
         top.append(&close);
         top.append(&delete);
@@ -1313,6 +1403,10 @@ impl State {
             entry,
             saved_path: RefCell::new(saved),
             primary: second.clone(),
+            top,
+            close: close.clone(),
+            delete_btn: delete.clone(),
+            deleting: Cell::new(false),
             root,
             dim,
             image,
@@ -1335,6 +1429,7 @@ impl State {
             quiet: self.quiet.clone(),
             imprint,
         });
+        card.set_right_anchor(self.effective_placement().is_right());
         card.refresh();
         card.show_status();
         self.load_thumbnail(&card);
@@ -1476,8 +1571,12 @@ impl State {
         });
         {
             let weak = Rc::downgrade(self);
+            let weak_card = Rc::downgrade(&card);
             let entry = card.entry.clone();
             edit.connect_clicked(move |_| {
+                if let Some(card) = weak_card.upgrade() {
+                    card.edit.mark_just_opened();
+                }
                 if let Some(state) = weak.upgrade() {
                     (state.actions.edit)(&entry);
                 }
@@ -1650,13 +1749,7 @@ impl State {
             card.primary.set_sensitive(true);
             match result {
                 Ok(path) => {
-                    *card.saved_path.borrow_mut() = Some(path);
-                    let shown = primary_button(true);
-                    let content = shown.child();
-                    shown.set_child(None::<&gtk::Widget>);
-                    card.primary.set_child(content.as_ref());
-                    card.primary
-                        .update_property(&[gtk::accessible::Property::Label("Show in Folder")]);
+                    card.mark_saved(path);
                     if let Some(state) = weak.upgrade() {
                         (state.actions.changed)();
                     }
@@ -1669,12 +1762,17 @@ impl State {
     /// Match macOS and Windows: unsaved captures only dismiss with dust; a
     /// saved export goes to the OS Trash first while History stays intact.
     fn delete(self: &Rc<Self>, card: &Rc<Card>) {
+        if card.deleting.get() {
+            return;
+        }
         let id = card.entry.id.clone();
         let saved_path = card.saved_path.borrow().clone();
         if saved_path.is_none() {
             self.leave(&id, Some(ExitKind::Dust));
             return;
         }
+        card.deleting.set(true);
+        card.delete_btn.set_sensitive(false);
         let root = self.history_root.clone();
         let weak = Rc::downgrade(self);
         let weak_card = Rc::downgrade(card);
@@ -1691,6 +1789,10 @@ impl State {
             })
             .await
             .unwrap_or_else(|_| Err("couldn’t move the file to Trash".into()));
+            if let Some(card) = weak_card.upgrade() {
+                card.deleting.set(false);
+                card.delete_btn.set_sensitive(true);
+            }
             let Some(state) = weak.upgrade() else { return };
             match result {
                 Ok(()) => {
@@ -1732,6 +1834,9 @@ struct EditControl {
     /// changes width; the shorter one centres in it, as on macOS and Windows.
     label: gtk::Stack,
     presence: Cell<EditorPresence>,
+    /// `data-editor-just-opened`: hold the passive "In editor" pill until
+    /// pointer and focus leave after clicking Edit to open the editor.
+    just_opened: Rc<Cell<bool>>,
     wake: RefCell<Option<glib::SourceId>>,
 }
 
@@ -1777,41 +1882,76 @@ impl EditControl {
         }
         face.append(&label);
         button.set_child(Some(&face));
+        let just_opened = Rc::new(Cell::new(false));
+        let pointer_over = Rc::new(Cell::new(false));
         let control = Self {
             button,
             compact,
             label,
             presence: Cell::new(EditorPresence::new(active, now_ms())),
+            just_opened: just_opened.clone(),
             wake: RefCell::default(),
         };
-        // Hover and keyboard focus show the action on a present pill.
+        // Hover and keyboard focus show the action on a present pill, unless
+        // its own click just opened the editor.
         let motion = gtk::EventControllerMotion::new();
-        let stack = control.label.downgrade();
+        let (stack, opened, over) = (
+            control.label.downgrade(),
+            just_opened.clone(),
+            pointer_over.clone(),
+        );
         motion.connect_enter(move |_, _, _| {
-            if let Some(stack) = stack.upgrade() {
+            over.set(true);
+            if !opened.get()
+                && let Some(stack) = stack.upgrade()
+            {
                 stack.set_visible_child_name("hover");
             }
         });
-        let (stack, button) = (control.label.downgrade(), control.button.downgrade());
+        let (stack, button, opened, over) = (
+            control.label.downgrade(),
+            control.button.downgrade(),
+            just_opened.clone(),
+            pointer_over.clone(),
+        );
         motion.connect_leave(move |_| {
+            over.set(false);
             if let (Some(stack), Some(button)) = (stack.upgrade(), button.upgrade())
                 && !button.has_visible_focus()
             {
+                opened.set(false);
+                button.remove_css_class("just-opened");
                 stack.set_visible_child_name("rest");
             }
         });
         control.button.add_controller(motion);
         let focus = gtk::EventControllerFocus::new();
-        let (stack, button) = (control.label.downgrade(), control.button.downgrade());
+        let (stack, button, opened) = (
+            control.label.downgrade(),
+            control.button.downgrade(),
+            just_opened.clone(),
+        );
         focus.connect_enter(move |_| {
             if let (Some(stack), Some(button)) = (stack.upgrade(), button.upgrade())
                 && button.has_visible_focus()
+                && !opened.get()
             {
                 stack.set_visible_child_name("hover");
             }
         });
-        let stack = control.label.downgrade();
+        let (stack, button, opened, over) = (
+            control.label.downgrade(),
+            control.button.downgrade(),
+            just_opened,
+            pointer_over,
+        );
         focus.connect_leave(move |_| {
+            if !over.get() {
+                opened.set(false);
+                if let Some(button) = button.upgrade() {
+                    button.remove_css_class("just-opened");
+                }
+            }
             if let Some(stack) = stack.upgrade() {
                 stack.set_visible_child_name("rest");
             }
@@ -1820,10 +1960,23 @@ impl EditControl {
         control
     }
 
+    fn mark_just_opened(&self) {
+        if !self.presence.get().phase().present() {
+            self.just_opened.set(true);
+            self.button.add_css_class("just-opened");
+            self.label.set_visible_child_name("rest");
+        }
+    }
+
     /// Show the presence's phase on the control.
     fn apply(&self) {
         let phase = self.presence.get().phase();
         let present = phase.present();
+        if !present {
+            self.just_opened.set(false);
+            self.button.remove_css_class("just-opened");
+            self.label.set_visible_child_name("rest");
+        }
         for (class, on) in [
             ("is-present", present),
             ("pinned", phase.pinned()),
@@ -1855,12 +2008,46 @@ fn now_ms() -> f64 {
 }
 
 impl Card {
+    fn set_right_anchor(&self, right: bool) {
+        if right {
+            self.top.set_halign(gtk::Align::End);
+            self.top.set_margin_start(0);
+            self.top.set_margin_end(8);
+            self.top
+                .reorder_child_after(&self.close, Some(&self.delete_btn));
+            self.edit.button.set_halign(gtk::Align::Start);
+            self.edit.button.set_margin_start(8);
+            self.edit.button.set_margin_end(0);
+        } else {
+            self.top.set_halign(gtk::Align::Start);
+            self.top.set_margin_start(8);
+            self.top.set_margin_end(0);
+            self.top
+                .reorder_child_after(&self.delete_btn, Some(&self.close));
+            self.edit.button.set_halign(gtk::Align::End);
+            self.edit.button.set_margin_start(0);
+            self.edit.button.set_margin_end(8);
+        }
+    }
+
+    fn mark_saved(&self, path: String) {
+        *self.saved_path.borrow_mut() = Some(path);
+        self.close.set_visible(true);
+        let shown = primary_button(true);
+        let content = shown.child();
+        shown.set_child(None::<&gtk::Widget>);
+        self.primary.set_child(content.as_ref());
+        self.primary
+            .update_property(&[gtk::accessible::Property::Label("Show in Folder")]);
+    }
+
     /// Hover or focus shows the controls over a dimmed image; only this
     /// card's nodes change.
     fn refresh(&self) {
         if self.exiting.get() {
             return;
         }
+        let collapsed = self.root.has_css_class("collapsed");
         // Keyboard focus only (`:focus-visible`): the window's initial focus
         // must not reveal the first card's controls.
         let keyboard = self
@@ -1868,9 +2055,10 @@ impl Card {
             .root()
             .and_downcast::<gtk::Window>()
             .is_some_and(|window| window.gets_focus_visible());
-        // A card whose file is out, or any card while one is carried,
-        // shows no hover chrome.
-        let active = !self.held.get()
+        // A card whose file is out, or any card while one is carried or
+        // collapsed, shows no hover chrome.
+        let active = !collapsed
+            && !self.held.get()
             && !self.quiet.get()
             && (self.hovered.get() || (self.focused.get() && keyboard));
         if active {

@@ -1375,8 +1375,32 @@ impl Overlay {
         motion.connect_motion(move |_, x, y| {
             if let Some(overlay) = weak.upgrade() {
                 overlay.pointer(x, y);
-                if overlay.mode() == MenuTarget::Window {
-                    overlay.hover(x, y);
+                match overlay.mode() {
+                    MenuTarget::Window => overlay.hover(x, y),
+                    MenuTarget::Region => {
+                        let point = overlay.point(x, y);
+                        let cursor = {
+                            let state = overlay.state.borrow();
+                            if state.drag.is_some() {
+                                None
+                            } else if let Some(rect) =
+                                state.rect.filter(|rect| selection::capturable(Some(*rect)))
+                            {
+                                Some(match hit_test(rect, point, overlay.handle_reach()) {
+                                    DragMode::Nw | DragMode::Se => "nwse-resize",
+                                    DragMode::Ne | DragMode::Sw => "nesw-resize",
+                                    DragMode::Move => "move",
+                                    DragMode::Create => "crosshair",
+                                })
+                            } else {
+                                Some("crosshair")
+                            }
+                        };
+                        if let Some(cursor) = cursor {
+                            overlay.area.set_cursor_from_name(Some(cursor));
+                        }
+                    }
+                    MenuTarget::Display => {}
                 }
             }
         });

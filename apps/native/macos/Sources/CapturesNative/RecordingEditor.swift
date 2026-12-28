@@ -3562,7 +3562,7 @@ final class RecordingEditorController: NSObject, NSWindowDelegate, NSTextFieldDe
         let ownsKeys = responder is NSText
             || (responder is NSControl && responder !== playbackButton)
             || responder is RecordingTrimHandle || responder is RecordingCropHandle
-            || responder is RecordingCropOverlay
+            || responder is RecordingCropOverlay || responder is CompressionCompareView
         guard !ownsKeys, !flags.contains(.option) else { return false }
         let playhead = trimTimeline.playheadMilliseconds ?? 0
         let duration = trimTimeline.durationMilliseconds

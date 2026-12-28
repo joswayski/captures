@@ -520,7 +520,11 @@ final class MiniPreviewButton: NSButton {
     }
     override func resignFirstResponder() -> Bool {
         let result = super.resignFirstResponder()
-        if result { focused = false; applyHoverShape(); (superview as? MiniPreviewCardView)?.focusWithinChanged(); tooltipChanged?(self, showsTooltip) }
+        if result {
+            focused = false
+            if !hovered { editorJustOpened = false }
+            applyHoverShape(); (superview as? MiniPreviewCardView)?.focusWithinChanged(); tooltipChanged?(self, showsTooltip)
+        }
         needsDisplay = true; return result
     }
     private func applyHoverShape() {
@@ -1694,6 +1698,21 @@ final class MiniPreviewCardView: NSView, NSDraggingSource {
         }
     }
 
+    override func rightMouseDown(with event: NSEvent) {
+        if gesture == .reorder {
+            reorderEnded(true)
+            cancelReorderGesture()
+            return
+        }
+        super.rightMouseDown(with: event)
+    }
+
+    func cancelReorderGesture() {
+        guard gesture == .reorder else { return }
+        gesture = .done
+        if isOutboundFileDragEnabled { NSCursor.openHand.set() }
+    }
+
     /// A file drag of this card is running. How its slot looks meanwhile
     /// is the drag style's pose (`applyDragPose`).
     func setFileDragging(_ active: Bool) {
@@ -1986,10 +2005,18 @@ final class MiniPreviewOverflowCue: NSButton {
     }
 }
 
+private final class MiniPreviewScrollView: NSScrollView {
+    var suppressesScroll: () -> Bool = { false }
+    override func scrollWheel(with event: NSEvent) {
+        if suppressesScroll() { return }
+        super.scrollWheel(with: event)
+    }
+}
+
 final class MiniPreviewView: NSView {
     private let geometry: CapturesPreviewGeometry
     private let tokens: Tokens
-    private let scroll = NSScrollView()
+    private let scroll = MiniPreviewScrollView()
     private let document = MiniPreviewDocumentView()
     private var cards: [String: MiniPreviewCardView] = [:]
     private let generations: [String: Int]
@@ -2063,6 +2090,7 @@ final class MiniPreviewView: NSView {
     /// A reorder settled with the card at a new position: commit it.
     var reorderCommitted: (String, Int) -> Void = { _, _ in }
     var isReordering: Bool { reorder != nil }
+    var isDirectReordering: Bool { reorder != nil && !hoverReorder }
     var renderedArtifactIDs: [String] { artifactIDs.filter { cards[$0] != nil } }
     var cardPaintOrder: [String] {
         document.subviews.compactMap { ($0 as? MiniPreviewCardView)?.artifactID }
@@ -2105,6 +2133,7 @@ final class MiniPreviewView: NSView {
         wantsLayer = true
 
         scroll.frame = bounds; scroll.autoresizingMask = [.width, .height]
+        scroll.suppressesScroll = { [weak self] in self?.isDirectReordering == true }
         // Shipping `.thumbnail-stack` hides its scroll bar; edge chevrons cue overflow.
         scroll.drawsBackground = false; scroll.hasVerticalScroller = false
         scroll.scrollerStyle = .overlay; scroll.borderType = .noBorder
@@ -2584,6 +2613,7 @@ final class MiniPreviewView: NSView {
                     let depth = depths[card.artifactID] ?? 0
                     card.revealLabels(delay: captures_preview_label_reveal_delay_ms_v1(depth) / 1000)
                 }
+                self.updateOverflowCues()
             }
         }
         return fly.duration
@@ -2614,7 +2644,8 @@ final class MiniPreviewView: NSView {
     /// Windows and Linux. False when it is already collapsed (or empty), so the
     /// key goes on as usual.
     func collapseFromKeyboard() -> Bool {
-        if reorder != nil, !hoverReorder {
+        if isDirectReordering {
+            if let id = reorder?.id { cards[id]?.cancelReorderGesture() }
             endReorder(cancel: true)
             return true
         }
@@ -2895,6 +2926,7 @@ final class MiniPreviewView: NSView {
     /// The card whose file is out shows its drag style's `pose`; cards
     /// older than it follow its slot as it closes toward the anchored edge.
     func setDragOut(_ id: String, pose: CapturesPreviewDragPose) {
+        guard !stackCollapsed else { return }
         dragOut = (id, pose)
         cards[id]?.applyDragPose(pose)
         layoutTransient()
@@ -3014,10 +3046,12 @@ final class MiniPreviewView: NSView {
         CATransaction.begin(); CATransaction.setDisableActions(true)
         for (index, id) in artifactIDs.enumerated() where !exitingArtifactIDs.contains(id) {
             guard let card = cards[id], let rest = restLayouts[id] else { continue }
+            // Do not clobber a survivor's active exit-settle animation when an
+            // unrelated file drag-out ticks.
+            guard card.layer?.animation(forKey: "preview-settle-position") == nil else { continue }
             var y = CGFloat(rest.y) + (reorderOffsets[id] ?? 0)
             if let dragIndex, index < dragIndex { y += shift }
             guard card.settledOrigin.y != y else { continue }
-            card.layer?.removeAnimation(forKey: "preview-settle-position")
             card.setFrameOrigin(NSPoint(x: card.frame.minX, y: y))
         }
         CATransaction.commit()
@@ -3736,7 +3770,11 @@ final class MiniPreviewController {
     func restore(_ artifact: CaptureArtifact, on screenID: String?, settings: MiniPreviewSettings,
                  completion: @escaping (MiniPreviewRestoreOutcome) -> Void) {
         precondition(Thread.isMainThread)
-        guard !stack.ids.contains(artifact.id) else { completion(.alreadyShowing); return }
+        guard !stack.ids.contains(artifact.id) else {
+            if stack.isCollapsed { setCollapsed(false) }
+            completion(.alreadyShowing)
+            return
+        }
         if stack.ids.isEmpty {
             if !settings.enabled || self.settings.placement != settings.placement { stackOrigin = nil }
             self.screenID = screenID
@@ -3745,7 +3783,12 @@ final class MiniPreviewController {
         guard stack.insert(artifact.id) else { completion(.alreadyShowing); return }
         var restored = artifact
         restored.savedPath = artifact.availableSavedPath
-        decode(restored, completion: completion)
+        decode(restored) { [weak self] outcome in
+            if case .shown = outcome, let self, self.stack.isCollapsed {
+                self.setCollapsed(false)
+            }
+            completion(outcome)
+        }
     }
 
     /// Decode a card just inserted into `stack` and present it.
@@ -3978,6 +4021,11 @@ final class MiniPreviewController {
             scheduleRebuild(after: played.hold)
             return played.hold
         }
+        if exit == nil, !stack.ids.isEmpty, settings.enabled, !exitDeadlines.isEmpty {
+            makePanel(preservingExits: true)
+            updateVisibility()
+            return 0
+        }
         finishView()
         return 0
     }
@@ -4055,6 +4103,7 @@ final class MiniPreviewController {
     func setCollapsed(_ collapsed: Bool) {
         precondition(Thread.isMainThread)
         guard stack.isCollapsed != collapsed else { return }
+        dragOut?.finish()
         settleTransitions()
         let before = panel?.isVisible == true ? panel?.previewView.cardScreenFrames() ?? [:] : [:]
         let blurs = panel?.isVisible == true ? panel?.previewView.cardMediaBlurs() ?? [:] : [:]
@@ -4372,8 +4421,14 @@ final class MiniPreviewController {
 
     func moveStack(to position: NSPoint) {
         settleTransitions()
-        guard stack.isCollapsed, settings.enabled, let panel, panel.isVisible,
-              let screen = targetScreen(), let monitor = Self.monitor(for: screen) else { return }
+        guard stack.isCollapsed, settings.enabled, let panel, panel.isVisible else { return }
+        let center = NSPoint(x: position.x + panel.frame.width / 2,
+                             y: position.y + panel.frame.height / 2)
+        if let movedScreen = screenProvider().first(where: { $0.frame.contains(center) }),
+           let movedID = Self.displayID(for: movedScreen) {
+            screenID = movedID
+        }
+        guard let screen = targetScreen(), let monitor = Self.monitor(for: screen) else { return }
         let scale = max(1, monitor.scale_factor)
         let logical = NSPoint(x: Double(monitor.full_x) / scale + position.x - screen.frame.minX,
             y: Double(monitor.full_y) / scale + screen.frame.maxY - position.y - panel.frame.height)

@@ -32,6 +32,9 @@ thread_local! {
     /// can hug the dragged preview itself.
     static DRAG_PREVIEW: std::cell::Cell<Option<DragPreviewGeometry>> =
         const { std::cell::Cell::new(None) };
+    /// True when the active file drag landed on one of Captures' own windows
+    /// (such as the Screenshot Editor), so mini previews retain the card.
+    static APP_DROP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Logical size and cursor hotspot of an active in-app drag preview icon.
@@ -329,7 +332,9 @@ pub(crate) fn route_shortcuts_to_selector(generation: Option<u64>) {
 /// A file drag out of a mini preview or History started or ended, so capture
 /// shortcuts keep working while it holds the X11 keyboard.
 pub(crate) fn file_drag(active: bool) {
-    if !active {
+    if active {
+        APP_DROP.with(|cell| cell.set(false));
+    } else {
         DRAG_PREVIEW.with(|cell| cell.set(None));
     }
     SHORTCUTS.with(|cell| {
@@ -337,6 +342,16 @@ pub(crate) fn file_drag(active: bool) {
             shortcuts.watch_keyboard(active);
         }
     });
+}
+
+/// Record that an in-process Captures window accepted the current file drop.
+pub(crate) fn mark_app_drop() {
+    APP_DROP.with(|cell| cell.set(true));
+}
+
+/// Consume whether an in-process Captures window accepted the file drop.
+pub(crate) fn take_app_drop() -> bool {
+    APP_DROP.with(|cell| cell.replace(false))
 }
 
 /// Record the logical size and cursor hotspot of the active in-app drag icon.

@@ -39,6 +39,7 @@ pub(crate) fn text(value: &str, class: &str) -> gtk::Label {
 pub(crate) struct RangeSlider {
     pub(crate) root: gtk::Box,
     pub(crate) scale: gtk::Scale,
+    dragging: Rc<Cell<bool>>,
 }
 
 impl RangeSlider {
@@ -73,13 +74,28 @@ impl RangeSlider {
             value_label.set_label(&text);
             scale.update_property(&[gtk::accessible::Property::ValueText(&text)]);
         });
+        let dragging = Rc::new(Cell::new(false));
+        let click = gtk::GestureClick::new();
+        click.set_propagation_phase(gtk::PropagationPhase::Capture);
+        let d = dragging.clone();
+        click.connect_pressed(move |_, _, _, _| d.set(true));
+        let d = dragging.clone();
+        click.connect_released(move |_, _, _, _| d.set(false));
+        let d = dragging.clone();
+        click.connect_stopped(move |_| d.set(false));
+        scale.add_controller(click);
         root.append(&scale);
-        RangeSlider { root, scale }
+        RangeSlider {
+            root,
+            scale,
+            dragging,
+        }
     }
 
-    /// Show `value`; with `force` false a slider the user holds keeps its own.
+    /// Show `value`; with `force` false a slider the user is actively dragging
+    /// keeps its own (keyboard focus alone must not block Undo/Redo).
     pub(crate) fn set(&self, value: f64, force: bool) {
-        if force || !self.scale.has_focus() {
+        if force || !self.dragging.get() {
             self.scale.set_value(value);
         }
     }

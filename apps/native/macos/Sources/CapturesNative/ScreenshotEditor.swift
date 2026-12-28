@@ -608,7 +608,13 @@ final class EditorDrawOverlay: EditorViewportGestureView {
     }
 
     var shape: Shape = .rectangle {
-        didSet { if shape != oldValue { cancelGesture(); window?.invalidateCursorRects(for: self) } }
+        didSet {
+            if shape != oldValue {
+                cancelGesture()
+                if !shape.isBackgroundBrush { updateBrushHover(nil) }
+                window?.invalidateCursorRects(for: self)
+            }
+        }
     }
     var canvasSize = NSSize.zero {
         didSet { if canvasSize != oldValue { cancelGesture() }; needsDisplay = true }
@@ -849,11 +855,17 @@ final class EditorDrawOverlay: EditorViewportGestureView {
         if let newRect = brushRingDirtyRect(at: newPoint) { setNeedsDisplay(newRect) }
     }
 
+    private var appliedBrushCursor = false
+
     private func updateBrushHover(_ point: NSPoint?) {
         guard shape.isBackgroundBrush else {
             if let old = brushHoverPoint {
                 brushHoverPoint = nil
                 invalidateBrushRing(from: old, to: nil)
+            }
+            if appliedBrushCursor {
+                appliedBrushCursor = false
+                NSCursor.arrow.set()
             }
             return
         }
@@ -863,9 +875,17 @@ final class EditorDrawOverlay: EditorViewportGestureView {
             invalidateBrushRing(from: previous, to: point)
         }
         switch brushHover(at: point) {
-        case .ring?: NativeBrushRing.blankCursor.set()
-        case .notAllowed?: NSCursor.operationNotAllowed.set()
-        case .pan?, nil: if point != nil { NSCursor.arrow.set() }
+        case .ring?:
+            appliedBrushCursor = true
+            NativeBrushRing.blankCursor.set()
+        case .notAllowed?:
+            appliedBrushCursor = true
+            NSCursor.operationNotAllowed.set()
+        case .pan?, nil:
+            if appliedBrushCursor || point != nil {
+                appliedBrushCursor = false
+                NSCursor.arrow.set()
+            }
         }
     }
 
@@ -2090,6 +2110,7 @@ final class ScreenshotEditorController: NSObject, NSWindowDelegate, NSTableViewD
     private let layerMenuCard = Surface()
     private(set) var layerMenuID: String?
     private var layerMenuMonitor: Any?
+    private var backgroundCardMonitor: Any?
     private let layerBlendMode = ClosurePopUpButton(frame: .zero, pullsDown: false)
     private let layerOpacity = TokenSlider(value: 100, minValue: 0, maxValue: 100, target: nil, action: nil)
     private let layerOpacityValue = NSTextField(labelWithString: "100%")
@@ -2256,6 +2277,7 @@ final class ScreenshotEditorController: NSObject, NSWindowDelegate, NSTableViewD
     /// The style last applied to the inline editor's text storage.
     private var inlineTextStyleKey: String?
     private var closeAfterTextInput = false
+    private var saveAfterTextInput = false
     private var outputFormat: ClosurePopUpButton!
     private var outputQuality: ClosurePopUpButton!
     private var outputSizeMode: ClosurePopUpButton!
@@ -2456,7 +2478,7 @@ final class ScreenshotEditorController: NSObject, NSWindowDelegate, NSTableViewD
     deinit {
         // Released after a close (`didClose`): local event monitors outlive
         // their weak owner unless removed.
-        [layerMenuMonitor, shapeFlyoutMonitor].compactMap { $0 }.forEach(NSEvent.removeMonitor)
+        [layerMenuMonitor, shapeFlyoutMonitor, backgroundCardMonitor].compactMap { $0 }.forEach(NSEvent.removeMonitor)
     }
 
     func present(artifact: CaptureArtifact, historyRoot: String, outputDirectory: String? = nil,
@@ -2504,7 +2526,8 @@ final class ScreenshotEditorController: NSObject, NSWindowDelegate, NSTableViewD
         // Edits in the capture being replaced autosave first, as on close.
         if state.artifactID != artifact.id { flushDraft() }
         cancelPendingImport()
-        inlineTextInput = nil; hideInlineTextEditor(); closeAfterTextInput = false
+        closeBackgroundCard()
+        inlineTextInput = nil; hideInlineTextEditor(); closeAfterTextInput = false; saveAfterTextInput = false
         let generation = state.beginOpen(artifactID: artifact.id)
         lastSolidBackground = EditorColors.defaultCanvasBackground; queuedBackground = nil
         self.historyRoot = historyRoot
@@ -3581,7 +3604,7 @@ final class ScreenshotEditorController: NSObject, NSWindowDelegate, NSTableViewD
         selectionOverlay.autoresizingMask = [.width, .height]
         selectionOverlay.setAccessibilityLabel("Screenshot layer selection canvas")
         // Help, not a tooltip: a hover tooltip covered the canvas and its Expand canvas action.
-        selectionOverlay.setAccessibilityHelp("Drag a layer to move, its border to resize, or its round grip to rotate. Shift constrains corner resize and rotation. Escape cancels.")
+        selectionOverlay.setAccessibilityHelp("Drag a layer to move, its border to resize, or its round grip to rotate. Corner resize keeps aspect ratio; hold Shift to resize freely or snap rotation. Escape cancels.")
         selectionOverlay.hitTestLayer = { [weak self] point, tolerance in
             guard let self, let snapshot = self.state.snapshot else { return nil }
             let json = snapshot.documentJSON
@@ -4041,10 +4064,43 @@ final class ScreenshotEditorController: NSObject, NSWindowDelegate, NSTableViewD
     }
 
     private func toggleBackgroundCard() {
-        backgroundCard.isHidden.toggle()
-        backgroundButton.selected = !backgroundCard.isHidden
-        if backgroundCard.isHidden { backgroundSwatches.deactivate() }
-        if !backgroundCard.isHidden { publishBackgroundFields(); updateControls() }
+        if !backgroundCard.isHidden {
+            closeBackgroundCard()
+            return
+        }
+        backgroundCard.isHidden = false
+        backgroundButton.selected = true
+        publishBackgroundFields(); updateControls()
+        backgroundButton.needsDisplay = true
+        if backgroundCardMonitor == nil {
+            backgroundCardMonitor = NSEvent.addLocalMonitorForEvents(
+                matching: [.leftMouseDown, .rightMouseDown, .keyDown]
+            ) { [weak self] event in
+                guard let self, !self.backgroundCard.isHidden, event.window === self.window else {
+                    return event
+                }
+                if event.type == .keyDown {
+                    guard event.keyCode == 53 else { return event }
+                    self.closeBackgroundCard()
+                    return nil
+                }
+                let point = self.root.convert(event.locationInWindow, from: nil)
+                let buttonFrame = self.root.convert(self.backgroundButton.bounds, from: self.backgroundButton)
+                if !self.backgroundCard.frame.contains(point) && !buttonFrame.contains(point) {
+                    self.closeBackgroundCard()
+                }
+                return event
+            }
+        }
+    }
+
+    private func closeBackgroundCard() {
+        if let backgroundCardMonitor { NSEvent.removeMonitor(backgroundCardMonitor) }
+        backgroundCardMonitor = nil
+        guard !backgroundCard.isHidden else { return }
+        backgroundCard.isHidden = true
+        backgroundButton.selected = false
+        backgroundSwatches.deactivate()
         backgroundButton.needsDisplay = true
     }
 
@@ -4706,6 +4762,7 @@ final class ScreenshotEditorController: NSObject, NSWindowDelegate, NSTableViewD
         scroll.drawsBackground = false
         scroll.useTokenScrollers(tokens)
         layerTable = EditorLayerTable(frame: scroll.bounds)
+        layerTable.allowsTypeSelect = false
         let column = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("editor-layer"))
         column.width = Self.contentWidth; layerTable.addTableColumn(column); layerTable.headerView = nil
         // 54pt rows with shipping's 2pt margins (a 58pt pitch).
@@ -6665,7 +6722,7 @@ final class ScreenshotEditorController: NSObject, NSWindowDelegate, NSTableViewD
         }
         input.finishRequested = commit
         if commit { input.bufferedText = inlineTextEditor.string }
-        else { input.bufferedText = input.acceptedText; input.nextTool = nil }
+        else { input.bufferedText = input.acceptedText; input.nextTool = nil; saveAfterTextInput = false }
         inlineTextInput = input
         if input.requestInFlight { return }
         if input.layerID == nil {
@@ -6735,7 +6792,13 @@ final class ScreenshotEditorController: NSObject, NSWindowDelegate, NSTableViewD
                 }
                 if self.closeAfterTextInput {
                     self.closeAfterTextInput = false
+                    self.saveAfterTextInput = false
                     _ = self.windowShouldClose(self.window)
+                } else if self.saveAfterTextInput {
+                    self.saveAfterTextInput = false
+                    if self.exportSaveButton?.isEnabled == true {
+                        self.exportSaveButton?.performClick(nil)
+                    }
                 }
             case .failure(let error):
                 guard self.state.fail(generation: generation) else { return }
@@ -6754,8 +6817,13 @@ final class ScreenshotEditorController: NSObject, NSWindowDelegate, NSTableViewD
         inlineTextInput = nil
         hideInlineTextEditor()
         editorError = nil
+        let shouldSave = saveAfterTextInput
         closeAfterTextInput = false
+        saveAfterTextInput = false
         updateControls()
+        if shouldSave, exportSaveButton?.isEnabled == true {
+            exportSaveButton?.performClick(nil)
+        }
         if let tool = nextTool {
             activateTool(section: tool.section, shape: tool.shape)
             focusActiveCanvas()
@@ -7179,6 +7247,10 @@ final class ScreenshotEditorController: NSObject, NSWindowDelegate, NSTableViewD
             closeLayerMenu()
             return true
         }
+        if event.keyCode == 53, !backgroundCard.isHidden {
+            closeBackgroundCard()
+            return true
+        }
         guard state.snapshot != nil else { return false }
         let command = event.modifierFlags.contains(.command) || event.modifierFlags.contains(.control)
         let key = event.charactersIgnoringModifiers ?? ""
@@ -7190,16 +7262,23 @@ final class ScreenshotEditorController: NSObject, NSWindowDelegate, NSTableViewD
             setViewportZoom(100)
         } else if command && key.lowercased() == "s"
                     && event.modifierFlags.isDisjoint(with: [.shift, .option]) {
-            // Shipping saves from anywhere, fields included; a repeat would
-            // start a second save once the first finished.
-            if !event.isARepeat, exportSaveButton?.isEnabled == true { exportSaveButton?.performClick(nil) }
+            // Shipping saves from anywhere, fields and inline text included; a
+            // repeat would start a second save once the first finished.
+            if !event.isARepeat {
+                if inlineTextInput != nil {
+                    saveAfterTextInput = true
+                    finishInlineTextInput(commit: true)
+                } else if exportSaveButton?.isEnabled == true {
+                    exportSaveButton?.performClick(nil)
+                }
+            }
         } else {
             // Field editors retain typing and deletion. Document shortcuts use
             // the same accepted-command and enabled-state gates as the buttons.
             let responder = window.firstResponder
             guard !(responder is NSTextView), !(responder is NSTextField),
                   !(responder is NSPopUpButton), !(responder is NSComboBox),
-                  !(responder is NSSlider) else { return false }
+                  !(responder is NSSlider), !(responder is CompressionCompareView) else { return false }
             if event.keyCode == 53 {
                 cancelDrawing(); cancelViewportPan(); clearCropSelection()
                 selectCanvasLayer(nil)
@@ -7283,8 +7362,12 @@ final class ScreenshotEditorController: NSObject, NSWindowDelegate, NSTableViewD
         case "b": tool = (Section.draw, lastBackgroundTool)
         default: return false
         }
-        // Native controls retain letter navigation; these keys belong to the canvas.
-        guard !(window.firstResponder is NSControl) else { return false }
+        // Native text/picker controls retain letter navigation; clicking a
+        // button or layer row must not disable single-letter tool shortcuts.
+        if let responder = window.firstResponder, responder is NSControl,
+           !(responder is CaptureButton), !(responder is EditorLayerTable) {
+            return false
+        }
         // The tool rail's enabled state (`updateToolRail`).
         guard !controlsBusy || inlineTextInput != nil, !importLoading else { return true }
         activateTool(section: tool.section, shape: tool.shape)
@@ -8483,10 +8566,12 @@ final class ScreenshotEditorController: NSObject, NSWindowDelegate, NSTableViewD
         cancelDrawing()
         showShapeFlyout(false)
         closeLayerMenu()
+        closeBackgroundCard()
         cancelPendingImport()
         // Shipping flushes the draft on close; it runs before the session is freed.
         flushDraft()
         closeAfterTextInput = false
+        saveAfterTextInput = false
         inlineTextInput = nil; hideInlineTextEditor()
         selectedLayerID = nil; preferredLayerID = nil
         backgroundSwatches?.deactivate(); queuedBackground = nil

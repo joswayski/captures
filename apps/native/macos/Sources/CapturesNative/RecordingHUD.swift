@@ -581,8 +581,30 @@ final class RecordingHUDView: NSView {
         microphoneButton.icon = .shipping(muted ? "microphone-muted" : "microphone")
         // Shipping hides the level meter entirely without a selected microphone.
         meterTrack.isHidden = !available; meterLabel.isHidden = !available
+        layoutControls()
         refreshControls()
         updateMeterLabel()
+    }
+
+    /// Position the action buttons right-to-left from `hideButton`, collapsing
+    /// the microphone level meter's slot when no microphone is selected so no
+    /// empty gap remains between Screenshot and Microphone.
+    private func layoutControls() {
+        hideButton.frame.origin.x = 381
+        trashButton.frame.origin.x = 339
+        microphoneButton.frame.origin.x = 301
+        let screenshotX: CGFloat
+        if microphoneAvailable {
+            meterTrack.frame.origin.x = 259
+            meterLabel.frame.origin.x = 262
+            screenshotX = 217
+        } else {
+            screenshotX = 263
+        }
+        screenshotButton.frame.origin.x = screenshotX
+        restartButton.frame.origin.x = screenshotX - 38
+        pauseButton.frame.origin.x = screenshotX - 76
+        stopButton.frame.origin.x = screenshotX - 116
     }
 
     func setMicrophoneLevel(_ peak: Double) {

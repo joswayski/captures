@@ -81,8 +81,8 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Accessibility::{UiaReturnRawElementProvider, UiaRootObjectId};
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
-    VIRTUAL_KEY, VK_ESCAPE, VK_RETURN, VK_SHIFT, VK_SPACE, VK_TAB,
+    GetAsyncKeyState, GetKeyState, ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT,
+    TrackMouseEvent, VIRTUAL_KEY, VK_ESCAPE, VK_RETURN, VK_SHIFT, VK_SPACE, VK_TAB,
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::*;
@@ -179,6 +179,8 @@ pub struct Card {
     image: Option<ID2D1Bitmap1>,
     /// This card's image is what the clipboard holds (`clipboardCurrent`).
     pub clipboard: bool,
+    /// The last auto-copy or manual Copy of this card failed ("Clipboard unavailable").
+    pub copy_failed: bool,
     /// A Save or Delete is running.
     busy: bool,
     /// Save finished: the primary action reads Saved until the pointer leaves.
@@ -975,10 +977,7 @@ impl Stack {
             let card = self.cards.remove(from);
             self.cards.insert(to.min(self.cards.len()), card);
             // The display order follows the new membership.
-            if self.exits.is_empty() {
-                self.exits = StackExits::default();
-                self.exits.sync(self.stack.ids());
-            }
+            self.exits.sync(self.stack.ids());
             // Focus and fading tooltips follow their cards.
             let moved = |i: usize| {
                 Some(if i == from {
@@ -1763,9 +1762,11 @@ impl Stack {
         let from = self.progress();
         self.stack.set_collapsed(collapsed);
         self.fly = (from, now_ms());
-        // The list flies back out to its newest card.
+        // The list flies back out to its newest card; expanding under a
+        // resting pointer waits for it to move before showing hover chrome.
         if !collapsed {
             self.scroll = 0.;
+            self.hover_lock.lock();
         }
         self.scroll_from = None;
         self.hovered = None;
@@ -1822,6 +1823,7 @@ impl Stack {
             entry,
             image,
             clipboard: false,
+            copy_failed: false,
             busy: false,
             saved: false,
             error: None,
@@ -2964,15 +2966,28 @@ impl Stack {
             Ok(())
         })?;
         paint_well(dc, t, (r, radius), pose)?;
+        // Collapsed pile cards stay clean (no size chips, clipboard pills,
+        // "In editor" pills/rings, or error banners peeking from rear cards).
+        let expanded_chrome = if self.collapsed() {
+            0.
+        } else {
+            (1. - self.progress() as f32).clamp(0., 1.)
+        };
         faded(dc, fade.frame, || {
             gfx::ring(dc, r, radius, 0., 1., white(0.08))?;
-            self.paint_editor_ring(dc, t, index, (r, radius))?;
+            if expanded_chrome > 0. {
+                faded(dc, expanded_chrome, || {
+                    self.paint_editor_ring(dc, t, index, (r, radius))
+                })?;
+            }
             self.paint_highlight(dc, t, index, (r, radius))
         })?;
-        faded(dc, fade.chrome, || {
-            self.paint_chrome(dc, g, t, index, r, (1. - meta, controls))?;
-            paint_message(dc, g, t, card.error.as_deref(), r)
-        })?;
+        if expanded_chrome > 0. {
+            faded(dc, fade.chrome * expanded_chrome, || {
+                self.paint_chrome(dc, g, t, index, r, (1. - meta, controls))?;
+                paint_message(dc, g, t, card.error.as_deref(), r)
+            })?;
+        }
         paint_glyph(dc, g, t, r, pose, 1.)
     }
 
@@ -3062,7 +3077,37 @@ impl Stack {
                 chip.left + t.n("s-3"),
                 chip.top + (h - text.height) / 2.,
                 t.color("glass-text"),
-            )
+            )?;
+            if let Some(warning) =
+                preview_chrome::card_warning(card.clipboard, true, card.copy_failed)
+            {
+                let warn_text =
+                    g.text_sized(t, warning, t.n("text-2xs"), "weight-regular", None)?;
+                let warn_left = chip.right + 6.;
+                let warn_right = (warn_left + warn_text.width + 2. * t.n("s-3")).min(r.right - 8.);
+                if warn_right > warn_left + 2. * t.n("s-3") {
+                    let warn_chip = rect(warn_left, bottom - h, warn_right, bottom);
+                    gfx::fill_round(
+                        dc,
+                        warn_chip,
+                        t.n("r-xs"),
+                        D2D1_COLOR_F {
+                            r: 10. / 255.,
+                            g: 10. / 255.,
+                            b: 14. / 255.,
+                            a: 0.66,
+                        },
+                    )?;
+                    gfx::text(
+                        dc,
+                        &warn_text,
+                        warn_chip.left + t.n("s-3"),
+                        warn_chip.top + (h - warn_text.height) / 2.,
+                        t.color("theme-accent-text"),
+                    )?;
+                }
+            }
+            Ok(())
         })?;
         if card.clipboard {
             let label = g.text_sized(
@@ -4378,6 +4423,11 @@ struct Previews {
         preview::ThumbnailStackOrigin,
         captures_settings::MiniPreviewPlacement,
     )>,
+    /// Cached Preferences placement, so placement changes immediately move an
+    /// open stack and clear any session-dragged origin.
+    placement: captures_settings::MiniPreviewPlacement,
+    /// Cached Include mini previews in captures setting.
+    include_in_captures: bool,
     /// Cached Preferences drag style, kept up to date via `settings_changed`
     /// so drag start avoids reading settings from disk.
     drag_style: DragStyle,
@@ -4511,7 +4561,8 @@ pub fn close_if_empty() {
     }
 }
 
-/// History Restore: bring a screenshot back as a card.
+/// History Restore: bring a screenshot back as a card, expanding a collapsed
+/// stack so the restored capture is immediately visible.
 pub fn restore(options: &crate::Options, entry: &HistoryEntry) {
     let root = options
         .history_root
@@ -4521,17 +4572,82 @@ pub fn restore(options: &crate::Options, entry: &HistoryEntry) {
     let preview = dir.join(captures_history::HISTORY_PREVIEW_FILE);
     let original = matches!(entry.kind, captures_history::ArtifactKind::Screenshot)
         .then(|| dir.join(captures_history::HISTORY_IMAGE_FILE));
-    show(options, entry, &preview, original.as_deref(), false);
+    show(options, entry, &preview, original.as_deref(), false, false);
+    PREVIEWS.with(|p| {
+        let Ok(mut p) = p.try_borrow_mut() else {
+            return;
+        };
+        let Some(previews) = p.as_mut() else { return };
+        if previews.stack.collapsed() && !previews.stack.cards.is_empty() {
+            previews.stack.reduced = crate::appearance::reduced_motion();
+            previews.stack.set_collapsed(false);
+            let _ = previews.relayout();
+            previews.animate();
+        }
+    });
+}
+
+/// Remove a card whose capture was deleted in Capture History.
+pub fn remove_by_id(id: &str) {
+    PREVIEWS.with(|p| {
+        let Ok(mut p) = p.try_borrow_mut() else {
+            return;
+        };
+        let Some(previews) = p.as_mut() else { return };
+        let Some(index) = previews.stack.cards.iter().position(|c| c.entry.id == id) else {
+            return;
+        };
+        previews.stack.remove(index);
+        previews.prune_prepared();
+        let _ = previews.relayout();
+        previews.animate();
+    });
+}
+
+/// Clear all cards after Capture History's Delete all succeeded.
+pub fn clear_from_history() {
+    PREVIEWS.with(|p| {
+        let Ok(mut p) = p.try_borrow_mut() else {
+            return;
+        };
+        let Some(previews) = p.as_mut() else { return };
+        if previews.stack.cards.is_empty() {
+            return;
+        }
+        while !previews.stack.cards.is_empty() {
+            previews.stack.remove(0);
+        }
+        previews.prune_prepared();
+        let _ = previews.relayout();
+    });
+}
+
+/// Sync a capture's exported path when saved from Capture History.
+pub fn update_saved_path(id: &str, path: &str) {
+    PREVIEWS.with(|p| {
+        let Ok(mut p) = p.try_borrow_mut() else {
+            return;
+        };
+        let Some(previews) = p.as_mut() else { return };
+        let Some(card) = previews.stack.cards.iter_mut().find(|c| c.entry.id == id) else {
+            return;
+        };
+        card.entry.saved_path = Some(path.to_owned());
+        previews.prepare_card_drag(id.to_owned(), None);
+        let _ = previews.render();
+    });
 }
 
 /// Add a saved screenshot's card. `clipboard` is whether auto-copy put it
-/// on the clipboard. Does nothing when mini previews are off.
+/// on the clipboard; `copy_failed` is whether auto-copy failed. Does nothing
+/// when mini previews are off.
 pub fn show(
     options: &crate::Options,
     entry: &HistoryEntry,
     preview: &std::path::Path,
     original: Option<&std::path::Path>,
     clipboard: bool,
+    copy_failed: bool,
 ) {
     let settings = captures_settings::load(&options.settings_file).unwrap_or_default();
     if !settings.show_mini_previews {
@@ -4548,6 +4664,17 @@ pub fn show(
         let g = previews.g.clone();
         previews.stack.reduced = crate::appearance::reduced_motion();
         previews.stack.push(&g, entry.clone(), image.as_ref());
+        // A card arriving under a resting pointer waits for it to move before
+        // showing hover chrome (`CardHoverLock`).
+        previews.stack.hover_lock.lock();
+        if let Some(card) = previews
+            .stack
+            .cards
+            .iter_mut()
+            .find(|c| c.entry.id == entry.id)
+        {
+            card.copy_failed = copy_failed && !clipboard;
+        }
         set_active_cards(previews.stack.cards.iter().map(|c| c.entry.id.as_str()));
         previews.sync_presence();
         if previews.stack.carried.is_none() && previews.reorder_press.take().is_some() {
@@ -4738,6 +4865,14 @@ pub fn settings_changed(settings: &captures_settings::AppSettings) {
             crate::appearance::tokens(previews.options.appearance.as_deref(), settings);
         let off = !settings.show_mini_previews;
         let toggled = off != previews.off;
+        let placement_changed = settings.mini_preview_placement != previews.placement;
+        let include_changed =
+            settings.include_mini_previews_in_captures != previews.include_in_captures;
+        previews.placement = settings.mini_preview_placement;
+        previews.include_in_captures = settings.include_mini_previews_in_captures;
+        if off || placement_changed {
+            previews.dragged = None;
+        }
         if toggled {
             previews.off = off;
             if off {
@@ -4749,12 +4884,18 @@ pub fn settings_changed(settings: &captures_settings::AppSettings) {
             {
                 eprintln!("Could not show the mini previews again: {error}");
             }
+        } else if placement_changed
+            && !previews.off
+            && !previews.stack.cards.is_empty()
+            && let Err(error) = previews.place_window()
+        {
+            eprintln!("Could not move the mini previews: {error}");
         }
         if let Err(error) = previews.render() {
             eprintln!("Could not restyle the mini previews: {error}");
         }
         // Shown again only once drawn where it belongs.
-        if toggled {
+        if toggled || include_changed {
             previews.sync_visibility();
         }
         previews.animate();
@@ -4802,6 +4943,8 @@ impl Previews {
             suppressed: false,
             bounds: None,
             dragged: None,
+            placement: settings.mini_preview_placement,
+            include_in_captures: settings.include_mini_previews_in_captures,
             drag_style: settings.mini_preview_drag_style,
             drag_serial: 0,
             prepared: HashMap::new(),
@@ -4833,6 +4976,9 @@ impl Previews {
         let mut any = false;
         for card in &mut self.stack.cards {
             card.clipboard = card.entry.id == id;
+            if card.clipboard {
+                card.copy_failed = false;
+            }
             any |= card.clipboard;
         }
         self.set_clipboard_listening(any);
@@ -4870,9 +5016,10 @@ impl Previews {
     /// bottom-anchored stack that shrank (a card dropped into another app
     /// or closed) jumped down a slot, cutting off its newest card, for a
     /// frame.
-    fn place_window(&mut self) -> Result<()> {
+    fn monitor_bounds(
+        monitor: windows::Win32::Graphics::Gdi::HMONITOR,
+    ) -> (preview::ThumbnailMonitorBounds, f64) {
         unsafe {
-            let monitor = self.monitor;
             let mut info = MONITORINFO {
                 cbSize: size_of::<MONITORINFO>() as u32,
                 ..Default::default()
@@ -4882,17 +5029,26 @@ impl Previews {
             let _ = GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dx, &mut dy);
             let scale = dx.max(96) as f64 / 96.;
             let (work, full) = (info.rcWork, info.rcMonitor);
-            let bounds = preview::ThumbnailMonitorBounds {
-                work_x: work.left,
-                work_y: work.top,
-                work_width: (work.right - work.left) as u32,
-                work_height: (work.bottom - work.top) as u32,
-                full_x: full.left,
-                full_y: full.top,
-                full_width: (full.right - full.left) as u32,
-                full_height: (full.bottom - full.top) as u32,
-                scale_factor: scale,
-            };
+            (
+                preview::ThumbnailMonitorBounds {
+                    work_x: work.left,
+                    work_y: work.top,
+                    work_width: (work.right - work.left) as u32,
+                    work_height: (work.bottom - work.top) as u32,
+                    full_x: full.left,
+                    full_y: full.top,
+                    full_width: (full.right - full.left) as u32,
+                    full_height: (full.bottom - full.top) as u32,
+                    scale_factor: scale,
+                },
+                scale,
+            )
+        }
+    }
+
+    fn place_window(&mut self) -> Result<()> {
+        unsafe {
+            let (bounds, scale) = Self::monitor_bounds(self.monitor);
             // A carried pile opens toward the corner it was carried to.
             let placement = match self.dragged {
                 Some((_, placement)) => placement,
@@ -5154,7 +5310,10 @@ impl Previews {
                         self.set_clipboard(&id);
                         self.stack.hot = None;
                     }
-                    Err(error) => self.stack.cards[index].error = Some(error),
+                    Err(error) => {
+                        self.stack.cards[index].copy_failed = true;
+                        self.stack.cards[index].error = Some(error);
+                    }
                 }
             }
             Hit::Save(_) if saved_path.is_some() => {
@@ -5330,14 +5489,24 @@ impl Previews {
     /// to the nearest corner (`move_collapsed_stack`) while the rear cards
     /// lean with the carry.
     fn carry_move(&mut self) {
-        let (Some(mut carry), Some(bounds)) = (self.carry, self.bounds) else {
+        let Some(mut carry) = self.carry else {
             return;
         };
         let mut cursor = POINT::default();
         unsafe {
             let _ = GetCursorPos(&mut cursor);
         }
-        let scale = f64::from(self.scale);
+        let under = unsafe { MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST) };
+        let (bounds, scale) = if !under.is_invalid() && under != self.monitor {
+            self.monitor = under;
+            let (bounds, scale) = Self::monitor_bounds(under);
+            self.bounds = Some(bounds);
+            (bounds, scale)
+        } else if let Some(bounds) = self.bounds {
+            (bounds, f64::from(self.scale))
+        } else {
+            return;
+        };
         let travel = f64::from(cursor.x - carry.screen.x)
             .hypot(f64::from(cursor.y - carry.screen.y))
             / scale;
@@ -5401,6 +5570,17 @@ impl Previews {
     }
 
     fn motion_tick(&mut self) {
+        // Non-activating preview windows do not take keyboard focus during a
+        // direct reorder carry, so poll Escape while carrying.
+        if self.reorder_press.is_some() && unsafe { GetAsyncKeyState(i32::from(VK_ESCAPE.0)) } < 0 {
+            self.reorder_press = None;
+            self.stack.reorder_cancel(now_ms());
+            let _ = unsafe { ReleaseCapture() };
+            self.stack.pressed = None;
+            let _ = self.render();
+            self.animate();
+            return;
+        }
         // The carried pile's lean eases back when the pointer holds still
         // or lets go.
         if let Some(sway) = self.stack.sway.as_mut() {
@@ -5442,6 +5622,16 @@ impl Previews {
             }
             Some(false) => self.rearm(),
             None => {}
+        }
+        // Shrink a landed collapse back to the pile's own frame as soon as the
+        // fly settles, instead of waiting out unrelated animations (like the
+        // 4.5 s capture highlight), so dragging the pile uses collapsed coordinates.
+        if self.carry.is_none()
+            && self.stack.collapsed()
+            && self.stack.progress() >= 1.
+            && self.stack.pile_y.is_some_and(|y| y.abs() > 0.5)
+        {
+            let _ = self.relayout();
         }
         let _ = self.render();
         if self.moving() {
@@ -5514,7 +5704,9 @@ impl Previews {
                             if self.reorder_press.take().is_some() {
                                 let _ = unsafe { ReleaseCapture() };
                             }
-                            self.stack.leave(&id, ExitKind::Dust, 0., true);
+                            if self.stack.stack.ids().contains(&id) && !self.stack.exiting(index) {
+                                self.stack.leave(&id, ExitKind::Dust, 0., true);
+                            }
                         }
                         (Some(index), Err(error)) => {
                             self.stack.cards[index].busy = false;
@@ -5724,6 +5916,14 @@ impl Previews {
                     if self.stack.carried.is_none() {
                         self.reorder_press = None;
                         let _ = unsafe { ReleaseCapture() };
+                    } else if unsafe { GetAsyncKeyState(i32::from(VK_ESCAPE.0)) } < 0 {
+                        self.reorder_press = None;
+                        self.stack.reorder_cancel(now_ms());
+                        let _ = unsafe { ReleaseCapture() };
+                        self.stack.pressed = None;
+                        let _ = self.render();
+                        self.animate();
+                        return Some(LRESULT(0));
                     } else {
                         let (x, y) = point(lp, self.scale);
                         if self.stack.reorder_escapes(x, y) {
@@ -5807,9 +6007,19 @@ impl Previews {
                     self.stack.reorder_cancel(now_ms());
                     self.animate();
                 }
-                if self.carry_end() {
+                let _ = self.carry_end();
+                self.stack.pressed = None;
+                self.rearm();
+                let _ = self.render();
+            }
+            WM_RBUTTONDOWN => {
+                if self.reorder_press.take().is_some() {
+                    self.stack.reorder_cancel(now_ms());
+                    let _ = unsafe { ReleaseCapture() };
                     self.stack.pressed = None;
                     let _ = self.render();
+                    self.animate();
+                    return Some(LRESULT(0));
                 }
             }
             WM_MOUSELEAVE => {
@@ -5864,8 +6074,12 @@ impl Previews {
                     self.drag_press = Some((card.entry.id.clone(), screen));
                 }
                 if self.stack.pressed == Some(Hit::Expand) {
+                    // Store press relative to the collapsed pile's own frame
+                    // top so dragging before the expanded frame shrinks never
+                    // jumps upward by `pile_top()`.
+                    let press_y = (f64::from(y) - f64::from(self.stack.pile_top())).max(0.);
                     self.carry = Some(Carry {
-                        press: (f64::from(x), f64::from(y)),
+                        press: (f64::from(x), press_y),
                         screen,
                         carrying: false,
                         last: (screen, now_ms()),
@@ -6284,6 +6498,7 @@ mod tests {
                 },
                 image: None,
                 clipboard: false,
+                copy_failed: false,
                 busy: false,
                 saved: false,
                 error: None,

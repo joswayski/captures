@@ -620,6 +620,7 @@ pub fn recording_ready(
     let id = entry.id.clone();
     let weak = window.downgrade();
     let arm_close_action = arm_close.clone();
+    let card_for_save = card.clone();
     action.connect_clicked(move |_| {
         if busy.get() {
             return;
@@ -635,6 +636,9 @@ pub fn recording_ready(
         if let Some(timer) = close_timer.borrow_mut().take() {
             timer.remove();
         }
+        // Stop the initial 15 s fade-out animation so saving near the end of
+        // the notice's lifetime never leaves the saved card stuck at opacity 0.
+        card_for_save.remove_css_class("animated");
         busy.set(true);
         error.borrow_mut().take();
         render();

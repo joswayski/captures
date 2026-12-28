@@ -28,6 +28,7 @@ pub(super) struct LayerQuickBar {
     flip_horizontal: gtk::Button,
     flip_vertical: gtk::Button,
     opacity: gtk::Scale,
+    dragging: Rc<Cell<bool>>,
     readout: gtk::Label,
     target: Rc<Cell<Option<Target>>>,
     /// Quiet while `sync` sets the slider.
@@ -159,6 +160,16 @@ impl LayerQuickBar {
                 }
             });
         }
+        let dragging = Rc::new(Cell::new(false));
+        let click = gtk::GestureClick::new();
+        click.set_propagation_phase(gtk::PropagationPhase::Capture);
+        let d = dragging.clone();
+        click.connect_pressed(move |_, _, _, _| d.set(true));
+        let d = dragging.clone();
+        click.connect_released(move |_, _, _, _| d.set(false));
+        let d = dragging.clone();
+        click.connect_stopped(move |_| d.set(false));
+        opacity.add_controller(click);
         row.append(&opacity);
         row.append(&readout);
         LayerQuickBar {
@@ -166,6 +177,7 @@ impl LayerQuickBar {
             flip_horizontal,
             flip_vertical,
             opacity,
+            dragging,
             readout,
             target,
             syncing,
@@ -188,12 +200,12 @@ impl LayerQuickBar {
         self.flip_horizontal.set_visible(image);
         self.flip_vertical.set_visible(image);
         let opacity = element.base().opacity;
-        if !self.opacity.has_focus() && (self.opacity.value() - opacity).abs() > 0.5 {
+        if !self.dragging.get() && (self.opacity.value() - opacity).abs() > 0.5 {
             self.syncing.set(true);
             self.opacity.set_value(opacity);
             self.syncing.set(false);
         }
-        if !self.opacity.has_focus() {
+        if !self.dragging.get() {
             self.readout.set_label(&format!("{}%", opacity.round()));
         }
     }

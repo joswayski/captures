@@ -4107,6 +4107,7 @@ impl State {
                 state.update_export();
                 return false;
             }
+            crate::live::mark_app_drop();
             state.import_files(paths, point);
             true
         });
@@ -4476,11 +4477,7 @@ impl State {
                 viewport.pan_x += dx;
                 viewport.pan_y += dy;
                 drop(gesture);
-                self.viewport.set(viewport);
-                self.canvas.queue_draw();
-                if self.text_active() || self.expand_action.is_visible() {
-                    self.text_overlay.queue_allocate();
-                }
+                self.set_viewport(viewport);
                 return;
             }
             Some(Gesture::Layer {

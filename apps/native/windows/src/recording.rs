@@ -1937,7 +1937,24 @@ impl Recording {
                     | Target::CropHeight
             )
         });
-        if alt || self.menu.is_some() || text_focus || (self.focus.is_some() && self.focus_visible)
+        let arrow_focus = matches!(key, VK_HOME | VK_END | VK_LEFT | VK_RIGHT | VK_UP | VK_DOWN)
+            && self.focus.is_some_and(|t| {
+                matches!(
+                    t,
+                    Target::TrimStart
+                        | Target::TrimEnd
+                        | Target::CropHandle(_)
+                        | Target::CompareSplit
+                        | Target::PlaybackSpeed
+                        | Target::SystemVolume
+                        | Target::MicrophoneVolume
+                )
+            });
+        if alt
+            || self.menu.is_some()
+            || text_focus
+            || arrow_focus
+            || (self.focus.is_some() && self.focus_visible)
         {
             return false;
         }

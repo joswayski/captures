@@ -812,7 +812,14 @@ impl Recorder {
                         .root
                         .join(&recording.entry.id)
                         .join(captures_history::HISTORY_PREVIEW_FILE);
-                    crate::previews::show(&self.options, &recording.entry, &preview, None, false);
+                    crate::previews::show(
+                        &self.options,
+                        &recording.entry,
+                        &preview,
+                        None,
+                        false,
+                        false,
+                    );
                     if self.settings.recording.open_editor_after_recording
                         && let Err(error) =
                             crate::recording::open(&self.options, &recording.entry.id)

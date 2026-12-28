@@ -2212,12 +2212,23 @@ window.captures.preview-stack-window {
     var(--shadow-sm),
     0 0 14px alpha(var(--theme-accent), 0.2);
 }
-/* Hover or keyboard focus on the present pill fills it with the accent. */
-.captures button.preview-editor-control.is-present:hover .preview-editor-face,
-.captures button.preview-editor-control.is-present:focus-visible .preview-editor-face {
+/* Hover or keyboard focus on the present pill fills it with the accent,
+   except right after its own click opened the editor. */
+.captures button.preview-editor-control.is-present:not(.just-opened):hover .preview-editor-face,
+.captures button.preview-editor-control.is-present:not(.just-opened):focus-visible .preview-editor-face {
   border-color: transparent;
   color: var(--theme-accent-ink);
   background: var(--theme-accent);
+}
+/* Collapsed pile cards stay clean: hide chips, overlays, and editor pills/rings. */
+.captures .preview-card.collapsed.editor-active {
+  box-shadow: var(--shadow-md);
+}
+.captures .preview-card.collapsed .preview-meta,
+.captures .preview-card.collapsed .preview-chip,
+.captures .preview-card.collapsed .preview-overlay,
+.captures .preview-card.collapsed button.preview-editor-control {
+  opacity: 0;
 }
 .captures .preview-card .preview-overlay,
 .captures .preview-card button.preview-overlay {

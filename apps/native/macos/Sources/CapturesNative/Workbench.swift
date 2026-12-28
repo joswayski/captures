@@ -22,11 +22,19 @@ final class Surface: NSView {
     /// Called after the view's size changes, for example when its window is
     /// resized, so fixed-frame content can lay itself out again.
     var sizeDidChange: ((NSSize) -> Void)?
+    /// Window-level Escape hook; returns true if the cancel was consumed.
+    var onCancel: (() -> Bool)?
 
     override func setFrameSize(_ newSize: NSSize) {
         let changed = newSize != frame.size
         super.setFrameSize(newSize)
         if changed { sizeDidChange?(newSize) }
+    }
+
+    override func cancelOperation(_ sender: Any?) {
+        if onCancel?() != true {
+            nextResponder?.doCommand(by: #selector(NSResponder.cancelOperation(_:)))
+        }
     }
 }
 

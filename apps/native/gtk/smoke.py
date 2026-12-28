@@ -1203,8 +1203,13 @@ def recording_output(binary, scratch):
 def previews(binary, scratch):
     root = scratch / "preview-history"
     write_history_entries(root, 3)
+    settings_path = scratch / "preview-settings.json"
+    settings_path.write_text(
+        json.dumps({"output_directory": str(scratch / "preview-exports")}),
+        encoding="utf-8",
+    )
     process = launch(binary, "--scene", "history", "--history-root", str(root),
-                     "--settings-file", str(scratch / "preview-settings.json"),
+                     "--settings-file", str(settings_path),
                      "--size", "1020x720")
     try:
         app = wait(lambda: application(process.pid), "the app on the accessibility bus")
@@ -1301,10 +1306,15 @@ def previews(binary, scratch):
         wait(lambda: find(stack, "push button", "Collapse previews")
              and len(find(stack, "image", "Screenshot preview")) == 2, "the pile to expand")
         print("previews: minimize to the pile and expand over AT-SPI")
-        press(find(app, "push button", "Close")[0])
+        # Save one card so Close appears beside Delete (unsaved cards only show
+        # Delete, matching macOS and Windows), then Close it and Delete the
+        # remaining unsaved card.
+        press(find(stack, "push button", "Save file")[0])
+        close_btn = wait(lambda: find(stack, "push button", "Close"), "Close after Save file")[0]
+        press(close_btn)
         wait(lambda: len(cards()) == 1, "Close to dismiss a card")
         before = len(list(root.iterdir()))
-        press(find(app, "push button", "Delete")[0])
+        press(find(stack, "push button", "Delete")[0])
         wait(lambda: not cards(), "the last card to leave")
         assert len(list(root.iterdir())) == before, "Delete on an unsaved preview preserves History"
         print("previews: restore, copy, close and delete passed")

@@ -75,7 +75,11 @@ pub fn place(
         top + f64::from(bounds.full_height) / scale,
     );
     let geometry = preview::thumbnail_geometry(bounds, count.max(1), collapsed, origin, placement);
-    let top_anchor = geometry.anchor.is_top();
+    // `thumbnail_geometry` always reports a bottom anchor for collapsed frames
+    // so X11/Win32/AppKit can place the frame directly, but Wayland layer-shell
+    // margins are relative to the anchored edge inside the compositor's usable
+    // work area. Keep top-placed piles anchored to `Edge::Top`.
+    let top_anchor = origin.map_or(placement.is_top(), |origin| origin.anchor.is_top());
     let right_anchor = placement.is_right();
     let margin = |logical: f64| logical.round().max(0.) as i32;
     window.set_anchor(Edge::Top, top_anchor);

@@ -731,6 +731,36 @@ impl Host {
                         (settings.output_directory.into(), settings.screenshot_format)
                     }
                 }),
+                on_deleted: Box::new({
+                    let host = Rc::downgrade(self);
+                    move |id| {
+                        if let Some(host) = host.upgrade()
+                            && let Some(previews) = host.previews.borrow().clone()
+                        {
+                            previews.remove_by_id(id);
+                        }
+                    }
+                }),
+                on_cleared: Box::new({
+                    let host = Rc::downgrade(self);
+                    move || {
+                        if let Some(host) = host.upgrade()
+                            && let Some(previews) = host.previews.borrow().clone()
+                        {
+                            previews.clear_from_history();
+                        }
+                    }
+                }),
+                on_saved: Box::new({
+                    let host = Rc::downgrade(self);
+                    move |id, path| {
+                        if let Some(host) = host.upgrade()
+                            && let Some(previews) = host.previews.borrow().clone()
+                        {
+                            previews.update_saved_path(id, path);
+                        }
+                    }
+                }),
             },
         ));
         let host = Rc::downgrade(self);
@@ -849,11 +879,20 @@ impl Host {
             *self.previews.borrow_mut() = Some(previews.clone());
             let hidden = self.hidden_previews.borrow_mut().take();
             if let Some((entries, collapsed)) = hidden {
-                // Oldest first, as `snapshot_entries` took them.
+                // Reload each entry from History so captures deleted while
+                // previews were off aren't resurrected and saved paths stay fresh.
+                let mut restored = 0usize;
                 for entry in entries {
-                    previews.add(entry);
+                    if let Ok(Some(fresh)) = captures_history::load_entry(
+                        &self.history_root,
+                        &entry.id,
+                        chrono::Utc::now(),
+                    ) {
+                        previews.add(fresh);
+                        restored += 1;
+                    }
                 }
-                if collapsed {
+                if collapsed && restored > 0 {
                     previews.toggle_collapsed();
                 }
             }

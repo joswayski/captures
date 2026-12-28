@@ -715,6 +715,12 @@ impl Reorder {
         self.aiming && self.dropped.is_none()
     }
 
+    /// Whether a card is currently being directly carried by the pointer (not a
+    /// hovering file and not yet released or cancelled).
+    pub fn is_carrying(&self) -> bool {
+        !self.aiming && self.dropped.is_none()
+    }
+
     /// Take over an in-flight reorder (such as a cancelled direct carry that
     /// escaped into a file drag and is still gliding home) as a hovering file
     /// aimed at `to`, keeping every card's live position and velocity so

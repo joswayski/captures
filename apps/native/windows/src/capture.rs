@@ -599,6 +599,9 @@ pub struct Menu {
     hover: Option<Hit>,
     pressed: Option<Hit>,
     display: (String, u32, u32),
+    /// Cached `capture_menu::recording_fps` for Full screen Record mode so
+    /// painting the display identity card never re-probes displays per frame.
+    display_fps: RefCell<Option<(String, u16, MaxResolution, u16)>>,
     auto_start: bool,
     layout: Option<Layout>,
     /// Window targets in DIPs from the display's corner, with their labels.
@@ -746,6 +749,7 @@ impl Menu {
             hover: None,
             pressed: None,
             display,
+            display_fps: RefCell::new(None),
             auto_start,
             layout: None,
             windows: Vec::new(),
@@ -2799,7 +2803,26 @@ impl Menu {
 
     fn identity(&self, dc: &ID2D1DeviceContext, g: &Gfx, t: &Tokens) -> Result<()> {
         let (name, pw, ph) = &self.display;
-        let identity = capture_menu::display_identity(name, *pw, *ph, None);
+        let recording_fps = (self.mode == MenuMode::Recording).then(|| {
+            let display_id = self
+                .displays
+                .get(self.display_index)
+                .map(|(id, _, _)| id.clone())
+                .unwrap_or_default();
+            let mut cache = self.display_fps.borrow_mut();
+            if let Some((cached_id, cached_fps, cached_res, fps)) = cache.as_ref()
+                && *cached_id == display_id
+                && *cached_fps == self.record.fps
+                && *cached_res == self.record.resolution
+            {
+                return *fps;
+            }
+            let fps =
+                capture_menu::recording_fps(self.record.fps, &display_id, self.record.resolution);
+            *cache = Some((display_id, self.record.fps, self.record.resolution, fps));
+            fps
+        });
+        let identity = capture_menu::display_identity(name, *pw, *ph, recording_fps);
         let name = g.text(t, Style::RecordingTitle, &identity.name, 10_000.)?;
         let detail = g.text(t, Style::Body, &identity.detail, 10_000.)?;
         let total = 50. + 8. + name.height + 8. + detail.height;

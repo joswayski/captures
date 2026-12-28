@@ -181,15 +181,38 @@ impl SlotShift {
 
 impl StackExits {
     /// Follow the stack's live membership (oldest first). Exiting cards keep
-    /// their places; new cards join as the newest.
+    /// their places; live cards follow `live`'s order (preserving reorders and
+    /// mid-stack restores).
     pub fn sync(&mut self, live: &[String]) {
-        self.display
-            .retain(|id| live.contains(id) || self.exits.iter().any(|(exit, _)| exit == id));
-        for id in live {
-            if !self.display.contains(id) {
-                self.display.push(id.clone());
-            }
+        if self.exits.is_empty() {
+            self.display = live.to_vec();
+            self.shifts.retain(|(id, _)| self.display.contains(id));
+            return;
         }
+        let old = std::mem::take(&mut self.display);
+        let new_live: Vec<&String> = live
+            .iter()
+            .filter(|id| !old.contains(id) || self.exiting(id).is_some())
+            .collect();
+        let mut display = live.to_vec();
+        for (index, id) in old.iter().enumerate().rev() {
+            if self.exiting(id).is_none() || display.contains(id) {
+                continue;
+            }
+            let successor = old[index + 1..]
+                .iter()
+                .find(|after| display.contains(after) && !new_live.contains(after));
+            let insertion = successor
+                .and_then(|after| display.iter().position(|existing| existing == after))
+                .or_else(|| {
+                    display
+                        .iter()
+                        .position(|existing| new_live.contains(&existing))
+                })
+                .unwrap_or(display.len());
+            display.insert(insertion, id.clone());
+        }
+        self.display = display;
         self.shifts.retain(|(id, _)| self.display.contains(id));
     }
 
@@ -335,8 +358,9 @@ impl StackExits {
     /// End `id`'s exit now. `keep_slot` leaves its display slot for the card
     /// returning to the stack (a failed Trash); otherwise the slot goes too.
     pub fn release(&mut self, id: &str, keep_slot: bool) -> bool {
+        let was_exiting_settles = self.exiting(id).map(|exit| exit.settles);
         let before = self.exits.len();
-        if keep_slot && self.exiting(id).is_some_and(|exit| exit.settles) {
+        if keep_slot && was_exiting_settles == Some(true) {
             // A failed Trash restores the card, so its hole no longer contributes
             // to older cards' destinations. Keep their held presentation: the
             // returned slot does not reflow the layout like a removed slot does.
@@ -350,7 +374,37 @@ impl StackExits {
         }
         self.exits.retain(|(exit, _)| exit != id);
         if !keep_slot {
-            self.remove_slots(&[id.to_owned()]);
+            if was_exiting_settles == Some(true) {
+                self.remove_slots(&[id.to_owned()]);
+            } else {
+                // Removing a live or non-settling card does not consume a
+                // settling hole. Rebase older frozen exits, keep survivor
+                // offsets non-negative, and recompute survivor destinations
+                // from the remaining settling exits.
+                let mut later_removed = 0;
+                for existing in self.display.iter().rev() {
+                    if existing == id {
+                        later_removed += 1;
+                    } else if later_removed > 0 {
+                        if let Some((_, exit)) =
+                            self.exits.iter_mut().find(|(exit, _)| exit == existing)
+                        {
+                            exit.frozen_shift -= f64::from(later_removed);
+                        }
+                        if let Some((_, shift)) =
+                            self.shifts.iter_mut().find(|(shift, _)| shift == existing)
+                        {
+                            shift.from = (shift.from - f64::from(later_removed)).max(0.0);
+                        }
+                    }
+                }
+                self.display.retain(|existing| existing != id);
+                self.shifts.retain(|(existing, _)| existing != id);
+                for index in 0..self.shifts.len() {
+                    let older = self.shifts[index].0.clone();
+                    self.shifts[index].1.to = self.target_slots(&older);
+                }
+            }
         }
         self.exits.len() != before
     }
@@ -1836,6 +1890,41 @@ mod tests {
         );
         assert!(clearing.prune(1_066., false, &settle));
         assert!(clearing.is_empty());
+    }
+
+    #[test]
+    fn sync_follows_reordered_live_cards_and_exits_settle_new_order() {
+        let settle = settle();
+        let mut exits = StackExits::default();
+        exits.sync(&ids(&["a", "b", "c"]));
+        // Reorder: move oldest card "a" to the newest slot.
+        let reordered = ids(&["b", "c", "a"]);
+        exits.sync(&reordered);
+        assert_eq!(exits.display_ids(), ["b", "c", "a"]);
+        // Closing "a" now slides both "b" and "c" into its vacated slot.
+        assert!(exits.begin(&reordered, "a", ExitKind::Dismiss, 0., 0., true, &settle));
+        assert_eq!(exits.shift_slots("b", 1_030., false, &settle), 1.);
+        assert_eq!(exits.shift_slots("c", 1_030., false, &settle), 1.);
+        assert!(exits.prune(1_030., false, &settle));
+        assert_eq!(exits.display_ids(), ["b", "c"]);
+    }
+
+    #[test]
+    fn releasing_a_live_card_during_an_active_exit_keeps_survivors_and_allows_pruning() {
+        let settle = settle();
+        let mut exits = StackExits::default();
+        let live = ids(&["a", "b", "c"]);
+        assert!(exits.begin(&live, "c", ExitKind::Dust, 0., 0., true, &settle));
+        // Live card "b" is removed immediately while "c" is still dissolving.
+        assert!(!exits.release("b", false));
+        assert_eq!(exits.display_ids(), ["a", "c"]);
+        // "a" stays in view (never jumps negative) and still settles into "c"'s hole.
+        assert_eq!(exits.shift_slots("a", 500., false, &settle), 0.);
+        assert_eq!(exits.shift_slots("a", 2_380., false, &settle), 1.);
+        // When "c" finishes at 2.9 s, it prunes cleanly instead of wedging.
+        assert!(exits.prune(DUST_HOLD_MS, false, &settle));
+        assert_eq!(exits.display_ids(), ["a"]);
+        assert_eq!(exits.shift_slots("a", DUST_HOLD_MS, false, &settle), 0.);
     }
 
     #[test]

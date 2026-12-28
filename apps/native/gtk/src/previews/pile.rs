@@ -285,6 +285,9 @@ mod imp {
         pub fly: Cell<(f64, f64)>,
         pub fan: RefCell<StackFan>,
         pub hovered: Cell<bool>,
+        /// Real pointer containment over the expand hit target, kept even
+        /// while a carry forces `hovered = true` so `carry_end` can settle.
+        pub pointer_over: Cell<bool>,
         /// Arrival start per card id.
         pub arrivals: RefCell<HashMap<String, f64>>,
         pub motion: RefCell<Option<(Tween, Tween, Animation)>>,
@@ -738,6 +741,9 @@ impl Pile {
             released: (lean != (0., 0.)).then_some((lean, self.now_ms())),
             ..Carry::default()
         });
+        if !imp.pointer_over.get() {
+            self.set_hovered(false);
+        }
         self.animate();
     }
 
@@ -856,6 +862,7 @@ impl Pile {
             (ExitKind::Dust, None) => ExitKind::DeleteFallback,
             _ => kind,
         };
+        let live_before = live.len();
         let begun = imp.exits.borrow_mut().begin(
             &live,
             id,
@@ -867,6 +874,9 @@ impl Pile {
         );
         if !begun {
             return false;
+        }
+        if settles && live_before >= 2 && live_before.saturating_sub(1) < 2 && !self.is_clearing() {
+            self.start_toolbar(ToolbarPhase::Exit);
         }
         if let (ExitKind::Dust, Some(size)) = (kind, size) {
             let origin = preview_motion::delete_origin_x(CARD_WIDTH, saved, imp.right_anchor.get());
@@ -928,6 +938,15 @@ impl Pile {
     /// Whether `id` currently has an active or settling file drag.
     pub fn is_dragging(&self, id: &str) -> bool {
         self.imp().drags.borrow().iter().any(|drag| drag.id == id)
+    }
+
+    /// Whether the stack owns an in-flight (not yet ended) file drag.
+    pub fn has_active_drag(&self) -> bool {
+        self.imp()
+            .drags
+            .borrow()
+            .iter()
+            .any(|drag| drag.model.ended().is_none())
     }
 
     /// The resting y origin of the expanded stack content in pile coordinates,
@@ -1379,9 +1398,14 @@ impl Pile {
         self.animate();
     }
 
-    /// A card is carried (until it has settled into its slot).
-    pub fn is_reordering(&self) -> bool {
-        self.imp().carried.borrow().is_some()
+    /// A card is currently being directly carried by the pointer (neither
+    /// hovering a file drag nor already released or cancelled).
+    pub fn is_direct_reordering(&self) -> bool {
+        self.imp()
+            .carried
+            .borrow()
+            .as_ref()
+            .is_some_and(|carried| carried.model.is_carrying())
     }
 
     /// Drop a reorder at once: the stack's cards changed under it.
@@ -1434,6 +1458,8 @@ impl Pile {
             for card in imp.cards.borrow().iter() {
                 card.root.insert_before(self, first_cue.as_ref());
             }
+            let live = self.live_ids();
+            imp.exits.borrow_mut().sync(&live);
         }
         self.update_cards();
         self.queue_resize();
@@ -1508,6 +1534,16 @@ impl Pile {
     /// Add the newest card; it rises in with shipping's arrival.
     pub fn add_card(&self, card: PileCard) {
         let imp = self.imp();
+        // Restoring a card while its previous exit is still playing replaces
+        // the exiting ghost instead of leaving duplicate IDs in the pile.
+        if imp
+            .cards
+            .borrow()
+            .iter()
+            .any(|existing| existing.id == card.id)
+        {
+            self.remove_card(&card.id);
+        }
         // A capture after an exit or Clear all brings the toolbar back.
         if matches!(
             imp.toolbar.get(),
@@ -1563,6 +1599,39 @@ impl Pile {
         if imp.collapsed.get() == collapsed {
             return;
         }
+        if collapsed {
+            // The collapsed pile has no exiting ghosts, dust, reorders, or
+            // dropped file-drag slots.
+            self.abandon_reorder();
+            let dropped: Vec<String> = imp
+                .drags
+                .borrow()
+                .iter()
+                .filter(|drag| drag.model.ended() == Some(DragEnd::Dropped))
+                .map(|drag| drag.id.clone())
+                .collect();
+            for id in dropped {
+                self.remove_card(&id);
+            }
+            if !imp.exits.borrow().is_empty() {
+                imp.exits.borrow_mut().clear();
+                let display = imp.exits.borrow().display_ids().to_vec();
+                imp.cards.borrow_mut().retain(|card| {
+                    let keep = display.contains(&card.id);
+                    if !keep {
+                        card.root.unparent();
+                    }
+                    keep
+                });
+                imp.dust.borrow_mut().clear();
+                imp.origins
+                    .borrow_mut()
+                    .retain(|id, _| display.contains(id));
+            }
+        } else {
+            // Expanding always brings the newest card back into view.
+            imp.scroll.set(None);
+        }
         let now = self.now_ms();
         let from = self.collapse_progress(now);
         imp.collapsed.set(collapsed);
@@ -1573,6 +1642,7 @@ impl Pile {
         }
         if !collapsed {
             imp.hovered.set(false);
+            imp.pointer_over.set(false);
             *imp.fan.borrow_mut() = StackFan::default();
         }
         self.start_toolbar(if collapsed {
@@ -1586,6 +1656,7 @@ impl Pile {
 
     fn set_hovered(&self, hovered: bool) {
         let imp = self.imp();
+        imp.pointer_over.set(hovered);
         // A carried window moves under the pointer: the fan stays open.
         if !hovered && imp.carry.get().since.is_some() {
             return;
@@ -1735,17 +1806,40 @@ impl Pile {
     fn update_cards(&self) {
         let imp = self.imp();
         let collapsed = imp.collapsed.get();
+        let now = self.now_ms();
+        let (_, since) = imp.fly.get();
+        let fly_running = self.tweens().0.running(now - since, self.reduced());
         let cards = imp.cards.borrow();
         let count = cards.len();
-        // Shipping hides the stack toolbar while minimized, after it leaves.
+        let exits = imp.exits.borrow();
+        let drags = imp.drags.borrow();
+        let live_count = cards
+            .iter()
+            .filter(|card| {
+                exits.exiting(&card.id).is_none()
+                    && !drags.iter().any(|drag| {
+                        drag.id == card.id && drag.model.ended() == Some(DragEnd::Dropped)
+                    })
+            })
+            .count();
+        // Shipping shows the stack toolbar only for 2+ live cards and hides it
+        // once minimized/exited.
         if let Some(controls) = imp.controls.borrow().as_ref() {
             let phase = imp.toolbar.get().map(|(phase, _)| phase);
-            controls.set_visible(!collapsed || phase == Some(ToolbarPhase::Out));
+            let show = (!collapsed && live_count >= 2)
+                || matches!(
+                    phase,
+                    Some(ToolbarPhase::Out | ToolbarPhase::Exit | ToolbarPhase::Clear)
+                );
+            controls.set_visible(show);
             // The toolbar takes no input while it moves.
             controls.set_can_target(phase.is_none());
         }
         if let Some(expand) = imp.expand.borrow().as_ref() {
             expand.set_visible(collapsed);
+            // Keep expand non-targetable while collapsing so starting a carry
+            // mid-fly cannot capture expanded-window coordinates and jump.
+            expand.set_can_target(collapsed && !fly_running);
             let label = if count == 1 {
                 "Expand preview".to_owned()
             } else {
@@ -1753,8 +1847,6 @@ impl Pile {
             };
             expand.update_property(&[gtk::accessible::Property::Label(&label)]);
         }
-        let exits = imp.exits.borrow();
-        let drags = imp.drags.borrow();
         for (index, card) in cards.iter().enumerate() {
             let depth = count - 1 - index;
             // An exiting card, or one whose file was dropped elsewhere,
@@ -1763,7 +1855,14 @@ impl Pile {
                 || drags
                     .iter()
                     .any(|drag| drag.id == card.id && drag.model.ended() == Some(DragEnd::Dropped));
-            card.root.set_can_target(!collapsed && !exiting);
+            let interactive = !collapsed && !exiting;
+            card.root.set_can_target(interactive);
+            card.root.set_sensitive(interactive);
+            if collapsed {
+                card.root.add_css_class("collapsed");
+            } else {
+                card.root.remove_css_class("collapsed");
+            }
             if collapsed && imp.hovered.get() {
                 card.root.add_css_class("pile-hovered");
             } else {
@@ -1798,6 +1897,7 @@ impl Pile {
                 return glib::ControlFlow::Continue;
             }
             pile.imp().ticking.set(false);
+            pile.update_cards();
             pile.queue_resize();
             pile.settle_blur();
             glib::ControlFlow::Break

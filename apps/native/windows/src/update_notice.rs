@@ -38,7 +38,7 @@ use windows::Win32::UI::Accessibility::{UiaReturnRawElementProvider, UiaRootObje
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetDoubleClickTime, GetKeyState, ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT,
-    TrackMouseEvent, VIRTUAL_KEY, VK_C, VK_CONTROL, VK_INSERT,
+    TrackMouseEvent, VIRTUAL_KEY, VK_C, VK_CONTROL, VK_ESCAPE, VK_INSERT, VK_MENU, VK_SHIFT,
 };
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -3280,7 +3280,15 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
             WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
             WM_KEYDOWN => {
                 let ctrl = GetKeyState(VK_CONTROL.0 as i32) < 0;
+                let shift = GetKeyState(VK_SHIFT.0 as i32) < 0;
+                let alt = GetKeyState(VK_MENU.0 as i32) < 0;
                 let vk = VIRTUAL_KEY(wp.0 as u16);
+                if vk == VK_ESCAPE && !ctrl && !shift && !alt {
+                    let before = panel_uia::watch(panel_uia::Window::Update);
+                    act(Action::Dismiss);
+                    panel_uia::raise(panel_uia::Window::Update, before);
+                    return LRESULT(0);
+                }
                 let text = (ctrl && matches!(vk, VK_C | VK_INSERT))
                     .then(|| with_notice(|n| n.selected_text()).flatten())
                     .flatten();

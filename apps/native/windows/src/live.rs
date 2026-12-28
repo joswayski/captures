@@ -1527,20 +1527,24 @@ fn open_capture(
 fn captured(options: &Options, artifact: captures_app::Artifact) {
     crate::history::with_history(|h| h.reload());
     let settings = captures_settings::load(&options.settings_file).unwrap_or_default();
-    let copied = settings.auto_copy_to_clipboard
-        && match copy_png(&artifact.image_path) {
-            Ok(()) => true,
+    let (copied, copy_failed) = if settings.auto_copy_to_clipboard {
+        match copy_png(&artifact.image_path) {
+            Ok(()) => (true, false),
             Err(error) => {
                 eprintln!("Could not copy the screenshot: {error}");
-                false
+                (false, true)
             }
-        };
+        }
+    } else {
+        (false, false)
+    };
     crate::previews::show(
         options,
         &artifact.entry,
         &artifact.preview_path,
         Some(artifact.image_path.as_path()),
         copied,
+        copy_failed,
     );
 }
 

@@ -42,6 +42,12 @@ pub struct Actions {
     /// The Captures folder and screenshot format from settings, where Save
     /// file and Save image publish.
     pub destination: DestinationAction,
+    /// A History entry was deleted from disk: remove its open mini preview.
+    pub on_deleted: Box<dyn Fn(&str)>,
+    /// History Delete all completed: clear open mini previews.
+    pub on_cleared: Box<dyn Fn()>,
+    /// A History entry was exported to `path`: update its open mini preview.
+    pub on_saved: Box<dyn Fn(&str, &str)>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -768,6 +774,7 @@ impl State {
                     state.items.borrow_mut().retain(|item| item.entry.id != id);
                     state.thumbnails.forget(&id);
                     state.rebuild();
+                    (state.actions.on_deleted)(&id);
                 }
                 Err(error) => {
                     state.card_errors.borrow_mut().insert(id, error.to_string());
@@ -823,6 +830,8 @@ impl State {
             state.deleting_all.set(false);
             if let Err(error) = result {
                 *state.error.borrow_mut() = Some(history_view::clear_error(&error));
+            } else {
+                (state.actions.on_cleared)();
             }
             state.thumbnails.clear();
             state.reload();
@@ -1762,9 +1771,7 @@ impl CardView {
             .find(|item| item.entry.id == entry.id)
             .map(|item| item.card.clone());
         let Some(card) = card else { return };
-        if card.menu.is_empty() {
-            return;
-        }
+        let busy = state.deleting_all.get() || state.card_busy.borrow().contains_key(&entry.id);
         let menu = gtk::Popover::new();
         menu.add_css_class("captures-menu");
         menu.set_has_arrow(false);
@@ -1776,9 +1783,11 @@ impl CardView {
             let menu = menu.clone();
             glib::idle_add_local_once(move || menu.unparent());
         });
+        let had_actions = !card.menu.is_empty();
         for action in card.menu {
             let button = gtk::Button::with_label(action.label());
             button.add_css_class("menu-item");
+            button.set_sensitive(!busy);
             if let Some(label) = button.child().and_downcast::<gtk::Label>() {
                 label.set_xalign(0.);
             }
@@ -1796,6 +1805,39 @@ impl CardView {
             });
             menu_box.append(&button);
         }
+        if had_actions {
+            let sep = gtk::Separator::new(gtk::Orientation::Horizontal);
+            sep.add_css_class("menu-separator");
+            menu_box.append(&sep);
+        }
+        let delete_label = if state
+            .confirming
+            .borrow()
+            .as_ref()
+            .is_some_and(|(armed, _)| armed == &entry.id)
+        {
+            card.delete_confirm_label
+        } else {
+            card.delete_label
+        };
+        let delete_button = gtk::Button::with_label(delete_label);
+        delete_button.add_css_class("menu-item");
+        delete_button.set_sensitive(!busy);
+        if let Some(label) = delete_button.child().and_downcast::<gtk::Label>() {
+            label.set_xalign(0.);
+        }
+        let weak_state = Rc::downgrade(state);
+        let id = entry.id.clone();
+        let popover = menu.downgrade();
+        delete_button.connect_clicked(move |_| {
+            if let Some(menu) = popover.upgrade() {
+                menu.popdown();
+            }
+            if let Some(state) = weak_state.upgrade() {
+                state.delete(&id);
+            }
+        });
+        menu_box.append(&delete_button);
         menu.set_pointing_to(Some(&gdk::Rectangle::new(x as i32, y as i32, 1, 1)));
         menu.popup();
     }
@@ -1991,6 +2033,10 @@ fn run_action(state: &Rc<State>, entry: &HistoryEntry, action: CardAction) {
                 };
                 state.card_busy.borrow_mut().remove(&id);
                 match result {
+                    Ok(captures_app::Response::Saved { path, .. }) => {
+                        (state.actions.on_saved)(&id, &path.to_string_lossy());
+                        state.reload();
+                    }
                     Ok(_) => state.reload(),
                     Err(error) => {
                         state

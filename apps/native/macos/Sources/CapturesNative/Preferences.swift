@@ -864,6 +864,11 @@ final class PreferencesController: NSObject, NSTextFieldDelegate {
         // The Preferences window is resizable: reflow the cards, and switch
         // the compact layout at the shipping breakpoint.
         root.sizeDidChange = { [weak self] size in self?.rootResized(size) }
+        root.onCancel = { [weak self] in
+            guard let self, self.recordingShortcut == nil, self.findBar != nil else { return false }
+            self.closeFind()
+            return true
+        }
         setStatus(PreferencesPolicy.text("loading"), kind: "saving")
         store.load { [weak self] result in
             guard let self else { return }

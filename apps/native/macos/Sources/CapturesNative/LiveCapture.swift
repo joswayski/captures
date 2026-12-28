@@ -895,6 +895,14 @@ final class LiveCaptureController: NSObject {
         installKeyViewLoop()
         // The History window is resizable: lay the fixed-frame chrome out again.
         root.sizeDidChange = { [weak self] _ in self?.layoutForSize() }
+        root.onCancel = { [weak self] in
+            guard let self else { return false }
+            guard self.confirmDeleteID != nil || self.confirmDeleteAll || self.recoveryDiscardArmedID != nil else {
+                return false
+            }
+            self.cancelHistoryConfirmations()
+            return true
+        }
         layoutForSize()
     }
 
@@ -902,7 +910,7 @@ final class LiveCaptureController: NSObject {
     /// window's current size, down to its 640 × 440 minimum.
     private func layoutForSize() {
         guard recoveryPanel != nil else { return }
-        recoveryPanel.frame.size.width = max(0, root.bounds.width - 56)
+        recoveryPanel.frame.size.width = max(0, root.bounds.width - 48)
         layoutHeaderActions()
         layoutHistory()
         if !recoveryPanel.isHidden && renderedRecoveryWidth != recoveryScroll.contentSize.width {

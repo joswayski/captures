@@ -352,7 +352,8 @@ final class MiniPreviewDragDemoView: NSView {
         media.opacity = Float(p.media_opacity)
         media.transform = CATransform3DMakeScale(CGFloat(p.media_scale), CGFloat(p.media_scale), 1)
         if p.media_blur != lastBlur {
-            blurredMedia.opacity = Float(min(1, max(0, p.media_blur / 10.0)))
+            let maxDemoBlur = 14.0 * metrics.demo_card_width / 284.0
+            blurredMedia.opacity = Float(min(1, max(0, maxDemoBlur > 0 ? p.media_blur / maxDemoBlur : 0)))
             lastBlur = p.media_blur
         }
         overlay.apply(p)

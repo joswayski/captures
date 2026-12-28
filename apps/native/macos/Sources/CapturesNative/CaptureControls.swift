@@ -2217,9 +2217,12 @@ final class UnifiedCaptureSelectionView: NSView {
 
     private var shadeShape: CaptureShadeView.Shape {
         let (selectedRect, radius) = selectionShape
-        // Shipping `CaptureDim`: the window target waits under the stronger shade.
-        return CaptureShadeView.Shape(hole: selectedRect, radius: radius,
-            color: tokens.color(target == .window ? "capture-shade-window" : "capture-shade"))
+        // Full screen keeps a uniform veil across the whole display so the
+        // white display identity card stays legible over bright windows.
+        let hole = target == .display ? nil : selectedRect
+        // Shipping `CaptureDim`: the window and display targets use the stronger shade.
+        return CaptureShadeView.Shape(hole: hole, radius: radius,
+            color: tokens.color(target == .window || target == .display ? "capture-shade-window" : "capture-shade"))
     }
 
     /// The reveal fade of the dim, for tests.

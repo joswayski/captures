@@ -4605,7 +4605,7 @@ impl Editor {
             _ if ctrl && letter(VK_V) => self.paste(),
             _ if ctrl && letter(VK_D) => self.duplicate_selected(),
             _ if ctrl && letter(VK_S) => self.activate(Target::Save),
-            _ if ctrl && (letter(VK_0) || letter(VK_NUMPAD0)) => self.activate(Target::Fit),
+            _ if ctrl && (letter(VK_0) || letter(VK_NUMPAD0)) => self.zoom_to(100., None),
             _ if ctrl && matches!(vk, VK_OEM_PLUS | VK_ADD) => self.zoom_by(KEYBOARD_ZOOM),
             _ if ctrl && matches!(vk, VK_OEM_MINUS | VK_SUBTRACT) => {
                 self.zoom_by(1. / KEYBOARD_ZOOM)

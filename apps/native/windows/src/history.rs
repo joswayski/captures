@@ -453,8 +453,8 @@ struct Thumb {
 type ThumbRequest = (u32, String, bool, (u32, u32));
 
 /// A card's context menu: its serial, each command with whether it is
-/// enabled, and the screen point to open at.
-pub(crate) type ContextMenu = (u32, Vec<(CardAction, bool)>, POINT);
+/// enabled, the Delete item `(label, enabled)`, and the screen point to open at.
+pub(crate) type ContextMenu = (u32, Vec<(CardAction, bool)>, (&'static str, bool), POINT);
 
 type ThumbResult = (u32, (u32, u32), std::result::Result<Thumb, String>);
 
@@ -1157,8 +1157,11 @@ impl History {
             return;
         }
         item.busy = Some(Busy::Deleting);
-        item.error = None;
+        let cleared_error = item.error.take().is_some();
         let id = item.entry.id.clone();
+        if cleared_error {
+            self.relayout = true;
+        }
         self.restyle(serial);
         let (root, sender, hwnd) = (self.root.clone(), self.sender.clone(), self.hwnd.0 as isize);
         std::thread::spawn(move || {
@@ -1226,7 +1229,10 @@ impl History {
                 if let Some(item) = self.item_mut(serial) {
                     item.error = Some("Mini previews are turned off in Preferences.".into());
                 }
+                self.relayout = true;
                 self.restyle(serial);
+                self.events.push(Event::Structure);
+                self.events.push(Event::Alert(Some(serial)));
                 self.need = true;
                 return;
             }
@@ -1237,6 +1243,7 @@ impl History {
             let Some(item) = self.item_mut(serial) else {
                 return;
             };
+            let cleared_error = item.error.take().is_some();
             item.done = Some((
                 CardAction::Restore,
                 Instant::now() + Duration::from_millis(history_view::ACTION_FEEDBACK_MS),
@@ -1247,6 +1254,9 @@ impl History {
                 .iter()
                 .position(|&a| a == action)
                 .unwrap_or(0);
+            if cleared_error {
+                self.relayout = true;
+            }
             self.events.push(Event::Name(Target::Action(serial, i)));
             self.restyle(serial);
             self.arm_timer();
@@ -1283,8 +1293,11 @@ impl History {
         };
         item.busy = Some(Busy::Action(action));
         item.done = None;
-        item.error = None;
+        let cleared_error = item.error.take().is_some();
         let (id, saved) = (item.entry.id.clone(), item.entry.saved_path.clone());
+        if cleared_error {
+            self.relayout = true;
+        }
         self.restyle(serial);
         let i = self
             .item(serial)
@@ -1395,7 +1408,9 @@ impl History {
             .iter()
             .map(|&action| (action, !busy && item.action_enabled(action)))
             .collect();
-        (!commands.is_empty()).then_some((serial, commands, point))
+        let delete_label = item.delete_label();
+        let delete_enabled = !busy && !self.deleting_all && item.busy.is_none();
+        Some((serial, commands, (delete_label, delete_enabled), point))
     }
 
     /// A context-menu command was chosen.
@@ -1459,8 +1474,10 @@ impl History {
             let _ = ReleaseCapture();
         }
         self.dragging = Some(serial);
-        if let Some(item) = self.item_mut(serial) {
-            item.error = None;
+        if let Some(item) = self.item_mut(serial)
+            && item.error.take().is_some()
+        {
+            self.relayout = true;
         }
         self.restyle(serial);
         self.refresh(true);
@@ -1503,9 +1520,13 @@ impl History {
                 self.refilter();
             }
             Done::Deleted(serial, Ok(())) => {
+                let id = self.item(serial).map(|item| item.entry.id.clone());
                 self.forget_thumb(serial);
                 self.items.retain(|item| item.serial != serial);
                 self.refilter();
+                if let Some(id) = id {
+                    crate::previews::remove_by_id(&id);
+                }
             }
             Done::Cleared(Ok(())) => {
                 self.deleting_all = false;
@@ -1515,6 +1536,7 @@ impl History {
                 }
                 self.items.clear();
                 self.refilter();
+                crate::previews::clear_from_history();
             }
             Done::Cleared(Err(error)) => {
                 self.deleting_all = false;
@@ -1523,20 +1545,34 @@ impl History {
                 self.disarm_all();
             }
             Done::Saved(serial, Ok(path)) => {
-                if let Some(item) = self.item_mut(serial) {
+                let saved = if let Some(item) = self.item_mut(serial) {
                     item.busy = None;
-                    item.entry.saved_path = Some(path);
+                    item.entry.saved_path = Some(path.clone());
                     item.card = history_view::card(&item.entry, item.card.missing);
-                }
+                    Some(item.entry.id.clone())
+                } else {
+                    None
+                };
                 self.restyle(serial);
                 self.events.push(Event::Structure);
+                if let Some(id) = saved {
+                    crate::previews::update_saved_path(&id, &path);
+                }
             }
             Done::Shown(serial, Ok(())) => {
-                if let Some(item) = self.item_mut(serial) {
+                let slot = if let Some(item) = self.item_mut(serial) {
                     item.busy = None;
-                }
+                    item.card
+                        .actions
+                        .iter()
+                        .position(|&a| a == CardAction::ShowInFolder)
+                } else {
+                    None
+                };
                 self.restyle(serial);
-                self.events.push(Event::Name(Target::Action(serial, 1)));
+                if let Some(slot) = slot {
+                    self.events.push(Event::Name(Target::Action(serial, slot)));
+                }
             }
             Done::Drafts(Ok(drafts)) => {
                 if self.recovery_busy.is_none() {
@@ -4257,7 +4293,8 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
             }
             // The native popup menu runs its own loop, outside the borrow.
             WM_CONTEXTMENU => {
-                if let Some(Some((serial, commands, point))) = with_history(|h| h.context_menu(lp))
+                if let Some(Some((serial, commands, (delete_label, delete_enabled), point))) =
+                    with_history(|h| h.context_menu(lp))
                     && let Ok(menu) = CreatePopupMenu()
                 {
                     for (i, (action, enabled)) in commands.iter().enumerate() {
@@ -4268,6 +4305,17 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                         };
                         let _ = AppendMenuW(menu, flags, i + 1, &HSTRING::from(action.label()));
                     }
+                    if !commands.is_empty() {
+                        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
+                    }
+                    let delete_id = commands.len() + 1;
+                    let delete_flags = if delete_enabled {
+                        MF_STRING
+                    } else {
+                        MF_STRING | MF_GRAYED
+                    };
+                    let _ =
+                        AppendMenuW(menu, delete_flags, delete_id, &HSTRING::from(delete_label));
                     let chosen = TrackPopupMenuEx(
                         menu,
                         (TPM_RETURNCMD | TPM_RIGHTBUTTON).0,
@@ -4277,9 +4325,19 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                         None,
                     );
                     let _ = DestroyMenu(menu);
-                    if let Some(&(action, _)) = (chosen.0 as usize)
-                        .checked_sub(1)
-                        .and_then(|i| commands.get(i))
+                    let chosen_id = chosen.0 as usize;
+                    if chosen_id == delete_id {
+                        with_history(|h| {
+                            if h.dragging != Some(serial)
+                                && !h.deleting_all
+                                && h.item(serial).is_some_and(|item| item.busy.is_none())
+                            {
+                                h.delete_step(serial);
+                                h.need = true;
+                            }
+                        });
+                    } else if let Some(&(action, _)) =
+                        chosen_id.checked_sub(1).and_then(|i| commands.get(i))
                     {
                         with_history(|h| h.menu_action(serial, action));
                     }
