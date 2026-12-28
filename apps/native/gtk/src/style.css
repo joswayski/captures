@@ -2215,7 +2215,9 @@ window.captures.preview-stack-window {
 /* Hover or keyboard focus on the present pill fills it with the accent,
    except right after its own click opened the editor. */
 .captures button.preview-editor-control.is-present:not(.just-opened):hover .preview-editor-face,
-.captures button.preview-editor-control.is-present:not(.just-opened):focus-visible .preview-editor-face {
+.captures
+  button.preview-editor-control.is-present:not(.just-opened):focus-visible
+  .preview-editor-face {
   border-color: transparent;
   color: var(--theme-accent-ink);
   background: var(--theme-accent);

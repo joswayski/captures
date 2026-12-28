@@ -33,6 +33,7 @@ const THUMBNAIL_CACHE: usize = 36;
 
 type RestoreAction = Box<dyn Fn(&HistoryEntry) -> Result<(), String>>;
 type DestinationAction = Box<dyn Fn() -> (PathBuf, captures_settings::ScreenshotFormat)>;
+type SavedAction = Box<dyn Fn(&str, &str)>;
 
 /// What History asks the rest of the app to do.
 pub struct Actions {
@@ -47,7 +48,7 @@ pub struct Actions {
     /// History Delete all completed: clear open mini previews.
     pub on_cleared: Box<dyn Fn()>,
     /// A History entry was exported to `path`: update its open mini preview.
-    pub on_saved: Box<dyn Fn(&str, &str)>,
+    pub on_saved: SavedAction,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
